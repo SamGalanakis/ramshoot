@@ -83,14 +83,6 @@ pub fn f32_to_i32_floor(x: f32) -> i32 {
     }
 }
 
-pub fn f32_to_i32_round(x: f32) -> i32 {
-    let r: Result[i32, FloatError] = float.to_int(float.round(x))
-    match r {
-        Ok(v) => v,
-        Error(_) => 0i32,
-    }
-}
-
 // Exactly 12 logical bytes (bytes[VoxelCarveCmd] == 12), deterministic across x86-64 & ARM64.
 pub type VoxelCarveCmd: codec + key + cross {
     op: u8,
@@ -801,8 +793,13 @@ fn axis_t_max(origin: f32, dir: f32, voxel: i32, t_delta: f32) -> f32 {
 // Hierarchical Amanatides-Woo DDA in voxel space (0..128, 0..64, 0..128).
 // Uses L2/L1 OR-mip to leap over empty 4x4x4 bricks and 32^3 chunks in O(1) while guaranteeing
 // exact L0 voxel equivalence. Zero allocations.
-pub fn dda_raycast_ballistic(w: VoxelWorld, ox: f32, oy: f32, oz: f32, dx: f32, dy: f32, dz: f32,
-    max_dist_vox: f32) -> RayHit {
+pub fn dda_raycast_ballistic(w: VoxelWorld, ray: math3d.Ray, max_dist_vox: f32) -> RayHit {
+    let ox = ray.origin.x
+    let oy = ray.origin.y
+    let oz = ray.origin.z
+    let dx = ray.dir.x
+    let dy = ray.dir.y
+    let dz = ray.dir.z
     let mut vx = f32_to_i32_floor(ox)
     let mut vy = f32_to_i32_floor(oy)
     let mut vz = f32_to_i32_floor(oz)
@@ -895,9 +892,10 @@ pub fn dda_raycast_ballistic(w: VoxelWorld, ox: f32, oy: f32, oz: f32, dx: f32, 
             }
             t = t_exit
             let eps: f32 = 1.0e-4f32
-            vx = f32_to_i32_floor(ox + dx * (t + eps))
-            vy = f32_to_i32_floor(oy + dy * (t + eps))
-            vz = f32_to_i32_floor(oz + dz * (t + eps))
+            let next_p = math3d.vec3.add(ray.origin, math3d.vec3.scale(ray.dir, t + eps))
+            vx = f32_to_i32_floor(next_p.x)
+            vy = f32_to_i32_floor(next_p.y)
+            vz = f32_to_i32_floor(next_p.z)
             t_max_x = axis_t_max(ox, dx, vx, t_delta_x)
             t_max_y = axis_t_max(oy, dy, vy, t_delta_y)
             t_max_z = axis_t_max(oz, dz, vz, t_delta_z)
@@ -907,8 +905,13 @@ pub fn dda_raycast_ballistic(w: VoxelWorld, ox: f32, oy: f32, oz: f32, dx: f32, 
 }
 
 // Reference brute-force L0 DDA (for V2 equivalence law against hierarchical OR-mip DDA).
-pub fn dda_raycast_brute_l0(w: VoxelWorld, ox: f32, oy: f32, oz: f32, dx: f32, dy: f32, dz: f32,
-    max_dist_vox: f32) -> RayHit {
+pub fn dda_raycast_brute_l0(w: VoxelWorld, ray: math3d.Ray, max_dist_vox: f32) -> RayHit {
+    let ox = ray.origin.x
+    let oy = ray.origin.y
+    let oz = ray.origin.z
+    let dx = ray.dir.x
+    let dy = ray.dir.y
+    let dz = ray.dir.z
     let mut vx = f32_to_i32_floor(ox)
     let mut vy = f32_to_i32_floor(oy)
     let mut vz = f32_to_i32_floor(oz)
@@ -952,31 +955,25 @@ pub fn dda_raycast_brute_l0(w: VoxelWorld, ox: f32, oy: f32, oz: f32, dx: f32, d
 
 // A1: Visibility / audio occlusion query. May early-terminate as occluded ONLY on a set AND-mip
 // bit (all 64 voxels solid), and skips empty bricks via OR-mip; descends to L0 otherwise.
-pub fn dda_los_occluded(w: VoxelWorld, ax: f32, ay: f32, az: f32, bx: f32, by: f32, bz: f32) ->
-    bool {
-    let rx = bx - ax
-    let ry = by - ay
-    let rz = bz - az
-    let dist = float.sqrt(rx * rx + ry * ry + rz * rz)
+pub fn dda_los_occluded(w: VoxelWorld, a: math3d.Vec3, b: math3d.Vec3) -> bool {
+    let r = math3d.vec3.sub(b, a)
+    let dist = math3d.vec3.length(r)
     if float.lt(dist, 1.0e-4f32) {
         return false
     }
-    let inv = 1.0f32 / dist
-    let dx = rx * inv
-    let dy = ry * inv
-    let dz = rz * inv
-    let mut vx = f32_to_i32_floor(ax)
-    let mut vy = f32_to_i32_floor(ay)
-    let mut vz = f32_to_i32_floor(az)
-    let step_x = axis_step(dx)
-    let step_y = axis_step(dy)
-    let step_z = axis_step(dz)
-    let t_delta_x = axis_t_delta(dx)
-    let t_delta_y = axis_t_delta(dy)
-    let t_delta_z = axis_t_delta(dz)
-    let mut t_max_x = axis_t_max(ax, dx, vx, t_delta_x)
-    let mut t_max_y = axis_t_max(ay, dy, vy, t_delta_y)
-    let mut t_max_z = axis_t_max(az, dz, vz, t_delta_z)
+    let dir = math3d.vec3.scale(r, 1.0f32 / dist)
+    let mut vx = f32_to_i32_floor(a.x)
+    let mut vy = f32_to_i32_floor(a.y)
+    let mut vz = f32_to_i32_floor(a.z)
+    let step_x = axis_step(dir.x)
+    let step_y = axis_step(dir.y)
+    let step_z = axis_step(dir.z)
+    let t_delta_x = axis_t_delta(dir.x)
+    let t_delta_y = axis_t_delta(dir.y)
+    let t_delta_z = axis_t_delta(dir.z)
+    let mut t_max_x = axis_t_max(a.x, dir.x, vx, t_delta_x)
+    let mut t_max_y = axis_t_max(a.y, dir.y, vy, t_delta_y)
+    let mut t_max_z = axis_t_max(a.z, dir.z, vz, t_delta_z)
     let mut t: f32 = 0.0f32
     let mut steps: u32 = 0u32
     while steps < 512u32 && float.lt(t, dist) {

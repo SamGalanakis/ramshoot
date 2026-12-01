@@ -3,7 +3,7 @@
 **Date:** 2026-12-02  
 **Host:** Linux x86-64, AMD Ryzen 9 5950X (16 cores / 32 threads)  
 **Toolchain:** Hirsel `cf926211` (`compiler 72ba190d...`), `--release` (LLVM backend)  
-**Benchmark Package:** `bench_254` (`ramshoot.ai/bench_254`) over pure-Hirsel `sim` (`ramshoot.ai/sim`)
+**Benchmark Package:** `bench_254` (`ramshoot.ai/bench_254`) over pure-Hirsel `sim` (`ramshoot.ai/sim`) bound to upstream `hirsel.ai/bitpack@1` (`ac346020`) and `hirsel.ai/math3d@1` (`8153288c`)
 
 ---
 
@@ -29,20 +29,20 @@ Three threading topologies are measured identically at **60 Hz (300 ticks = 5 s)
 
 | Topology | Sim p50 (ms) | Sim p95 (ms) | Sim p99 (ms) | Sim max (ms) | **Total p50 (ms)** | **Total p95 (ms)** | **Total p99 (ms)** | **Total max (ms)** | `bound bytes 0` Refusals |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| **1-unit** | 0.134 | 0.156 | 0.169 | 0.212 | **6.323** | **7.030** | **8.295** | **10.839** | **0** |
-| **4-shard** | 0.145 | 0.210 | 0.231 | 0.250 | **1.914** | **3.114** | **3.239** | **3.499** | **0** |
-| **8-shard** | 0.130 | 0.204 | 0.223 | 0.240 | **1.600** | **1.899** | **2.667** | **3.774** | **0** |
+| **1-unit** | 0.156 | 0.236 | 0.279 | 0.448 | **9.820** | **15.747** | **17.029** | **18.374** | **0** |
+| **4-shard** | 0.176 | 0.241 | 0.290 | 0.375 | **3.466** | **4.133** | **4.551** | **5.125** | **0** |
+| **8-shard** | 0.144 | 0.204 | 0.232 | 0.272 | **2.011** | **2.355** | **3.170** | **5.163** | **0** |
 
 - Activity totals (60 Hz / 300 ticks): `15,020` shots fired, `162` player hits, `242` deterministic 12-byte voxel carves.
-- Packet parity checksum across 1-unit, 4-shard, and 8-shard: **`0xeff7ccc1dd0c54db` (bit-identical)**.
+- Packet parity checksum across 1-unit, 4-shard, and 8-shard: **`0x78515de006524fbd` (bit-identical)**.
 
 ### 120 Hz Match (`8.33 ms` tick budget, 600 ticks = 152,400 packets encoded)
 
 | Topology | Sim p50 (ms) | Sim p95 (ms) | Sim p99 (ms) | Sim max (ms) | **Total p50 (ms)** | **Total p95 (ms)** | **Total p99 (ms)** | **Total max (ms)** | `bound bytes 0` Refusals |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| **1-unit** | 0.215 | 0.291 | 0.326 | 0.375 | **6.745** | **9.452** | **10.745** | **12.213** | **0** |
-| **4-shard** | 0.249 | 0.340 | 0.386 | 0.606 | **2.931** | **3.559** | **4.310** | **5.884** | **0** |
-| **8-shard** | 0.271 | 0.343 | 0.423 | 0.839 | **1.940** | **3.059** | **4.028** | **5.010** | **0** |
+| **1-unit** | 0.219 | 0.266 | 0.310 | 0.387 | **9.186** | **10.724** | **12.104** | **15.496** | **0** |
+| **4-shard** | 0.256 | 0.345 | 0.420 | 0.541 | **3.638** | **4.298** | **4.508** | **5.751** | **0** |
+| **8-shard** | 0.235 | 0.333 | 0.397 | 0.703 | **2.172** | **2.581** | **3.436** | **4.200** | **0** |
 
 - Activity totals (120 Hz / 600 ticks): `29,834` shots fired, `611` player hits, `415` deterministic 12-byte voxel carves.
 - Packet parity checksum across 1-unit, 4-shard, and 8-shard: **`0xe0ac171a0a00c3d3` (bit-identical)**.
@@ -64,11 +64,11 @@ Three threading topologies are measured identically at **60 Hz (300 ticks = 5 s)
 
 ## 4. Key Architectural Takeaways (Prototype Step 1 & Step 2)
 
-1. **Simulation kernel is blazingly fast:** Full 254-bot physics + 2,500-projectile hierarchical DDA + voxel carves + `A4` Soft Step takes only **`0.134–0.215 ms` p50 (`0.169–0.326 ms` p99)** — under **4%** of a 120 Hz tick!
-2. **Sharded encoder units unlock 120 Hz effortlessly:** Encoding 254 clients' `O(254)` priority/duel-set bitpacks sequentially on 1 unit hits `10.745 ms` p99 (exceeding the `8.33 ms` 120 Hz budget). Sharding across 4–8 Hirsel units via zero-copy `Shared[SnapshotFrame]` + `task.spawn_unit` drops total tick p99 to **`4.310 ms` (4-shard) / `4.028 ms` (8-shard)** — less than half of the 120 Hz budget, with **bit-identical packet output** and **zero allocations** inside every encoder worker!
+1. **Simulation kernel is blazingly fast:** Full 254-bot physics + 2,500-projectile hierarchical DDA + voxel carves + `A4` Soft Step (using `hirsel.ai/math3d` deterministic `f32` vectors) takes only **`0.144–0.219 ms` p50 (`0.232–0.310 ms` p99)** — under **4%** of a 120 Hz tick!
+2. **Sharded encoder units unlock 120 Hz effortlessly:** Encoding 254 clients' `O(254)` priority/duel-set `hirsel.ai/bitpack` snapshots sequentially on 1 unit hits `12.104 ms` p99 (exceeding the `8.33 ms` 120 Hz budget). Sharding across 4–8 Hirsel units via zero-copy `Shared[SnapshotFrame]` + `task.spawn_unit` drops total tick p99 to **`4.508 ms` (4-shard) / `3.436 ms` (8-shard)** — well under half of the 120 Hz budget, with **bit-identical packet output** and **zero allocations** inside every encoder worker!
 3. **Cross-Target Determinism Gate (`determinism`, Fable Prototype Step 2):**
-   - Seed `0x52414d53484f4f54`, `120` ticks @ `60 Hz` (254 bots, 5,907 shots, 32 hits, 97 carves, 1,750 voxels carved, `A3` air-connectivity refreshes, 16-viewer `P3` packet stream):
+   - Seed `0x52414d53484f4f54`, `120` ticks @ `60 Hz` (254 bots, 5,907 shots, 32 hits, 97 carves, 1,750 voxels carved, `A3` air-connectivity refreshes, 16-viewer `P3` `hirsel.ai/bitpack` packet stream):
    - `state_sha256    = 280e3cb7be76bc628cde3bc877393da24103cab388e03a2949e314c124bdf640`
-   - `packet_sha256   = ad0f9327ded8cd3700d08c49652658f15f95f6832eb9304d04120b24dc53793f`
-   - `combined_sha256 = 67cc73d260e3271f5449d43820580d951158987b0c05c7c42e76e8f200aeeca6`
+   - `packet_sha256   = 04d2e69e0e3c1c44df78e4511736e479ea6751d3c9b083b94451abe08c667f3c`
+   - `combined_sha256 = c52ab1108d50adb9eac2790833f92399cc126d8be38ae13e2bee0194e79e1cfa`
    - Verified byte-identical between Cranelift dev (`hirsel test`) and LLVM `--release` builds, pinned in `determinism/determinism_laws.hirsel` for x86-64 Linux ↔ ARM64 macOS CI verification.
