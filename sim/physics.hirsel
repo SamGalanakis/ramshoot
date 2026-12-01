@@ -1,0 +1,246 @@
+// Ramshoot Wave 1 — Kinematic Swept-Capsule Infantry + A4 Deterministic Soft Step Solver
+// (4 substeps, velocity-level compliant Gauss-Seidel on position deltas — NO XPBD).
+pub const CAPSULE_RADIUS_M: f32 = 0.35f32
+
+pub const CAPSULE_HEIGHT_M: f32 = 1.75f32
+
+pub const GRAVITY_M_S2: f32 = 20.0f32
+
+pub const SOFT_STEP_SUBSTEPS: u32 = 4u32
+
+// Vehicle / detached-island rigid body simulated by A4 Soft Step (stored in Columns[SoftBodyRow]).
+pub type SoftBodyRow: cross {
+    px: f32,
+    py: f32,
+    pz: f32,
+    vx: f32,
+    vy: f32,
+    vz: f32,
+    yaw: f32,
+    ang_vel_y: f32,
+    half_extent: f32,
+    inv_mass: f32,
+    stiffness_hz: f32,
+    damping_ratio: f32,
+    active: u8,
+}
+
+pub type CapsuleResult: cross {
+    px: f32,
+    py: f32,
+    pz: f32,
+    vx: f32,
+    vy: f32,
+    vz: f32,
+    grounded: u8,
+}
+
+fn world_m_to_vox(m: f32) -> i32 {
+    f32_to_i32_floor(m * INV_VOXEL_SIZE_M)
+}
+
+fn capsule_overlaps_solid(w: VoxelWorld, px: f32, py: f32, pz: f32) -> bool {
+    let x0 = world_m_to_vox(px - CAPSULE_RADIUS_M)
+    let x1 = world_m_to_vox(px + CAPSULE_RADIUS_M)
+    let y0 = world_m_to_vox(py + 0.02f32)
+    let y1 = world_m_to_vox(py + CAPSULE_HEIGHT_M)
+    let z0 = world_m_to_vox(pz - CAPSULE_RADIUS_M)
+    let z1 = world_m_to_vox(pz + CAPSULE_RADIUS_M)
+    let mut vy = y0
+    while vy <= y1 {
+        let mut vz = z0
+        while vz <= z1 {
+            let mut vx = x0
+            while vx <= x1 {
+                if voxel_is_solid(w, vx, vy, vz) {
+                    return true
+                }
+                vx += 1i32
+            }
+            vz += 1i32
+        }
+        vy += 1i32
+    }
+    false
+}
+
+// Deterministic kinematic swept-capsule step (axis-separated sweep with 0.5 m auto-step-up).
+pub fn step_infantry_capsule(w: VoxelWorld, px: f32, py: f32, pz: f32, vx: f32, vy: f32, vz: f32,
+    dt: f32) -> CapsuleResult {
+    let min_m: f32 = 1.5f32
+    let max_m: f32 = 62.5f32
+    let mut nx = px
+    let mut ny = py
+    let mut nz = pz
+    let mut nvx = vx
+    let mut nvy = vy - GRAVITY_M_S2 * dt
+    let mut nvz = vz
+    let try_x = std.float.clamp_f32(nx + nvx * dt, min_m, max_m)
+    if !capsule_overlaps_solid(w, try_x, ny, nz) {
+        nx = try_x
+    } else if !capsule_overlaps_solid(w, try_x, ny + VOXEL_SIZE_M, nz) {
+        nx = try_x
+        ny = ny + VOXEL_SIZE_M
+    } else {
+        nvx = -nvx * 0.25f32
+    }
+    let try_z = std.float.clamp_f32(nz + nvz * dt, min_m, max_m)
+    if !capsule_overlaps_solid(w, nx, ny, try_z) {
+        nz = try_z
+    } else if !capsule_overlaps_solid(w, nx, ny + VOXEL_SIZE_M, try_z) {
+        nz = try_z
+        ny = ny + VOXEL_SIZE_M
+    } else {
+        nvz = -nvz * 0.25f32
+    }
+    let mut grounded: u8 = 0u8
+    let try_y = std.float.clamp_f32(ny + nvy * dt, 1.0f32, 30.0f32)
+    if !capsule_overlaps_solid(w, nx, try_y, nz) {
+        ny = try_y
+    } else {
+        if float.lt(nvy, 0.0f32) {
+            let foot_v = world_m_to_vox(try_y)
+            ny = i32_to_f32(foot_v + 1i32) * VOXEL_SIZE_M
+            grounded = 1u8
+        }
+        nvy = 0.0f32
+    }
+    CapsuleResult(px: nx, py: ny, pz: nz, vx: nvx, vy: nvy, vz: nvz, grounded: grounded)
+}
+
+fn sample_support_height_m(w: VoxelWorld, px: f32, py: f32, pz: f32) -> f32 {
+    let vx = world_m_to_vox(px)
+    let vz = world_m_to_vox(pz)
+    let start_vy = world_m_to_vox(py + 1.0f32)
+    let mut vy = if start_vy >= WORLD_SIZE_Y {
+        WORLD_SIZE_Y - 1i32
+    } else {
+        start_vy
+    }
+    while vy >= 0i32 {
+        if voxel_is_solid(w, vx, vy, vz) {
+            return i32_to_f32(vy + 1i32) * VOXEL_SIZE_M
+        }
+        vy -= 1i32
+    }
+    1.0f32
+}
+
+// A4 Soft Step (Box2D v3 / Erin Catto): velocity-level compliant sub-stepped Gauss-Seidel solver
+// operating on position deltas (dpx, dpy, dpz) across 4 substeps. Zero allocations.
+pub fn step_soft_bodies(w: VoxelWorld, mut bodies: Columns[SoftBodyRow], dt: f32) {
+    let n = columns.len(bodies)
+    let sub_dt = dt / u32_to_f32(SOFT_STEP_SUBSTEPS)
+    let two_pi: f32 = 6.2831855f32
+    let min_m: f32 = 2.5f32
+    let max_m: f32 = 61.5f32
+    for _sub in 0u32 .. SOFT_STEP_SUBSTEPS {
+        for i in 0u64 .. n {
+            if bodies.active[i] == 0u8 || float.eq(bodies.inv_mass[i], 0.0f32) {
+                continue
+            }
+            let mut vx = bodies.vx[i]
+            let mut vy = bodies.vy[i] - GRAVITY_M_S2 * sub_dt
+            let mut vz = bodies.vz[i]
+            let px = bodies.px[i]
+            let py = bodies.py[i]
+            let pz = bodies.pz[i]
+            let he = bodies.half_extent[i]
+            let omega = two_pi * bodies.stiffness_hz[i]
+            let zeta = bodies.damping_ratio[i]
+            let a1 = 2.0f32 * zeta + sub_dt * omega
+            let a2 = sub_dt * omega * a1
+            let a3 = 1.0f32 / (1.0f32 + a2)
+            let bias_rate = omega / a1
+            let mass_scale = a2 * a3
+            let impulse_scale = a3
+            let floor_y = sample_support_height_m(w, px, py, pz)
+            let sep_y = (py - he) - floor_y
+            if float.lt(sep_y, 0.05f32) {
+                let bias = if float.lt(sep_y, 0.0f32) {
+                    std.float.max_f32(-bias_rate * sep_y, 0.0f32)
+                } else {
+                    0.0f32
+                }
+                let j_n = std.float.max_f32((bias - vy) * mass_scale, 0.0f32)
+                vy = vy + j_n * (1.0f32 - impulse_scale * 0.05f32)
+                let mu: f32 = 0.65f32
+                let max_f = mu * j_n + 0.08f32 * sub_dt
+                let speed_xz = float.sqrt(vx * vx + vz * vz)
+                if float.gt(speed_xz, 1.0e-4f32) {
+                    let v_drop = std.float.min_f32(speed_xz, max_f)
+                    let scale = (speed_xz - v_drop) / speed_xz
+                    vx = vx * scale
+                    vz = vz * scale
+                } else {
+                    vx = 0.0f32
+                    vz = 0.0f32
+                }
+            }
+            if float.lt(px - he, min_m) && float.lt(vx, 0.0f32) {
+                vx = -vx * 0.35f32
+            } else if float.gt(px + he, max_m) && float.gt(vx, 0.0f32) {
+                vx = -vx * 0.35f32
+            }
+            if float.lt(pz - he, min_m) && float.lt(vz, 0.0f32) {
+                vz = -vz * 0.35f32
+            } else if float.gt(pz + he, max_m) && float.gt(vz, 0.0f32) {
+                vz = -vz * 0.35f32
+            }
+            let dpx = vx * sub_dt
+            let dpy = vy * sub_dt
+            let dpz = vz * sub_dt
+            let nx = std.float.clamp_f32(px + dpx, min_m, max_m)
+            let ny = std.float.clamp_f32(py + dpy, floor_y + he * 0.9f32, 30.0f32)
+            let nz = std.float.clamp_f32(pz + dpz, min_m, max_m)
+            bodies.px[i] = nx
+            bodies.py[i] = ny
+            bodies.pz[i] = nz
+            bodies.vx[i] = vx
+            bodies.vy[i] = vy
+            bodies.vz[i] = vz
+            bodies.yaw[i] = bodies.yaw[i] + bodies.ang_vel_y[i] * sub_dt
+            bodies.ang_vel_y[i] = bodies.ang_vel_y[i] * 0.995f32
+        }
+        for i in 0u64 .. n {
+            if bodies.active[i] == 0u8 {
+                continue
+            }
+            for j in (i + 1u64) .. n {
+                if bodies.active[j] == 0u8 {
+                    continue
+                }
+                let rx = bodies.px[j] - bodies.px[i]
+                let ry = bodies.py[j] - bodies.py[i]
+                let rz = bodies.pz[j] - bodies.pz[i]
+                let min_d = bodies.half_extent[i] + bodies.half_extent[j]
+                let d2 = rx * rx + ry * ry + rz * rz
+                if float.gt(d2, 1.0e-6f32) && float.lt(d2, min_d * min_d) {
+                    let dist = float.sqrt(d2)
+                    let inv_d = 1.0f32 / dist
+                    let nx = rx * inv_d
+                    let ny = ry * inv_d
+                    let nz = rz * inv_d
+                    let pen = min_d - dist
+                    let rvx = bodies.vx[j] - bodies.vx[i]
+                    let rvy = bodies.vy[j] - bodies.vy[i]
+                    let rvz = bodies.vz[j] - bodies.vz[i]
+                    let vn = rvx * nx + rvy * ny + rvz * nz
+                    let inv_sum = bodies.inv_mass[i] + bodies.inv_mass[j]
+                    if float.gt(inv_sum, 0.0f32) {
+                        let bias = 4.0f32 * pen
+                        let jn = std.float.max_f32((bias - vn) / inv_sum, 0.0f32) * 0.5f32
+                        let mi = bodies.inv_mass[i]
+                        let mj = bodies.inv_mass[j]
+                        bodies.vx[i] = bodies.vx[i] - nx * jn * mi
+                        bodies.vy[i] = bodies.vy[i] - ny * jn * mi
+                        bodies.vz[i] = bodies.vz[i] - nz * jn * mi
+                        bodies.vx[j] = bodies.vx[j] + nx * jn * mj
+                        bodies.vy[j] = bodies.vy[j] + ny * jn * mj
+                        bodies.vz[j] = bodies.vz[j] + nz * jn * mj
+                    }
+                }
+            }
+        }
+    }
+}

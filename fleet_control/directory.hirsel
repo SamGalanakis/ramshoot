@@ -1,0 +1,148 @@
+// Ramshoot Wave 1 — Flat Hirsel Fleet Control Plane: Singleton `Directory` Place.
+// Provides durable server-browser match listings (`store@1`), live browser query subscriptions
+// (`runner@1`), and HMAC-SHA256 signed `JoinTicket` minting + constant-time verification.
+pub const DIRECTORY_TICKET_TTL_MS: u64 = 30000u64
+
+pub fn directory_signing_key() -> Bytes {
+    b"ramshoot-wave1-directory-ticket-key-v1"
+}
+
+pub type MatchListing: codec + send {
+    match_id: u64,
+    zone: String,
+    map_name: String,
+    endpoint: String,
+    players: u16,
+    max_players: u16,
+    tick_hz: u16,
+    heartbeat_ms: u64,
+    accepting: bool,
+}
+
+pub type JoinTicket: codec + send {
+    match_id: u64,
+    squad_id: u64,
+    player_id: String,
+    issued_ms: u64,
+    expires_ms: u64,
+    mac: Inline[u8, 32],
+}
+
+pub type MintTicketReq: codec + send {
+    match_id: u64,
+    squad_id: u64,
+    player_id: String,
+    now_ms: u64,
+}
+
+pub type DirectoryError: codec + send = MatchNotFound | MatchFull | MatchClosed | InvalidRequest
+
+pub type DirTables: shareable + send {
+    matches: store.Table[u64, MatchListing],
+}
+
+fn compute_ticket_mac(key: Bytes, match_id: u64, squad_id: u64, player_id: String, issued_ms: u64,
+    expires_ms: u64) -> Inline[u8, 32] {
+    let mut h = std.hmac.start(key)
+    let domain = b"ramshoot.ticket.v1"
+    std.hmac.add(mut h, domain, 0u64, list.len(domain))
+    for i in 0u64 .. 8u64 {
+        std.hmac.add_byte(mut h, int.truncate(match_id >> (i * 8u64)))
+    }
+    for i in 0u64 .. 8u64 {
+        std.hmac.add_byte(mut h, int.truncate(squad_id >> (i * 8u64)))
+    }
+    for i in 0u64 .. 8u64 {
+        std.hmac.add_byte(mut h, int.truncate(issued_ms >> (i * 8u64)))
+    }
+    for i in 0u64 .. 8u64 {
+        std.hmac.add_byte(mut h, int.truncate(expires_ms >> (i * 8u64)))
+    }
+    let pb = string.as_bytes(player_id)
+    std.hmac.add(mut h, pb, 0u64, list.len(pb))
+    std.hmac.finish(h)
+}
+
+pub fn sign_join_ticket(key: Bytes, match_id: u64, squad_id: u64, player_id: String, issued_ms: u64,
+    ttl_ms: u64) -> JoinTicket {
+    let expires_ms = int.saturating_add(issued_ms, ttl_ms)
+    let mac = compute_ticket_mac(key, match_id, squad_id, player_id, issued_ms, expires_ms)
+    JoinTicket(match_id: match_id, squad_id: squad_id, player_id: clone(player_id),
+        issued_ms: issued_ms, expires_ms: expires_ms, mac: mac)
+}
+
+pub fn verify_join_ticket(key: Bytes, ticket: JoinTicket, expected_match_id: u64, now_ms: u64) ->
+    bool {
+    if ticket.match_id != expected_match_id {
+        return false
+    }
+    if now_ms < ticket.issued_ms || now_ms > ticket.expires_ms {
+        return false
+    }
+    let expected = compute_ticket_mac(key, ticket.match_id, ticket.squad_id, ticket.player_id,
+        ticket.issued_ms, ticket.expires_ms)
+    let mut a: Bytes = list.with_capacity(32u64)
+    let mut b: Bytes = list.with_capacity(32u64)
+    for i in 0u64 .. 32u64 {
+        list.push(mut a, ticket.mac[i])
+        list.push(mut b, expected[i])
+    }
+    std.hmac.equal(a, b)
+}
+
+pub fn dir_schema(mut d: store.Declare) -> Result[DirTables, store.Error] {
+    let matches_decl = store.declare_table(mut d, "directory.matches", std.codec.key_u64(),
+        (std.codec.of() : std.codec.Codec[MatchListing]))?
+    Ok(DirTables(matches: store.finish(mut d, take matches_decl)?))
+}
+
+pub fn upsert_match(mut tx: store.Tx, h: DirTables, _caller: runner.Caller,
+    take listing: MatchListing) -> Result[MatchListing, DirectoryError] {
+    if listing.max_players == 0u16 || listing.max_players > 254u16 || listing.players >
+        listing.max_players {
+        return Error(InvalidRequest)
+    }
+    result.unwrap(store.put(mut tx, h.matches, listing.match_id, clone(listing)))
+    Ok(take listing)
+}
+
+pub fn mint_ticket(mut tx: store.Tx, h: DirTables, _caller: runner.Caller,
+    take req: MintTicketReq) -> Result[JoinTicket, DirectoryError] {
+    if list.len(string.as_bytes(req.player_id)) == 0u64 {
+        return Error(InvalidRequest)
+    }
+    let Some(listing) = result.unwrap(store.fetch(tx, h.matches, req.match_id)) else {
+        return Error(MatchNotFound)
+    }
+    if !listing.accepting {
+        return Error(MatchClosed)
+    }
+    if listing.players >= listing.max_players {
+        return Error(MatchFull)
+    }
+    let ticket = sign_join_ticket(directory_signing_key(), req.match_id, req.squad_id,
+        req.player_id, req.now_ms, DIRECTORY_TICKET_TTL_MS)
+    Ok(take ticket)
+}
+
+pub fn dir_matches_slot(h: DirTables) -> store.Table[u64, MatchListing] {
+    clone(h.matches)
+}
+
+pub fn browse_matches(_tx: store.Tx, h: DirTables, take _input: ()) -> Result[runner.Answer[()],
+    Capacity] {
+    let lo: store.Bound[u64] = Unbounded
+    let hi: store.Bound[u64] = Unbounded
+    runner.table_answer("matches", h.matches, take lo, take hi)
+}
+
+pub fn dir_register(mut entries: runner.Registry[(), DirTables]) -> Result[(),
+    runner.RegisterError] {
+    runner.transact_recovered(mut entries, code.describe(upsert_match), 1048576u64,
+        runner.DEFAULT_STEPS)?
+    runner.transact_recovered(mut entries, code.describe(mint_ticket), 1048576u64,
+        runner.DEFAULT_STEPS)?
+    let slots = runner.table_slot("matches", code.describe(dir_matches_slot))?
+    runner.query(mut entries, code.describe(browse_matches), take slots, 1048576u64,
+        runner.DEFAULT_STEPS)
+}

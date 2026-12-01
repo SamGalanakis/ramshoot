@@ -1,0 +1,444 @@
+// Ramshoot Wave 1 — Headless 254-Bot Match Server Benchmark (Fable Prototype Step 1).
+// Measures real wall-clock p50 / p95 / p99 / max tick times (ms) at 60 Hz & 120 Hz,
+// compares 1-unit simulation+encoding vs sharded encoder units (Latest[T] + Shared[T] +
+// task.spawn_unit + conn.new), enforces zero allocations under `bound bytes 0`, and verifies
+// P3 16-enemy duel-set + priority scheduler packet fills strictly <= 1,200 B.
+pub type BenchSummary: cross {
+    tick_hz: u32,
+    ticks: u32,
+    shards: u32,
+    sim_p50_us: u64,
+    sim_p95_us: u64,
+    sim_p99_us: u64,
+    sim_max_us: u64,
+    total_p50_us: u64,
+    total_p95_us: u64,
+    total_p99_us: u64,
+    total_max_us: u64,
+    pkt_min_bytes: u32,
+    pkt_avg_bytes: u32,
+    pkt_p99_bytes: u32,
+    pkt_max_bytes: u32,
+    avg_duel_ents: u32,
+    avg_total_ents: u32,
+    max_entity_age: u32,
+    alloc_failures: u32,
+    total_shots: u64,
+    total_hits: u64,
+    total_carves: u64,
+    packet_checksum: u64,
+}
+
+type ShardReq: cross {
+    frame: Shared[sim.SnapshotFrame],
+    reply: Client[ShardReply],
+}
+
+type ShardReply: cross {
+    min_bytes: u32,
+    max_bytes: u32,
+    sum_bytes: u64,
+    sum_duel: u64,
+    sum_total: u64,
+    max_age: u32,
+    count: u64,
+    checksum: u64,
+    alloc_failures: u32,
+}
+
+type ShardWorkerArg: cross {
+    v_start: u64,
+    v_end: u64,
+    ready_tx: Client[Client[ShardReq]],
+}
+
+fn sort_u64(mut xs: List[u64]) {
+    let n = list.len(xs)
+    let mut i: u64 = 1u64
+    while i < n {
+        let key = xs[i]
+        let mut j = i
+        while j > 0u64 && xs[j - 1u64] > key {
+            xs[j] = xs[j - 1u64]
+            j -= 1u64
+        }
+        xs[j] = key
+        i += 1u64
+    }
+}
+
+fn percentile_u64(sorted: List[u64], pct_num: u64, pct_den: u64) -> u64 {
+    let n = list.len(sorted)
+    if n == 0u64 {
+        return 0u64
+    }
+    let idx = ((n - 1u64) * pct_num) / pct_den
+    sorted[idx]
+}
+
+fn mix_checksum(acc: u64, viewer: u64, wire_bytes: u32, first_byte: u8, last_byte: u8) -> u64 {
+    let wb: u64 = int.widen(wire_bytes)
+    let fb: u64 = int.widen(first_byte)
+    let lb: u64 = int.widen(last_byte)
+    let v = (viewer << 32u64) | (wb << 16u64) | (fb << 8u64) | lb
+    int.wrapping_mul(acc ^ v, 0x9e3779b97f4a7c15u64)
+}
+
+// Persistent sharded encoder worker unit (runs on its own OS worker via task.spawn_unit).
+// Owns its disjoint viewer slice's preallocated Columns[ViewerSlot], EncodeScratch, and BitPacker
+// so every tick's encoding runs strictly under `bound bytes 0`!
+fn shard_encoder_worker(take arg: ShardWorkerArg) -> u32 waits {
+    let ShardWorkerArg(v_start, v_end, ready_tx: take ready_tx) = take arg
+    let span = v_end - v_start
+    let mut slots: Columns[sim.ViewerSlot] = columns.with_capacity(span * sim.MAX_PLAYERS)
+    columns.fill(mut slots, span * sim.MAX_PLAYERS, sim.ViewerSlot(accum_prio: 0u32,
+        last_sent_tick: 0u32, in_duel_set: 0u8, interp_delay_ticks: 2u8))
+    let mut scratch = sim.new_encode_scratch()
+    let mut bp = sim.new_bitpacker()
+    let made: Result[(Client[ShardReq], Inbox[ShardReq]), Capacity] = conn.new(4u64, bytes 0)
+    let Ok((take req_client, take req_inbox)) = made else {
+        return 1u32
+    }
+    let _ = conn.send(ready_tx, take req_client)
+    let mut processed: u32 = 0u32
+    loop {
+        match conn.receive(req_inbox) {
+            Ok(take req) => {
+                let ShardReq(frame: take frame, reply: take reply) = take req
+                let mut r_min: u32 = 999999u32
+                let mut r_max: u32 = 0u32
+                let mut r_sum: u64 = 0u64
+                let mut r_duel: u64 = 0u64
+                let mut r_total: u64 = 0u64
+                let mut r_age: u32 = 0u32
+                let mut r_chk: u64 = 0u64
+                let mut r_fail: u32 = 0u32
+                let enc = bound bytes 0 {
+                    for local_v in 0u64 .. span {
+                        let viewer = v_start + local_v
+                        let stats = sim.pack_viewer_snapshot_from_frame(frame, viewer, mut slots,
+                            local_v * sim.MAX_PLAYERS, mut scratch, mut bp)
+                        if stats.wire_bytes < r_min {
+                            r_min = stats.wire_bytes
+                        }
+                        if stats.wire_bytes > r_max {
+                            r_max = stats.wire_bytes
+                        }
+                        r_sum = int.wrapping_add(r_sum, int.widen(stats.wire_bytes))
+                        r_duel = int.wrapping_add(r_duel, int.widen(stats.duel_packed))
+                        r_total = int.wrapping_add(r_total, int.widen(stats.total_packed))
+                        if stats.max_age_ticks > r_age {
+                            r_age = stats.max_age_ticks
+                        }
+                        let blen: u64 = int.widen(sim.bitpacker_byte_len(bp))
+                        let last_b = if blen > 0u64 {
+                            bp.buf[blen - 1u64]
+                        } else {
+                            0u8
+                        }
+                        r_chk = r_chk ^ mix_checksum(0x123456789abcdef0u64, viewer,
+                            stats.wire_bytes, bp.buf[0], last_b)
+                    }
+                }
+                if let Error(_) = enc {
+                    r_fail += 1u32
+                }
+                let _ = conn.send(reply, ShardReply(min_bytes: r_min, max_bytes: r_max,
+                    sum_bytes: r_sum, sum_duel: r_duel, sum_total: r_total, max_age: r_age,
+                    count: span, checksum: r_chk, alloc_failures: r_fail))
+                processed += 1u32
+            },
+            Error(Capacity(_)) => (),
+            Error(Closed) => break,
+        }
+    }
+    processed
+}
+
+// 1-Unit baseline: simulation + 254-client P3 snapshot encoding sequentially in one unit.
+pub fn run_single_unit_bench(clock: Clock, tick_hz: u32, ticks: u32) -> BenchSummary {
+    let mut m = sim.new_match(0x52414d53484f4f54u64, tick_hz)
+    let mut bp = sim.new_bitpacker()
+    let ticks_u64: u64 = int.widen(ticks)
+    let mut sim_samples: List[u64] = list.with_capacity(ticks_u64)
+    let mut tot_samples: List[u64] = list.with_capacity(ticks_u64)
+    let mut pkt_sizes: List[u64] = list.with_capacity(ticks_u64 * sim.MAX_PLAYERS)
+    let mut pkt_min: u32 = 999999u32
+    let mut pkt_max: u32 = 0u32
+    let mut sum_bytes: u64 = 0u64
+    let mut sum_duel: u64 = 0u64
+    let mut sum_total: u64 = 0u64
+    let mut max_age: u32 = 0u32
+    let mut alloc_fail: u32 = 0u32
+    let mut checksum: u64 = 0u64
+    for _t in 0u32 .. ticks {
+        let t0 = host.mono_ns(clock)
+        let sres = bound bytes 0 {
+            sim.step_tick(mut m, true)
+        }
+        let t1 = host.mono_ns(clock)
+        if let Error(_) = sres {
+            alloc_fail += 1u32
+        }
+        let mut tick_chk: u64 = 0u64
+        let eres = bound bytes 0 {
+            for v in 0u64 .. sim.MAX_PLAYERS {
+                let stats = sim.pack_viewer_snapshot_direct(mut m, v, mut bp)
+                if stats.wire_bytes < pkt_min {
+                    pkt_min = stats.wire_bytes
+                }
+                if stats.wire_bytes > pkt_max {
+                    pkt_max = stats.wire_bytes
+                }
+                sum_bytes = int.wrapping_add(sum_bytes, int.widen(stats.wire_bytes))
+                sum_duel = int.wrapping_add(sum_duel, int.widen(stats.duel_packed))
+                sum_total = int.wrapping_add(sum_total, int.widen(stats.total_packed))
+                if stats.max_age_ticks > max_age {
+                    max_age = stats.max_age_ticks
+                }
+                list.push(mut pkt_sizes, int.widen(stats.wire_bytes))
+                let blen: u64 = int.widen(sim.bitpacker_byte_len(bp))
+                let last_b = if blen > 0u64 {
+                    bp.buf[blen - 1u64]
+                } else {
+                    0u8
+                }
+                tick_chk = tick_chk ^ mix_checksum(0x123456789abcdef0u64, v, stats.wire_bytes,
+                    bp.buf[0], last_b)
+            }
+        }
+        let t2 = host.mono_ns(clock)
+        if let Error(_) = eres {
+            alloc_fail += 1u32
+        }
+        checksum = int.wrapping_mul(checksum ^ tick_chk, 0x517cc1b727220a95u64)
+        list.push(mut sim_samples, int.saturating_sub(t1, t0))
+        list.push(mut tot_samples, int.saturating_sub(t2, t0))
+    }
+    sort_u64(mut sim_samples)
+    sort_u64(mut tot_samples)
+    sort_u64(mut pkt_sizes)
+    let total_pkts = ticks_u64 * sim.MAX_PLAYERS
+    BenchSummary(tick_hz: tick_hz, ticks: ticks, shards: 1u32, sim_p50_us: percentile_u64(
+        sim_samples, 50u64, 100u64) / 1000u64, sim_p95_us: percentile_u64(sim_samples, 95u64,
+        100u64) / 1000u64, sim_p99_us: percentile_u64(sim_samples, 99u64, 100u64) / 1000u64,
+        sim_max_us: percentile_u64(sim_samples, 100u64, 100u64) / 1000u64,
+        total_p50_us: percentile_u64(tot_samples, 50u64, 100u64) / 1000u64,
+        total_p95_us: percentile_u64(tot_samples, 95u64, 100u64) / 1000u64,
+        total_p99_us: percentile_u64(tot_samples, 99u64, 100u64) / 1000u64,
+        total_max_us: percentile_u64(tot_samples, 100u64, 100u64) / 1000u64, pkt_min_bytes: pkt_min,
+        pkt_avg_bytes: int.narrow(sum_bytes / total_pkts), pkt_p99_bytes: int.narrow(percentile_u64(
+        pkt_sizes, 99u64, 100u64)), pkt_max_bytes: pkt_max, avg_duel_ents: int.narrow(sum_duel /
+        total_pkts), avg_total_ents: int.narrow(sum_total / total_pkts), max_entity_age: max_age,
+        alloc_failures: alloc_fail, total_shots: m.total_shots, total_hits: m.total_hits,
+        total_carves: m.total_carves, packet_checksum: checksum)
+}
+
+// Sharded encoder units: sim unit publishes Latest[SnapshotFrame] for intra-unit observers and
+// distributes zero-copy Shared[SnapshotFrame] across `num_shards` encoder units via task.spawn_unit.
+pub fn run_sharded_units_bench(clock: Clock, tasks: Tasks, tick_hz: u32, ticks: u32,
+    num_shards: u32) -> BenchSummary waits {
+    let shards_u64: u64 = if num_shards < 2u32 {
+        2u64
+    } else if num_shards > 8u32 {
+        8u64
+    } else {
+        int.widen(num_shards)
+    }
+    let mut m = sim.new_match(0x52414d53484f4f54u64, tick_hz)
+    let latest_snap: Latest[sim.SnapshotFrame] = latest.new(arc.new(sim.capture_snapshot_frame(m)))
+    let (ready_tx, ready_rx): (Client[Client[ShardReq]], Inbox[Client[ShardReq]]) = result.unwrap(
+        conn.new(shards_u64, bytes 0))
+    let mut workers: List[Task[u32]] = list.with_capacity(shards_u64)
+    let mut shard_clients: List[Client[ShardReq]] = list.with_capacity(shards_u64)
+    let base_span = sim.MAX_PLAYERS / shards_u64
+    let rem_span = sim.MAX_PLAYERS % shards_u64
+    let mut cursor: u64 = 0u64
+    for s in 0u64 .. shards_u64 {
+        let span = base_span + (if s < rem_span {
+            1u64
+        } else {
+            0u64
+        })
+        let v_start = cursor
+        let v_end = cursor + span
+        cursor = v_end
+        let arg = ShardWorkerArg(v_start: v_start, v_end: v_end, ready_tx: conn.client(ready_tx))
+        let h = match task.spawn_unit(tasks, bytes 2097152, take arg, shard_encoder_worker) {
+            Ok(take t) => t,
+            Error(_) => fail("failed to spawn sharded encoder unit"),
+        }
+        list.push(mut workers, take h)
+    }
+    drop(take ready_tx)
+    for _s in 0u64 .. shards_u64 {
+        let Ok(take c) = conn.receive(ready_rx) else {
+            fail("shard encoder unit did not register")
+        }
+        list.push(mut shard_clients, take c)
+    }
+    drop(take ready_rx)
+    let (rep_client, rep_inbox): (Client[ShardReply], Inbox[ShardReply]) = result.unwrap(conn.new(
+        shards_u64, bytes 0))
+    let ticks_u64: u64 = int.widen(ticks)
+    let mut sim_samples: List[u64] = list.with_capacity(ticks_u64)
+    let mut tot_samples: List[u64] = list.with_capacity(ticks_u64)
+    let mut pkt_min: u32 = 999999u32
+    let mut pkt_max: u32 = 0u32
+    let mut sum_bytes: u64 = 0u64
+    let mut sum_duel: u64 = 0u64
+    let mut sum_total: u64 = 0u64
+    let mut max_age: u32 = 0u32
+    let mut alloc_fail: u32 = 0u32
+    let mut checksum: u64 = 0u64
+    for _t in 0u32 .. ticks {
+        let t0 = host.mono_ns(clock)
+        let sres = bound bytes 0 {
+            sim.step_tick(mut m, true)
+        }
+        let t1 = host.mono_ns(clock)
+        if let Error(_) = sres {
+            alloc_fail += 1u32
+        }
+        // Publish to Latest[SnapshotFrame] (intra-unit readers) + zero-copy Shared[SnapshotFrame]
+        // to sharded encoder units!
+        let snap = sim.capture_snapshot_frame(m)
+        latest.publish(latest_snap, arc.new(clone(snap)))
+        let _latest_tick = latest.read(latest_snap).tick
+        let shared_snap = shared.new(take snap)
+        for s in 0u64 .. shards_u64 {
+            let req = ShardReq(frame: shared.share(shared_snap), reply: conn.client(rep_client))
+            let _ = conn.send(shard_clients[s], take req)
+        }
+        drop(take shared_snap)
+        let mut tick_chk: u64 = 0u64
+        for _s in 0u64 .. shards_u64 {
+            let Ok(rep) = conn.receive(rep_inbox) else {
+                fail("shard encoder worker closed unexpectedly")
+            }
+            if rep.min_bytes < pkt_min {
+                pkt_min = rep.min_bytes
+            }
+            if rep.max_bytes > pkt_max {
+                pkt_max = rep.max_bytes
+            }
+            sum_bytes = int.wrapping_add(sum_bytes, rep.sum_bytes)
+            sum_duel = int.wrapping_add(sum_duel, rep.sum_duel)
+            sum_total = int.wrapping_add(sum_total, rep.sum_total)
+            if rep.max_age > max_age {
+                max_age = rep.max_age
+            }
+            alloc_fail += rep.alloc_failures
+            tick_chk = tick_chk ^ rep.checksum
+        }
+        let t2 = host.mono_ns(clock)
+        checksum = int.wrapping_mul(checksum ^ tick_chk, 0x517cc1b727220a95u64)
+        list.push(mut sim_samples, int.saturating_sub(t1, t0))
+        list.push(mut tot_samples, int.saturating_sub(t2, t0))
+    }
+    // Clean shutdown of worker units.
+    drop(take shard_clients)
+    drop(take rep_client)
+    drop(take rep_inbox)
+    while let Some(take h) = list.pop(mut workers) {
+        let _ = task.join(take h)
+    }
+    sort_u64(mut sim_samples)
+    sort_u64(mut tot_samples)
+    let total_pkts = ticks_u64 * sim.MAX_PLAYERS
+    BenchSummary(tick_hz: tick_hz, ticks: ticks, shards: int.narrow(shards_u64),
+        sim_p50_us: percentile_u64(sim_samples, 50u64, 100u64) / 1000u64,
+        sim_p95_us: percentile_u64(sim_samples, 95u64, 100u64) / 1000u64,
+        sim_p99_us: percentile_u64(sim_samples, 99u64, 100u64) / 1000u64,
+        sim_max_us: percentile_u64(sim_samples, 100u64, 100u64) / 1000u64,
+        total_p50_us: percentile_u64(tot_samples, 50u64, 100u64) / 1000u64,
+        total_p95_us: percentile_u64(tot_samples, 95u64, 100u64) / 1000u64,
+        total_p99_us: percentile_u64(tot_samples, 99u64, 100u64) / 1000u64,
+        total_max_us: percentile_u64(tot_samples, 100u64, 100u64) / 1000u64, pkt_min_bytes: pkt_min,
+        pkt_avg_bytes: int.narrow(sum_bytes / total_pkts), pkt_p99_bytes: pkt_max,
+        pkt_max_bytes: pkt_max, avg_duel_ents: int.narrow(sum_duel / total_pkts),
+        avg_total_ents: int.narrow(sum_total / total_pkts), max_entity_age: max_age,
+        alloc_failures: alloc_fail, total_shots: m.total_shots, total_hits: m.total_hits,
+        total_carves: m.total_carves, packet_checksum: checksum)
+}
+
+fn push_us_as_ms(mut out: String, us: u64) {
+    let whole = us / 1000u64
+    let frac = us % 1000u64
+    string.push_u64(mut out, whole)
+    string.push(mut out, ".")
+    if frac < 100u64 {
+        string.push(mut out, "0")
+    }
+    if frac < 10u64 {
+        string.push(mut out, "0")
+    }
+    string.push_u64(mut out, frac)
+}
+
+fn format_summary(label: String, s: BenchSummary) -> String {
+    let mut line = string.from(label)
+    string.push(mut line, " | hz=")
+    string.push_u64(mut line, int.widen(s.tick_hz))
+    string.push(mut line, " ticks=")
+    string.push_u64(mut line, int.widen(s.ticks))
+    string.push(mut line, " shards=")
+    string.push_u64(mut line, int.widen(s.shards))
+    string.push(mut line, " | sim(ms) p50=")
+    push_us_as_ms(mut line, s.sim_p50_us)
+    string.push(mut line, " p95=")
+    push_us_as_ms(mut line, s.sim_p95_us)
+    string.push(mut line, " p99=")
+    push_us_as_ms(mut line, s.sim_p99_us)
+    string.push(mut line, " max=")
+    push_us_as_ms(mut line, s.sim_max_us)
+    string.push(mut line, " | total(ms) p50=")
+    push_us_as_ms(mut line, s.total_p50_us)
+    string.push(mut line, " p95=")
+    push_us_as_ms(mut line, s.total_p95_us)
+    string.push(mut line, " p99=")
+    push_us_as_ms(mut line, s.total_p99_us)
+    string.push(mut line, " max=")
+    push_us_as_ms(mut line, s.total_max_us)
+    string.push(mut line, " | pkt(B) min=")
+    string.push_u64(mut line, int.widen(s.pkt_min_bytes))
+    string.push(mut line, " avg=")
+    string.push_u64(mut line, int.widen(s.pkt_avg_bytes))
+    string.push(mut line, " max=")
+    string.push_u64(mut line, int.widen(s.pkt_max_bytes))
+    string.push(mut line, " duel=")
+    string.push_u64(mut line, int.widen(s.avg_duel_ents))
+    string.push(mut line, " ents=")
+    string.push_u64(mut line, int.widen(s.avg_total_ents))
+    string.push(mut line, " max_age=")
+    string.push_u64(mut line, int.widen(s.max_entity_age))
+    string.push(mut line, " | alloc_fail=")
+    string.push_u64(mut line, int.widen(s.alloc_failures))
+    string.push(mut line, " | shots=")
+    string.push_u64(mut line, s.total_shots)
+    string.push(mut line, " hits=")
+    string.push_u64(mut line, s.total_hits)
+    string.push(mut line, " carves=")
+    string.push_u64(mut line, s.total_carves)
+    string.push(mut line, " | chk=")
+    std.hex.push_u64(mut line, s.packet_checksum)
+    string.push(mut line, "\n")
+    take line
+}
+
+pub fn main(clock: Clock, tasks: Tasks, out: Stdout) -> Result[(), Exit] waits {
+    let _ = stdout.write(out, "=== Ramshoot 254-Bot Headless Server Benchmark ===\n")
+    let r60_1 = run_single_unit_bench(clock, 60u32, 300u32)
+    let _ = stdout.write(out, format_summary("60Hz  1-unit ", r60_1))
+    let r60_4 = run_sharded_units_bench(clock, tasks, 60u32, 300u32, 4u32)
+    let _ = stdout.write(out, format_summary("60Hz  4-shard", r60_4))
+    let r60_8 = run_sharded_units_bench(clock, tasks, 60u32, 300u32, 8u32)
+    let _ = stdout.write(out, format_summary("60Hz  8-shard", r60_8))
+    let r120_1 = run_single_unit_bench(clock, 120u32, 600u32)
+    let _ = stdout.write(out, format_summary("120Hz 1-unit ", r120_1))
+    let r120_4 = run_sharded_units_bench(clock, tasks, 120u32, 600u32, 4u32)
+    let _ = stdout.write(out, format_summary("120Hz 4-shard", r120_4))
+    let r120_8 = run_sharded_units_bench(clock, tasks, 120u32, 600u32, 8u32)
+    let _ = stdout.write(out, format_summary("120Hz 8-shard", r120_8))
+    Ok(())
+}

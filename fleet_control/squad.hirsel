@@ -1,0 +1,169 @@
+// Ramshoot Wave 1 — Flat Hirsel Fleet Control Plane: Packed `Squad` Place.
+// Combines `store@1` durable squad roster/ready/match-assignment tables, `runner@1` live query
+// subscriptions, and a `runner.room` ephemeral squad lobby/voice presence Room.
+pub const MAX_SQUAD_MEMBERS: u64 = 8u64
+
+pub type SquadMember: codec + send {
+    player_id: String,
+    ready: bool,
+    role: u8,
+}
+
+pub type SquadRecord: codec + send {
+    squad_id: u64,
+    leader_id: String,
+    zone: String,
+    members: List[SquadMember],
+    assigned_match: Option[u64],
+    ticket: Option[JoinTicket],
+}
+
+pub type CreateSquadReq: codec + send {
+    squad_id: u64,
+    leader_id: String,
+    zone: String,
+}
+
+pub type JoinSquadReq: codec + send {
+    squad_id: u64,
+    player_id: String,
+    role: u8,
+}
+
+pub type SetReadyReq: codec + send {
+    squad_id: u64,
+    player_id: String,
+    ready: bool,
+}
+
+pub type AssignMatchReq: codec + send {
+    squad_id: u64,
+    match_id: u64,
+    ticket: JoinTicket,
+}
+
+pub type SquadSignal: codec + send = ReadyPing(String, bool) | ChatMsg(String, String) | MatchReady(
+    u64)
+
+pub type SquadError: codec + send = AlreadyExists | NotFound | SquadFull | AlreadyMember | NotMember
+    | InvalidArg
+
+pub type SquadTables: shareable + send {
+    squads: store.Table[u64, SquadRecord],
+}
+
+pub fn squad_schema(mut d: store.Declare) -> Result[SquadTables, store.Error] {
+    let squads_decl = store.declare_table(mut d, "squad.records", std.codec.key_u64(),
+        (std.codec.of() : std.codec.Codec[SquadRecord]))?
+    Ok(SquadTables(squads: store.finish(mut d, take squads_decl)?))
+}
+
+pub fn create_squad(mut tx: store.Tx, h: SquadTables, _caller: runner.Caller,
+    take req: CreateSquadReq) -> Result[SquadRecord, SquadError] {
+    if list.len(string.as_bytes(req.leader_id)) == 0u64 {
+        return Error(InvalidArg)
+    }
+    if let Some(_) = result.unwrap(store.fetch(tx, h.squads, req.squad_id)) {
+        return Error(AlreadyExists)
+    }
+    let mut members: List[SquadMember] = list.with_capacity(MAX_SQUAD_MEMBERS)
+    list.push(mut members, SquadMember(player_id: clone(req.leader_id), ready: false, role: 0u8))
+    let rec = SquadRecord(squad_id: req.squad_id, leader_id: clone(req.leader_id), zone: clone(
+        req.zone), members: take members, assigned_match: None, ticket: None)
+    result.unwrap(store.put(mut tx, h.squads, req.squad_id, clone(rec)))
+    Ok(take rec)
+}
+
+pub fn join_squad(mut tx: store.Tx, h: SquadTables, _caller: runner.Caller,
+    take req: JoinSquadReq) -> Result[SquadRecord, SquadError] {
+    let Some(rec0) = result.unwrap(store.fetch(tx, h.squads, req.squad_id)) else {
+        return Error(NotFound)
+    }
+    let mut rec = take rec0
+    if list.len(rec.members) >= MAX_SQUAD_MEMBERS {
+        return Error(SquadFull)
+    }
+    for m in rec.members {
+        if m.player_id == req.player_id {
+            return Error(AlreadyMember)
+        }
+    }
+    list.push(mut rec.members, SquadMember(player_id: clone(req.player_id), ready: false,
+        role: req.role))
+    result.unwrap(store.put(mut tx, h.squads, req.squad_id, clone(rec)))
+    Ok(take rec)
+}
+
+pub fn set_ready(mut tx: store.Tx, h: SquadTables, _caller: runner.Caller, take req: SetReadyReq) ->
+    Result[SquadRecord, SquadError] {
+    let Some(rec0) = result.unwrap(store.fetch(tx, h.squads, req.squad_id)) else {
+        return Error(NotFound)
+    }
+    let mut rec = take rec0
+    let mut found = false
+    for i in 0u64 .. list.len(rec.members) {
+        if rec.members[i].player_id == req.player_id {
+            rec.members[i].ready = req.ready
+            found = true
+        }
+    }
+    if !found {
+        return Error(NotMember)
+    }
+    result.unwrap(store.put(mut tx, h.squads, req.squad_id, clone(rec)))
+    Ok(take rec)
+}
+
+pub fn assign_match(mut tx: store.Tx, h: SquadTables, _caller: runner.Caller,
+    take req: AssignMatchReq) -> Result[SquadRecord, SquadError] {
+    let Some(rec0) = result.unwrap(store.fetch(tx, h.squads, req.squad_id)) else {
+        return Error(NotFound)
+    }
+    let mut rec = take rec0
+    rec.assigned_match = Some(req.match_id)
+    rec.ticket = Some(clone(req.ticket))
+    result.unwrap(store.put(mut tx, h.squads, req.squad_id, clone(rec)))
+    Ok(take rec)
+}
+
+pub fn squad_table_slot(h: SquadTables) -> store.Table[u64, SquadRecord] {
+    clone(h.squads)
+}
+
+pub fn watch_squads(_tx: store.Tx, h: SquadTables, take _input: ()) -> Result[runner.Answer[()],
+    Capacity] {
+    let lo: store.Bound[u64] = Unbounded
+    let hi: store.Bound[u64] = Unbounded
+    runner.table_answer("squads", h.squads, take lo, take hi)
+}
+
+// Room admission query for ephemeral squad lobby / voice presence rooms keyed by squad_id.
+// Admits callers only when the squad exists in store@1!
+pub fn squad_room_admit(tx: store.Tx, h: SquadTables, _caller: runner.Caller, take squad_id: u64) ->
+    Result[runner.Answer[runner.Grant], Capacity] {
+    let grant: runner.Grant = match store.fetch(tx, h.squads, squad_id) {
+        Ok(Some(_)) => Join,
+        _ => Denied,
+    }
+    Ok(runner.Answer(value: grant, covers: runner.covers()))
+}
+
+pub fn squad_register(mut entries: runner.Registry[(), SquadTables]) -> Result[(),
+    runner.RegisterError] {
+    runner.transact_recovered(mut entries, code.describe(create_squad), 1048576u64,
+        runner.DEFAULT_STEPS)?
+    runner.transact_recovered(mut entries, code.describe(join_squad), 1048576u64,
+        runner.DEFAULT_STEPS)?
+    runner.transact_recovered(mut entries, code.describe(set_ready), 1048576u64,
+        runner.DEFAULT_STEPS)?
+    runner.transact_recovered(mut entries, code.describe(assign_match), 1048576u64,
+        runner.DEFAULT_STEPS)?
+    let slots = runner.table_slot("squads", code.describe(squad_table_slot))?
+    runner.query(mut entries, code.describe(watch_squads), take slots, 1048576u64,
+        runner.DEFAULT_STEPS)?
+    let state_codec: std.codec.Codec[Bytes] = std.codec.of()
+    let msg_codec: std.codec.Codec[SquadSignal] = std.codec.of()
+    runner.room(mut entries, code.describe(squad_room_admit), runner.slots(), state_codec,
+        msg_codec, runner.RoomBounds(peers: 8u32, spokes: 0u32, state: runner.STATE_MAX,
+        message: runner.MESSAGE_MAX), 65536u64, 64u64, runner.DEFAULT_STEPS)
+}

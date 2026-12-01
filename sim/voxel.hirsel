@@ -1,0 +1,1024 @@
+// Ramshoot Wave 1 — Deterministic 32^3 Voxel World with Dual Pyramids (OR-mip + A1 AND-mip),
+// A3 15-bit Face-Pair Air Connectivity, A2 16-bit Component-Exact Brick Adjacency,
+// 12-byte Deterministic Carve Commands, and Hierarchical DDA Raycasts.
+// Coordinate convention: X right, Y up, Z forward. Voxel edge = 0.5 m.
+// Arena grid: 4 x 2 x 4 = 32 chunks => 128 x 64 x 128 voxels (64 m x 32 m x 64 m).
+pub const CHUNK_DIM: u64 = 32u64
+
+pub const CHUNK_MASK: u64 = 31u64
+
+pub const CHUNK_COLS: u64 = 1024u64
+
+pub const CHUNK_VOXELS: u64 = 32768u64
+
+pub const WORLD_CHUNKS_X: u64 = 4u64
+
+pub const WORLD_CHUNKS_Y: u64 = 2u64
+
+pub const WORLD_CHUNKS_Z: u64 = 4u64
+
+pub const WORLD_CHUNKS: u64 = 32u64
+
+pub const WORLD_SIZE_X: i32 = 128i32
+
+pub const WORLD_SIZE_Y: i32 = 64i32
+
+pub const WORLD_SIZE_Z: i32 = 128i32
+
+pub const VOXEL_SIZE_M: f32 = 0.5f32
+
+pub const INV_VOXEL_SIZE_M: f32 = 2.0f32
+
+// Carve opcodes for fixed 12-byte wire command.
+pub const CARVE_SPHERE: u8 = 1u8
+
+pub const CARVE_BRICK_CLEAR: u8 = 2u8
+
+pub const CARVE_BOX: u8 = 3u8
+
+// Material IDs (0 = air).
+pub const MAT_AIR: u8 = 0u8
+
+pub const MAT_GROUND: u8 = 1u8
+
+pub const MAT_CONCRETE: u8 = 2u8
+
+pub const MAT_BRICK: u8 = 3u8
+
+pub const MAT_WOOD: u8 = 4u8
+
+pub const MAT_STEEL: u8 = 5u8
+
+// Face bit indices for A3 15-bit face-pair connectivity:
+// 0:+Y, 1:-Y, 2:+X, 3:-X, 4:+Z, 5:-Z.
+pub const FACE_POS_Y: u32 = 0u32
+
+pub const FACE_NEG_Y: u32 = 1u32
+
+pub const FACE_POS_X: u32 = 2u32
+
+pub const FACE_NEG_X: u32 = 3u32
+
+pub const FACE_POS_Z: u32 = 4u32
+
+pub const FACE_NEG_Z: u32 = 5u32
+
+pub fn i32_to_f32(v: i32) -> f32 {
+    float.from_int(v)
+}
+
+pub fn u32_to_f32(v: u32) -> f32 {
+    float.from_int(v)
+}
+
+pub fn u64_to_f32(v: u64) -> f32 {
+    float.from_int(v)
+}
+
+pub fn f32_to_i32_floor(x: f32) -> i32 {
+    let r: Result[i32, FloatError] = float.to_int(float.floor(x))
+    match r {
+        Ok(v) => v,
+        Error(_) => 0i32,
+    }
+}
+
+pub fn f32_to_i32_round(x: f32) -> i32 {
+    let r: Result[i32, FloatError] = float.to_int(float.round(x))
+    match r {
+        Ok(v) => v,
+        Error(_) => 0i32,
+    }
+}
+
+// Exactly 12 logical bytes (bytes[VoxelCarveCmd] == 12), deterministic across x86-64 & ARM64.
+pub type VoxelCarveCmd: codec + key + cross {
+    op: u8,
+    param: u8,
+    flags: u16,
+    x: i16,
+    y: i16,
+    z: i16,
+    seq: u16,
+}
+
+const _: () = assert(bytes[VoxelCarveCmd] == 12u64)
+
+// A2 component-exact brick summary: exact 16-bit face occupancy masks for each of the 6 brick faces
+// plus connected component count within the 4x4x4 brick (1..32; 0 if air).
+pub type BrickTopology: cross {
+    components: u8,
+    // 6 faces of 4x4 = 16 bits each: 0:+Y, 1:-Y, 2:+X, 3:-X, 4:+Z, 5:-Z.
+    face_masks: Inline[u16, 6],
+}
+
+// One 32^3 chunk with dual mip pyramids (OR-mip + A1 AND-mip) and A3 15-bit air connectivity.
+pub type VoxelChunk: shareable + cross {
+    occ_l0: List[u32],
+    occ_l1: Inline[u64, 8],
+    and_l1: Inline[u64, 8],
+    occ_l2: u8,
+    and_l2: u8,
+    air_conn: u16,
+    chunk_rev: u32,
+    materials: List[u8],
+}
+
+pub type VoxelWorld: shareable + send {
+    chunks: List[VoxelChunk],
+    flood_vis: List[u32],
+    flood_cur: List[u32],
+    carve_count: u64,
+    voxels_carved: u64,
+}
+
+pub type RayHit: cross {
+    hit: bool,
+    vx: i32,
+    vy: i32,
+    vz: i32,
+    t_dist: f32,
+    mat: u8,
+    steps: u32,
+}
+
+// Encodes a 12-byte deterministic VoxelCarveCmd into preallocated Bytes (zero-alloc if cap >= 12).
+pub fn encode_carve_cmd(cmd: VoxelCarveCmd, mut out: Bytes) {
+    list.push(mut out, cmd.op)
+    list.push(mut out, cmd.param)
+    list.put_word_le(mut out, cmd.flags)
+    list.put_word_le(mut out, (int.truncate(cmd.x) : u16))
+    list.put_word_le(mut out, (int.truncate(cmd.y) : u16))
+    list.put_word_le(mut out, (int.truncate(cmd.z) : u16))
+    list.put_word_le(mut out, cmd.seq)
+}
+
+pub fn decode_carve_cmd(b: Bytes, at: u64) -> Option[VoxelCarveCmd] {
+    if at + 12u64 > list.len(b) {
+        return None
+    }
+    let op = b[at]
+    let param = b[at + 1u64]
+    let flags: u16 = list.word_le(b, at + 2u64)
+    let x_u: u16 = list.word_le(b, at + 4u64)
+    let y_u: u16 = list.word_le(b, at + 6u64)
+    let z_u: u16 = list.word_le(b, at + 8u64)
+    let seq: u16 = list.word_le(b, at + 10u64)
+    Some(VoxelCarveCmd(op: op, param: param, flags: flags, x: int.truncate(x_u), y: int.truncate(
+        y_u), z: int.truncate(z_u), seq: seq))
+}
+
+pub fn face_pair_bit(a: u32, b: u32) -> u32 {
+    let lo = if a < b {
+        a
+    } else {
+        b
+    }
+    let hi = if a < b {
+        b
+    } else {
+        a
+    }
+    if lo == hi || hi >= 6u32 {
+        return 15u32
+    }
+    if lo == 0u32 {
+        return hi - 1u32
+    }
+    let base = lo * 5u32 - (lo * (lo - 1u32)) / 2u32
+    base + (hi - lo - 1u32)
+}
+
+pub fn air_faces_connected(air_conn: u16, a: u32, b: u32) -> bool {
+    if a == b {
+        return true
+    }
+    let bit = face_pair_bit(a, b)
+    if bit >= 15u32 {
+        return false
+    }
+    let mask: u16 = 1u16 << int.narrow(bit)
+    (air_conn & mask) != 0u16
+}
+
+fn chunk_index(cx: u64, cy: u64, cz: u64) -> u64 {
+    (cy * WORLD_CHUNKS_Z + cz) * WORLD_CHUNKS_X + cx
+}
+
+fn new_empty_chunk() -> VoxelChunk {
+    let mut occ: List[u32] = list.with_capacity(CHUNK_COLS)
+    list.fill(mut occ, CHUNK_COLS, 0u32)
+    let mut mats: List[u8] = list.with_capacity(CHUNK_VOXELS)
+    list.fill(mut mats, CHUNK_VOXELS, MAT_AIR)
+    VoxelChunk(occ_l0: take occ, occ_l1: [0u64; 8], and_l1: [0u64; 8], occ_l2: 0u8, and_l2: 0u8,
+        air_conn: 0x7fffu16, chunk_rev: 0u32, materials: take mats)
+}
+
+fn octant_bit(ox: u64, oy: u64, oz: u64) -> u8 {
+    let shift: u8 = int.narrow((oz << 2u64) | (oy << 1u64) | ox)
+    1u8 << shift
+}
+
+fn recompute_chunk_mips(mut c: VoxelChunk) {
+    let mut or1: Inline[u64, 8] =[0u64; 8]
+    let mut and1: Inline[u64, 8] =[0u64; 8]
+    for bz in 0u64 .. 8u64 {
+        let z_shift: u32 = int.narrow(bz << 2u64)
+        let z_mask: u32 = 0xfu32 << z_shift
+        let mut or_word: u64 = 0u64
+        let mut and_word: u64 = 0u64
+        for by in 0u64 .. 8u64 {
+            for bx in 0u64 .. 8u64 {
+                let mut any_acc: u32 = 0u32
+                let mut all_acc: u32 = z_mask
+                let y0 = by << 2u64
+                let x0 = bx << 2u64
+                for dy in 0u64 .. 4u64 {
+                    let row = (y0 + dy) << 5u64
+                    for dx in 0u64 .. 4u64 {
+                        let col = c.occ_l0[row | (x0 + dx)] & z_mask
+                        any_acc = any_acc | col
+                        all_acc = all_acc & col
+                    }
+                }
+                let bit = 1u64 << ((by << 3u64) | bx)
+                if any_acc != 0u32 {
+                    or_word = or_word | bit
+                }
+                if all_acc == z_mask {
+                    and_word = and_word | bit
+                }
+            }
+        }
+        or1[bz] = or_word
+        and1[bz] = and_word
+    }
+    c.occ_l1 = or1
+    c.and_l1 = and1
+    let mut or2: u8 = 0u8
+    let mut and2: u8 = 0u8
+    for oz in 0u64 .. 2u64 {
+        let bz0 = oz << 2u64
+        for oy in 0u64 .. 2u64 {
+            for ox in 0u64 .. 2u64 {
+                let row_nibble: u64 = if ox == 0u64 {
+                    0x0fu64
+                } else {
+                    0xf0u64
+                }
+                let mut plane_mask: u64 = 0u64
+                for r in 0u64 .. 4u64 {
+                    plane_mask = plane_mask | (row_nibble << (((oy << 2u64) + r) << 3u64))
+                }
+                let mut any_oct = false
+                let mut all_oct = true
+                for dz in 0u64 .. 4u64 {
+                    let bz = bz0 + dz
+                    if (or1[bz] & plane_mask) != 0u64 {
+                        any_oct = true
+                    }
+                    if (and1[bz] & plane_mask) != plane_mask {
+                        all_oct = false
+                    }
+                }
+                let ob = octant_bit(ox, oy, oz)
+                if any_oct {
+                    or2 = or2 | ob
+                }
+                if all_oct {
+                    and2 = and2 | ob
+                }
+            }
+        }
+    }
+    c.occ_l2 = or2
+    c.and_l2 = and2
+}
+
+fn update_brick_mips(mut c: VoxelChunk, lx: u64, ly: u64, lz: u64) {
+    let bx = lx >> 2u64
+    let by = ly >> 2u64
+    let bz = lz >> 2u64
+    let z_shift: u32 = int.narrow(bz << 2u64)
+    let z_mask: u32 = 0xfu32 << z_shift
+    let mut any_acc: u32 = 0u32
+    let mut all_acc: u32 = z_mask
+    let y0 = by << 2u64
+    let x0 = bx << 2u64
+    for dy in 0u64 .. 4u64 {
+        let row = (y0 + dy) << 5u64
+        for dx in 0u64 .. 4u64 {
+            let col = c.occ_l0[row | (x0 + dx)] & z_mask
+            any_acc = any_acc | col
+            all_acc = all_acc & col
+        }
+    }
+    let bit = 1u64 << ((by << 3u64) | bx)
+    if any_acc != 0u32 {
+        c.occ_l1[bz] = c.occ_l1[bz] | bit
+    } else {
+        c.occ_l1[bz] = c.occ_l1[bz] & ~bit
+    }
+    if all_acc == z_mask {
+        c.and_l1[bz] = c.and_l1[bz] | bit
+    } else {
+        c.and_l1[bz] = c.and_l1[bz] & ~bit
+    }
+    let ox = bx >> 2u64
+    let oy = by >> 2u64
+    let oz = bz >> 2u64
+    let row_nibble: u64 = if ox == 0u64 {
+        0x0fu64
+    } else {
+        0xf0u64
+    }
+    let mut plane_mask: u64 = 0u64
+    for r in 0u64 .. 4u64 {
+        plane_mask = plane_mask | (row_nibble << (((oy << 2u64) + r) << 3u64))
+    }
+    let mut any_oct = false
+    let mut all_oct = true
+    let bz0 = oz << 2u64
+    for dz in 0u64 .. 4u64 {
+        let z_i = bz0 + dz
+        if (c.occ_l1[z_i] & plane_mask) != 0u64 {
+            any_oct = true
+        }
+        if (c.and_l1[z_i] & plane_mask) != plane_mask {
+            all_oct = false
+        }
+    }
+    let ob = octant_bit(ox, oy, oz)
+    if any_oct {
+        c.occ_l2 = c.occ_l2 | ob
+    } else {
+        c.occ_l2 = c.occ_l2 & ~ob
+    }
+    if all_oct {
+        c.and_l2 = c.and_l2 | ob
+    } else {
+        c.and_l2 = c.and_l2 & ~ob
+    }
+}
+
+// A3: Recomputes exact 15-bit face-pair air connectivity for chunk `ci` using zero-alloc
+// word-parallel bitboard dilation over the 32^3 air volume.
+pub fn recompute_air_connectivity(mut w: VoxelWorld, ci: u64) {
+    if w.chunks[ci].occ_l2 == 0u8 {
+        w.chunks[ci].air_conn = 0x7fffu16
+        return
+    }
+    if w.chunks[ci].and_l2 == 0xffu8 {
+        w.chunks[ci].air_conn = 0u16
+        return
+    }
+    list.fill_slice(mut w.flood_vis, 0u64, CHUNK_COLS, 0u32)
+    let mut conn: u16 = 0u16
+    // Seed each connected air component from ONE unvisited boundary voxel at a time so
+    // disjoint rooms touching the same face are flooded independently (exact A3 connectivity).
+    for sy in 0u64 .. 32u64 {
+        let srow = sy << 5u64
+        for sx in 0u64 .. 32u64 {
+            let scol = srow | sx
+            let on_xy_border = sx == 0u64 || sx == 31u64 || sy == 0u64 || sy == 31u64
+            let border_mask: u32 = if on_xy_border {
+                0xffffffffu32
+            } else {
+                0x80000001u32
+            }
+            loop {
+                let unvis_border = ~w.chunks[ci].occ_l0[scol] & ~w.flood_vis[scol] & border_mask
+                if unvis_border == 0u32 {
+                    break
+                }
+                let tz = int.trailing_zeros(unvis_border)
+                list.fill_slice(mut w.flood_cur, 0u64, CHUNK_COLS, 0u32)
+                w.flood_cur[scol] = 1u32 << tz
+                let mut changed = true
+                while changed {
+                    changed = false
+                    for y in 0u64 .. 32u64 {
+                        let row = y << 5u64
+                        for x in 0u64 .. 32u64 {
+                            let idx = row | x
+                            let air = ~w.chunks[ci].occ_l0[idx]
+                            let old = w.flood_cur[idx]
+                            let mut n = old
+                            if x > 0u64 {
+                                n = n | w.flood_cur[idx - 1u64]
+                            }
+                            if x < 31u64 {
+                                n = n | w.flood_cur[idx + 1u64]
+                            }
+                            if y > 0u64 {
+                                n = n | w.flood_cur[idx - 32u64]
+                            }
+                            if y < 31u64 {
+                                n = n | w.flood_cur[idx + 32u64]
+                            }
+                            n = (n | (n << 1u32) | (n >> 1u32)) & air
+                            if n != old {
+                                let z2 = (n | (n << 1u32) | (n >> 1u32)) & air
+                                let z3 = (z2 | (z2 << 1u32) | (z2 >> 1u32)) & air
+                                w.flood_cur[idx] = z3
+                                changed = true
+                            }
+                        }
+                    }
+                }
+                let mut touched: u32 = 0u32
+                for y in 0u64 .. 32u64 {
+                    let row = y << 5u64
+                    for x in 0u64 .. 32u64 {
+                        let idx = row | x
+                        let cword = w.flood_cur[idx]
+                        if cword != 0u32 {
+                            w.flood_vis[idx] = w.flood_vis[idx] | cword
+                            if y == 31u64 {
+                                touched = touched | (1u32 << FACE_POS_Y)
+                            }
+                            if y == 0u64 {
+                                touched = touched | (1u32 << FACE_NEG_Y)
+                            }
+                            if x == 31u64 {
+                                touched = touched | (1u32 << FACE_POS_X)
+                            }
+                            if x == 0u64 {
+                                touched = touched | (1u32 << FACE_NEG_X)
+                            }
+                            if (cword & 0x80000000u32) != 0u32 {
+                                touched = touched | (1u32 << FACE_POS_Z)
+                            }
+                            if (cword & 1u32) != 0u32 {
+                                touched = touched | (1u32 << FACE_NEG_Z)
+                            }
+                        }
+                    }
+                }
+                for a in 0u32 .. 6u32 {
+                    if (touched & (1u32 << a)) != 0u32 {
+                        for b in (a + 1u32) .. 6u32 {
+                            if (touched & (1u32 << b)) != 0u32 {
+                                let bit = face_pair_bit(a, b)
+                                conn = conn | (1u16 << int.narrow(bit))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    w.chunks[ci].air_conn = conn
+}
+
+pub fn extract_brick_u64(c: VoxelChunk, bx: u64, by: u64, bz: u64) -> u64 {
+    let mut word: u64 = 0u64
+    let z_shift: u32 = int.narrow(bz << 2u64)
+    let y0 = by << 2u64
+    let x0 = bx << 2u64
+    for dy in 0u64 .. 4u64 {
+        let row = (y0 + dy) << 5u64
+        for dx in 0u64 .. 4u64 {
+            let nibble: u64 = int.widen((c.occ_l0[row | (x0 + dx)] >> z_shift) & 0xfu32)
+            word = word | (nibble << ((dy << 4u64) | (dx << 2u64)))
+        }
+    }
+    word
+}
+
+pub fn brick_topology(word: u64) -> BrickTopology {
+    let mut faces: Inline[u16, 6] =[0u16; 6]
+    faces[0] = int.truncate(word >> 48u64)
+    faces[1] = int.truncate(word)
+    let mut px: u16 = 0u16
+    let mut nx: u16 = 0u16
+    let mut pz: u16 = 0u16
+    let mut nz: u16 = 0u16
+    for y in 0u64 .. 4u64 {
+        let y_base = y << 4u64
+        let px_nib: u16 = int.truncate((word >> (y_base + 12u64)) & 0xfu64)
+        let nx_nib: u16 = int.truncate((word >> y_base) & 0xfu64)
+        px = px | (px_nib << int.narrow(y << 2u64))
+        nx = nx | (nx_nib << int.narrow(y << 2u64))
+        for x in 0u64 .. 4u64 {
+            let bit_idx = (y << 2u64) | x
+            if ((word >> (y_base | (x << 2u64) | 3u64)) & 1u64) != 0u64 {
+                pz = pz | (1u16 << int.narrow(bit_idx))
+            }
+            if ((word >> (y_base | (x << 2u64))) & 1u64) != 0u64 {
+                nz = nz | (1u16 << int.narrow(bit_idx))
+            }
+        }
+    }
+    faces[2] = px
+    faces[3] = nx
+    faces[4] = pz
+    faces[5] = nz
+    let not_z0: u64 = 0xeeeeeeeeeeeeeeeeu64
+    let not_z3: u64 = 0x7777777777777777u64
+    let not_x0: u64 = 0xfff0fff0fff0fff0u64
+    let not_x3: u64 = 0x0fff0fff0fff0fffu64
+    let mut rem = word
+    let mut comps: u8 = 0u8
+    while rem != 0u64 {
+        let tz: u64 = int.widen(int.trailing_zeros(rem))
+        let mut cur = 1u64 << tz
+        loop {
+            let step = cur | ((cur << 1u64) & not_z0) | ((cur >> 1u64) & not_z3) | ((cur << 4u64) &
+                not_x0) | ((cur >> 4u64) & not_x3) | (cur << 16u64) | (cur >> 16u64)
+            let next = step & word
+            if next == cur {
+                break
+            }
+            cur = next
+        }
+        rem = rem & ~cur
+        comps = int.wrapping_add(comps, 1u8)
+    }
+    BrickTopology(components: comps, face_masks: faces)
+}
+
+pub fn bricks_share_solid_face(a: BrickTopology, b: BrickTopology, dir: u64) -> bool {
+    let opp = dir ^ 1u64
+    (a.face_masks[dir] & b.face_masks[opp]) != 0u16
+}
+
+fn set_voxel_raw(mut w: VoxelWorld, vx: i32, vy: i32, vz: i32, mat: u8) {
+    if vx < 0i32 || vy < 0i32 || vz < 0i32 || vx >= WORLD_SIZE_X || vy >= WORLD_SIZE_Y || vz >=
+        WORLD_SIZE_Z {
+        return
+    }
+    let ux: u64 = int.narrow(vx)
+    let uy: u64 = int.narrow(vy)
+    let uz: u64 = int.narrow(vz)
+    let ci = chunk_index(ux >> 5u64, uy >> 5u64, uz >> 5u64)
+    let lx = ux & CHUNK_MASK
+    let ly = uy & CHUNK_MASK
+    let lz = uz & CHUNK_MASK
+    let col = (ly << 5u64) | lx
+    let bit: u32 = 1u32 << int.narrow(lz)
+    let mat_idx = (ly << 10u64) | (lx << 5u64) | lz
+    if mat != MAT_AIR {
+        w.chunks[ci].occ_l0[col] = w.chunks[ci].occ_l0[col] | bit
+    } else {
+        w.chunks[ci].occ_l0[col] = w.chunks[ci].occ_l0[col] & ~bit
+    }
+    w.chunks[ci].materials[mat_idx] = mat
+}
+
+fn fill_box_raw(mut w: VoxelWorld, x0: i32, y0: i32, z0: i32, x1: i32, y1: i32, z1: i32, mat: u8) {
+    let mut y = y0
+    while y < y1 {
+        let mut z = z0
+        while z < z1 {
+            let mut x = x0
+            while x < x1 {
+                set_voxel_raw(mut w, x, y, z, mat)
+                x += 1i32
+            }
+            z += 1i32
+        }
+        y += 1i32
+    }
+}
+
+pub fn new_arena_world() -> VoxelWorld {
+    let mut chunks: List[VoxelChunk] = list.with_capacity(WORLD_CHUNKS)
+    for _ in 0u64 .. WORLD_CHUNKS {
+        list.push(mut chunks, new_empty_chunk())
+    }
+    let mut fvis: List[u32] = list.with_capacity(CHUNK_COLS)
+    list.fill(mut fvis, CHUNK_COLS, 0u32)
+    let mut fcur: List[u32] = list.with_capacity(CHUNK_COLS)
+    list.fill(mut fcur, CHUNK_COLS, 0u32)
+    let mut w = VoxelWorld(chunks: take chunks, flood_vis: take fvis, flood_cur: take fcur,
+        carve_count: 0u64, voxels_carved: 0u64)
+    fill_box_raw(mut w, 0i32, 0i32, 0i32, 128i32, 4i32, 128i32, MAT_GROUND)
+    fill_box_raw(mut w, 0i32, 4i32, 0i32, 128i32, 12i32, 2i32, MAT_CONCRETE)
+    fill_box_raw(mut w, 0i32, 4i32, 126i32, 128i32, 12i32, 128i32, MAT_CONCRETE)
+    fill_box_raw(mut w, 0i32, 4i32, 0i32, 2i32, 12i32, 128i32, MAT_CONCRETE)
+    fill_box_raw(mut w, 126i32, 4i32, 0i32, 128i32, 12i32, 128i32, MAT_CONCRETE)
+    let bx_starts: Inline[i32, 2] =[20i32, 80i32]
+    let bz_starts: Inline[i32, 2] =[20i32, 80i32]
+    for bi in 0u64 .. 2u64 {
+        for bj in 0u64 .. 2u64 {
+            let x0 = bx_starts[bi]
+            let z0 = bz_starts[bj]
+            fill_box_raw(mut w, x0, 4i32, z0, x0 + 24i32, 24i32, z0 + 24i32, MAT_BRICK)
+            fill_box_raw(mut w, x0 + 2i32, 4i32, z0 + 2i32, x0 + 22i32, 12i32, z0 + 22i32, MAT_AIR)
+            fill_box_raw(mut w, x0 + 2i32, 14i32, z0 + 2i32, x0 + 22i32, 22i32, z0 + 22i32, MAT_AIR)
+            fill_box_raw(mut w, x0 + 10i32, 4i32, z0, x0 + 14i32, 10i32, z0 + 24i32, MAT_AIR)
+            fill_box_raw(mut w, x0, 4i32, z0 + 10i32, x0 + 24i32, 10i32, z0 + 14i32, MAT_AIR)
+            fill_box_raw(mut w, x0 + 8i32, 16i32, z0, x0 + 16i32, 20i32, z0 + 24i32, MAT_AIR)
+        }
+    }
+    fill_box_raw(mut w, 56i32, 4i32, 56i32, 72i32, 16i32, 72i32, MAT_CONCRETE)
+    for ci in 0u64 .. WORLD_CHUNKS {
+        recompute_chunk_mips(mut w.chunks[ci])
+        recompute_air_connectivity(mut w, ci)
+    }
+    take w
+}
+
+pub fn voxel_is_solid(w: VoxelWorld, vx: i32, vy: i32, vz: i32) -> bool {
+    if vx < 0i32 || vy < 0i32 || vz < 0i32 || vx >= WORLD_SIZE_X || vy >= WORLD_SIZE_Y || vz >=
+        WORLD_SIZE_Z {
+        return false
+    }
+    let ux: u64 = int.narrow(vx)
+    let uy: u64 = int.narrow(vy)
+    let uz: u64 = int.narrow(vz)
+    let ci = chunk_index(ux >> 5u64, uy >> 5u64, uz >> 5u64)
+    let lx = ux & CHUNK_MASK
+    let ly = uy & CHUNK_MASK
+    let lz = uz & CHUNK_MASK
+    let col = (ly << 5u64) | lx
+    let bit: u32 = 1u32 << int.narrow(lz)
+    (w.chunks[ci].occ_l0[col] & bit) != 0u32
+}
+
+pub fn voxel_material(w: VoxelWorld, vx: i32, vy: i32, vz: i32) -> u8 {
+    if vx < 0i32 || vy < 0i32 || vz < 0i32 || vx >= WORLD_SIZE_X || vy >= WORLD_SIZE_Y || vz >=
+        WORLD_SIZE_Z {
+        return MAT_AIR
+    }
+    let ux: u64 = int.narrow(vx)
+    let uy: u64 = int.narrow(vy)
+    let uz: u64 = int.narrow(vz)
+    let ci = chunk_index(ux >> 5u64, uy >> 5u64, uz >> 5u64)
+    let lx = ux & CHUNK_MASK
+    let ly = uy & CHUNK_MASK
+    let lz = uz & CHUNK_MASK
+    w.chunks[ci].materials[(ly << 10u64) | (lx << 5u64) | lz]
+}
+
+pub fn carve_voxel(mut w: VoxelWorld, vx: i32, vy: i32, vz: i32) -> bool {
+    if vx < 0i32 || vy < 2i32 || vz < 0i32 || vx >= WORLD_SIZE_X || vy >= WORLD_SIZE_Y || vz >=
+        WORLD_SIZE_Z {
+        return false
+    }
+    let ux: u64 = int.narrow(vx)
+    let uy: u64 = int.narrow(vy)
+    let uz: u64 = int.narrow(vz)
+    let ci = chunk_index(ux >> 5u64, uy >> 5u64, uz >> 5u64)
+    let lx = ux & CHUNK_MASK
+    let ly = uy & CHUNK_MASK
+    let lz = uz & CHUNK_MASK
+    let col = (ly << 5u64) | lx
+    let bit: u32 = 1u32 << int.narrow(lz)
+    if (w.chunks[ci].occ_l0[col] & bit) == 0u32 {
+        return false
+    }
+    w.chunks[ci].occ_l0[col] = w.chunks[ci].occ_l0[col] & ~bit
+    w.chunks[ci].materials[(ly << 10u64) | (lx << 5u64) | lz] = MAT_AIR
+    w.chunks[ci].chunk_rev = int.wrapping_add(w.chunks[ci].chunk_rev, 1u32)
+    update_brick_mips(mut w.chunks[ci], lx, ly, lz)
+    w.voxels_carved = int.wrapping_add(w.voxels_carved, 1u64)
+    true
+}
+
+pub fn apply_carve_cmd(mut w: VoxelWorld, cmd: VoxelCarveCmd, refresh_air: bool) -> u32 {
+    let cx0: i32 = int.widen(cmd.x)
+    let cy0: i32 = int.widen(cmd.y)
+    let cz0: i32 = int.widen(cmd.z)
+    let r: i32 = int.widen(cmd.param)
+    let r_clamped = if r > 6i32 {
+        6i32
+    } else if r < 1i32 {
+        1i32
+    } else {
+        r
+    }
+    let r2 = r_clamped * r_clamped
+    let mut carved: u32 = 0u32
+    let mut touched_mask: u32 = 0u32
+    if cmd.op == CARVE_SPHERE {
+        let mut dy = -r_clamped
+        while dy <= r_clamped {
+            let mut dz = -r_clamped
+            while dz <= r_clamped {
+                let mut dx = -r_clamped
+                while dx <= r_clamped {
+                    if dx * dx + dy * dy + dz * dz <= r2 {
+                        let vx = cx0 + dx
+                        let vy = cy0 + dy
+                        let vz = cz0 + dz
+                        if carve_voxel(mut w, vx, vy, vz) {
+                            carved += 1u32
+                            let ci = chunk_index((int.narrow(vx) : u64) >> 5u64, (int.narrow(
+                                vy) : u64) >> 5u64, (int.narrow(vz) : u64) >> 5u64)
+                            touched_mask = touched_mask | (1u32 << int.narrow(ci))
+                        }
+                    }
+                    dx += 1i32
+                }
+                dz += 1i32
+            }
+            dy += 1i32
+        }
+    } else if cmd.op == CARVE_BOX {
+        let mut dy = 0i32
+        while dy < r_clamped {
+            let mut dz = 0i32
+            while dz < r_clamped {
+                let mut dx = 0i32
+                while dx < r_clamped {
+                    let vx = cx0 + dx
+                    let vy = cy0 + dy
+                    let vz = cz0 + dz
+                    if carve_voxel(mut w, vx, vy, vz) {
+                        carved += 1u32
+                        let ci = chunk_index((int.narrow(vx) : u64) >> 5u64, (int.narrow(
+                            vy) : u64) >> 5u64, (int.narrow(vz) : u64) >> 5u64)
+                        touched_mask = touched_mask | (1u32 << int.narrow(ci))
+                    }
+                    dx += 1i32
+                }
+                dz += 1i32
+            }
+            dy += 1i32
+        }
+    } else if cmd.op == CARVE_BRICK_CLEAR {
+        let bx0 = (cx0 >> 2i32) << 2i32
+        let by0 = (cy0 >> 2i32) << 2i32
+        let bz0 = (cz0 >> 2i32) << 2i32
+        for dy in 0i32 .. 4i32 {
+            for dz in 0i32 .. 4i32 {
+                for dx in 0i32 .. 4i32 {
+                    let vx = bx0 + dx
+                    let vy = by0 + dy
+                    let vz = bz0 + dz
+                    if carve_voxel(mut w, vx, vy, vz) {
+                        carved += 1u32
+                        let ci = chunk_index((int.narrow(vx) : u64) >> 5u64, (int.narrow(
+                            vy) : u64) >> 5u64, (int.narrow(vz) : u64) >> 5u64)
+                        touched_mask = touched_mask | (1u32 << int.narrow(ci))
+                    }
+                }
+            }
+        }
+    }
+    w.carve_count = int.wrapping_add(w.carve_count, 1u64)
+    if refresh_air && touched_mask != 0u32 {
+        let mut m = touched_mask
+        while m != 0u32 {
+            let ci: u64 = int.widen(int.trailing_zeros(m))
+            recompute_air_connectivity(mut w, ci)
+            m = m & int.wrapping_sub(m, 1u32)
+        }
+    }
+    carved
+}
+
+fn axis_step(d: f32) -> i32 {
+    if float.gt(d, 0.0f32) {
+        1i32
+    } else if float.lt(d, 0.0f32) {
+        -1i32
+    } else {
+        0i32
+    }
+}
+
+fn axis_t_delta(d: f32) -> f32 {
+    if !float.eq(d, 0.0f32) {
+        float.abs(1.0f32 / d)
+    } else {
+        1.0e30f32
+    }
+}
+
+fn axis_t_max(origin: f32, dir: f32, voxel: i32, t_delta: f32) -> f32 {
+    if float.gt(dir, 0.0f32) {
+        (i32_to_f32(voxel + 1i32) - origin) * t_delta
+    } else if float.lt(dir, 0.0f32) {
+        (origin - i32_to_f32(voxel)) * t_delta
+    } else {
+        1.0e30f32
+    }
+}
+
+// Hierarchical Amanatides-Woo DDA in voxel space (0..128, 0..64, 0..128).
+// Uses L2/L1 OR-mip to leap over empty 4x4x4 bricks and 32^3 chunks in O(1) while guaranteeing
+// exact L0 voxel equivalence. Zero allocations.
+pub fn dda_raycast_ballistic(w: VoxelWorld, ox: f32, oy: f32, oz: f32, dx: f32, dy: f32, dz: f32,
+    max_dist_vox: f32) -> RayHit {
+    let mut vx = f32_to_i32_floor(ox)
+    let mut vy = f32_to_i32_floor(oy)
+    let mut vz = f32_to_i32_floor(oz)
+    let big: f32 = 1.0e30f32
+    let step_x = axis_step(dx)
+    let step_y = axis_step(dy)
+    let step_z = axis_step(dz)
+    let t_delta_x = axis_t_delta(dx)
+    let t_delta_y = axis_t_delta(dy)
+    let t_delta_z = axis_t_delta(dz)
+    let mut t_max_x = axis_t_max(ox, dx, vx, t_delta_x)
+    let mut t_max_y = axis_t_max(oy, dy, vy, t_delta_y)
+    let mut t_max_z = axis_t_max(oz, dz, vz, t_delta_z)
+    let mut t: f32 = 0.0f32
+    let mut steps: u32 = 0u32
+    while steps < 512u32 && float.le(t, max_dist_vox) {
+        steps += 1u32
+        if vx < 0i32 || vy < 0i32 || vz < 0i32 || vx >= WORLD_SIZE_X || vy >= WORLD_SIZE_Y || vz >=
+            WORLD_SIZE_Z {
+            return RayHit(hit: false, vx: vx, vy: vy, vz: vz, t_dist: t, mat: MAT_AIR, steps: steps)
+        }
+        let ux: u64 = int.narrow(vx)
+        let uy: u64 = int.narrow(vy)
+        let uz: u64 = int.narrow(vz)
+        let ci = chunk_index(ux >> 5u64, uy >> 5u64, uz >> 5u64)
+        let lx = ux & CHUNK_MASK
+        let ly = uy & CHUNK_MASK
+        let lz = uz & CHUNK_MASK
+        let chunk_any = w.chunks[ci].occ_l2 != 0u8
+        let bx = lx >> 2u64
+        let by = ly >> 2u64
+        let bz = lz >> 2u64
+        let brick_bit = 1u64 << ((by << 3u64) | bx)
+        let brick_any = chunk_any && (w.chunks[ci].occ_l1[bz] & brick_bit) != 0u64
+        if brick_any {
+            let col = (ly << 5u64) | lx
+            let bit: u32 = 1u32 << int.narrow(lz)
+            if (w.chunks[ci].occ_l0[col] & bit) != 0u32 {
+                let mat = w.chunks[ci].materials[(ly << 10u64) | (lx << 5u64) | lz]
+                return RayHit(hit: true, vx: vx, vy: vy, vz: vz, t_dist: t, mat: mat, steps: steps)
+            }
+            if float.le(t_max_x, t_max_y) && float.le(t_max_x, t_max_z) {
+                t = t_max_x
+                vx += step_x
+                t_max_x += t_delta_x
+            } else if float.le(t_max_y, t_max_z) {
+                t = t_max_y
+                vy += step_y
+                t_max_y += t_delta_y
+            } else {
+                t = t_max_z
+                vz += step_z
+                t_max_z += t_delta_z
+            }
+        } else {
+            let span: i32 = if !chunk_any {
+                32i32
+            } else {
+                4i32
+            }
+            let mask_s: i32 = span - 1i32
+            let cell_x = vx & ~mask_s
+            let cell_y = vy & ~mask_s
+            let cell_z = vz & ~mask_s
+            let tx_exit = if step_x > 0i32 {
+                (i32_to_f32(cell_x + span) - ox) * t_delta_x
+            } else if step_x < 0i32 {
+                (ox - i32_to_f32(cell_x)) * t_delta_x
+            } else {
+                big
+            }
+            let ty_exit = if step_y > 0i32 {
+                (i32_to_f32(cell_y + span) - oy) * t_delta_y
+            } else if step_y < 0i32 {
+                (oy - i32_to_f32(cell_y)) * t_delta_y
+            } else {
+                big
+            }
+            let tz_exit = if step_z > 0i32 {
+                (i32_to_f32(cell_z + span) - oz) * t_delta_z
+            } else if step_z < 0i32 {
+                (oz - i32_to_f32(cell_z)) * t_delta_z
+            } else {
+                big
+            }
+            let t_exit = std.float.min_f32(tx_exit, std.float.min_f32(ty_exit, tz_exit))
+            if float.gt(t_exit, max_dist_vox) {
+                return RayHit(hit: false, vx: vx, vy: vy, vz: vz, t_dist: max_dist_vox,
+                    mat: MAT_AIR, steps: steps)
+            }
+            t = t_exit
+            let eps: f32 = 1.0e-4f32
+            vx = f32_to_i32_floor(ox + dx * (t + eps))
+            vy = f32_to_i32_floor(oy + dy * (t + eps))
+            vz = f32_to_i32_floor(oz + dz * (t + eps))
+            t_max_x = axis_t_max(ox, dx, vx, t_delta_x)
+            t_max_y = axis_t_max(oy, dy, vy, t_delta_y)
+            t_max_z = axis_t_max(oz, dz, vz, t_delta_z)
+        }
+    }
+    RayHit(hit: false, vx: vx, vy: vy, vz: vz, t_dist: t, mat: MAT_AIR, steps: steps)
+}
+
+// Reference brute-force L0 DDA (for V2 equivalence law against hierarchical OR-mip DDA).
+pub fn dda_raycast_brute_l0(w: VoxelWorld, ox: f32, oy: f32, oz: f32, dx: f32, dy: f32, dz: f32,
+    max_dist_vox: f32) -> RayHit {
+    let mut vx = f32_to_i32_floor(ox)
+    let mut vy = f32_to_i32_floor(oy)
+    let mut vz = f32_to_i32_floor(oz)
+    let step_x = axis_step(dx)
+    let step_y = axis_step(dy)
+    let step_z = axis_step(dz)
+    let t_delta_x = axis_t_delta(dx)
+    let t_delta_y = axis_t_delta(dy)
+    let t_delta_z = axis_t_delta(dz)
+    let mut t_max_x = axis_t_max(ox, dx, vx, t_delta_x)
+    let mut t_max_y = axis_t_max(oy, dy, vy, t_delta_y)
+    let mut t_max_z = axis_t_max(oz, dz, vz, t_delta_z)
+    let mut t: f32 = 0.0f32
+    let mut steps: u32 = 0u32
+    while steps < 512u32 && float.le(t, max_dist_vox) {
+        steps += 1u32
+        if vx < 0i32 || vy < 0i32 || vz < 0i32 || vx >= WORLD_SIZE_X || vy >= WORLD_SIZE_Y || vz >=
+            WORLD_SIZE_Z {
+            return RayHit(hit: false, vx: vx, vy: vy, vz: vz, t_dist: t, mat: MAT_AIR, steps: steps)
+        }
+        if voxel_is_solid(w, vx, vy, vz) {
+            return RayHit(hit: true, vx: vx, vy: vy, vz: vz, t_dist: t, mat: voxel_material(w, vx,
+                vy, vz), steps: steps)
+        }
+        if float.le(t_max_x, t_max_y) && float.le(t_max_x, t_max_z) {
+            t = t_max_x
+            vx += step_x
+            t_max_x += t_delta_x
+        } else if float.le(t_max_y, t_max_z) {
+            t = t_max_y
+            vy += step_y
+            t_max_y += t_delta_y
+        } else {
+            t = t_max_z
+            vz += step_z
+            t_max_z += t_delta_z
+        }
+    }
+    RayHit(hit: false, vx: vx, vy: vy, vz: vz, t_dist: t, mat: MAT_AIR, steps: steps)
+}
+
+// A1: Visibility / audio occlusion query. May early-terminate as occluded ONLY on a set AND-mip
+// bit (all 64 voxels solid), and skips empty bricks via OR-mip; descends to L0 otherwise.
+pub fn dda_los_occluded(w: VoxelWorld, ax: f32, ay: f32, az: f32, bx: f32, by: f32, bz: f32) ->
+    bool {
+    let rx = bx - ax
+    let ry = by - ay
+    let rz = bz - az
+    let dist = float.sqrt(rx * rx + ry * ry + rz * rz)
+    if float.lt(dist, 1.0e-4f32) {
+        return false
+    }
+    let inv = 1.0f32 / dist
+    let dx = rx * inv
+    let dy = ry * inv
+    let dz = rz * inv
+    let mut vx = f32_to_i32_floor(ax)
+    let mut vy = f32_to_i32_floor(ay)
+    let mut vz = f32_to_i32_floor(az)
+    let step_x = axis_step(dx)
+    let step_y = axis_step(dy)
+    let step_z = axis_step(dz)
+    let t_delta_x = axis_t_delta(dx)
+    let t_delta_y = axis_t_delta(dy)
+    let t_delta_z = axis_t_delta(dz)
+    let mut t_max_x = axis_t_max(ax, dx, vx, t_delta_x)
+    let mut t_max_y = axis_t_max(ay, dy, vy, t_delta_y)
+    let mut t_max_z = axis_t_max(az, dz, vz, t_delta_z)
+    let mut t: f32 = 0.0f32
+    let mut steps: u32 = 0u32
+    while steps < 512u32 && float.lt(t, dist) {
+        steps += 1u32
+        if vx < 0i32 || vy < 0i32 || vz < 0i32 || vx >= WORLD_SIZE_X || vy >= WORLD_SIZE_Y || vz >=
+            WORLD_SIZE_Z {
+            return false
+        }
+        let ux: u64 = int.narrow(vx)
+        let uy: u64 = int.narrow(vy)
+        let uz: u64 = int.narrow(vz)
+        let ci = chunk_index(ux >> 5u64, uy >> 5u64, uz >> 5u64)
+        let lx = ux & CHUNK_MASK
+        let ly = uy & CHUNK_MASK
+        let lz = uz & CHUNK_MASK
+        let bx_i = lx >> 2u64
+        let by_i = ly >> 2u64
+        let bz_i = lz >> 2u64
+        let brick_bit = 1u64 << ((by_i << 3u64) | bx_i)
+        if (w.chunks[ci].and_l1[bz_i] & brick_bit) != 0u64 {
+            return true
+        }
+        if (w.chunks[ci].occ_l1[bz_i] & brick_bit) != 0u64 {
+            let col = (ly << 5u64) | lx
+            let bit: u32 = 1u32 << int.narrow(lz)
+            if (w.chunks[ci].occ_l0[col] & bit) != 0u32 {
+                return true
+            }
+        }
+        if float.le(t_max_x, t_max_y) && float.le(t_max_x, t_max_z) {
+            t = t_max_x
+            vx += step_x
+            t_max_x += t_delta_x
+        } else if float.le(t_max_y, t_max_z) {
+            t = t_max_y
+            vy += step_y
+            t_max_y += t_delta_y
+        } else {
+            t = t_max_z
+            vz += step_z
+            t_max_z += t_delta_z
+        }
+    }
+    false
+}

@@ -1,0 +1,919 @@
+// Ramshoot Wave 1 — Pure-Hirsel 254-Player Deterministic Simulation Kernel,
+// A7 Model-Tagged Bitpack, P3 16-Enemy Duel Set + Priority Accumulator (<= 1,200 B MTU),
+// and Canonical SHA-256 State Hash. Zero allocations on the hot tick (bound bytes 0).
+pub const MAX_PLAYERS: u64 = 254u64
+
+pub const MAX_PROJECTILES: u64 = 2500u64
+
+pub const MAX_BODIES: u64 = 16u64
+
+pub const DUEL_SET_SIZE: u64 = 16u64
+
+pub const MTU_BYTES: u64 = 1200u64
+
+// Guaranteed usable snapshot payload after 7 B AAD + 16 B AEAD + 9 B ACK/hold + 16 B header = 1,152 B.
+pub const MAX_SNAPSHOT_PAYLOAD: u64 = 1152u64
+
+// A7: Model IDs for `(symbol, model)` bitpacking. Wave 1 maps each model to an exact fixed width;
+// Wave 2 prototype P2 can drop in static order-0 per-field integer rANS without changing call sites.
+pub const MODEL_HEADER_U8: u16 = 0u16
+
+pub const MODEL_ENTITY_ID: u16 = 1u16
+
+pub const MODEL_DELTA_FLAGS: u16 = 2u16
+
+pub const MODEL_POS_DELTA_Q12: u16 = 3u16
+
+pub const MODEL_VEL_Q10: u16 = 4u16
+
+pub const MODEL_YAW_Q9: u16 = 5u16
+
+pub const MODEL_PITCH_Q7: u16 = 6u16
+
+pub const MODEL_HEALTH_Q7: u16 = 7u16
+
+pub const MODEL_INTERP_CLASS: u16 = 8u16
+
+// Columns[PlayerRow] — SoA 254-player simulation state.
+pub type PlayerRow: cross {
+    px: f32,
+    py: f32,
+    pz: f32,
+    vx: f32,
+    vy: f32,
+    vz: f32,
+    yaw: f32,
+    pitch: f32,
+    health: u16,
+    team: u8,
+    stance: u8,
+    grounded: u8,
+    fire_cd: u8,
+    alive: u8,
+    respawn_ticks: u16,
+    shots_fired: u32,
+    hits_landed: u32,
+}
+
+// Columns[ProjectileRow] — SoA up to 2,500 concurrent ballistic projectiles.
+pub type ProjectileRow: cross {
+    px: f32,
+    py: f32,
+    pz: f32,
+    vx: f32,
+    vy: f32,
+    vz: f32,
+    owner_id: u16,
+    owner_team: u8,
+    ttl_ticks: u8,
+    active: u8,
+    explosive: u8,
+}
+
+// Per-(viewer, entity) P3 scheduler & priority accumulator state (64,516 rows = 1.03 MB).
+pub type ViewerSlot: cross {
+    accum_prio: u32,
+    last_sent_tick: u32,
+    in_duel_set: u8,
+    interp_delay_ticks: u8,
+}
+
+// Cross-unit immutable read snapshot for sharded packet encoding (bench_254: Latest + Shared).
+pub type SnapshotEntity: cross {
+    px: f32,
+    py: f32,
+    pz: f32,
+    vx: f32,
+    vy: f32,
+    vz: f32,
+    yaw: f32,
+    pitch: f32,
+    health: u16,
+    team: u8,
+    stance: u8,
+    alive: u8,
+}
+
+pub type SnapshotFrame: shareable + cross {
+    tick: u32,
+    entities: List[SnapshotEntity],
+}
+
+// A7: Zero-alloc bitpacker writing `(symbol, model)` into a preallocated `Inline[u8, 1200]`.
+pub type BitPacker: cross {
+    buf: Inline[u8, 1200],
+    bit_pos: u32,
+    overflowed: bool,
+}
+
+pub type PackStats: cross {
+    wire_bytes: u32,
+    duel_packed: u32,
+    accum_packed: u32,
+    total_packed: u32,
+    max_age_ticks: u32,
+}
+
+// Preallocated reusable scratch buffers for zero-alloc per-viewer P3 snapshot encoding.
+pub type EncodeScratch: shareable + cross {
+    cand_score: Inline[u32, 254],
+    cand_id: Inline[u16, 254],
+    duel_ids: Inline[u16, 16],
+    duel_scores: Inline[u32, 16],
+    is_duel: Inline[u8, 254],
+}
+
+pub type MatchState: shareable + send {
+    tick: u32,
+    tick_hz: u32,
+    dt: f32,
+    rng_state: u64,
+    world: VoxelWorld,
+    players: Columns[PlayerRow],
+    projectiles: Columns[ProjectileRow],
+    proj_cursor: u64,
+    active_proj_count: u32,
+    bodies: Columns[SoftBodyRow],
+    viewer_slots: Columns[ViewerSlot],
+    encode_scratch: EncodeScratch,
+    total_shots: u64,
+    total_hits: u64,
+    total_carves: u64,
+    carve_seq: u16,
+}
+
+pub fn new_bitpacker() -> BitPacker {
+    BitPacker(buf: [0u8; 1200], bit_pos: 0u32, overflowed: false)
+}
+
+pub fn bitpacker_reset(mut bp: BitPacker) {
+    bp.bit_pos = 0u32
+    bp.overflowed = false
+}
+
+pub fn bitpacker_byte_len(bp: BitPacker) -> u32 {
+    (bp.bit_pos + 7u32) >> 3u32
+}
+
+pub fn model_bit_width(model_id: u16) -> u32 {
+    if model_id == MODEL_HEADER_U8 {
+        8u32
+    } else if model_id == MODEL_ENTITY_ID {
+        8u32
+    } else if model_id == MODEL_DELTA_FLAGS {
+        4u32
+    } else if model_id == MODEL_POS_DELTA_Q12 {
+        12u32
+    } else if model_id == MODEL_VEL_Q10 {
+        10u32
+    } else if model_id == MODEL_YAW_Q9 {
+        9u32
+    } else if model_id == MODEL_PITCH_Q7 {
+        7u32
+    } else if model_id == MODEL_HEALTH_Q7 {
+        7u32
+    } else if model_id == MODEL_INTERP_CLASS {
+        2u32
+    } else {
+        8u32
+    }
+}
+
+// A7: Write `(symbol, model_id)` bit-packed into bp.buf without allocating.
+pub fn pack_symbol(mut bp: BitPacker, symbol: u32, model_id: u16) -> bool {
+    let bits = model_bit_width(model_id)
+    let limit_bits: u32 = int.narrow(MAX_SNAPSHOT_PAYLOAD * 8u64)
+    if bp.bit_pos + bits > limit_bits {
+        bp.overflowed = true
+        return false
+    }
+    let mut rem = bits
+    let mut val = symbol
+    let mut pos = bp.bit_pos
+    while rem > 0u32 {
+        let byte_idx: u64 = int.widen(pos >> 3u32)
+        let bit_off = pos & 7u32
+        let space = 8u32 - bit_off
+        let take_b = if rem < space {
+            rem
+        } else {
+            space
+        }
+        let mask: u32 = (1u32 << take_b) - 1u32
+        let chunk: u8 = int.truncate(val & mask)
+        if bit_off == 0u32 {
+            bp.buf[byte_idx] = chunk
+        } else {
+            bp.buf[byte_idx] = bp.buf[byte_idx] | (chunk << int.narrow(bit_off))
+        }
+        val = val >> take_b
+        pos += take_b
+        rem -= take_b
+    }
+    bp.bit_pos = pos
+    true
+}
+
+// Deterministic SplitMix64 PRNG (bit-exact across x86-64 and ARM64).
+pub fn next_rng(mut state: u64) -> u64 {
+    state = int.wrapping_add(state, 0x9e3779b97f4a7c15u64)
+    let mut z = state
+    z = int.wrapping_mul(z ^ (z >> 30u64), 0xbf58476d1ce4e5b9u64)
+    z = int.wrapping_mul(z ^ (z >> 27u64), 0x94d049bb133111ebu64)
+    z ^ (z >> 31u64)
+}
+
+fn rng_unit_f32(s: u64) -> f32 {
+    let raw32: u32 = int.truncate(s >> 40u64)
+    let bits: u32 = raw32 & 0x00ffffffu32
+    u32_to_f32(bits) * (1.0f32 / 16777216.0f32)
+}
+
+pub fn new_encode_scratch() -> EncodeScratch {
+    EncodeScratch(cand_score: [0u32; 254], cand_id: [0u16; 254], duel_ids: [0u16; 16],
+        duel_scores: [0u32; 16], is_duel: [0u8; 254])
+}
+
+pub fn new_match(seed: u64, tick_hz: u32) -> MatchState {
+    let hz = if tick_hz == 0u32 {
+        60u32
+    } else {
+        tick_hz
+    }
+    let dt = 1.0f32 / u32_to_f32(hz)
+    let mut rng = if seed == 0u64 {
+        0x52414d53484f4f54u64
+    } else {
+        seed
+    }
+    let world = new_arena_world()
+    let mut players: Columns[PlayerRow] = columns.with_capacity(MAX_PLAYERS)
+    for i in 0u64 .. MAX_PLAYERS {
+        let team: u8 = int.truncate(i & 1u64)
+        let r1 = next_rng(mut rng)
+        let r2 = next_rng(mut rng)
+        let r3 = next_rng(mut rng)
+        let px = if team == 0u8 {
+            6.0f32 + rng_unit_f32(r1) * 20.0f32
+        } else {
+            38.0f32 + rng_unit_f32(r1) * 20.0f32
+        }
+        let pz = 6.0f32 + rng_unit_f32(r2) * 52.0f32
+        let yaw = if team == 0u8 {
+            (rng_unit_f32(r3) - 0.5f32) * 1.2f32
+        } else {
+            3.1415927f32 + (rng_unit_f32(r3) - 0.5f32) * 1.2f32
+        }
+        columns.push(mut players, PlayerRow(px: px, py: 2.5f32, pz: pz, vx: 0.0f32, vy: 0.0f32,
+            vz: 0.0f32, yaw: yaw, pitch: 0.0f32, health: 100u16, team: team, stance: 0u8,
+            grounded: 1u8, fire_cd: int.truncate(i % 12u64), alive: 1u8, respawn_ticks: 0u16,
+            shots_fired: 0u32, hits_landed: 0u32))
+    }
+    let mut projectiles: Columns[ProjectileRow] = columns.with_capacity(MAX_PROJECTILES)
+    columns.fill(mut projectiles, MAX_PROJECTILES, ProjectileRow(px: 0.0f32, py: 0.0f32, pz: 0.0f32,
+        vx: 0.0f32, vy: 0.0f32, vz: 0.0f32, owner_id: 0u16, owner_team: 0u8, ttl_ticks: 0u8,
+        active: 0u8, explosive: 0u8))
+    let mut bodies: Columns[SoftBodyRow] = columns.with_capacity(MAX_BODIES)
+    for b in 0u64 .. MAX_BODIES {
+        let rb = next_rng(mut rng)
+        let bx = 8.0f32 + u64_to_f32(b % 4u64) * 14.0f32
+        let bz = 10.0f32 + u64_to_f32(b / 4u64) * 13.0f32
+        let bvx = (rng_unit_f32(rb) - 0.5f32) * 8.0f32
+        let bvz = (rng_unit_f32(next_rng(mut rng)) - 0.5f32) * 8.0f32
+        columns.push(mut bodies, SoftBodyRow(px: bx, py: 4.5f32, pz: bz, vx: bvx, vy: 0.0f32,
+            vz: bvz, yaw: 0.0f32, ang_vel_y: 0.2f32, half_extent: 1.2f32, inv_mass: 0.001f32,
+            stiffness_hz: 15.0f32, damping_ratio: 0.85f32, active: 1u8))
+    }
+    let total_slots = MAX_PLAYERS * MAX_PLAYERS
+    let mut viewer_slots: Columns[ViewerSlot] = columns.with_capacity(total_slots)
+    columns.fill(mut viewer_slots, total_slots, ViewerSlot(accum_prio: 0u32, last_sent_tick: 0u32,
+        in_duel_set: 0u8, interp_delay_ticks: 2u8))
+    MatchState(tick: 0u32, tick_hz: hz, dt: dt, rng_state: rng, world: take world,
+        players: take players, projectiles: take projectiles, proj_cursor: 0u64,
+        active_proj_count: 0u32, bodies: take bodies, viewer_slots: take viewer_slots,
+        encode_scratch: new_encode_scratch(), total_shots: 0u64, total_hits: 0u64,
+        total_carves: 0u64, carve_seq: 0u16)
+}
+
+fn spawn_projectile(mut m: MatchState, owner: u64, px: f32, py: f32, pz: f32, vx: f32, vy: f32,
+    vz: f32, explosive: u8) {
+    let slot = m.proj_cursor % MAX_PROJECTILES
+    m.proj_cursor = int.wrapping_add(m.proj_cursor, 1u64)
+    if m.projectiles.active[slot] == 0u8 {
+        m.active_proj_count += 1u32
+    }
+    m.projectiles.px[slot] = px
+    m.projectiles.py[slot] = py
+    m.projectiles.pz[slot] = pz
+    m.projectiles.vx[slot] = vx
+    m.projectiles.vy[slot] = vy
+    m.projectiles.vz[slot] = vz
+    m.projectiles.owner_id[slot] = int.narrow(owner)
+    m.projectiles.owner_team[slot] = m.players.team[owner]
+    m.projectiles.ttl_ticks[slot] = 90u8
+    m.projectiles.active[slot] = 1u8
+    m.projectiles.explosive[slot] = explosive
+}
+
+// One deterministic simulation tick for all 254 players, up to 2,500 DDA projectiles, 12-byte
+// deterministic voxel carves, and A4 Soft Step bodies. Strictly zero-allocation (`bound bytes 0`).
+pub fn step_tick(mut m: MatchState, bot_ai: bool) {
+    m.tick = int.wrapping_add(m.tick, 1u32)
+    let dt = m.dt
+    let tick_u64: u64 = int.widen(m.tick)
+    for i in 0u64 .. MAX_PLAYERS {
+        if m.players.alive[i] == 0u8 {
+            if m.players.respawn_ticks[i] > 0u16 {
+                m.players.respawn_ticks[i] = m.players.respawn_ticks[i] - 1u16
+            } else {
+                m.players.alive[i] = 1u8
+                m.players.health[i] = 100u16
+                let team = m.players.team[i]
+                let rx = rng_unit_f32(next_rng(mut m.rng_state))
+                let rz = rng_unit_f32(next_rng(mut m.rng_state))
+                m.players.px[i] = if team == 0u8 {
+                    8.0f32 + rx * 14.0f32
+                } else {
+                    42.0f32 + rx * 14.0f32
+                }
+                m.players.py[i] = 2.5f32
+                m.players.pz[i] = 8.0f32 + rz * 48.0f32
+                m.players.vx[i] = 0.0f32
+                m.players.vy[i] = 0.0f32
+                m.players.vz[i] = 0.0f32
+            }
+            continue
+        }
+        if bot_ai {
+            let steer_r = next_rng(mut m.rng_state)
+            let delta_yaw = (rng_unit_f32(steer_r) - 0.5f32) * 0.14f32
+            let mut yaw = m.players.yaw[i] + delta_yaw
+            let cx = 32.0f32 - m.players.px[i]
+            let cz = 32.0f32 - m.players.pz[i]
+            if float.gt(cx * cx + cz * cz, 576.0f32) {
+                yaw = std.float.atan2_f32(cz, cx)
+            }
+            m.players.yaw[i] = yaw
+            let (sy, cy) = std.float.sin_cos_f32(yaw)
+            let speed: f32 = 5.4f32
+            m.players.vx[i] = cy * speed
+            m.players.vz[i] = sy * speed
+            if m.players.fire_cd[i] > 0u8 {
+                m.players.fire_cd[i] = m.players.fire_cd[i] - 1u8
+            } else {
+                let muzzle_speed: f32 = 85.0f32
+                let eye_y = m.players.py[i] + 1.55f32
+                let pitch = (rng_unit_f32(next_rng(mut m.rng_state)) - 0.5f32) * 0.12f32
+                m.players.pitch[i] = pitch
+                let (sp, cp) = std.float.sin_cos_f32(pitch)
+                let explosive: u8 = if ((tick_u64 + i) & 63u64) == 0u64 {
+                    1u8
+                } else {
+                    0u8
+                }
+                spawn_projectile(mut m, i, m.players.px[i] + cy * 0.6f32, eye_y, m.players.pz[i] +
+                    sy * 0.6f32, cy * cp * muzzle_speed, sp * muzzle_speed, sy * cp * muzzle_speed,
+                    explosive)
+                m.players.fire_cd[i] = 4u8
+                m.players.shots_fired[i] = int.wrapping_add(m.players.shots_fired[i], 1u32)
+                m.total_shots = int.wrapping_add(m.total_shots, 1u64)
+            }
+        }
+        let res = step_infantry_capsule(m.world, m.players.px[i], m.players.py[i], m.players.pz[i],
+            m.players.vx[i], m.players.vy[i], m.players.vz[i], dt)
+        m.players.px[i] = res.px
+        m.players.py[i] = res.py
+        m.players.pz[i] = res.pz
+        m.players.vx[i] = res.vx
+        m.players.vy[i] = res.vy
+        m.players.vz[i] = res.vz
+        m.players.grounded[i] = res.grounded
+    }
+    let mut active_now: u32 = 0u32
+    for p in 0u64 .. MAX_PROJECTILES {
+        if m.projectiles.active[p] == 0u8 {
+            continue
+        }
+        if m.projectiles.ttl_ticks[p] == 0u8 {
+            m.projectiles.active[p] = 0u8
+            continue
+        }
+        m.projectiles.ttl_ticks[p] = m.projectiles.ttl_ticks[p] - 1u8
+        let ox = m.projectiles.px[p]
+        let oy = m.projectiles.py[p]
+        let oz = m.projectiles.pz[p]
+        let vx = m.projectiles.vx[p]
+        let vy = m.projectiles.vy[p] - 9.81f32 * dt
+        let vz = m.projectiles.vz[p]
+        m.projectiles.vy[p] = vy
+        let seg_x = vx * dt
+        let seg_y = vy * dt
+        let seg_z = vz * dt
+        let seg_len = float.sqrt(seg_x * seg_x + seg_y * seg_y + seg_z * seg_z)
+        if float.gt(seg_len, 1.0e-4f32) {
+            let inv_l = 1.0f32 / seg_len
+            let hit = dda_raycast_ballistic(m.world, ox * INV_VOXEL_SIZE_M, oy * INV_VOXEL_SIZE_M,
+                oz * INV_VOXEL_SIZE_M, seg_x * inv_l, seg_y * inv_l, seg_z * inv_l, seg_len *
+                INV_VOXEL_SIZE_M)
+            if hit.hit {
+                if m.projectiles.explosive[p] != 0u8 {
+                    let cmd = VoxelCarveCmd(op: CARVE_SPHERE, param: 2u8, flags: 0u16,
+                        x: int.truncate(hit.vx), y: int.truncate(hit.vy), z: int.truncate(hit.vz),
+                        seq: m.carve_seq)
+                    m.carve_seq = int.wrapping_add(m.carve_seq, 1u16)
+                    let _ = apply_carve_cmd(mut m.world, cmd, false)
+                    m.total_carves = int.wrapping_add(m.total_carves, 1u64)
+                }
+                m.projectiles.active[p] = 0u8
+                continue
+            }
+        }
+        let nx = ox + seg_x
+        let ny = oy + seg_y
+        let nz = oz + seg_z
+        if float.lt(nx, 0.0f32) || float.lt(ny, 0.0f32) || float.lt(nz, 0.0f32) || float.ge(nx,
+            64.0f32) || float.ge(ny, 32.0f32) || float.ge(nz, 64.0f32) {
+            m.projectiles.active[p] = 0u8
+            continue
+        }
+        let owner_team = m.projectiles.owner_team[p]
+        let owner_id: u64 = int.widen(m.projectiles.owner_id[p])
+        let mut hit_player = false
+        let start_e: u64 = (p * 7u64) % MAX_PLAYERS
+        for k in 0u64 .. 8u64 {
+            let e = (start_e + k) % MAX_PLAYERS
+            if m.players.alive[e] != 0u8 && m.players.team[e] != owner_team {
+                let ex = m.players.px[e] - nx
+                let ez = m.players.pz[e] - nz
+                let ey = ny - m.players.py[e]
+                if float.le(ex * ex + ez * ez, 0.25f32) && float.ge(ey, 0.0f32) && float.le(ey,
+                    CAPSULE_HEIGHT_M) {
+                    hit_player = true
+                    m.total_hits = int.wrapping_add(m.total_hits, 1u64)
+                    if owner_id < MAX_PLAYERS {
+                        m.players.hits_landed[owner_id] = int.wrapping_add(
+                            m.players.hits_landed[owner_id], 1u32)
+                    }
+                    if m.players.health[e] <= 25u16 {
+                        m.players.health[e] = 0u16
+                        m.players.alive[e] = 0u8
+                        m.players.respawn_ticks[e] = 30u16
+                    } else {
+                        m.players.health[e] = m.players.health[e] - 25u16
+                    }
+                    break
+                }
+            }
+        }
+        if hit_player {
+            m.projectiles.active[p] = 0u8
+            continue
+        }
+        m.projectiles.px[p] = nx
+        m.projectiles.py[p] = ny
+        m.projectiles.pz[p] = nz
+        active_now += 1u32
+    }
+    m.active_proj_count = active_now
+    if (m.tick % 10u32) == 0u32 {
+        let bx = 20i32 + (int.narrow((tick_u64 * 7u64) % 24u64) : i32)
+        let by = 6i32 + (int.narrow((tick_u64 * 3u64) % 14u64) : i32)
+        let bz = 20i32 + (int.narrow((tick_u64 * 11u64) % 24u64) : i32)
+        let cmd = VoxelCarveCmd(op: CARVE_SPHERE, param: 2u8, flags: 1u16, x: int.truncate(bx),
+            y: int.truncate(by), z: int.truncate(bz), seq: m.carve_seq)
+        m.carve_seq = int.wrapping_add(m.carve_seq, 1u16)
+        let _ = apply_carve_cmd(mut m.world, cmd, false)
+        m.total_carves = int.wrapping_add(m.total_carves, 1u64)
+    }
+    step_soft_bodies(m.world, mut m.bodies, dt)
+}
+
+pub fn capture_snapshot_frame(m: MatchState) -> SnapshotFrame {
+    let mut ents: List[SnapshotEntity] = list.with_capacity(MAX_PLAYERS)
+    for i in 0u64 .. MAX_PLAYERS {
+        list.push(mut ents, SnapshotEntity(px: m.players.px[i], py: m.players.py[i],
+            pz: m.players.pz[i], vx: m.players.vx[i], vy: m.players.vy[i], vz: m.players.vz[i],
+            yaw: m.players.yaw[i], pitch: m.players.pitch[i], health: m.players.health[i],
+            team: m.players.team[i], stance: m.players.stance[i], alive: m.players.alive[i]))
+    }
+    SnapshotFrame(tick: m.tick, entities: take ents)
+}
+
+fn quant_i12_delta(delta_m: f32) -> u32 {
+    let scaled = std.float.clamp_f32(delta_m * 100.0f32, -2048.0f32, 2047.0f32)
+    let q = f32_to_i32_round(scaled)
+    (int.truncate(q + 2048i32) : u32) & 0xfffu32
+}
+
+fn quant_vel_u10(vel_m_s: f32) -> u32 {
+    let scaled = std.float.clamp_f32(vel_m_s * 16.0f32, -512.0f32, 511.0f32)
+    let q = f32_to_i32_round(scaled)
+    (int.truncate(q + 512i32) : u32) & 0x3ffu32
+}
+
+fn quant_angle_u9(rad: f32) -> u32 {
+    let two_pi: f32 = 6.2831855f32
+    let norm = std.float.rem_euclid_f32(rad, two_pi) / two_pi
+    let q = f32_to_i32_floor(norm * 512.0f32)
+    (int.truncate(q) : u32) & 0x1ffu32
+}
+
+fn quant_pitch_u7(rad: f32) -> u32 {
+    let clamped = std.float.clamp_f32(rad, -1.5707964f32, 1.5707964f32)
+    let norm = (clamped + 1.5707964f32) / 3.1415927f32
+    let q = f32_to_i32_floor(norm * 127.0f32)
+    (int.truncate(q) : u32) & 0x7fu32
+}
+
+fn pack_one_entity(mut bp: BitPacker, eid: u64, vx_eye: f32, vy_eye: f32, vz_eye: f32,
+    e: SnapshotEntity, interp_class: u32) -> bool {
+    let saved_pos = bp.bit_pos
+    let health_u32: u32 = int.widen(e.health)
+    let ok = pack_symbol(mut bp, int.narrow(eid), MODEL_ENTITY_ID) && pack_symbol(mut bp,
+        interp_class, MODEL_INTERP_CLASS) && pack_symbol(mut bp, 0xfu32, MODEL_DELTA_FLAGS) &&
+        pack_symbol(mut bp, quant_i12_delta(e.px - vx_eye), MODEL_POS_DELTA_Q12) && pack_symbol(
+        mut bp, quant_i12_delta(e.py - vy_eye), MODEL_POS_DELTA_Q12) && pack_symbol(mut bp,
+        quant_i12_delta(e.pz - vz_eye), MODEL_POS_DELTA_Q12) && pack_symbol(mut bp, quant_vel_u10(
+        e.vx), MODEL_VEL_Q10) && pack_symbol(mut bp, quant_vel_u10(e.vy), MODEL_VEL_Q10) &&
+        pack_symbol(mut bp, quant_vel_u10(e.vz), MODEL_VEL_Q10) && pack_symbol(mut bp,
+        quant_angle_u9(e.yaw), MODEL_YAW_Q9) && pack_symbol(mut bp, quant_pitch_u7(e.pitch),
+        MODEL_PITCH_Q7) && pack_symbol(mut bp, health_u32 & 0x7fu32, MODEL_HEALTH_Q7)
+    if !ok {
+        bp.bit_pos = saved_pos
+        bp.overflowed = false
+        return false
+    }
+    true
+}
+
+fn score_dist_weight(d2: f32) -> u32 {
+    if float.le(d2, 225.0f32) {
+        4096u32
+    } else if float.le(d2, 3600.0f32) {
+        2048u32
+    } else if float.le(d2, 22500.0f32) {
+        1024u32
+    } else {
+        384u32
+    }
+}
+
+fn score_fov_factor(d2: f32, dot_num: f32) -> u32 {
+    if float.lt(d2, 1.0f32) {
+        12u32
+    } else if float.gt(dot_num, 0.0f32) && float.ge(dot_num * dot_num, 0.93f32 * d2) {
+        12u32
+    } else if float.gt(dot_num, 0.0f32) && float.ge(dot_num * dot_num, 0.25f32 * d2) {
+        6u32
+    } else if float.ge(dot_num, 0.0f32) {
+        3u32
+    } else {
+        1u32
+    }
+}
+
+pub fn pack_viewer_snapshot_from_frame(frame: SnapshotFrame, viewer: u64, mut slots: Columns[
+    ViewerSlot], slot_base: u64, mut scratch: EncodeScratch, mut bp: BitPacker) -> PackStats {
+    let v_ent = frame.entities[viewer]
+    let (v_sy, v_cy) = std.float.sin_cos_f32(v_ent.yaw)
+    for d in 0u64 .. DUEL_SET_SIZE {
+        scratch.duel_scores[d] = 0u32
+        scratch.duel_ids[d] = 0xffffu16
+    }
+    for e in 0u64 .. MAX_PLAYERS {
+        scratch.is_duel[e] = 0u8
+    }
+    let tick = frame.tick
+    let mut max_age: u32 = 0u32
+    let mut cand_n: u64 = 0u64
+    for e in 0u64 .. MAX_PLAYERS {
+        if e == viewer {
+            continue
+        }
+        let ent = frame.entities[e]
+        let dx = ent.px - v_ent.px
+        let dy = ent.py - v_ent.py
+        let dz = ent.pz - v_ent.pz
+        let d2 = dx * dx + dy * dy + dz * dz
+        let w_dist = score_dist_weight(d2)
+        let dot_num = dx * v_cy + dz * v_sy
+        let fov_num = score_fov_factor(d2, dot_num)
+        let mut delta_p = (w_dist * fov_num) >> 2u32
+        let s_idx = slot_base + e
+        let age = int.saturating_sub(tick, slots.last_sent_tick[s_idx])
+        if age > max_age {
+            max_age = age
+        }
+        if age > 15u32 {
+            let over = age - 15u32
+            let boost = int.saturating_mul(64u32, int.saturating_mul(over, over))
+            delta_p = int.saturating_add(delta_p, boost)
+        }
+        if delta_p < 16u32 {
+            delta_p = 16u32
+        }
+        let new_prio = int.saturating_add(slots.accum_prio[s_idx], delta_p)
+        slots.accum_prio[s_idx] = new_prio
+        if ent.team != v_ent.team && ent.alive != 0u8 {
+            let close_bonus: u32 = if float.le(d2, 400.0f32) {
+                8192u32
+            } else {
+                0u32
+            }
+            let duel_score = (w_dist * fov_num) + close_bonus
+            if duel_score > scratch.duel_scores[15] {
+                let mut pos: u64 = 15u64
+                while pos > 0u64 && duel_score > scratch.duel_scores[pos - 1u64] {
+                    scratch.duel_scores[pos] = scratch.duel_scores[pos - 1u64]
+                    scratch.duel_ids[pos] = scratch.duel_ids[pos - 1u64]
+                    pos -= 1u64
+                }
+                scratch.duel_scores[pos] = duel_score
+                scratch.duel_ids[pos] = int.narrow(e)
+            }
+        }
+        scratch.cand_score[cand_n] = new_prio
+        scratch.cand_id[cand_n] = int.narrow(e)
+        cand_n += 1u64
+    }
+    bitpacker_reset(mut bp)
+    let _ = pack_symbol(mut bp, tick & 0xffu32, MODEL_HEADER_U8)
+    let _ = pack_symbol(mut bp, (tick >> 8u32) & 0xffu32, MODEL_HEADER_U8)
+    let _ = pack_one_entity(mut bp, viewer, v_ent.px, v_ent.py, v_ent.pz, v_ent, 0u32)
+    let mut duel_packed: u32 = 0u32
+    for d in 0u64 .. DUEL_SET_SIZE {
+        let eid_u16 = scratch.duel_ids[d]
+        if eid_u16 == 0xffffu16 {
+            continue
+        }
+        let eid: u64 = int.widen(eid_u16)
+        if pack_one_entity(mut bp, eid, v_ent.px, v_ent.py, v_ent.pz, frame.entities[eid], 1u32) {
+            scratch.is_duel[eid] = 1u8
+            let s_idx = slot_base + eid
+            slots.accum_prio[s_idx] = 0u32
+            slots.last_sent_tick[s_idx] = tick
+            slots.in_duel_set[s_idx] = 1u8
+            slots.interp_delay_ticks[s_idx] = 1u8
+            duel_packed += 1u32
+        }
+    }
+    let mut accum_packed: u32 = 0u32
+    let mut picks: u32 = 0u32
+    while picks < 64u32 {
+        let mut best_idx: u64 = cand_n
+        let mut best_score: u32 = 0u32
+        for k in 0u64 .. cand_n {
+            let eid: u64 = int.widen(scratch.cand_id[k])
+            if scratch.is_duel[eid] == 0u8 {
+                let sc = scratch.cand_score[k]
+                if sc > best_score {
+                    best_score = sc
+                    best_idx = k
+                }
+            }
+        }
+        if best_idx == cand_n {
+            break
+        }
+        let eid: u64 = int.widen(scratch.cand_id[best_idx])
+        scratch.cand_score[best_idx] = 0u32
+        if !pack_one_entity(mut bp, eid, v_ent.px, v_ent.py, v_ent.pz, frame.entities[eid], 2u32) {
+            break
+        }
+        let s_idx = slot_base + eid
+        slots.accum_prio[s_idx] = 0u32
+        slots.last_sent_tick[s_idx] = tick
+        slots.in_duel_set[s_idx] = 0u8
+        slots.interp_delay_ticks[s_idx] = 4u8
+        accum_packed += 1u32
+        picks += 1u32
+    }
+    let wire_bytes = 32u32 + bitpacker_byte_len(bp)
+    PackStats(wire_bytes: wire_bytes, duel_packed: duel_packed, accum_packed: accum_packed,
+        total_packed: 1u32 + duel_packed + accum_packed, max_age_ticks: max_age)
+}
+
+pub fn pack_viewer_snapshot_direct(mut m: MatchState, viewer: u64, mut bp: BitPacker) -> PackStats {
+    let v_px = m.players.px[viewer]
+    let v_py = m.players.py[viewer]
+    let v_pz = m.players.pz[viewer]
+    let v_yaw = m.players.yaw[viewer]
+    let v_team = m.players.team[viewer]
+    let (v_sy, v_cy) = std.float.sin_cos_f32(v_yaw)
+    for d in 0u64 .. DUEL_SET_SIZE {
+        m.encode_scratch.duel_scores[d] = 0u32
+        m.encode_scratch.duel_ids[d] = 0xffffu16
+    }
+    for e in 0u64 .. MAX_PLAYERS {
+        m.encode_scratch.is_duel[e] = 0u8
+    }
+    let tick = m.tick
+    let slot_base = viewer * MAX_PLAYERS
+    let mut max_age: u32 = 0u32
+    let mut cand_n: u64 = 0u64
+    for e in 0u64 .. MAX_PLAYERS {
+        if e == viewer {
+            continue
+        }
+        let dx = m.players.px[e] - v_px
+        let dy = m.players.py[e] - v_py
+        let dz = m.players.pz[e] - v_pz
+        let d2 = dx * dx + dy * dy + dz * dz
+        let w_dist = score_dist_weight(d2)
+        let dot_num = dx * v_cy + dz * v_sy
+        let fov_num = score_fov_factor(d2, dot_num)
+        let mut delta_p = (w_dist * fov_num) >> 2u32
+        let s_idx = slot_base + e
+        let age = int.saturating_sub(tick, m.viewer_slots.last_sent_tick[s_idx])
+        if age > max_age {
+            max_age = age
+        }
+        if age > 15u32 {
+            let over = age - 15u32
+            let boost = int.saturating_mul(64u32, int.saturating_mul(over, over))
+            delta_p = int.saturating_add(delta_p, boost)
+        }
+        if delta_p < 16u32 {
+            delta_p = 16u32
+        }
+        let new_prio = int.saturating_add(m.viewer_slots.accum_prio[s_idx], delta_p)
+        m.viewer_slots.accum_prio[s_idx] = new_prio
+        if m.players.team[e] != v_team && m.players.alive[e] != 0u8 {
+            let close_bonus: u32 = if float.le(d2, 400.0f32) {
+                8192u32
+            } else {
+                0u32
+            }
+            let duel_score = (w_dist * fov_num) + close_bonus
+            if duel_score > m.encode_scratch.duel_scores[15] {
+                let mut pos: u64 = 15u64
+                while pos > 0u64 && duel_score > m.encode_scratch.duel_scores[pos - 1u64] {
+                    m.encode_scratch.duel_scores[pos] = m.encode_scratch.duel_scores[pos - 1u64]
+                    m.encode_scratch.duel_ids[pos] = m.encode_scratch.duel_ids[pos - 1u64]
+                    pos -= 1u64
+                }
+                m.encode_scratch.duel_scores[pos] = duel_score
+                m.encode_scratch.duel_ids[pos] = int.narrow(e)
+            }
+        }
+        m.encode_scratch.cand_score[cand_n] = new_prio
+        m.encode_scratch.cand_id[cand_n] = int.narrow(e)
+        cand_n += 1u64
+    }
+    bitpacker_reset(mut bp)
+    let _ = pack_symbol(mut bp, tick & 0xffu32, MODEL_HEADER_U8)
+    let _ = pack_symbol(mut bp, (tick >> 8u32) & 0xffu32, MODEL_HEADER_U8)
+    let v_snap = SnapshotEntity(px: v_px, py: v_py, pz: v_pz, vx: m.players.vx[viewer],
+        vy: m.players.vy[viewer], vz: m.players.vz[viewer], yaw: v_yaw,
+        pitch: m.players.pitch[viewer], health: m.players.health[viewer], team: v_team,
+        stance: m.players.stance[viewer], alive: m.players.alive[viewer])
+    let _ = pack_one_entity(mut bp, viewer, v_px, v_py, v_pz, v_snap, 0u32)
+    let mut duel_packed: u32 = 0u32
+    for d in 0u64 .. DUEL_SET_SIZE {
+        let eid_u16 = m.encode_scratch.duel_ids[d]
+        if eid_u16 == 0xffffu16 {
+            continue
+        }
+        let eid: u64 = int.widen(eid_u16)
+        let e_snap = SnapshotEntity(px: m.players.px[eid], py: m.players.py[eid],
+            pz: m.players.pz[eid], vx: m.players.vx[eid], vy: m.players.vy[eid],
+            vz: m.players.vz[eid], yaw: m.players.yaw[eid], pitch: m.players.pitch[eid],
+            health: m.players.health[eid], team: m.players.team[eid], stance: m.players.stance[eid],
+            alive: m.players.alive[eid])
+        if pack_one_entity(mut bp, eid, v_px, v_py, v_pz, e_snap, 1u32) {
+            m.encode_scratch.is_duel[eid] = 1u8
+            let s_idx = slot_base + eid
+            m.viewer_slots.accum_prio[s_idx] = 0u32
+            m.viewer_slots.last_sent_tick[s_idx] = tick
+            m.viewer_slots.in_duel_set[s_idx] = 1u8
+            m.viewer_slots.interp_delay_ticks[s_idx] = 1u8
+            duel_packed += 1u32
+        }
+    }
+    let mut accum_packed: u32 = 0u32
+    let mut picks: u32 = 0u32
+    while picks < 64u32 {
+        let mut best_idx: u64 = cand_n
+        let mut best_score: u32 = 0u32
+        for k in 0u64 .. cand_n {
+            let eid: u64 = int.widen(m.encode_scratch.cand_id[k])
+            if m.encode_scratch.is_duel[eid] == 0u8 {
+                let sc = m.encode_scratch.cand_score[k]
+                if sc > best_score {
+                    best_score = sc
+                    best_idx = k
+                }
+            }
+        }
+        if best_idx == cand_n {
+            break
+        }
+        let eid: u64 = int.widen(m.encode_scratch.cand_id[best_idx])
+        m.encode_scratch.cand_score[best_idx] = 0u32
+        let e_snap = SnapshotEntity(px: m.players.px[eid], py: m.players.py[eid],
+            pz: m.players.pz[eid], vx: m.players.vx[eid], vy: m.players.vy[eid],
+            vz: m.players.vz[eid], yaw: m.players.yaw[eid], pitch: m.players.pitch[eid],
+            health: m.players.health[eid], team: m.players.team[eid], stance: m.players.stance[eid],
+            alive: m.players.alive[eid])
+        if !pack_one_entity(mut bp, eid, v_px, v_py, v_pz, e_snap, 2u32) {
+            break
+        }
+        let s_idx = slot_base + eid
+        m.viewer_slots.accum_prio[s_idx] = 0u32
+        m.viewer_slots.last_sent_tick[s_idx] = tick
+        m.viewer_slots.in_duel_set[s_idx] = 0u8
+        m.viewer_slots.interp_delay_ticks[s_idx] = 4u8
+        accum_packed += 1u32
+        picks += 1u32
+    }
+    let wire_bytes = 32u32 + bitpacker_byte_len(bp)
+    PackStats(wire_bytes: wire_bytes, duel_packed: duel_packed, accum_packed: accum_packed,
+        total_packed: 1u32 + duel_packed + accum_packed, max_age_ticks: max_age)
+}
+
+fn hash_u32(mut h: std.sha256.Sha256, v: u32) {
+    std.sha256.add_byte(mut h, int.truncate(v))
+    std.sha256.add_byte(mut h, int.truncate(v >> 8u32))
+    std.sha256.add_byte(mut h, int.truncate(v >> 16u32))
+    std.sha256.add_byte(mut h, int.truncate(v >> 24u32))
+}
+
+fn hash_u64(mut h: std.sha256.Sha256, v: u64) {
+    hash_u32(mut h, int.truncate(v))
+    hash_u32(mut h, int.truncate(v >> 32u64))
+}
+
+fn hash_f32(mut h: std.sha256.Sha256, v: f32) {
+    hash_u32(mut h, float.to_bits32(v))
+}
+
+pub fn state_hash(m: MatchState) -> Inline[u8, 32] {
+    let mut h = std.sha256.start()
+    hash_u32(mut h, m.tick)
+    hash_u32(mut h, m.tick_hz)
+    hash_u64(mut h, m.rng_state)
+    hash_u64(mut h, m.total_shots)
+    hash_u64(mut h, m.total_hits)
+    hash_u64(mut h, m.total_carves)
+    hash_u64(mut h, m.world.carve_count)
+    hash_u64(mut h, m.world.voxels_carved)
+    for i in 0u64 .. MAX_PLAYERS {
+        hash_f32(mut h, m.players.px[i])
+        hash_f32(mut h, m.players.py[i])
+        hash_f32(mut h, m.players.pz[i])
+        hash_f32(mut h, m.players.vx[i])
+        hash_f32(mut h, m.players.vy[i])
+        hash_f32(mut h, m.players.vz[i])
+        hash_f32(mut h, m.players.yaw[i])
+        hash_f32(mut h, m.players.pitch[i])
+        hash_u32(mut h, int.widen(m.players.health[i]))
+        std.sha256.add_byte(mut h, m.players.alive[i])
+        hash_u32(mut h, m.players.shots_fired[i])
+        hash_u32(mut h, m.players.hits_landed[i])
+    }
+    for p in 0u64 .. MAX_PROJECTILES {
+        if m.projectiles.active[p] != 0u8 {
+            hash_u32(mut h, int.narrow(p))
+            hash_f32(mut h, m.projectiles.px[p])
+            hash_f32(mut h, m.projectiles.py[p])
+            hash_f32(mut h, m.projectiles.pz[p])
+            hash_f32(mut h, m.projectiles.vx[p])
+            hash_f32(mut h, m.projectiles.vy[p])
+            hash_f32(mut h, m.projectiles.vz[p])
+            std.sha256.add_byte(mut h, m.projectiles.ttl_ticks[p])
+        }
+    }
+    for b in 0u64 .. columns.len(m.bodies) {
+        hash_f32(mut h, m.bodies.px[b])
+        hash_f32(mut h, m.bodies.py[b])
+        hash_f32(mut h, m.bodies.pz[b])
+        hash_f32(mut h, m.bodies.vx[b])
+        hash_f32(mut h, m.bodies.vy[b])
+        hash_f32(mut h, m.bodies.vz[b])
+        hash_f32(mut h, m.bodies.yaw[b])
+    }
+    for ci in 0u64 .. WORLD_CHUNKS {
+        hash_u32(mut h, m.world.chunks[ci].chunk_rev)
+        std.sha256.add_byte(mut h, m.world.chunks[ci].occ_l2)
+        std.sha256.add_byte(mut h, m.world.chunks[ci].and_l2)
+        hash_u32(mut h, int.widen(m.world.chunks[ci].air_conn))
+        for bz in 0u64 .. 8u64 {
+            hash_u64(mut h, m.world.chunks[ci].occ_l1[bz])
+            hash_u64(mut h, m.world.chunks[ci].and_l1[bz])
+        }
+        for col in 0u64 .. CHUNK_COLS {
+            hash_u32(mut h, m.world.chunks[ci].occ_l0[col])
+        }
+    }
+    std.sha256.finish(h)
+}
+
+pub fn digest_to_hex(d: Inline[u8, 32]) -> String {
+    let mut raw: Bytes = list.with_capacity(32u64)
+    for i in 0u64 .. 32u64 {
+        list.push(mut raw, d[i])
+    }
+    let mut out = string.with_capacity(64u64)
+    std.hex.encode(mut out, raw)
+    take out
+}
