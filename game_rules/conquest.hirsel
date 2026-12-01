@@ -1,0 +1,446 @@
+// Ramshoot — Conquest Objective, Ticket Bleed & Match Phase State Machine.
+// Pure Hirsel, zero heap allocations on hot ticks (bound bytes 0), SEM-2 deterministic f32.
+pub const MAX_PLAYERS: u64 = 254u64
+
+pub const MAX_CAPTURE_POINTS: u64 = 8u64
+
+pub const DEFAULT_TICKETS: i32 = 1000i32
+
+pub const DEFAULT_WARMUP_TICKS: u32 = 180u32
+
+pub const DEFAULT_ROUND_TICKS: u32 = 108000u32
+
+pub const CAPTURE_PROGRESS_MAX: f32 = 100.0f32
+
+// Capture rate per player advantage per second (reaches 100 in 10s solo, 2.5s with 4+ players).
+pub const CAPTURE_RATE_PER_PLAYER_S: f32 = 10.0f32
+
+pub const CAPTURE_MAX_MULTIPLIER: f32 = 4.0f32
+
+// Unoccupied flag slowly recovers toward its owner's full control (4 pts/sec).
+pub const CAPTURE_RECOVERY_RATE_S: f32 = 4.0f32
+
+pub const TEAM_NONE_U8: u8 = 0u8
+
+pub const TEAM_A_U8: u8 = 1u8
+
+pub const TEAM_B_U8: u8 = 2u8
+
+// Hirsel gap: sum-type variants live in the enclosing module namespace, so `TeamNone` is used
+// instead of `None` to avoid colliding with `Option`'s `None`.
+pub type Team: codec + key + cross = TeamNone | TeamA | TeamB
+
+pub type MatchPhase: cross = Warmup | Live | Ended(Team)
+
+pub type CapturePoint: cross {
+    id: u8,
+    active: u8,
+    px: f32,
+    py: f32,
+    pz: f32,
+    radius: f32,
+    owner: Team,
+    // Range [-100.0, +100.0]: +100.0 = TeamA full control, -100.0 = TeamB full control, 0.0 = neutral.
+    progress: f32,
+    contested: bool,
+    team_a_count: u16,
+    team_b_count: u16,
+}
+
+pub type FlagTransition: cross {
+    flag_id: u8,
+    old_owner: Team,
+    new_owner: Team,
+    changed: bool,
+}
+
+pub type ConquestState: cross {
+    points: Inline[CapturePoint, 8],
+    point_count: u8,
+    tickets_a: i32,
+    tickets_b: i32,
+    bleed_accum_ticks: u32,
+    bleed_interval_ticks: u32,
+    warmup_ticks_remaining: u32,
+    round_ticks_remaining: u32,
+    phase: MatchPhase,
+    tick_hz: u32,
+    dt: f32,
+    team_a_hq_x: f32,
+    team_a_hq_y: f32,
+    team_a_hq_z: f32,
+    team_b_hq_x: f32,
+    team_b_hq_y: f32,
+    team_b_hq_z: f32,
+    captures_a: u32,
+    captures_b: u32,
+}
+
+pub fn team_to_u8(t: Team) -> u8 {
+    match t {
+        TeamNone => TEAM_NONE_U8,
+        TeamA => TEAM_A_U8,
+        TeamB => TEAM_B_U8,
+    }
+}
+
+pub fn u8_to_team(v: u8) -> Team {
+    if v == TEAM_A_U8 {
+        TeamA
+    } else if v == TEAM_B_U8 {
+        TeamB
+    } else {
+        TeamNone
+    }
+}
+
+pub fn team_eq(a: Team, b: Team) -> bool {
+    team_to_u8(a) == team_to_u8(b)
+}
+
+pub fn team_opponent(t: Team) -> Team {
+    match t {
+        TeamA => TeamB,
+        TeamB => TeamA,
+        TeamNone => TeamNone,
+    }
+}
+
+pub fn empty_capture_point(id: u8) -> CapturePoint {
+    CapturePoint(
+        id: id,
+        active: 0u8,
+        px: 0.0f32,
+        py: 0.0f32,
+        pz: 0.0f32,
+        radius: 0.0f32,
+        owner: TeamNone,
+        progress: 0.0f32,
+        contested: false,
+        team_a_count: 0u16,
+        team_b_count: 0u16,
+    )
+}
+
+pub fn new_capture_point(
+    id: u8,
+    px: f32,
+    py: f32,
+    pz: f32,
+    radius: f32,
+    owner: Team,
+) -> CapturePoint {
+    let init_progress = match owner {
+        TeamA => CAPTURE_PROGRESS_MAX,
+        TeamB => -CAPTURE_PROGRESS_MAX,
+        TeamNone => 0.0f32,
+    }
+    CapturePoint(
+        id: id,
+        active: 1u8,
+        px: px,
+        py: py,
+        pz: pz,
+        radius: radius,
+        owner: owner,
+        progress: init_progress,
+        contested: false,
+        team_a_count: 0u16,
+        team_b_count: 0u16,
+    )
+}
+
+pub fn empty_flag_transition() -> FlagTransition {
+    FlagTransition(flag_id: 0u8, old_owner: TeamNone, new_owner: TeamNone, changed: false)
+}
+
+pub fn new_conquest_state(tick_hz: u32, warmup_ticks: u32, round_ticks: u32) -> ConquestState {
+    let hz = if tick_hz == 0u32 {
+        60u32
+    } else {
+        tick_hz
+    }
+    let dt = 1.0f32 / float.from_int(hz)
+    let phase = if warmup_ticks == 0u32 {
+        Live
+    } else {
+        Warmup
+    }
+    let mut pts: Inline[CapturePoint, 8] =[empty_capture_point(0u8); 8]
+    for i in 0u64 .. MAX_CAPTURE_POINTS {
+        pts[i] = empty_capture_point(int.truncate(i))
+    }
+    ConquestState(
+        points: pts,
+        point_count: 0u8,
+        tickets_a: DEFAULT_TICKETS,
+        tickets_b: DEFAULT_TICKETS,
+        bleed_accum_ticks: 0u32,
+        bleed_interval_ticks: hz,
+        warmup_ticks_remaining: warmup_ticks,
+        round_ticks_remaining: round_ticks,
+        phase: phase,
+        tick_hz: hz,
+        dt: dt,
+        team_a_hq_x: -200.0f32,
+        team_a_hq_y: 0.0f32,
+        team_a_hq_z: 0.0f32,
+        team_b_hq_x: 200.0f32,
+        team_b_hq_y: 0.0f32,
+        team_b_hq_z: 0.0f32,
+        captures_a: 0u32,
+        captures_b: 0u32,
+    )
+}
+
+pub fn add_capture_point(
+    mut c: ConquestState,
+    px: f32,
+    py: f32,
+    pz: f32,
+    radius: f32,
+    initial_owner: Team,
+) -> bool {
+    let idx: u64 = int.widen(c.point_count)
+    if idx >= MAX_CAPTURE_POINTS {
+        return false
+    }
+    c.points[idx] = new_capture_point(c.point_count, px, py, pz, radius, initial_owner)
+    c.point_count += 1u8
+    true
+}
+
+pub fn conquest_count_owned(c: ConquestState, team: Team) -> u8 {
+    let mut n: u8 = 0u8
+    let count: u64 = int.widen(c.point_count)
+    for i in 0u64 .. count {
+        if c.points[i].active != 0u8 && team_eq(c.points[i].owner, team) {
+            n += 1u8
+        }
+    }
+    n
+}
+
+pub fn conquest_drain_ticket(mut c: ConquestState, team: Team, amount: i32) {
+    if amount <= 0i32 {
+        return
+    }
+    match team {
+        TeamA => {
+            c.tickets_a -= amount
+            if c.tickets_a < 0i32 {
+                c.tickets_a = 0i32
+            }
+        },
+        TeamB => {
+            c.tickets_b -= amount
+            if c.tickets_b < 0i32 {
+                c.tickets_b = 0i32
+            }
+        },
+        TeamNone => {},
+    }
+}
+
+pub fn conquest_reset_point_counts(mut c: ConquestState) {
+    let count: u64 = int.widen(c.point_count)
+    for i in 0u64 .. count {
+        c.points[i].team_a_count = 0u16
+        c.points[i].team_b_count = 0u16
+    }
+}
+
+pub fn conquest_accumulate_player_presence(
+    mut c: ConquestState,
+    px: f32,
+    py: f32,
+    pz: f32,
+    team: Team,
+) {
+    let count: u64 = int.widen(c.point_count)
+    for i in 0u64 .. count {
+        if c.points[i].active != 0u8 {
+            let dx = px - c.points[i].px
+            let dy = py - c.points[i].py
+            let dz = pz - c.points[i].pz
+            let dist_sq = dx * dx + dy * dy + dz * dz
+            let r = c.points[i].radius
+            if float.le(dist_sq, r * r) {
+                match team {
+                    TeamA => {
+                        c.points[i].team_a_count += 1u16
+                    },
+                    TeamB => {
+                        c.points[i].team_b_count += 1u16
+                    },
+                    TeamNone => {},
+                }
+            }
+        }
+    }
+}
+
+pub fn conquest_is_live(c: ConquestState) -> bool {
+    match c.phase {
+        Live => true,
+        _ => false,
+    }
+}
+
+pub fn conquest_step_flags(
+    mut c: ConquestState,
+    mut transitions: Inline[FlagTransition, 8],
+) -> u8 {
+    let mut trans_count: u8 = 0u8
+    let count: u64 = int.widen(c.point_count)
+    let is_live = conquest_is_live(c)
+    for i in 0u64 .. count {
+        transitions[i] = empty_flag_transition()
+        if c.points[i].active == 0u8 {
+            continue
+        }
+        let a_cnt = c.points[i].team_a_count
+        let b_cnt = c.points[i].team_b_count
+        let contested = a_cnt > 0u16 && b_cnt > 0u16
+        c.points[i].contested = contested
+        if !is_live {
+            continue
+        }
+        let old_owner = c.points[i].owner
+        let mut prog = c.points[i].progress
+        if a_cnt > b_cnt {
+            let diff: f32 = float.from_int(a_cnt - b_cnt)
+            let mult = if float.gt(diff, CAPTURE_MAX_MULTIPLIER) {
+                CAPTURE_MAX_MULTIPLIER
+            } else {
+                diff
+            }
+            prog += mult * CAPTURE_RATE_PER_PLAYER_S * c.dt
+        } else if b_cnt > a_cnt {
+            let diff: f32 = float.from_int(b_cnt - a_cnt)
+            let mult = if float.gt(diff, CAPTURE_MAX_MULTIPLIER) {
+                CAPTURE_MAX_MULTIPLIER
+            } else {
+                diff
+            }
+            prog -= mult * CAPTURE_RATE_PER_PLAYER_S * c.dt
+        } else if a_cnt == 0u16 && b_cnt == 0u16 {
+            // Unoccupied owned flag slowly recovers back to full control.
+            match old_owner {
+                TeamA => {
+                    if float.lt(prog, CAPTURE_PROGRESS_MAX) {
+                        prog += CAPTURE_RECOVERY_RATE_S * c.dt
+                    }
+                },
+                TeamB => {
+                    if float.gt(prog, -CAPTURE_PROGRESS_MAX) {
+                        prog -= CAPTURE_RECOVERY_RATE_S * c.dt
+                    }
+                },
+                TeamNone => {},
+            }
+        }
+        if float.gt(prog, CAPTURE_PROGRESS_MAX) {
+            prog = CAPTURE_PROGRESS_MAX
+        }
+        if float.lt(prog, -CAPTURE_PROGRESS_MAX) {
+            prog = -CAPTURE_PROGRESS_MAX
+        }
+        c.points[i].progress = prog
+        let mut new_owner = old_owner
+        match old_owner {
+            TeamA => {
+                if float.le(prog, 0.0f32) {
+                    new_owner = TeamNone
+                }
+            },
+            TeamB => {
+                if float.ge(prog, 0.0f32) {
+                    new_owner = TeamNone
+                }
+            },
+            TeamNone => {
+                if float.ge(prog, CAPTURE_PROGRESS_MAX) {
+                    new_owner = TeamA
+                    c.captures_a += 1u32
+                } else if float.le(prog, -CAPTURE_PROGRESS_MAX) {
+                    new_owner = TeamB
+                    c.captures_b += 1u32
+                }
+            },
+        }
+        // Handle single-tick swing past 0 all the way to +/-100 if dt/rate is large.
+        if team_eq(new_owner, TeamNone) {
+            if float.ge(prog, CAPTURE_PROGRESS_MAX) {
+                new_owner = TeamA
+                c.captures_a += 1u32
+            } else if float.le(prog, -CAPTURE_PROGRESS_MAX) {
+                new_owner = TeamB
+                c.captures_b += 1u32
+            }
+        }
+        c.points[i].owner = new_owner
+        if !team_eq(old_owner, new_owner) {
+            let ti: u64 = int.widen(trans_count)
+            transitions[ti] = FlagTransition(
+                flag_id: c.points[i].id,
+                old_owner: old_owner,
+                new_owner: new_owner,
+                changed: true,
+            )
+            trans_count += 1u8
+        }
+    }
+    trans_count
+}
+
+pub fn conquest_step_phase_and_bleed(mut c: ConquestState) {
+    match c.phase {
+        Warmup => {
+            if c.warmup_ticks_remaining > 0u32 {
+                c.warmup_ticks_remaining -= 1u32
+            }
+            if c.warmup_ticks_remaining == 0u32 {
+                c.phase = Live
+            }
+        },
+        Live => {
+            let owned_a = conquest_count_owned(c, TeamA)
+            let owned_b = conquest_count_owned(c, TeamB)
+            if owned_a != owned_b {
+                c.bleed_accum_ticks += 1u32
+                if c.bleed_accum_ticks >= c.bleed_interval_ticks {
+                    c.bleed_accum_ticks = 0u32
+                    if owned_a > owned_b {
+                        let diff: i32 = int.widen(owned_a - owned_b)
+                        conquest_drain_ticket(mut c, TeamB, diff)
+                    } else {
+                        let diff: i32 = int.widen(owned_b - owned_a)
+                        conquest_drain_ticket(mut c, TeamA, diff)
+                    }
+                }
+            } else {
+                c.bleed_accum_ticks = 0u32
+            }
+            if c.round_ticks_remaining > 0u32 {
+                c.round_ticks_remaining -= 1u32
+            }
+            if c.tickets_a <= 0i32 && c.tickets_b <= 0i32 {
+                c.phase = Ended(TeamNone)
+            } else if c.tickets_a <= 0i32 {
+                c.phase = Ended(TeamB)
+            } else if c.tickets_b <= 0i32 {
+                c.phase = Ended(TeamA)
+            } else if c.round_ticks_remaining == 0u32 {
+                if c.tickets_a > c.tickets_b {
+                    c.phase = Ended(TeamA)
+                } else if c.tickets_b > c.tickets_a {
+                    c.phase = Ended(TeamB)
+                } else {
+                    c.phase = Ended(TeamNone)
+                }
+            }
+        },
+        Ended(_) => {},
+    }
+}

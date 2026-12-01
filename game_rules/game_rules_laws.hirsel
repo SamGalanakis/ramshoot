@@ -1,0 +1,381 @@
+// Ramshoot — Conquest Mode, Classes, Weapons, Squads, Revives & Match Scoring Laws.
+fn require(cond: bool, msg: String) -> Result[(), String] {
+    if cond {
+        Ok(())
+    } else {
+        Error(clone(msg))
+    }
+}
+
+@test
+fn law_conquest_neutralize_capture_contest_bleed_win() -> Result[(), String] {
+    let mut m = new_conquest_match(0x14002a01u64, 60u32, 0u32, 3600u32)
+    // Point 0 (A) starts owned by TeamA (+100). Move 2 TeamB players onto A (x=-120, z=-40).
+    let a_x = m.conquest.points[0].px
+    let a_z = m.conquest.points[0].pz
+    set_player_position(mut m, 1u64, a_x, 0.0f32, a_z)
+    set_player_position(mut m, 3u64, a_x + 1.0f32, 0.0f32, a_z)
+    // 2 players -> 20 pts/sec -> 5 seconds (300 ticks) to neutralize from +100 to 0.
+    for _ in 0u32 .. 305u32 {
+        step_conquest_tick(mut m)
+    }
+    require(team_eq(m.conquest.points[0].owner, TeamNone),
+        "flag A should be neutralized after 5s of 2 TeamB players")?
+    // Now move 2 TeamA players onto A -> 2v2 contesting must freeze progress!
+    set_player_position(mut m, 0u64, a_x, 0.0f32, a_z)
+    set_player_position(mut m, 2u64, a_x - 1.0f32, 0.0f32, a_z)
+    let prog_before = m.conquest.points[0].progress
+    for _ in 0u32 .. 60u32 {
+        step_conquest_tick(mut m)
+    }
+    require(m.conquest.points[0].contested, "flag A must be marked contested under 2v2")?
+    require(m.conquest.points[0].team_a_count == 2u16 && m.conquest.points[0].team_b_count == 2u16,
+        "live team-in-radius counts must match 2v2")?
+    require(float.eq(m.conquest.points[0].progress, prog_before),
+        "equal contesting must pause capture progress")?
+    // Pull TeamA off flag A so TeamB finishes capturing it to -100.
+    set_player_position(mut m, 0u64, -200.0f32, 0.0f32, 0.0f32)
+    set_player_position(mut m, 2u64, -200.0f32, 0.0f32, 0.0f32)
+    for _ in 0u32 .. 320u32 {
+        step_conquest_tick(mut m)
+    }
+    require(team_eq(m.conquest.points[0].owner, TeamB), "flag A must be captured by TeamB")?
+    // TeamB now owns flags A and G (2 vs 0) -> TeamA must suffer majority-flag ticket bleed.
+    let tickets_a_before = m.conquest.tickets_a
+    let tickets_b_before = m.conquest.tickets_b
+    for _ in 0u32 .. 180u32 {
+        step_conquest_tick(mut m)
+    }
+    require(m.conquest.tickets_a < tickets_a_before,
+        "majority-flag bleed must drain TeamA tickets")?
+    require(m.conquest.tickets_b == tickets_b_before,
+        "majority owner TeamB must not bleed tickets")?
+    // Drain TeamA down to 1 ticket and step until bleed ends the match with TeamB victory.
+    m.conquest.tickets_a = 1i32
+    for _ in 0u32 .. 65u32 {
+        step_conquest_tick(mut m)
+    }
+    let won_b = match m.conquest.phase {
+        Ended(w) => team_eq(w, TeamB),
+        _ => false,
+    }
+    require(won_b, "depleting TeamA tickets must end match with TeamB winner")
+}
+
+@test
+fn law_weapon_cadence_reload_falloff_recoil_and_carve() -> Result[(), String] {
+    let mut ws = new_weapon_columns()
+    init_player_weapons(mut ws, 0u64, CLASS_ASSAULT)
+    let dt = 1.0f32 / 60.0f32
+    // 1. Fire cadence: AR is 720 RPM -> 5 ticks/shot at 60 Hz.
+    let interval = weapon_fire_interval_ticks(WPN_ASSAULT_RIFLE, 60u32)
+    require(interval == 5u16, "720 RPM at 60 Hz must be 5 ticks per shot")?
+    let fire_cmd = WeaponCmd(fire: true, reload: false, ads: true, switch_slot: SWITCH_NONE)
+    let mut shots: u32 = 0u32
+    for _ in 0u32 .. 25u32 {
+        let out = step_player_weapon(mut ws, 0u64, CLASS_ASSAULT, fire_cmd, 0.0f32, STANCE_STAND,
+            60u32, dt)
+        if out.fired {
+            shots += 1u32
+        }
+    }
+    require(shots == 5u32, "25 ticks at 5-tick cadence must fire exactly 5 shots")?
+    require(ws.primary_mag[0] == 25u16, "5 shots must decrement AR mag from 30 to 25")?
+    require(float.gt(ws.ads_blend[0], 0.99f32),
+        "holding ADS for 25 ticks must reach full ADS blend")?
+    // 2. Tactical reload (mag > 0) vs empty reload (mag == 0).
+    let reload_cmd = WeaponCmd(fire: false, reload: true, ads: false, switch_slot: SWITCH_NONE)
+    let _ = step_player_weapon(mut ws, 0u64, CLASS_ASSAULT, reload_cmd, 0.0f32, STANCE_STAND, 60u32,
+        dt)
+    let tac_ticks = ws.reload_ticks_remaining[0]
+    require(tac_ticks > 0u16 && ws.reload_is_tactical[0] == 1u8,
+        "reloading with rounds in mag must start tactical reload")?
+    for _ in 0u16 .. tac_ticks {
+        let _ = step_player_weapon(mut ws, 0u64, CLASS_ASSAULT, idle_weapon_cmd(), 0.0f32,
+            STANCE_STAND, 60u32, dt)
+    }
+    require(ws.primary_mag[0] == 31u16,
+        "tactical reload on 30-rd AR must yield 31 rounds (30 + 1 chambered)")?
+    // Empty the mag and trigger empty reload.
+    ws.primary_mag[0] = 0u16
+    let _ = step_player_weapon(mut ws, 0u64, CLASS_ASSAULT, reload_cmd, 0.0f32, STANCE_STAND, 60u32,
+        dt)
+    let empty_ticks = ws.reload_ticks_remaining[0]
+    require(empty_ticks > tac_ticks && ws.reload_is_tactical[0] == 0u8,
+        "empty reload must take longer than tactical reload")?
+    for _ in 0u16 .. empty_ticks {
+        let _ = step_player_weapon(mut ws, 0u64, CLASS_ASSAULT, idle_weapon_cmd(), 0.0f32,
+            STANCE_STAND, 60u32, dt)
+    }
+    require(ws.primary_mag[0] == 30u16, "empty reload must refill to exact mag_size (30)")?
+    // 3. Damage falloff + headshot/torso/limb multipliers.
+    let close_torso = weapon_damage_at(WPN_ASSAULT_RIFLE, 10.0f32, HitTorso)
+    let mid_torso = weapon_damage_at(WPN_ASSAULT_RIFLE, 62.5f32, HitTorso)
+    let far_torso = weapon_damage_at(WPN_ASSAULT_RIFLE, 150.0f32, HitTorso)
+    let close_head = weapon_damage_at(WPN_ASSAULT_RIFLE, 10.0f32, HitHead)
+    let close_limb = weapon_damage_at(WPN_ASSAULT_RIFLE, 10.0f32, HitLimb)
+    require(float.eq(close_torso, 32.0f32) && float.eq(far_torso, 18.0f32),
+        "AR damage curve must match base/min bounds")?
+    require(float.gt(mid_torso, far_torso) && float.lt(mid_torso, close_torso),
+        "midpoint falloff must lie strictly between base and min damage")?
+    require(float.eq(close_head, 48.0f32) && float.eq(close_limb, 24.0f32),
+        "head (1.5x) and limb (0.75x) multipliers must apply cleanly")?
+    // 4. Deterministic recoil pattern.
+    let k1 = weapon_shot_recoil(WPN_ASSAULT_RIFLE, 4u32)
+    let k2 = weapon_shot_recoil(WPN_ASSAULT_RIFLE, 4u32)
+    require(float.to_bits32(k1.pitch_deg) == float.to_bits32(k2.pitch_deg) && float.to_bits32(
+        k1.yaw_deg) == float.to_bits32(k2.yaw_deg),
+        "recoil pattern must be bit-identical for identical (weapon, shot_index)")?
+    // 5. Explosive carve spec matches 12-byte VoxelCarveCmd semantics.
+    require(bytes[VoxelCarveSpec] == 12u64, "VoxelCarveSpec must be exactly 12 bytes")?
+    let Some(rpg_carve) = weapon_carve_cmd(WPN_RPG7, 10i16, 4i16, -8i16, 77u16) else {
+        return Error("RPG7 must emit explosive carve spec")
+    }
+    require(rpg_carve.op == CARVE_OP_SPHERE && rpg_carve.param == 5u8 && rpg_carve.flags ==
+        PEN_CONCRETE, "RPG7 carve spec must carry sphere op, radius=5, concrete penetration")?
+    let ar_carve = weapon_carve_cmd(WPN_ASSAULT_RIFLE, 0i16, 0i16, 0i16, 1u16)
+    let is_none = match ar_carve {
+        None => true,
+        Some(_) => false,
+    }
+    require(is_none, "non-explosive AR must not emit a voxel carve command")
+}
+
+@test
+fn law_bleed_bandage_medic_revive_vs_giveup_ticket_drain() -> Result[(), String] {
+    let mut m = new_conquest_match(0x14002a02u64, 60u32, 0u32, 3600u32)
+    // Player 0 (TeamA Assault), Player 2 (TeamA Medic), Player 1 (TeamB Assault).
+    set_player_position(mut m, 0u64, 10.0f32, 0.0f32, 10.0f32)
+    set_player_position(mut m, 2u64, 11.0f32, 0.0f32, 10.0f32)
+    // 1. Non-lethal shot triggers bleeding; stepping 1 second drains HP; bandaging stops it.
+    let _ = apply_damage(mut m, 1u16, 0u16, WPN_ASSAULT_RIFLE, 15.0f32, HitTorso)
+    require(m.combatants.bleeding[0] == 1u8, "AR hit should inflict bleeding")?
+    let hp_after_hit = m.combatants.hp[0]
+    for _ in 0u32 .. 60u32 {
+        step_conquest_tick(mut m)
+    }
+    require(m.combatants.hp[0] == hp_after_hit - BLEED_DAMAGE_PER_TICK_INTERVAL,
+        "1s of bleeding must drain 5 HP")?
+    let mut bandaged = false
+    for _ in 0u32 .. 200u32 {
+        if step_bandage(mut m, 0u64) {
+            bandaged = true
+            break
+        }
+    }
+    require(bandaged && m.combatants.bleeding[0] == 0u8, "bandaging must clear bleeding and heal")?
+    // 2. Lethal sniper headshot downs Player 0 -> MUST NOT drain TeamA ticket while revivable!
+    let tickets_before = m.conquest.tickets_a
+    let _ = apply_damage(mut m, 1u16, 0u16, WPN_SNIPER_RIFLE, 20.0f32, HitHead)
+    require(m.combatants.life_state[0] == LIFE_DOWNED,
+        "lethal damage must put player into LIFE_DOWNED")?
+    require(m.conquest.tickets_a == tickets_before,
+        "downed revivable player must NOT drain team tickets")?
+    // 3. Medic (Player 2, class_id == CLASS_MEDIC) revives Player 0 -> 0 tickets drained!
+    require(m.combatants.class_id[2] == CLASS_MEDIC, "player 2 must be Medic")?
+    let mut revive_ticks: u32 = 0u32
+    let mut revived = false
+    for _ in 0u32 .. 150u32 {
+        revive_ticks += 1u32
+        if step_revive(mut m, 2u64, 0u64) {
+            revived = true
+            break
+        }
+    }
+    require(revived && revive_ticks <= 100u32,
+        "Medic (2.5x revive speed) must revive within ~96 ticks (1.6s)")?
+    require(m.combatants.life_state[0] == LIFE_ALIVE && m.combatants.hp[0] == 60i32,
+        "Medic revive must restore player to LIFE_ALIVE with 60 HP")?
+    require(m.conquest.tickets_a == tickets_before,
+        "reviving a downed player must preserve TeamA ticket count")?
+    require(m.combatants.revives[2] == 1u32 && m.combatants.score[2] == SCORE_REVIVE,
+        "Medic must receive revive credit and score")?
+    // 4. Down Player 0 again and give_up -> drains exactly 1 ticket & credits killer!
+    let _ = apply_damage(mut m, 1u16, 0u16, WPN_SNIPER_RIFLE, 20.0f32, HitHead)
+    require(give_up(mut m, 0u64), "give_up on downed player must succeed")?
+    require(m.combatants.life_state[0] == LIFE_DEAD, "give_up must transition to LIFE_DEAD")?
+    require(m.conquest.tickets_a == tickets_before - 1i32,
+        "give_up must drain exactly 1 ticket from victim team")?
+    require(m.combatants.kills[1] == 1u32 && m.combatants.deaths[0] == 1u32,
+        "give_up must credit killer kill and victim death")
+}
+
+@test
+fn law_squad_spawn_in_combat_blocking_and_order_bonus() -> Result[(), String] {
+    let mut m = new_conquest_match(0x14002a03u64, 60u32, 0u32, 3600u32)
+    // Players 0 and 2 are both TeamA, Squad 0; Player 0 is squad leader.
+    require(m.combatants.squad_id[0] == 0u8 && m.combatants.squad_id[2] == 0u8,
+        "players 0 and 2 must share squad 0")?
+    // Down + give up Player 2 and clear respawn cooldown.
+    let _ = apply_damage(mut m, 1u16, 2u16, WPN_SNIPER_RIFLE, 20.0f32, HitHead)
+    let _ = give_up(mut m, 2u64)
+    m.combatants.respawn_cooldown_ticks[2] = 0u16
+    // Put Player 0 in combat (under fire) -> squadmate spawn MUST be denied!
+    let _ = apply_damage(mut m, 1u16, 0u16, WPN_SIDEARM, 10.0f32, HitLimb)
+    require(m.combatants.in_combat_ticks[0] > 0u16, "taking fire must set in_combat_ticks")?
+    let blocked = match validate_spawn_target(m, 2u64, SpawnSquadmate(0u16)) {
+        DeniedSquadmateInCombat => true,
+        _ => false,
+    }
+    require(blocked, "squad spawn must be blocked while squadmate is in_combat")?
+    // Clear in_combat_ticks -> squadmate spawn MUST succeed!
+    m.combatants.in_combat_ticks[0] = 0u16
+    let spawned = match spawn_player(mut m, 2u64, SpawnSquadmate(0u16)) {
+        SpawnAllowed(_, _, _) => true,
+        _ => false,
+    }
+    require(spawned && m.combatants.life_state[2] == LIFE_ALIVE,
+        "squad spawn on non-in-combat alive squadmate must succeed")?
+    // Squad leader sets objective order on neutral Flag B (id 1); squad captures it -> order bonus!
+    require(squad_set_order(mut m.squads, 0u8, 0u16, 1u8, m.conquest.point_count),
+        "squad leader must be able to set flag order")?
+    let b_x = m.conquest.points[1].px
+    let b_z = m.conquest.points[1].pz
+    set_player_position(mut m, 0u64, b_x, 0.0f32, b_z)
+    set_player_position(mut m, 2u64, b_x + 1.0f32, 0.0f32, b_z)
+    let score_before = m.combatants.score[0]
+    for _ in 0u32 .. 310u32 {
+        step_conquest_tick(mut m)
+    }
+    require(team_eq(m.conquest.points[1].owner, TeamA), "flag B must be captured by TeamA")?
+    require(m.combatants.score[0] >= score_before + SCORE_FLAG_CAPTURE + SCORE_SQUAD_ORDER_BONUS,
+        "capturing ordered flag must award both flag capture and squad order bonus")
+}
+
+@test
+fn law_combat_event_ring_wraparound() -> Result[(), String] {
+    let mut m = new_conquest_match(0x14002a04u64, 60u32, 0u32, 3600u32)
+    // Push 300 events inside `bound bytes 0` to verify wrap-around with 0 heap allocations.
+    let res = bound bytes 0 {
+        for i in 0u32 .. 300u32 {
+            record_vehicle_destroyed(mut m, 0u16, int.truncate(i), WPN_RPG7)
+        }
+        m.events.count
+    }
+    let Ok(cnt) = res else {
+        return Error("event ring push refused under bound bytes 0")
+    }
+    require(cnt == EVENT_RING_CAP, "ring count must saturate at 256")?
+    require(m.events.total_pushed == 300u64, "total_pushed must track all 300 events")?
+    let Some(newest) = event_ring_latest(m.events, 0u64) else {
+        return Error("newest event missing")
+    }
+    let Some(oldest) = event_ring_oldest(m.events) else {
+        return Error("oldest event missing")
+    }
+    require(newest.seq == 300u32 && oldest.seq == 45u32,
+        "wrap-around must retain exact sequence window [45..300]")?
+    require(event_kind_to_u8(newest.kind) == event_kind_to_u8(EvVehicleDestroyed),
+        "newest event must preserve EvVehicleDestroyed kind")
+}
+
+fn run_254_player_600_tick_sim() -> Result[Inline[u8, 32], String] {
+    let mut m = new_conquest_match(0x52414d53484f4f54u64, 60u32, 10u32, 10000u32)
+    // Distribute all 254 players across capture points A..G and issue active fire/ADS/reload cmds.
+    for pid in 0u64 .. MAX_PLAYERS {
+        let fid: u64 = pid % 7u64
+        let pt = m.conquest.points[fid]
+        let off_f: f32 = float.from_int(pid % 5u64)
+        let off: f32 = off_f - 2.0f32
+        set_player_position(mut m, pid, pt.px + off, 0.0f32, pt.pz + off)
+    }
+    let res = bound bytes 0 {
+        for t in 0u32 .. 600u32 {
+            for pid in 0u64 .. MAX_PLAYERS {
+                let fire_now = ((t + int.truncate(pid)) % 12u32) == 0u32
+                let reload_now = active_weapon_mag(m.weapons, pid) == 0u16
+                let ads_now = (pid & 3u64) != 0u64
+                m.weapon_cmds[pid] = WeaponCmd(
+                    fire: fire_now,
+                    reload: reload_now,
+                    ads: ads_now,
+                    switch_slot: SWITCH_NONE,
+                )
+            }
+            // Periodic deterministic skirmishes, revives, and respawns inside bound bytes 0.
+            if (t % 20u32) == 5u32 {
+                let t64: u64 = int.widen(t)
+                let attacker: u16 = int.truncate((t64 * 2u64) % MAX_PLAYERS)
+                let victim: u16 = int.truncate(((t64 * 2u64) + 1u64) % MAX_PLAYERS)
+                let _ = apply_damage(mut m, attacker, victim, WPN_ASSAULT_RIFLE, 25.0f32, HitHead)
+            }
+            if (t % 30u32) == 15u32 {
+                let t64: u64 = int.widen(t)
+                let victim: u64 = ((t64 * 2u64) + 1u64) % MAX_PLAYERS
+                let _ = give_up(mut m, victim)
+            }
+            step_conquest_tick(mut m)
+        }
+        m.total_shots_fired
+    }
+    let Ok(shots) = res else {
+        return Error("254-player 600-tick Conquest sim refused under bound bytes 0")
+    }
+    if shots == 0u64 {
+        return Error("254-player sim must fire weapons during 600 ticks")
+    }
+    Ok(conquest_state_hash(m))
+}
+
+@test
+fn law_warmup_flag_h_spawn_rules_weapon_switch_and_bleedout_timer() -> Result[(), String] {
+    let mut m = new_conquest_match(0x14002a05u64, 60u32, 3u32, 3600u32)
+    // Optional 8th capture point H (index 7) succeeds, 9th is refused.
+    require(add_capture_point(mut m.conquest, 150.0f32, 0.0f32, 0.0f32, 16.0f32, TeamNone),
+        "8th capture point H must be supported")?
+    require(!add_capture_point(mut m.conquest, 160.0f32, 0.0f32, 0.0f32, 16.0f32, TeamNone),
+        "9th capture point must be rejected")?
+    // Warmup -> Live transition after 3 ticks.
+    require(!conquest_is_live(m.conquest), "match must start in Warmup")?
+    for _ in 0u32 .. 3u32 {
+        step_conquest_tick(mut m)
+    }
+    require(conquest_is_live(m.conquest), "match must enter Live after warmup_ticks")?
+    // Weapon switch to gadget (FragGrenade) cancels reload and switches active weapon.
+    set_weapon_cmd(mut m, 0u64, WeaponCmd(fire: false, reload: false, ads: false,
+        switch_slot: SLOT_GADGET))
+    step_conquest_tick(mut m)
+    require(active_weapon_id(m.weapons, 0u64) == WPN_FRAG_GRENADE,
+        "switching to gadget slot must equip Assault FragGrenade")?
+    // Movement & stance spread ordering: prone ADS < standing ADS < moving hipfire.
+    let sp_prone_ads = weapon_effective_spread_deg(WPN_ASSAULT_RIFLE, 1.0f32, 0.0f32, STANCE_PRONE)
+    let sp_stand_ads = weapon_effective_spread_deg(WPN_ASSAULT_RIFLE, 1.0f32, 0.0f32, STANCE_STAND)
+    let sp_move_hip = weapon_effective_spread_deg(WPN_ASSAULT_RIFLE, 0.0f32, 5.0f32, STANCE_STAND)
+    require(float.lt(sp_prone_ads, sp_stand_ads) && float.lt(sp_stand_ads, sp_move_hip),
+        "spread must increase from prone ADS to standing ADS to moving hipfire")?
+    // Downed bleed-out timer expiry drains 1 ticket without give_up, and spawn rules enforce flag/HQ.
+    let tickets_before = m.conquest.tickets_a
+    let _ = apply_damage(mut m, 1u16, 4u16, WPN_SNIPER_RIFLE, 20.0f32, HitHead)
+    m.combatants.downed_ticks[4] = 2u16
+    step_conquest_tick(mut m)
+    require(m.combatants.life_state[4] == LIFE_DOWNED && m.conquest.tickets_a == tickets_before,
+        "ticket must not drain before downed_ticks reaches 0")?
+    step_conquest_tick(mut m)
+    require(m.combatants.life_state[4] == LIFE_DEAD && m.conquest.tickets_a == tickets_before -
+        1i32, "bleed-out expiry must transition to LIFE_DEAD and drain 1 ticket")?
+    m.combatants.respawn_cooldown_ticks[4] = 0u16
+    // Unowned Flag B denied, owned uncontested Flag A allowed, TeamHQ allowed.
+    let deny_b = match validate_spawn_target(m, 4u64, SpawnFlag(1u8)) {
+        DeniedFlagNotOwned => true,
+        _ => false,
+    }
+    let allow_a = match validate_spawn_target(m, 4u64, SpawnFlag(0u8)) {
+        SpawnAllowed(_, _, _) => true,
+        _ => false,
+    }
+    let allow_hq = match validate_spawn_target(m, 4u64, SpawnTeamHQ) {
+        SpawnAllowed(_, _, _) => true,
+        _ => false,
+    }
+    require(deny_b && allow_a && allow_hq,
+        "spawn validator must deny unowned flag and allow owned uncontested flag & TeamHQ")
+}
+
+@test
+fn law_254_player_600_tick_bound_bytes_zero_and_determinism() -> Result[(), String] {
+    let d1 = run_254_player_600_tick_sim()?
+    let d2 = run_254_player_600_tick_sim()?
+    let hex1 = digest_to_hex(d1)
+    let hex2 = digest_to_hex(d2)
+    require(hex1 == hex2, "254-player 600-tick Conquest simulation digest diverged across runs")
+}

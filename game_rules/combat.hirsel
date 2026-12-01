@@ -1,0 +1,982 @@
+// Ramshoot — 254-Player Combat Roster, Bleed/Bandage/Revive, Squad Spawning,
+// Fixed-Capacity CombatEvent Ring & Zero-Alloc `step_conquest_tick`.
+pub const MAX_SQUADS: u64 = 64u64
+
+pub const MAX_SQUAD_MEMBERS: u64 = 8u64
+
+pub const EVENT_RING_CAP: u64 = 256u64
+
+pub const MAX_HP: i32 = 100i32
+
+pub const INVALID_PLAYER_ID: u16 = 65535u16
+
+pub const UNASSIGNED_SQUAD: u8 = 255u8
+
+pub const NO_FLAG_ORDER: u8 = 255u8
+
+pub const LIFE_ALIVE: u8 = 0u8
+
+pub const LIFE_DOWNED: u8 = 1u8
+
+pub const LIFE_DEAD: u8 = 2u8
+
+pub const SCORE_KILL: u32 = 200u32
+
+pub const SCORE_ASSIST: u32 = 50u32
+
+pub const SCORE_REVIVE: u32 = 150u32
+
+pub const SCORE_FLAG_CAPTURE: u32 = 500u32
+
+pub const SCORE_SQUAD_ORDER_BONUS: u32 = 250u32
+
+pub const SCORE_VEHICLE_DESTROYED: u32 = 400u32
+
+pub const REVIVE_RANGE_M: f32 = 3.5f32
+
+pub const BANDAGE_DURATION_S: f32 = 3.0f32
+
+pub const REVIVE_DURATION_S: f32 = 4.0f32
+
+pub const DOWNED_DURATION_S: f32 = 15.0f32
+
+pub const IN_COMBAT_DURATION_S: f32 = 5.0f32
+
+pub const RESPAWN_COOLDOWN_S: f32 = 3.0f32
+
+pub const BLEED_DAMAGE_PER_TICK_INTERVAL: i32 = 5i32
+
+// Flat SoA 254-player combat roster (Columns[CombatantRow]).
+pub type CombatantRow: cross {
+    px: f32,
+    py: f32,
+    pz: f32,
+    move_speed_mps: f32,
+    stance: u8,
+    hp: i32,
+    armor: u16,
+    life_state: u8,
+    bleeding: u8,
+    bleed_tick_accum: u16,
+    bandage_progress: f32,
+    bandages_left: u8,
+    downed_ticks: u16,
+    revive_progress: f32,
+    class_id: u8,
+    squad_id: u8,
+    team: u8,
+    kills: u32,
+    deaths: u32,
+    assists: u32,
+    revives: u32,
+    captures: u32,
+    score: u32,
+    in_combat_ticks: u16,
+    last_attacker: u16,
+    assist_attacker: u16,
+    respawn_cooldown_ticks: u16,
+}
+
+pub type Squad: cross {
+    id: u8,
+    team: u8,
+    leader_id: u16,
+    member_count: u8,
+    members: Inline[u16, 8],
+    order_flag_id: u8,
+    order_active: u8,
+}
+
+pub type SquadManager: cross {
+    squads: Inline[Squad, 64],
+}
+
+pub type SpawnTarget: cross = SpawnTeamHQ | SpawnFlag(u8) | SpawnSquadmate(u16)
+
+pub type SpawnResult: cross = SpawnAllowed(f32, f32, f32) | DeniedNotDead | DeniedRespawnCooldown
+    | DeniedFlagNotOwned | DeniedFlagContested | DeniedInvalidSquadmate | DeniedSquadmateNotAlive
+    | DeniedSquadmateInCombat
+
+pub type CombatEventKind: codec + key + cross = EvKill | EvDowned | EvRevive | EvFlagCaptured
+    | EvFlagLost | EvVehicleDestroyed | EvSquadOrderCompleted
+
+pub type CombatEvent: cross {
+    seq: u32,
+    tick: u32,
+    kind: CombatEventKind,
+    actor_id: u16,
+    target_id: u16,
+    weapon_or_flag_id: u8,
+    team: u8,
+    headshot: bool,
+}
+
+pub type CombatEventRing: cross {
+    entries: Inline[CombatEvent, 256],
+    write_pos: u64,
+    count: u64,
+    total_pushed: u64,
+    next_seq: u32,
+}
+
+pub type ConquestMatch: shareable + send {
+    tick: u32,
+    tick_hz: u32,
+    dt: f32,
+    rng_state: u64,
+    conquest: ConquestState,
+    combatants: Columns[CombatantRow],
+    weapons: Columns[WeaponStateRow],
+    squads: SquadManager,
+    events: CombatEventRing,
+    weapon_cmds: Inline[WeaponCmd, 254],
+    flag_transitions: Inline[FlagTransition, 8],
+    fired_this_tick: u32,
+    total_shots_fired: u64,
+    total_revives: u64,
+    total_deaths: u64,
+}
+
+pub fn event_kind_to_u8(k: CombatEventKind) -> u8 {
+    match k {
+        EvKill => 0u8,
+        EvDowned => 1u8,
+        EvRevive => 2u8,
+        EvFlagCaptured => 3u8,
+        EvFlagLost => 4u8,
+        EvVehicleDestroyed => 5u8,
+        EvSquadOrderCompleted => 6u8,
+    }
+}
+
+pub fn empty_combat_event() -> CombatEvent {
+    CombatEvent(
+        seq: 0u32,
+        tick: 0u32,
+        kind: EvKill,
+        actor_id: INVALID_PLAYER_ID,
+        target_id: INVALID_PLAYER_ID,
+        weapon_or_flag_id: 0u8,
+        team: TEAM_NONE_U8,
+        headshot: false,
+    )
+}
+
+pub fn new_event_ring() -> CombatEventRing {
+    CombatEventRing(
+        entries: [empty_combat_event(); 256],
+        write_pos: 0u64,
+        count: 0u64,
+        total_pushed: 0u64,
+        next_seq: 1u32,
+    )
+}
+
+pub fn event_ring_push(
+    mut ring: CombatEventRing,
+    tick: u32,
+    kind: CombatEventKind,
+    actor_id: u16,
+    target_id: u16,
+    weapon_or_flag_id: u8,
+    team: u8,
+    headshot: bool,
+) {
+    let idx = ring.write_pos
+    ring.entries[idx] = CombatEvent(
+        seq: ring.next_seq,
+        tick: tick,
+        kind: kind,
+        actor_id: actor_id,
+        target_id: target_id,
+        weapon_or_flag_id: weapon_or_flag_id,
+        team: team,
+        headshot: headshot,
+    )
+    ring.next_seq = int.wrapping_add(ring.next_seq, 1u32)
+    ring.write_pos = (idx + 1u64) % EVENT_RING_CAP
+    if ring.count < EVENT_RING_CAP {
+        ring.count += 1u64
+    }
+    ring.total_pushed = int.wrapping_add(ring.total_pushed, 1u64)
+}
+
+pub fn event_ring_latest(ring: CombatEventRing, age_from_newest: u64) -> Option[CombatEvent] {
+    if age_from_newest >= ring.count {
+        return None
+    }
+    let idx = (ring.write_pos + EVENT_RING_CAP - 1u64 - age_from_newest) % EVENT_RING_CAP
+    Some(ring.entries[idx])
+}
+
+pub fn event_ring_oldest(ring: CombatEventRing) -> Option[CombatEvent] {
+    if ring.count == 0u64 {
+        return None
+    }
+    event_ring_latest(ring, ring.count - 1u64)
+}
+
+fn empty_squad(id: u8) -> Squad {
+    Squad(
+        id: id,
+        team: TEAM_NONE_U8,
+        leader_id: INVALID_PLAYER_ID,
+        member_count: 0u8,
+        members: [INVALID_PLAYER_ID; 8],
+        order_flag_id: NO_FLAG_ORDER,
+        order_active: 0u8,
+    )
+}
+
+pub fn new_squad_manager() -> SquadManager {
+    let mut sqs: Inline[Squad, 64] =[empty_squad(0u8); 64]
+    for i in 0u64 .. MAX_SQUADS {
+        sqs[i] = empty_squad(int.truncate(i))
+    }
+    SquadManager(squads: sqs)
+}
+
+pub fn squad_join(
+    mut sm: SquadManager,
+    mut combatants: Columns[CombatantRow],
+    pid: u64,
+    squad_id: u8,
+) -> bool {
+    if pid >= MAX_PLAYERS {
+        return false
+    }
+    let sid: u64 = int.widen(squad_id)
+    if sid >= MAX_SQUADS {
+        return false
+    }
+    let p_team = combatants.team[pid]
+    if p_team == TEAM_NONE_U8 {
+        return false
+    }
+    let cur_count: u64 = int.widen(sm.squads[sid].member_count)
+    if cur_count >= MAX_SQUAD_MEMBERS {
+        return false
+    }
+    if cur_count == 0u64 {
+        sm.squads[sid].team = p_team
+        sm.squads[sid].leader_id = int.truncate(pid)
+    } else if sm.squads[sid].team != p_team {
+        return false
+    }
+    // Prevent duplicate membership in the same squad.
+    let pid16: u16 = int.truncate(pid)
+    for k in 0u64 .. cur_count {
+        if sm.squads[sid].members[k] == pid16 {
+            return true
+        }
+    }
+    sm.squads[sid].members[cur_count] = pid16
+    sm.squads[sid].member_count += 1u8
+    combatants.squad_id[pid] = squad_id
+    true
+}
+
+pub fn squad_set_order(
+    mut sm: SquadManager,
+    squad_id: u8,
+    leader_id: u16,
+    flag_id: u8,
+    point_count: u8,
+) -> bool {
+    let sid: u64 = int.widen(squad_id)
+    if sid >= MAX_SQUADS || flag_id >= point_count {
+        return false
+    }
+    if sm.squads[sid].leader_id != leader_id {
+        return false
+    }
+    sm.squads[sid].order_flag_id = flag_id
+    sm.squads[sid].order_active = 1u8
+    true
+}
+
+pub fn next_rules_rng(mut state: u64) -> u64 {
+    state = int.wrapping_add(state, 0x9e3779b97f4a7c15u64)
+    let mut z = state
+    z = int.wrapping_mul(z ^ (z >> 30u64), 0xbf58476d1ce4e5b9u64)
+    z = int.wrapping_mul(z ^ (z >> 27u64), 0x94d049bb133111ebu64)
+    z ^ (z >> 31u64)
+}
+
+pub fn new_conquest_match(
+    seed: u64,
+    tick_hz: u32,
+    warmup_ticks: u32,
+    round_ticks: u32,
+) -> ConquestMatch {
+    let hz = if tick_hz == 0u32 {
+        60u32
+    } else {
+        tick_hz
+    }
+    let dt = 1.0f32 / float.from_int(hz)
+    let rng = if seed == 0u64 {
+        0x52414d53484f4f54u64
+    } else {
+        seed
+    }
+    let mut conquest = new_conquest_state(hz, warmup_ticks, round_ticks)
+    // Default 7 Conquest capture points (A..G) along a 360 m battlefield corridor.
+    let _ = add_capture_point(mut conquest, -120.0f32, 0.0f32, -40.0f32, 18.0f32, TeamA)
+    let _ = add_capture_point(mut conquest, -60.0f32, 0.0f32, 40.0f32, 18.0f32, TeamNone)
+    let _ = add_capture_point(mut conquest, 0.0f32, 0.0f32, -60.0f32, 20.0f32, TeamNone)
+    let _ = add_capture_point(mut conquest, 0.0f32, 0.0f32, 0.0f32, 22.0f32, TeamNone)
+    let _ = add_capture_point(mut conquest, 0.0f32, 0.0f32, 60.0f32, 20.0f32, TeamNone)
+    let _ = add_capture_point(mut conquest, 60.0f32, 0.0f32, -40.0f32, 18.0f32, TeamNone)
+    let _ = add_capture_point(mut conquest, 120.0f32, 0.0f32, 40.0f32, 18.0f32, TeamB)
+    let mut combatants: Columns[CombatantRow] = columns.with_capacity(MAX_PLAYERS)
+    let mut weapons = new_weapon_columns()
+    let mut squads = new_squad_manager()
+    for i in 0u64 .. MAX_PLAYERS {
+        let team = if (i & 1u64) == 0u64 {
+            TEAM_A_U8
+        } else {
+            TEAM_B_U8
+        }
+        let class_id: u8 = int.truncate((i >> 1u64) % 4u64)
+        let cs = class_spec(class_id)
+        let px = if team == TEAM_A_U8 {
+            conquest.team_a_hq_x
+        } else {
+            conquest.team_b_hq_x
+        }
+        let pz_f: f32 = float.from_int(i % 16u64)
+        let pz: f32 = pz_f * 2.0f32 - 16.0f32
+        columns.push(
+            mut combatants,
+            CombatantRow(
+                px: px,
+                py: 0.0f32,
+                pz: pz,
+                move_speed_mps: 0.0f32,
+                stance: STANCE_STAND,
+                hp: MAX_HP,
+                armor: cs.armor_rating,
+                life_state: LIFE_ALIVE,
+                bleeding: 0u8,
+                bleed_tick_accum: 0u16,
+                bandage_progress: 0.0f32,
+                bandages_left: cs.starting_bandages,
+                downed_ticks: 0u16,
+                revive_progress: 0.0f32,
+                class_id: class_id,
+                squad_id: UNASSIGNED_SQUAD,
+                team: team,
+                kills: 0u32,
+                deaths: 0u32,
+                assists: 0u32,
+                revives: 0u32,
+                captures: 0u32,
+                score: 0u32,
+                in_combat_ticks: 0u16,
+                last_attacker: INVALID_PLAYER_ID,
+                assist_attacker: INVALID_PLAYER_ID,
+                respawn_cooldown_ticks: 0u16,
+            ),
+        )
+        init_player_weapons(mut weapons, i, class_id)
+        // Assign into team-segregated 8-player squads: TeamA -> 0..15, TeamB -> 16..31.
+        let team_slot = i >> 1u64
+        let sq_base: u64 = if team == TEAM_A_U8 {
+            0u64
+        } else {
+            16u64
+        }
+        let sq_id: u8 = int.truncate(sq_base + (team_slot / MAX_SQUAD_MEMBERS))
+        let _ = squad_join(mut squads, mut combatants, i, sq_id)
+    }
+    ConquestMatch(
+        tick: 0u32,
+        tick_hz: hz,
+        dt: dt,
+        rng_state: rng,
+        conquest: conquest,
+        combatants: take combatants,
+        weapons: take weapons,
+        squads: squads,
+        events: new_event_ring(),
+        weapon_cmds: [idle_weapon_cmd(); 254],
+        flag_transitions: [empty_flag_transition(); 8],
+        fired_this_tick: 0u32,
+        total_shots_fired: 0u64,
+        total_revives: 0u64,
+        total_deaths: 0u64,
+    )
+}
+
+pub fn set_weapon_cmd(mut m: ConquestMatch, pid: u64, cmd: WeaponCmd) {
+    if pid < MAX_PLAYERS {
+        m.weapon_cmds[pid] = cmd
+    }
+}
+
+pub fn set_player_position(mut m: ConquestMatch, pid: u64, px: f32, py: f32, pz: f32) {
+    if pid < MAX_PLAYERS {
+        m.combatants.px[pid] = px
+        m.combatants.py[pid] = py
+        m.combatants.pz[pid] = pz
+    }
+}
+
+fn finalize_bleedout_death(mut m: ConquestMatch, pid: u64, weapon_id: u8, headshot: bool) {
+    m.combatants.life_state[pid] = LIFE_DEAD
+    m.combatants.hp[pid] = 0i32
+    m.combatants.bleeding[pid] = 0u8
+    m.combatants.downed_ticks[pid] = 0u16
+    m.combatants.revive_progress[pid] = 0.0f32
+    m.combatants.deaths[pid] += 1u32
+    m.combatants.respawn_cooldown_ticks[pid] = seconds_to_ticks(RESPAWN_COOLDOWN_S, m.tick_hz)
+    m.total_deaths = int.wrapping_add(m.total_deaths, 1u64)
+    // Drain 1 team ticket ONLY on bleed-out / give-up (never while revivable!).
+    let victim_team = u8_to_team(m.combatants.team[pid])
+    conquest_drain_ticket(mut m.conquest, victim_team, 1i32)
+    let killer_id = m.combatants.last_attacker[pid]
+    let killer_u64: u64 = int.widen(killer_id)
+    let mut killer_team = TEAM_NONE_U8
+    if killer_u64 < MAX_PLAYERS && killer_u64 != pid {
+        m.combatants.kills[killer_u64] += 1u32
+        m.combatants.score[killer_u64] += SCORE_KILL
+        killer_team = m.combatants.team[killer_u64]
+    }
+    let assister_id = m.combatants.assist_attacker[pid]
+    let assister_u64: u64 = int.widen(assister_id)
+    if assister_u64 < MAX_PLAYERS && assister_u64 != pid && assister_u64 != killer_u64 {
+        m.combatants.assists[assister_u64] += 1u32
+        m.combatants.score[assister_u64] += SCORE_ASSIST
+    }
+    event_ring_push(
+        mut m.events,
+        m.tick,
+        EvKill,
+        killer_id,
+        int.truncate(pid),
+        weapon_id,
+        killer_team,
+        headshot,
+    )
+}
+
+pub fn apply_damage(
+    mut m: ConquestMatch,
+    attacker_id: u16,
+    victim_id: u16,
+    weapon_id: u8,
+    distance_m: f32,
+    zone: HitZone,
+) -> i32 {
+    let vid: u64 = int.widen(victim_id)
+    if vid >= MAX_PLAYERS || m.combatants.life_state[vid] != LIFE_ALIVE {
+        return 0i32
+    }
+    let aid: u64 = int.widen(attacker_id)
+    if aid < MAX_PLAYERS && m.combatants.team[aid] == m.combatants.team[vid] && aid != vid {
+        return 0i32
+    }
+    let raw_dmg_f = weapon_damage_at(weapon_id, distance_m, zone)
+    let r: Result[i32, FloatError] = float.to_int(float.round(raw_dmg_f))
+    let raw_dmg = match r {
+        Ok(v) => v,
+        Error(_) => 0i32,
+    }
+    if raw_dmg <= 0i32 {
+        return 0i32
+    }
+    // Mark victim and attacker as in-combat (blocks squad spawning while under fire).
+    let combat_lock = seconds_to_ticks(IN_COMBAT_DURATION_S, m.tick_hz)
+    m.combatants.in_combat_ticks[vid] = combat_lock
+    if aid < MAX_PLAYERS {
+        m.combatants.in_combat_ticks[aid] = combat_lock
+        let prev_att = m.combatants.last_attacker[vid]
+        if prev_att != INVALID_PLAYER_ID && prev_att != attacker_id {
+            m.combatants.assist_attacker[vid] = prev_att
+        }
+        m.combatants.last_attacker[vid] = attacker_id
+    }
+    // Armor absorbs up to 30% of incoming damage until depleted.
+    let cur_armor: i32 = int.widen(m.combatants.armor[vid])
+    let max_absorb = (raw_dmg * 3i32) / 10i32
+    let absorbed = if cur_armor < max_absorb {
+        cur_armor
+    } else {
+        max_absorb
+    }
+    m.combatants.armor[vid] = int.narrow(cur_armor - absorbed)
+    let hp_dmg = raw_dmg - absorbed
+    let new_hp = m.combatants.hp[vid] - hp_dmg
+    let spec = weapon_spec(weapon_id)
+    let is_head = match zone {
+        HitHead => true,
+        _ => false,
+    }
+    if new_hp <= 0i32 {
+        // Transition to LIFE_DOWNED (revivable). Does NOT drain a team ticket yet!
+        m.combatants.hp[vid] = 0i32
+        m.combatants.life_state[vid] = LIFE_DOWNED
+        m.combatants.bleeding[vid] = 0u8
+        m.combatants.bandage_progress[vid] = 0.0f32
+        m.combatants.downed_ticks[vid] = seconds_to_ticks(DOWNED_DURATION_S, m.tick_hz)
+        m.combatants.revive_progress[vid] = 0.0f32
+        let att_team = if aid < MAX_PLAYERS {
+            m.combatants.team[aid]
+        } else {
+            TEAM_NONE_U8
+        }
+        event_ring_push(
+            mut m.events,
+            m.tick,
+            EvDowned,
+            attacker_id,
+            victim_id,
+            weapon_id,
+            att_team,
+            is_head,
+        )
+    } else {
+        m.combatants.hp[vid] = new_hp
+        if spec.bleed_on_hit || is_head || hp_dmg >= 25i32 {
+            m.combatants.bleeding[vid] = 1u8
+        }
+    }
+    hp_dmg
+}
+
+pub fn step_bandage(mut m: ConquestMatch, pid: u64) -> bool {
+    if pid >= MAX_PLAYERS || m.combatants.life_state[pid] != LIFE_ALIVE {
+        return false
+    }
+    if m.combatants.bandages_left[pid] == 0u8 {
+        return false
+    }
+    if m.combatants.bleeding[pid] == 0u8 && m.combatants.hp[pid] >= MAX_HP {
+        return false
+    }
+    let cs = class_spec(m.combatants.class_id[pid])
+    let delta = (m.dt / BANDAGE_DURATION_S) * cs.bandage_speed_mult
+    let next_p = m.combatants.bandage_progress[pid] + delta
+    if float.ge(next_p, 1.0f32) {
+        m.combatants.bandage_progress[pid] = 0.0f32
+        m.combatants.bleeding[pid] = 0u8
+        m.combatants.bleed_tick_accum[pid] = 0u16
+        m.combatants.bandages_left[pid] -= 1u8
+        let healed = m.combatants.hp[pid] + 25i32
+        m.combatants.hp[pid] = if healed > MAX_HP {
+            MAX_HP
+        } else {
+            healed
+        }
+        true
+    } else {
+        m.combatants.bandage_progress[pid] = next_p
+        false
+    }
+}
+
+pub fn step_revive(mut m: ConquestMatch, medic_id: u64, target_id: u64) -> bool {
+    if medic_id >= MAX_PLAYERS || target_id >= MAX_PLAYERS || medic_id == target_id {
+        return false
+    }
+    if m.combatants.life_state[medic_id] != LIFE_ALIVE {
+        return false
+    }
+    if m.combatants.life_state[target_id] != LIFE_DOWNED {
+        return false
+    }
+    if m.combatants.team[medic_id] != m.combatants.team[target_id] {
+        return false
+    }
+    let dx = m.combatants.px[medic_id] - m.combatants.px[target_id]
+    let dy = m.combatants.py[medic_id] - m.combatants.py[target_id]
+    let dz = m.combatants.pz[medic_id] - m.combatants.pz[target_id]
+    if float.gt(dx * dx + dy * dy + dz * dz, REVIVE_RANGE_M * REVIVE_RANGE_M) {
+        return false
+    }
+    let cs = class_spec(m.combatants.class_id[medic_id])
+    let delta = (m.dt / REVIVE_DURATION_S) * cs.revive_speed_mult
+    let next_p = m.combatants.revive_progress[target_id] + delta
+    if float.ge(next_p, 1.0f32) {
+        m.combatants.life_state[target_id] = LIFE_ALIVE
+        m.combatants.hp[target_id] = if m.combatants.class_id[medic_id] == CLASS_MEDIC {
+            60i32
+        } else {
+            40i32
+        }
+        m.combatants.bleeding[target_id] = 0u8
+        m.combatants.downed_ticks[target_id] = 0u16
+        m.combatants.revive_progress[target_id] = 0.0f32
+        m.combatants.last_attacker[target_id] = INVALID_PLAYER_ID
+        m.combatants.assist_attacker[target_id] = INVALID_PLAYER_ID
+        m.combatants.revives[medic_id] += 1u32
+        m.combatants.score[medic_id] += SCORE_REVIVE
+        m.total_revives = int.wrapping_add(m.total_revives, 1u64)
+        event_ring_push(
+            mut m.events,
+            m.tick,
+            EvRevive,
+            int.truncate(medic_id),
+            int.truncate(target_id),
+            0u8,
+            m.combatants.team[medic_id],
+            false,
+        )
+        true
+    } else {
+        m.combatants.revive_progress[target_id] = next_p
+        false
+    }
+}
+
+pub fn give_up(mut m: ConquestMatch, pid: u64) -> bool {
+    if pid >= MAX_PLAYERS || m.combatants.life_state[pid] != LIFE_DOWNED {
+        return false
+    }
+    finalize_bleedout_death(mut m, pid, WPN_ASSAULT_RIFLE, false)
+    true
+}
+
+pub fn record_vehicle_destroyed(
+    mut m: ConquestMatch,
+    actor_id: u16,
+    vehicle_id: u16,
+    weapon_id: u8,
+) {
+    let aid: u64 = int.widen(actor_id)
+    let mut team = TEAM_NONE_U8
+    if aid < MAX_PLAYERS {
+        m.combatants.score[aid] += SCORE_VEHICLE_DESTROYED
+        team = m.combatants.team[aid]
+    }
+    event_ring_push(
+        mut m.events,
+        m.tick,
+        EvVehicleDestroyed,
+        actor_id,
+        vehicle_id,
+        weapon_id,
+        team,
+        false,
+    )
+}
+
+pub fn validate_spawn_target(m: ConquestMatch, pid: u64, target: SpawnTarget) -> SpawnResult {
+    if pid >= MAX_PLAYERS || m.combatants.life_state[pid] != LIFE_DEAD {
+        return DeniedNotDead
+    }
+    if m.combatants.respawn_cooldown_ticks[pid] > 0u16 {
+        return DeniedRespawnCooldown
+    }
+    let p_team = u8_to_team(m.combatants.team[pid])
+    match target {
+        SpawnTeamHQ => {
+            match p_team {
+                TeamA => {
+                    SpawnAllowed(
+                        m.conquest.team_a_hq_x,
+                        m.conquest.team_a_hq_y,
+                        m.conquest.team_a_hq_z,
+                    )
+                },
+                TeamB => {
+                    SpawnAllowed(
+                        m.conquest.team_b_hq_x,
+                        m.conquest.team_b_hq_y,
+                        m.conquest.team_b_hq_z,
+                    )
+                },
+                TeamNone => DeniedFlagNotOwned,
+            }
+        },
+        SpawnFlag(fid) => {
+            if fid >= m.conquest.point_count {
+                return DeniedFlagNotOwned
+            }
+            let f_idx: u64 = int.widen(fid)
+            let pt = m.conquest.points[f_idx]
+            if pt.active == 0u8 || !team_eq(pt.owner, p_team) {
+                return DeniedFlagNotOwned
+            }
+            if pt.contested {
+                return DeniedFlagContested
+            }
+            SpawnAllowed(pt.px, pt.py, pt.pz)
+        },
+        SpawnSquadmate(mate_id) => {
+            let mid: u64 = int.widen(mate_id)
+            if mid >= MAX_PLAYERS || mid == pid {
+                return DeniedInvalidSquadmate
+            }
+            let my_sq = m.combatants.squad_id[pid]
+            if my_sq == UNASSIGNED_SQUAD || m.combatants.squad_id[mid] != my_sq {
+                return DeniedInvalidSquadmate
+            }
+            if m.combatants.team[mid] != m.combatants.team[pid] {
+                return DeniedInvalidSquadmate
+            }
+            if m.combatants.life_state[mid] != LIFE_ALIVE {
+                return DeniedSquadmateNotAlive
+            }
+            if m.combatants.in_combat_ticks[mid] > 0u16 {
+                return DeniedSquadmateInCombat
+            }
+            SpawnAllowed(
+                m.combatants.px[mid] + 1.0f32,
+                m.combatants.py[mid],
+                m.combatants.pz[mid],
+            )
+        },
+    }
+}
+
+pub fn spawn_player(mut m: ConquestMatch, pid: u64, target: SpawnTarget) -> SpawnResult {
+    let res = validate_spawn_target(m, pid, target)
+    match res {
+        SpawnAllowed(sx, sy, sz) => {
+            let cs = class_spec(m.combatants.class_id[pid])
+            m.combatants.px[pid] = sx
+            m.combatants.py[pid] = sy
+            m.combatants.pz[pid] = sz
+            m.combatants.hp[pid] = MAX_HP
+            m.combatants.armor[pid] = cs.armor_rating
+            m.combatants.life_state[pid] = LIFE_ALIVE
+            m.combatants.bleeding[pid] = 0u8
+            m.combatants.bleed_tick_accum[pid] = 0u16
+            m.combatants.bandage_progress[pid] = 0.0f32
+            m.combatants.bandages_left[pid] = cs.starting_bandages
+            m.combatants.downed_ticks[pid] = 0u16
+            m.combatants.revive_progress[pid] = 0.0f32
+            m.combatants.in_combat_ticks[pid] = 0u16
+            m.combatants.last_attacker[pid] = INVALID_PLAYER_ID
+            m.combatants.assist_attacker[pid] = INVALID_PLAYER_ID
+            init_player_weapons(mut m.weapons, pid, m.combatants.class_id[pid])
+            res
+        },
+        _ => res,
+    }
+}
+
+// Master hot-tick integrator: runs strictly inside `bound bytes 0` with zero heap allocations.
+pub fn step_conquest_tick(mut m: ConquestMatch) {
+    m.tick = int.wrapping_add(m.tick, 1u32)
+    m.fired_this_tick = 0u32
+    conquest_reset_point_counts(mut m.conquest)
+    let bleed_period: u16 = int.narrow(m.tick_hz)
+    // 1. Per-player weapon, bleed, downed, respawn & capture-zone presence updates.
+    for pid in 0u64 .. MAX_PLAYERS {
+        if m.combatants.in_combat_ticks[pid] > 0u16 {
+            m.combatants.in_combat_ticks[pid] -= 1u16
+        }
+        let life = m.combatants.life_state[pid]
+        if life == LIFE_ALIVE {
+            let outcome = step_player_weapon(
+                mut m.weapons,
+                pid,
+                m.combatants.class_id[pid],
+                m.weapon_cmds[pid],
+                m.combatants.move_speed_mps[pid],
+                m.combatants.stance[pid],
+                m.tick_hz,
+                m.dt,
+            )
+            if outcome.fired {
+                m.fired_this_tick += 1u32
+                m.total_shots_fired = int.wrapping_add(m.total_shots_fired, 1u64)
+            }
+            // Active bleeding ticks down HP every second until bandaged or downed.
+            if m.combatants.bleeding[pid] != 0u8 {
+                m.combatants.bleed_tick_accum[pid] += 1u16
+                if m.combatants.bleed_tick_accum[pid] >= bleed_period {
+                    m.combatants.bleed_tick_accum[pid] = 0u16
+                    let next_hp = m.combatants.hp[pid] - BLEED_DAMAGE_PER_TICK_INTERVAL
+                    if next_hp <= 0i32 {
+                        m.combatants.hp[pid] = 0i32
+                        m.combatants.life_state[pid] = LIFE_DOWNED
+                        m.combatants.bleeding[pid] = 0u8
+                        m.combatants.downed_ticks[pid] = seconds_to_ticks(DOWNED_DURATION_S,
+                            m.tick_hz)
+                        m.combatants.revive_progress[pid] = 0.0f32
+                        event_ring_push(
+                            mut m.events,
+                            m.tick,
+                            EvDowned,
+                            m.combatants.last_attacker[pid],
+                            int.truncate(pid),
+                            0u8,
+                            TEAM_NONE_U8,
+                            false,
+                        )
+                    } else {
+                        m.combatants.hp[pid] = next_hp
+                    }
+                }
+            }
+            if m.combatants.life_state[pid] == LIFE_ALIVE {
+                conquest_accumulate_player_presence(
+                    mut m.conquest,
+                    m.combatants.px[pid],
+                    m.combatants.py[pid],
+                    m.combatants.pz[pid],
+                    u8_to_team(m.combatants.team[pid]),
+                )
+            }
+        } else if life == LIFE_DOWNED {
+            if m.combatants.downed_ticks[pid] > 0u16 {
+                m.combatants.downed_ticks[pid] -= 1u16
+            }
+            if m.combatants.downed_ticks[pid] == 0u16 {
+                finalize_bleedout_death(mut m, pid, 0u8, false)
+            }
+        } else if m.combatants.respawn_cooldown_ticks[pid] > 0u16 {
+            m.combatants.respawn_cooldown_ticks[pid] -= 1u16
+        }
+    }
+    // 2. Step Conquest flag capture/neutralization & emit structured events + squad order bonuses.
+    let trans_n = conquest_step_flags(mut m.conquest, mut m.flag_transitions)
+    let trans_count: u64 = int.widen(trans_n)
+    for ti in 0u64 .. trans_count {
+        let tr = m.flag_transitions[ti]
+        if !tr.changed {
+            continue
+        }
+        let fid_u64: u64 = int.widen(tr.flag_id)
+        let pt = m.conquest.points[fid_u64]
+        if team_eq(tr.new_owner, TeamNone) && !team_eq(tr.old_owner, TeamNone) {
+            event_ring_push(
+                mut m.events,
+                m.tick,
+                EvFlagLost,
+                INVALID_PLAYER_ID,
+                INVALID_PLAYER_ID,
+                tr.flag_id,
+                team_to_u8(tr.old_owner),
+                false,
+            )
+        } else if !team_eq(tr.new_owner, TeamNone) {
+            let cap_team_u8 = team_to_u8(tr.new_owner)
+            event_ring_push(
+                mut m.events,
+                m.tick,
+                EvFlagCaptured,
+                INVALID_PLAYER_ID,
+                INVALID_PLAYER_ID,
+                tr.flag_id,
+                cap_team_u8,
+                false,
+            )
+            // Award capture score to alive players of the capturing team inside the flag radius.
+            let r_sq = pt.radius * pt.radius
+            for pid in 0u64 .. MAX_PLAYERS {
+                if m.combatants.life_state[pid] == LIFE_ALIVE && m.combatants.team[pid] ==
+                    cap_team_u8 {
+                    let dx = m.combatants.px[pid] - pt.px
+                    let dy = m.combatants.py[pid] - pt.py
+                    let dz = m.combatants.pz[pid] - pt.pz
+                    if float.le(dx * dx + dy * dy + dz * dz, r_sq) {
+                        m.combatants.captures[pid] += 1u32
+                        m.combatants.score[pid] += SCORE_FLAG_CAPTURE
+                    }
+                }
+            }
+            // Award squad leader objective order bonus to squads targeting this flag.
+            for sid in 0u64 .. MAX_SQUADS {
+                let sq = m.squads.squads[sid]
+                if sq.order_active != 0u8 && sq.team == cap_team_u8 && sq.order_flag_id ==
+                    tr.flag_id {
+                    let mc: u64 = int.widen(sq.member_count)
+                    for k in 0u64 .. mc {
+                        let mid: u64 = int.widen(sq.members[k])
+                        if mid < MAX_PLAYERS {
+                            m.combatants.score[mid] += SCORE_SQUAD_ORDER_BONUS
+                        }
+                    }
+                    event_ring_push(
+                        mut m.events,
+                        m.tick,
+                        EvSquadOrderCompleted,
+                        sq.leader_id,
+                        INVALID_PLAYER_ID,
+                        tr.flag_id,
+                        cap_team_u8,
+                        false,
+                    )
+                    m.squads.squads[sid].order_active = 0u8
+                    m.squads.squads[sid].order_flag_id = NO_FLAG_ORDER
+                }
+            }
+        }
+    }
+    // 3. Step warmup/live/ended match phase, majority-flag ticket bleed & win checks.
+    conquest_step_phase_and_bleed(mut m.conquest)
+}
+
+fn hash_u32(mut h: std.sha256.Sha256, v: u32) {
+    std.sha256.add_byte(mut h, int.truncate(v))
+    std.sha256.add_byte(mut h, int.truncate(v >> 8u32))
+    std.sha256.add_byte(mut h, int.truncate(v >> 16u32))
+    std.sha256.add_byte(mut h, int.truncate(v >> 24u32))
+}
+
+fn hash_u64(mut h: std.sha256.Sha256, v: u64) {
+    hash_u32(mut h, int.truncate(v))
+    hash_u32(mut h, int.truncate(v >> 32u64))
+}
+
+fn hash_f32(mut h: std.sha256.Sha256, v: f32) {
+    hash_u32(mut h, float.to_bits32(v))
+}
+
+fn hash_i32(mut h: std.sha256.Sha256, v: i32) {
+    let u: u32 = int.truncate(v)
+    hash_u32(mut h, u)
+}
+
+pub fn conquest_state_hash(m: ConquestMatch) -> Inline[u8, 32] {
+    let mut h = std.sha256.start()
+    hash_u32(mut h, m.tick)
+    hash_u32(mut h, m.tick_hz)
+    hash_u64(mut h, m.rng_state)
+    hash_i32(mut h, m.conquest.tickets_a)
+    hash_i32(mut h, m.conquest.tickets_b)
+    hash_u32(mut h, m.conquest.round_ticks_remaining)
+    hash_u32(mut h, m.conquest.captures_a)
+    hash_u32(mut h, m.conquest.captures_b)
+    hash_u64(mut h, m.total_shots_fired)
+    hash_u64(mut h, m.total_revives)
+    hash_u64(mut h, m.total_deaths)
+    hash_u64(mut h, m.events.total_pushed)
+    let p_cnt: u64 = int.widen(m.conquest.point_count)
+    for fi in 0u64 .. p_cnt {
+        std.sha256.add_byte(mut h, team_to_u8(m.conquest.points[fi].owner))
+        hash_f32(mut h, m.conquest.points[fi].progress)
+    }
+    for i in 0u64 .. MAX_PLAYERS {
+        hash_f32(mut h, m.combatants.px[i])
+        hash_f32(mut h, m.combatants.pz[i])
+        hash_i32(mut h, m.combatants.hp[i])
+        std.sha256.add_byte(mut h, m.combatants.life_state[i])
+        std.sha256.add_byte(mut h, m.combatants.bleeding[i])
+        hash_u32(mut h, m.combatants.kills[i])
+        hash_u32(mut h, m.combatants.deaths[i])
+        hash_u32(mut h, m.combatants.revives[i])
+        hash_u32(mut h, m.combatants.captures[i])
+        hash_u32(mut h, m.combatants.score[i])
+        hash_u32(mut h, int.widen(m.weapons.primary_mag[i]))
+        hash_f32(mut h, m.weapons.ads_blend[i])
+        hash_f32(mut h, m.weapons.recoil_pitch[i])
+        hash_f32(mut h, m.weapons.recoil_yaw[i])
+    }
+    std.sha256.finish(h)
+}
+
+pub fn digest_to_hex(d: Inline[u8, 32]) -> String {
+    let mut raw: Bytes = list.with_capacity(32u64)
+    for i in 0u64 .. 32u64 {
+        list.push(mut raw, d[i])
+    }
+    let mut out = string.with_capacity(64u64)
+    std.hex.encode(mut out, raw)
+    take out
+}
