@@ -24,13 +24,14 @@ fn law_carve_cmd_12_byte_roundtrip() -> Result[(), String] {
 @test
 fn law_hot_tick_bound_bytes_zero() -> Result[(), String] {
     let mut m = new_match(0x52414d53484f4f54u64, 60u32)
-    let mut bp = new_bitpacker()
+    let mut pkt_buf = new_packet_buf()
     // Run 30 full 254-bot ticks + per-viewer P3 snapshot packing strictly under `bound bytes 0`!
     let res = bound bytes 0 {
         let mut worst_bytes: u32 = 0u32
         for _ in 0u32 .. 30u32 {
             step_tick(mut m, true)
-            let stats = pack_viewer_snapshot_direct(mut m, 0u64, mut bp)
+            let (stats, take next_buf) = pack_viewer_snapshot_direct(mut m, 0u64, take pkt_buf)
+            pkt_buf = take next_buf
             if stats.wire_bytes > worst_bytes {
                 worst_bytes = stats.wire_bytes
             }
@@ -66,8 +67,10 @@ fn law_hierarchical_dda_matches_brute_l0() -> Result[(), String] {
         let pitch = (u64_to_f32(r5 % 60u64) - 30.0f32) * 0.017453292f32
         let (sy, cy) = std.float.sin_cos_f32(yaw)
         let (sp, cp) = std.float.sin_cos_f32(pitch)
-        let h_fast = dda_raycast_ballistic(w, ox, oy, oz, cy * cp, sp, sy * cp, 80.0f32)
-        let h_ref = dda_raycast_brute_l0(w, ox, oy, oz, cy * cp, sp, sy * cp, 80.0f32)
+        let ray = math3d.Ray(origin: math3d.vec3.new(ox, oy, oz), dir: math3d.vec3.new(cy * cp, sp,
+            sy * cp))
+        let h_fast = dda_raycast_ballistic(w, ray, 80.0f32)
+        let h_ref = dda_raycast_brute_l0(w, ray, 80.0f32)
         require(h_fast.hit == h_ref.hit, "hierarchical DDA hit bool disagreed with L0 brute-force")?
         if h_fast.hit {
             require(h_fast.vx == h_ref.vx && h_fast.vy == h_ref.vy && h_fast.vz == h_ref.vz,
@@ -86,11 +89,12 @@ fn law_a1_and_mip_never_falsely_occludes() -> Result[(), String] {
     }
     // Line of sight straight through the 1-voxel peephole MUST NOT be occluded even though the
     // surrounding 4x4x4 bricks have OR-mip == 1! (A1 correctness fix).
-    let occluded_peephole = dda_los_occluded(w, 50.5f32, 10.5f32, 64.5f32, 78.5f32, 10.5f32,
-        64.5f32)
+    let occluded_peephole = dda_los_occluded(w, math3d.vec3.new(50.5f32, 10.5f32, 64.5f32),
+        math3d.vec3.new(78.5f32, 10.5f32, 64.5f32))
     require(!occluded_peephole, "A1 violation: sparse brick with peephole falsely occluded LOS")?
     // Sightline through intact solid concrete (y=8, z=60) MUST be occluded via AND-mip.
-    let occluded_wall = dda_los_occluded(w, 50.5f32, 8.5f32, 60.5f32, 78.5f32, 8.5f32, 60.5f32)
+    let occluded_wall = dda_los_occluded(w, math3d.vec3.new(50.5f32, 8.5f32, 60.5f32),
+        math3d.vec3.new(78.5f32, 8.5f32, 60.5f32))
     require(occluded_wall, "intact concrete wall failed to occlude LOS")
 }
 
@@ -138,12 +142,13 @@ fn law_a3_face_pair_air_connectivity_detects_internal_wall() -> Result[(), Strin
 @test
 fn law_p3_duel_set_and_zero_starvation() -> Result[(), String] {
     let mut m = new_match(0x1122334455667788u64, 60u32)
-    let mut bp = new_bitpacker()
+    let mut pkt_buf = new_packet_buf()
     let mut worst_age: u32 = 0u32
     let mut worst_bytes: u32 = 0u32
     for t in 0u32 .. 60u32 {
         step_tick(mut m, true)
-        let stats = pack_viewer_snapshot_direct(mut m, 0u64, mut bp)
+        let (stats, take next_buf) = pack_viewer_snapshot_direct(mut m, 0u64, take pkt_buf)
+        pkt_buf = take next_buf
         require(stats.wire_bytes <= 1200u32, "P3 snapshot exceeded 1,200 B MTU")?
         require(stats.duel_packed == 16u32, "P3 must pack all 16 duel-set enemies every tick")?
         if stats.wire_bytes > worst_bytes {
@@ -153,5 +158,20 @@ fn law_p3_duel_set_and_zero_starvation() -> Result[(), String] {
             worst_age = stats.max_age_ticks
         }
     }
+    // Verify `hirsel.ai/bitpack` reader decodes the final snapshot header + viewer entity cleanly.
+    let codec = new_snapshot_codec()
+    let mut r = bitpack.reader(pkt_buf)
+    let Ok(tick_lo) = bitpack.read_symbol(mut r, codec.m_header_u8) else {
+        return Error("bitpack reader failed on tick_lo")
+    }
+    let Ok(tick_hi) = bitpack.read_symbol(mut r, codec.m_header_u8) else {
+        return Error("bitpack reader failed on tick_hi")
+    }
+    let decoded_tick: u32 = int.narrow(tick_lo | (tick_hi << 8u64))
+    require(decoded_tick == (m.tick & 0xffffu32), "decoded header tick mismatch")?
+    let Ok(own_id) = bitpack.read_symbol(mut r, codec.m_entity_id) else {
+        return Error("bitpack reader failed on own entity id")
+    }
+    require(own_id == 0u64, "first entity in snapshot must be viewer 0")?
     require(worst_age <= 30u32, "priority accumulator violated <= 30-tick zero-starvation bound")
 }
