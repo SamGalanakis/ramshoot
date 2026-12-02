@@ -1,0 +1,178 @@
+// Top-left tactical minimap: north-up vector silhouette of `SWISS WORKS` (`A3`) and the
+// `RIVET FIELD` canal crossing, drawn from `conquest_map.ConquestMapLayout` in flat palette
+// blocks and clipped to the map well by the `ui_im` scissor stack.
+// Hirsel gap (ui_im): `ui_im.hud.minimap_frame` needs a raster map texture and always tints it
+// pure white (off-palette); it has no vector / untextured mode, so this module draws its own.
+pub fn minimap_rect(vw: f32, vh: f32) -> ui_im.Rect noalloc {
+    let u = ui_unit(vh)
+    let _ = vw
+    let s = snap(248.0f32 * u)
+    ui_im.rect(snap(24.0f32 * u), snap(24.0f32 * u), s, s + snap(24.0f32 * u))
+}
+
+// Map well inside the frame (below the title band).
+pub fn minimap_well(vw: f32, vh: f32) -> ui_im.Rect noalloc {
+    let u = ui_unit(vh)
+    let f = minimap_rect(vw, vh)
+    let band = snap(24.0f32 * u)
+    ui_im.layout.inset_rect(ui_im.rect(f.x, f.y + band, f.w, f.h - band), 3.0f32)
+}
+
+fn map_extent_x_m() -> f32 noalloc {
+    let n: f32 = float.from_int(conquest_map.MAP_SIZE_X)
+    n * conquest_map.VOXEL_SIZE_M
+}
+
+fn map_extent_z_m() -> f32 noalloc {
+    let n: f32 = float.from_int(conquest_map.MAP_SIZE_Z)
+    n * conquest_map.VOXEL_SIZE_M
+}
+
+// World metres (x east, z south) -> minimap pixels.
+pub fn minimap_point(well: ui_im.Rect, x_m: f32, z_m: f32) -> math3d.Vec2 noalloc {
+    math3d.Vec2(x: well.x + x_m / map_extent_x_m() * well.w, y: well.y + z_m / map_extent_z_m() *
+        well.h)
+}
+
+fn vox_m(v: i32) -> f32 noalloc {
+    let f: f32 = float.from_int(v)
+    f * conquest_map.VOXEL_SIZE_M
+}
+
+fn draw_minimap(mut ctx: ui_im.UiContext, mut t: Bytes, vm: client_core.HudViewModel, x: HudExtras,
+    map: conquest_map.ConquestMapLayout, vw: f32, vh: f32) {
+    let u = ui_unit(vh)
+    let frame = minimap_rect(vw, vh)
+    let well = minimap_well(vw, vh)
+    ui_im.draw.rect_filled(mut ctx, frame, col_ink())
+    let _ = label(mut ctx, mut t, "SWISS WORKS", frame.x + 6.0f32, frame.y + (snap(24.0f32 * u) -
+        8.0f32) * 0.5f32, 1.0f32, col_concrete())
+    // `A3` sector stencil in ochre, right-aligned in the title band.
+    let a3_w = snap(28.0f32 * u) + 4.0f32
+    let a3 = ui_im.rect(frame.x + frame.w - a3_w - 3.0f32, frame.y + 3.0f32, a3_w, snap(24.0f32 *
+        u) - 6.0f32)
+    ui_im.draw.rect_filled(mut ctx, a3, col_ochre())
+    label_c(mut ctx, mut t, "A3", a3.x + a3.w * 0.5f32, a3.y + (a3.h - 8.0f32) * 0.5f32, 1.0f32,
+        col_ink())
+    let _ = ui_im.layout.push_clip(mut ctx, well)
+    // Ground: sunlit concrete; team halves bordered by thin faction bands at the HQ edges.
+    ui_im.draw.rect_filled(mut ctx, well, col_concrete())
+    ui_im.draw.rect_filled(mut ctx, ui_im.rect(well.x, well.y, well.w, 3.0f32), col_cobalt())
+    ui_im.draw.rect_filled(mut ctx, ui_im.rect(well.x, well.y + well.h - 3.0f32, well.w, 3.0f32),
+        col_red())
+    // Canal band (RIVET FIELD), cobalt water.
+    let c0 = minimap_point(well, 0.0f32, vox_m(conquest_map.RIVER_Z_MIN))
+    let c1 = minimap_point(well, 0.0f32, vox_m(conquest_map.RIVER_Z_MAX))
+    let canal = ui_im.rect(well.x, c0.y, well.w, c1.y - c0.y)
+    ui_im.draw.rect_filled(mut ctx, canal, ui_im.color_with_alpha(col_cobalt(), 200u8))
+    // Signal-red RIVET FIELD truss bridge and terracotta footbridge spanning the canal.
+    let rb0 = minimap_point(well, vox_m(map.road_bridge_x0), 0.0f32)
+    let rb1 = minimap_point(well, vox_m(map.road_bridge_x1), 0.0f32)
+    let bridge_w = if float.gt(rb1.x - rb0.x, 3.0f32) {
+        rb1.x - rb0.x
+    } else {
+        3.0f32
+    }
+    ui_im.draw.rect_filled(mut ctx, ui_im.rect(rb0.x, canal.y - 2.0f32, bridge_w, canal.h + 4.0f32),
+        col_red())
+    let fb0 = minimap_point(well, vox_m(map.footbridge_x0), 0.0f32)
+    let fb1 = minimap_point(well, vox_m(map.footbridge_x1), 0.0f32)
+    let foot_w = if float.gt(fb1.x - fb0.x, 2.0f32) {
+        fb1.x - fb0.x
+    } else {
+        2.0f32
+    }
+    ui_im.draw.rect_filled(mut ctx, ui_im.rect(fb0.x, canal.y - 1.0f32, foot_w, canal.h + 2.0f32),
+        col_terracotta())
+    label_c(mut ctx, mut t, "RIVET FIELD", canal.x + canal.w * 0.5f32, canal.y + (canal.h -
+        8.0f32) * 0.5f32, 1.0f32, col_concrete())
+    // Watchtower block (ink).
+    let wt = minimap_point(well, vox_m(map.watchtower_x0), vox_m(map.watchtower_z0))
+    ui_im.draw.rect_filled(mut ctx, ui_im.rect(wt.x, wt.y, 6.0f32, 6.0f32), col_ink())
+    // Flags: owner-colored squares with letters, from the live view model.
+    let fs = snap(14.0f32 * u) + 4.0f32
+    for i in 0u64 .. client_core.HUD_FLAG_COUNT {
+        let f = vm.flags[i]
+        let p = minimap_point(well, f.pos_x, f.pos_z)
+        let fr = ui_im.rect(snap(p.x - fs * 0.5f32), snap(p.y - fs * 0.5f32), fs, fs)
+        ui_im.draw.rect_filled(mut ctx, ui_im.layout.inset_rect(fr, -1.0f32), col_ink())
+        ui_im.draw.rect_filled(mut ctx, fr, team_color(f.owner_team))
+        list.clear(mut t)
+        list.push(mut t, flag_letter(f.id))
+        draw_t(mut ctx, t, fr.x + (fs - 8.0f32) * 0.5f32, fr.y + (fs - 8.0f32) * 0.5f32, 1.0f32,
+            if f.owner_team == game_rules.TEAM_NONE_U8 {
+            col_ink()
+        } else {
+            col_concrete()
+        })
+    }
+    // Replicated entities from the view model (team unknown on the wire -> ink dots).
+    let ms = snap(5.0f32 * u) + 1.0f32
+    let mut self_x: f32 = map_extent_x_m() * 0.5f32
+    let mut self_z: f32 = map_extent_z_m() * 0.5f32
+    let mut self_yaw: u16 = 0u16
+    let mc: u64 = int.widen(vm.minimap_count)
+    for i in 0u64 .. client_core.MINIMAP_MAX_MARKERS {
+        if i >= mc {
+            break
+        }
+        let m = vm.minimap[i]
+        if m.kind == client_core.MINIMAP_SELF {
+            self_x = m.x
+            self_z = m.z
+            self_yaw = m.yaw_q16
+        } else if m.kind == client_core.MINIMAP_ENTITY {
+            let p = minimap_point(well, m.x, m.z)
+            let col = if m.team == game_rules.TEAM_NONE_U8 {
+                col_ink()
+            } else if m.team == x.local_team {
+                col_cobalt()
+            } else {
+                col_red()
+            }
+            ui_im.draw.rect_filled(mut ctx, ui_im.rect(p.x - ms * 0.5f32, p.y - ms * 0.5f32, ms,
+                ms), col)
+        }
+    }
+    // Contacts: squadmates (green), spotted enemies (red with ink keyline), vehicles (terracotta).
+    let cc: u64 = int.widen(x.contact_count)
+    for i in 0u64 .. MAP_CONTACTS {
+        if i >= cc {
+            break
+        }
+        let ct = x.contacts[i]
+        let p = minimap_point(well, ct.x, ct.z)
+        if ct.kind == CONTACT_VEHICLE {
+            let vw2 = ms * 2.2f32
+            let vh2 = ms * 1.4f32
+            ui_im.draw.rect_filled(mut ctx, ui_im.rect(p.x - vw2 * 0.5f32, p.y - vh2 * 0.5f32, vw2,
+                vh2), col_terracotta())
+        } else if ct.kind == CONTACT_ENEMY {
+            let er = ui_im.rect(p.x - ms * 0.6f32, p.y - ms * 0.6f32, ms * 1.2f32, ms * 1.2f32)
+            ui_im.draw.rect_filled(mut ctx, ui_im.layout.inset_rect(er, -1.0f32), col_ink())
+            ui_im.draw.rect_filled(mut ctx, er, col_red())
+        } else {
+            ui_im.draw.rect_filled(mut ctx, ui_im.rect(p.x - ms * 0.6f32, p.y - ms * 0.6f32, ms *
+                1.2f32, ms * 1.2f32), col_green())
+        }
+    }
+    // Local player: ochre heading triangle (yaw_q16: 0 = north, clockwise).
+    let sp = minimap_point(well, self_x, self_z)
+    let yq: f32 = float.from_int(self_yaw)
+    let yaw = yq / 65536.0f32 * math3d.TAU
+    let fx = std.float.sin_f32(yaw)
+    let fy = -std.float.cos_f32(yaw)
+    let size = snap(9.0f32 * u) + 3.0f32
+    let tip = math3d.Vec2(x: sp.x + fx * size, y: sp.y + fy * size)
+    let bl = math3d.Vec2(x: sp.x - fx * size * 0.6f32 - fy * size * 0.6f32, y: sp.y - fy * size *
+        0.6f32 + fx * size * 0.6f32)
+    let br = math3d.Vec2(x: sp.x - fx * size * 0.6f32 + fy * size * 0.6f32, y: sp.y - fy * size *
+        0.6f32 - fx * size * 0.6f32)
+    ui_im.draw.line_segment(mut ctx, tip, bl, 3.0f32, col_ochre())
+    ui_im.draw.line_segment(mut ctx, bl, br, 3.0f32, col_ochre())
+    ui_im.draw.line_segment(mut ctx, br, tip, 3.0f32, col_ochre())
+    ui_im.draw.rect_filled(mut ctx, ui_im.rect(sp.x - 2.0f32, sp.y - 2.0f32, 4.0f32, 4.0f32),
+        col_ink())
+    ui_im.layout.pop_clip(mut ctx)
+    ui_im.draw.rect_stroke(mut ctx, frame, 2.0f32, col_concrete())
+}
