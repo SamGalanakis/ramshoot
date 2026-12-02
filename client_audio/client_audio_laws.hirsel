@@ -1,0 +1,332 @@
+// Ramshoot — Client Audio Laws (Lane 14004a):
+// - Law 1: A8 Hall vs Outdoor Reverb on `SWISS WORKS` (`A3`) + `RIVET FIELD` inside `bound bytes 0`.
+// - Law 2: Dynamic RPG-7 Wall Breach Restores Exact L0/AND-Mip Line-of-Sound.
+// - Law 3: 6-Talker Opus 1.5.2 VoIP (12 kb/s Squad + Proximity) + Spatial SFX + Miniaudio Null-Backend Pump.
+fn require(cond: bool, msg: String) -> Result[(), String] {
+    if cond {
+        Ok(())
+    } else {
+        Error(clone(msg))
+    }
+}
+
+fn synth_voice_tone_f32(freq_hz: f64, amp: f64, frames: u64) -> Bytes {
+    let mut out = alloc_zero_bytes(frames * 4u64)
+    let two_pi: f64 = 6.28318530717958647692
+    for i in 0u64 .. frames {
+        let fi: f64 = float.from_int(i)
+        let t = fi / 48000.0
+        // Fundamental + 2nd harmonic so Opus SILK/Hybrid speech encoder has rich harmonic energy.
+        let s = (std.float.sin(two_pi * freq_hz * t) * 0.75 + std.float.sin(two_pi * freq_hz * 2.0 *
+            t) * 0.25) * amp
+        write_f32_le(mut out, i, float.narrow(s))
+    }
+    out
+}
+
+/// Law 1 (`A8` Hall vs Outdoor Reverb on `SWISS WORKS` `A3`):
+/// Listener inside a `SWISS WORKS` brutalist concrete hall measures significantly higher reverb
+/// wetness, lower outdoor openness, and shorter mean free path / early reflection delay than a
+/// listener standing out on the open `RIVET FIELD` bridge; hot step runs strictly in `bound bytes 0`.
+@test
+fn law_a8_hall_vs_outdoor_reverb_on_swiss_works() -> Result[(), String] {
+    let g = conquest_map.generate_riverfront_map(0x14004a001u64)
+    // Inside `SWISS WORKS` `A3` North Industrial Hall West Wing (x=84..112, z=32..56, ground floor y=8..15).
+    // Center at voxel (98, 11, 44) => (49.0 m, 5.5 m, 22.0 m).
+    let hall_listener = conquest_map.voxel_to_meters(98i32, 11i32, 44i32)
+    // Standing out on the open `RIVET FIELD` Signal Red steel truss bridge (Flag C: x=128, y=17, z=128).
+    let bridge_listener = conquest_map.voxel_to_meters(128i32, 17i32, 128i32)
+    let bounded = bound bytes 0 {
+        let hall = probe_listener_reverb(g.world, hall_listener, REVERB_PROBE_MAX_DIST_M)
+        let bridge = probe_listener_reverb(g.world, bridge_listener, REVERB_PROBE_MAX_DIST_M)
+        (hall, bridge)
+    }
+    let Ok((hall, bridge)) = bounded else {
+        return Error("bound bytes 0 refused A8 reverb probe hot step")
+    }
+    require(hall.ray_count == 16u32 && bridge.ray_count == 16u32,
+        "A8 reverb probe must cast 16 deterministic unit-sphere rays")?
+    require(hall.hits > bridge.hits,
+        "SWISS WORKS hall must register more surrounding surface hits than open RIVET FIELD bridge")?
+    require(float.lt(hall.outdoor_openness, bridge.outdoor_openness),
+        "SWISS WORKS hall must have lower outdoor openness than open RIVET FIELD bridge")?
+    require(float.gt(hall.reverb_wet_gain, bridge.reverb_wet_gain + 0.25f32),
+        "SWISS WORKS concrete hall must measure significantly higher reverb wetness than RIVET FIELD bridge")?
+    require(float.lt(hall.mean_free_path_m, bridge.mean_free_path_m),
+        "SWISS WORKS hall must have shorter mean free path than open RIVET FIELD bridge")?
+    require(float.lt(hall.early_reflection_delay_ms, bridge.early_reflection_delay_ms),
+        "SWISS WORKS hall must have shorter early reflection delay than open RIVET FIELD bridge")?
+    require(float.gt(hall.decay_sec, bridge.decay_sec),
+        "SWISS WORKS hall must have longer RT60 decay than open RIVET FIELD bridge")
+}
+
+/// Law 2 (Dynamic Destruction Restores Line-of-Sound):
+/// Intact concrete wall between shooter and listener strongly occludes audio (low transmission,
+/// low-pass cutoff lowered in `hirsel.ai/miniaudio`); carving an RPG-7 breach hole through that
+/// concrete wall restores clear unobstructed direct transmission (`bound bytes 0` hot probe).
+@test
+fn law_dynamic_destruction_restores_line_of_sound(audio_f: Foreign[miniaudio.Audio]) -> Result[(),
+    String] {
+    let mut g = conquest_map.generate_riverfront_map(0x14004a002u64)
+    let mut d = conquest_map.new_destruction_state(g.world, g.mats)
+    // Verify material acoustic weight ordering: concrete > brick > wood > glass.
+    let w_conc = g.mats.acoustic_weight_fp[int.widen(conquest_map.MAT_CONCRETE)]
+    let w_brick = g.mats.acoustic_weight_fp[int.widen(conquest_map.MAT_BRICK)]
+    let w_wood = g.mats.acoustic_weight_fp[int.widen(conquest_map.MAT_WOOD)]
+    let w_glass = g.mats.acoustic_weight_fp[int.widen(conquest_map.MAT_GLASS)]
+    require(w_conc > w_brick && w_brick > w_wood && w_wood > w_glass,
+        "acoustic material weights must satisfy concrete > brick > wood > glass")?
+    // SE 2-story concrete hall (`x=184..216, z=160..186`), intact MAT_CONCRETE South wall at
+    // x=193, y=11, z=184..186 (strictly between windows 189..192 and 195..198).
+    require(voxel.world_material(g.world, 193i32, 11i32, 184i32) == conquest_map.MAT_CONCRETE,
+        "expected intact MAT_CONCRETE wall at (193, 11, 184)")?
+    require(voxel.world_material(g.world, 193i32, 11i32, 185i32) == conquest_map.MAT_CONCRETE,
+        "expected intact MAT_CONCRETE wall at (193, 11, 185)")?
+    let shooter_m = math3d.vec3.new(96.75f32, 5.75f32, 90.25f32) // voxel (193.5, 11.5, 180.5)
+    let listener_m = math3d.vec3.new(96.75f32, 5.75f32, 95.25f32) // voxel (193.5, 11.5, 190.5)
+    // 1. Probe occlusion before RPG-7 breach strictly inside `bound bytes 0`.
+    let before_res = bound bytes 0 {
+        probe_source_occlusion(g.world, g.mats, shooter_m, listener_m)
+    }
+    let Ok(occ_before) = before_res else {
+        return Error("bound bytes 0 refused pre-breach occlusion probe")
+    }
+    require(occ_before.occluded && occ_before.solid_voxels >= 2u32,
+        "intact 2-voxel concrete wall must occlude sound ray")?
+    require(float.lt(occ_before.transmission, 0.50f32),
+        "concrete wall must strongly attenuate direct transmission")?
+    require(float.lt(occ_before.lowpass_cutoff_hz, 8000.0f32),
+        "concrete wall must significantly lower low-pass cutoff")?
+    // Wire into real `hirsel.ai/miniaudio` mixer occlusion filter and verify cutoff drop.
+    let Ok(take mixer0) = miniaudio.create_mixer(audio_f, 4u64) else {
+        return Error("miniaudio.create_mixer failed")
+    }
+    let mut mixer = take mixer0
+    let Ok(ma_cutoff_before) = miniaudio.set_voice_occlusion(mut mixer, 0u64,
+        occ_before.weighted_thickness) else {
+        miniaudio.destroy_mixer(take mixer)
+        return Error("miniaudio.set_voice_occlusion failed before breach")
+    }
+    require(float.lt(ma_cutoff_before, 8000.0f32),
+        "miniaudio voice low-pass cutoff must drop behind concrete wall")?
+    // 1b. OR-mip zero-false-muffling check: carve a single 1-voxel slit through a separate solid
+    // concrete wall section (x=187, y=11, z=184..186) so its 4x4x4 brick still has OR-mip = 1
+    // (surrounding voxels remain solid concrete) while AND-mip = 0 and L0 along the ray is air.
+    let _ = voxel.world_set_voxel(mut g.world, 187i32, 11i32, 184i32, voxel.MAT_AIR)
+    let _ = voxel.world_set_voxel(mut g.world, 187i32, 11i32, 185i32, voxel.MAT_AIR)
+    let slit_src = math3d.vec3.new(93.75f32, 5.75f32, 90.25f32) // voxel (187.5, 11.5, 180.5)
+    let slit_dst = math3d.vec3.new(93.75f32, 5.75f32, 95.25f32) // voxel (187.5, 11.5, 190.5)
+    let slit_res = bound bytes 0 {
+        probe_source_occlusion(g.world, g.mats, slit_src, slit_dst)
+    }
+    let Ok(occ_slit) = slit_res else {
+        miniaudio.destroy_mixer(take mixer)
+        return Error("bound bytes 0 refused OR-mip peephole occlusion probe")
+    }
+    require(!occ_slit.occluded && occ_slit.solid_voxels == 0u32,
+        "1-voxel peephole inside a partially-solid brick (OR-mip=1) must NEVER cause false muffling")?
+    // 2. Fire RPG-7 right into the concrete wall at (193, 11, 185) to carve a breach hole.
+    let breach_m = conquest_map.voxel_to_meters(193i32, 11i32, 185i32)
+    let exp = conquest_map.apply_weapon_explosion(mut g.world, mut d, g.mats, game_rules.WPN_RPG7,
+        breach_m)
+    require(exp.carved && exp.voxels_removed > 20u32,
+        "RPG-7 breach must carve concrete wall voxels")?
+    // 3. Re-probe occlusion after breach strictly inside `bound bytes 0`.
+    let after_res = bound bytes 0 {
+        probe_source_occlusion(g.world, g.mats, shooter_m, listener_m)
+    }
+    let Ok(occ_after) = after_res else {
+        miniaudio.destroy_mixer(take mixer)
+        return Error("bound bytes 0 refused post-breach occlusion probe")
+    }
+    require(!occ_after.occluded && occ_after.solid_voxels == 0u32,
+        "RPG-7 breach hole must restore unobstructed line-of-sound")?
+    require(float.ge(occ_after.transmission, 0.99f32),
+        "post-breach direct transmission must return to 1.0")?
+    let Ok(ma_cutoff_after) = miniaudio.set_voice_occlusion(mut mixer, 0u64,
+        occ_after.weighted_thickness) else {
+        miniaudio.destroy_mixer(take mixer)
+        return Error("miniaudio.set_voice_occlusion failed after breach")
+    }
+    miniaudio.destroy_mixer(take mixer)
+    require(float.ge(ma_cutoff_after, 19999.0f32),
+        "post-breach miniaudio cutoff must restore to full 20 kHz")
+}
+
+/// Law 3 (6-Talker Opus 1.5.2 VoIP Encode/Decode + Miniaudio Null-Backend Spatial Pump):
+/// Encodes 6 distinct synthetic voice frames via `hirsel.ai/opus_native` (48 kHz mono @ 12 kb/s),
+/// decodes all 6 through `client_core.VoipHookState` (3 Squad 2D radio + 3 Proximity 3D spatialized
+/// with L0/AND-mip occlusion + A8 reverb), mixes procedural FPS SFX, and pumps stereo PCM frames
+/// cleanly through `hirsel.ai/miniaudio` null-backend SPSC ring with verified non-silent RMS energy.
+@test
+fn law_6_talker_opus_voip_and_miniaudio_null_pump(
+    audio_f: Foreign[miniaudio.Audio],
+    opus_f: Foreign[opus_native.Opus],
+) -> Result[(), String] {
+    let g = conquest_map.generate_riverfront_map(0x14004a003u64)
+    let Ok(take eng0) = create_audio_engine(audio_f, true) else {
+        return Error("create_audio_engine failed")
+    }
+    let mut eng = take eng0
+    let Ok(take vp0) = create_voip_pipeline(opus_f) else {
+        destroy_audio_engine(take eng)
+        return Error("create_voip_pipeline failed")
+    }
+    let mut vp = take vp0
+    let mut hook = client_core.new_voip_hook_state(100u16)
+    // Position listener inside SWISS WORKS A3 hall so A8 reverb is active.
+    let listener_m = conquest_map.voxel_to_meters(98i32, 11i32, 44i32)
+    let Ok(reverb_env) = engine_update_listener(mut eng, g.world, listener_m, math3d.vec3.new(
+        0.0f32, 0.0f32, -1.0f32), math3d.vec3.zero()) else {
+        destroy_voip_pipeline(take vp)
+        destroy_audio_engine(take eng)
+        return Error("engine_update_listener failed")
+    }
+    require(float.gt(reverb_env.reverb_wet_gain, 0.35f32),
+        "listener inside SWISS WORKS hall must activate A8 reverb")?
+    // Verify local PTT outbound capture path through `client_core.VoipHookState`.
+    client_core.voip_set_ptt(mut hook, true)
+    let local_pcm = synth_voice_tone_f32(310.0, 0.45, VOIP_FRAME_SAMPLES)
+    let Ok(out_bytes) = voip_capture_and_queue(mut vp, mut hook, local_pcm, true) else {
+        destroy_voip_pipeline(take vp)
+        destroy_audio_engine(take eng)
+        return Error("voip_capture_and_queue failed")
+    }
+    require(out_bytes > 0u64 && out_bytes <= client_core.VOIP_FRAME_MAX_BYTES,
+        "12 kb/s Opus frame must fit inside 160-byte VoipFrame payload")?
+    let Some(popped_out) = client_core.voip_pop_outbound(mut hook) else {
+        destroy_voip_pipeline(take vp)
+        destroy_audio_engine(take eng)
+        return Error("expected queued outbound VoipFrame while PTT held")
+    }
+    require(popped_out.squad && popped_out.speaker_id == 100u16,
+        "outbound VoipFrame metadata mismatch")?
+    // Trigger procedural spatial SFX cues (rifle crack, explosion, 2D hit-marker).
+    let Ok(_) = engine_trigger_sfx(mut eng, g.world, g.mats, SfxRifleCrack, math3d.vec3.new(52.0f32,
+        5.5f32, 22.0f32), 0.5f32) else {
+        destroy_voip_pipeline(take vp)
+        destroy_audio_engine(take eng)
+        return Error("engine_trigger_sfx SfxRifleCrack failed")
+    }
+    let Ok(_) = engine_trigger_sfx(mut eng, g.world, g.mats, SfxHitMarker, listener_m,
+        0.35f32) else {
+        destroy_voip_pipeline(take vp)
+        destroy_audio_engine(take eng)
+        return Error("engine_trigger_sfx SfxHitMarker failed")
+    }
+    // 6 simultaneous remote talkers: 3 Squad (2D radio) + 3 Proximity (3D spatialized).
+    let speaker_ids: Inline[u16, 6] =[101u16, 102u16, 103u16, 201u16, 202u16, 203u16]
+    let freqs: Inline[f64, 6] =[220.0, 330.0, 440.0, 550.0, 660.0, 770.0]
+    let is_squad: Inline[bool, 6] =[true, true, true, false, false, false]
+    // Place proximity talkers around the listener inside/near the hall.
+    voip_set_speaker_position(mut vp, 201u16, math3d.vec3.new(51.5f32, 5.5f32, 22.0f32))
+    voip_set_speaker_position(mut vp, 202u16, math3d.vec3.new(46.5f32, 5.5f32, 20.5f32))
+    voip_set_speaker_position(mut vp, 203u16, math3d.vec3.new(49.0f32, 5.5f32, 25.0f32))
+    let mut spatial_accum = alloc_zero_bytes(AUDIO_BLOCK_FRAMES * 2u64 * 4u64)
+    let mut radio_accum = alloc_zero_bytes(AUDIO_BLOCK_FRAMES * 2u64 * 4u64)
+    // Start null-backend device and pump 4 consecutive 20 ms blocks (80 ms) so Opus SILK/Hybrid
+    // lookahead warms up and full energy reaches the null-backend SPSC ring.
+    let Ok(_) = engine_start(mut eng) else {
+        destroy_voip_pipeline(take vp)
+        destroy_audio_engine(take eng)
+        return Error("engine_start failed")
+    }
+    let mut total_pushed: u64 = 0u64
+    let mut last_block_rms: f64 = 0.0
+    for block in 0u32 .. 4u32 {
+        clear_pcm_bytes(mut spatial_accum)
+        clear_pcm_bytes(mut radio_accum)
+        for ti in 0u64 .. VOIP_MAX_TALKERS {
+            let pcm = synth_voice_tone_f32(freqs[ti], 0.45, VOIP_FRAME_SAMPLES)
+            let Ok(vframe) = voip_encode_frame(mut vp, speaker_ids[ti], int.truncate(block),
+                is_squad[ti], pcm) else {
+                let _ = engine_stop(mut eng)
+                destroy_voip_pipeline(take vp)
+                destroy_audio_engine(take eng)
+                return Error("voip_encode_frame failed")
+            }
+            require(vframe.len > 0u16, "encoded Opus frame must be non-empty")?
+            let ingested = client_core.voip_ingest_inbound(mut hook, vframe, block + 1u32)
+            require(ingested, "voip_ingest_inbound must accept all 6 simultaneous talkers")?
+        }
+        // Verify all 6 talker slots are simultaneously active in `client_core.VoipHookState`.
+        let mut active_talkers: u64 = 0u64
+        for si in 0u64 .. client_core.VOIP_TALKER_SLOTS {
+            if hook.talkers[si].active {
+                active_talkers += 1u64
+            }
+        }
+        require(active_talkers == 6u64, "all 6 VoipHookState talker slots must be active")?
+        let Ok(mixed_sfx) = engine_mix_sfx_into(mut eng, mut spatial_accum) else {
+            let _ = engine_stop(mut eng)
+            destroy_voip_pipeline(take vp)
+            destroy_audio_engine(take eng)
+            return Error("engine_mix_sfx_into failed")
+        }
+        let _ = mixed_sfx
+        let mixed_voip = voip_drain_and_mix(mut vp, mut hook, mut eng, g.world, g.mats,
+            mut spatial_accum, mut radio_accum)?
+        require(mixed_voip == 6u64, "must decode and mix all 6 VoIP talkers per block")?
+        // Apply A8 reverb to spatial bus (SFX + proximity VoIP), then sum dry 2D squad radio.
+        let Ok(_) = miniaudio.apply_reverb(mut eng.mixer, mut spatial_accum) else {
+            let _ = engine_stop(mut eng)
+            destroy_voip_pipeline(take vp)
+            destroy_audio_engine(take eng)
+            return Error("miniaudio.apply_reverb failed")
+        }
+        mix_dry_radio_into_master(mut spatial_accum, radio_accum, AUDIO_BLOCK_FRAMES)
+        last_block_rms = stereo_rms(spatial_accum, AUDIO_BLOCK_FRAMES)
+        let Ok(pushed) = miniaudio.push_playback(mut eng.dev, spatial_accum) else {
+            let _ = engine_stop(mut eng)
+            destroy_voip_pipeline(take vp)
+            destroy_audio_engine(take eng)
+            return Error("miniaudio.push_playback failed")
+        }
+        require(pushed == AUDIO_BLOCK_FRAMES, "SPSC ring must accept all 960 frames")?
+        total_pushed += pushed
+    }
+    // Pull consumed frames from the miniaudio null-backend callback thread and verify non-silent RMS.
+    let target_frames = AUDIO_BLOCK_FRAMES * 2u64
+    let mut consumed_frames: u64 = 0u64
+    let mut consumed_energy_sq: f64 = 0.0
+    let mut pull_buf = alloc_zero_bytes(AUDIO_BLOCK_FRAMES * 2u64 * 4u64)
+    let mut spins: u64 = 0u64
+    while consumed_frames < target_frames && spins < 5000000u64 {
+        let Ok(got) = engine_pull_null_consumed(mut eng, mut pull_buf) else {
+            let _ = engine_stop(mut eng)
+            destroy_voip_pipeline(take vp)
+            destroy_audio_engine(take eng)
+            return Error("engine_pull_null_consumed failed")
+        }
+        if got > 0u64 {
+            let samples = got * 2u64
+            for k in 0u64 .. samples {
+                let s = float.widen(read_f32_le(pull_buf, k))
+                consumed_energy_sq += s * s
+            }
+            consumed_frames += got
+        }
+        spins += 1u64
+    }
+    let Ok(stats) = engine_stats(eng) else {
+        let _ = engine_stop(mut eng)
+        destroy_voip_pipeline(take vp)
+        destroy_audio_engine(take eng)
+        return Error("engine_stats failed")
+    }
+    let _ = engine_stop(mut eng)
+    let decoded_total = vp.frames_decoded
+    let squad_total = vp.squad_frames_mixed
+    let prox_total = vp.proximity_frames_mixed
+    destroy_voip_pipeline(take vp)
+    destroy_audio_engine(take eng)
+    require(total_pushed == AUDIO_BLOCK_FRAMES * 4u64, "expected 3840 frames pushed")?
+    require(decoded_total == 24u64 && squad_total == 12u64 && prox_total == 12u64,
+        "expected 24 decoded frames (12 squad + 12 proximity)")?
+    require(stats.playback_overruns == 0u64, "zero playback overruns expected")?
+    require(consumed_frames >= target_frames,
+        "null-backend callback must consume pushed stereo PCM frames")?
+    let consumed_rms = std.float.sqrt(consumed_energy_sq / float.from_int(consumed_frames * 2u64))
+    require(float.gt(last_block_rms, 0.01) && float.gt(consumed_rms, 0.01),
+        "pumped 6-talker VoIP + SFX stereo PCM must have non-silent RMS energy (> 0.01)")
+}

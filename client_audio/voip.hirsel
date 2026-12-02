@@ -1,0 +1,280 @@
+// Ramshoot — 6-Talker Opus 1.5.2 VoIP Pipeline wired to `client_core.VoipHookState`,
+// `hirsel.ai/opus_native`, `hirsel.ai/miniaudio`, and A8 Voxel Acoustics.
+// - 48 kHz mono, 20 ms frames (960 samples), 12 kb/s target bitrate, in-band FEC + DTX.
+// - Squad channel: clear 2D radio mix (zero spatial attenuation/occlusion).
+// - Proximity channel: 3D HRTF spatialized with exact L0/AND-mip occlusion + A8 reverb.
+pub const VOIP_SAMPLE_RATE: u64 = 48000u64
+
+pub const VOIP_FRAME_SAMPLES: u64 = 960u64
+
+pub const VOIP_TARGET_BITRATE_BPS: i32 = 12000i32
+
+pub const VOIP_COMPLEXITY: i32 = 8i32
+
+pub const VOIP_EXPECTED_LOSS_PCT: i32 = 10i32
+
+pub const VOIP_MAX_TALKERS: u64 = 6u64
+
+/// 6-talker Opus 1.5.2 VoIP encoder/decoder state integrated with `client_core.VoipHookState`.
+// Hirsel gap (upstream hirsel.ai/opus_native@207d8266): `opus_native` wraps libopus 1.5.2
+// with bitrate/complexity/FEC/DTX/packet_loss_percent ctls, but does not yet expose Opus 1.5
+// DRED (`OPUS_SET_DRED_DURATION` / `opus_dred_decoder_*`) or LACE/OSCE neural enhancement ctls.
+// We configure 12 kb/s + in-band FEC + DTX + 10% expected loss today and will enable DRED/LACE
+// directly once exposed upstream.
+pub type VoipPipeline {
+    encoder: opus_native.Encoder,
+    decoders: List[opus_native.Decoder],
+    slot_speaker_ids: Inline[u16, 6],
+    slot_positions: Inline[math3d.Vec3, 6],
+    enc_scratch: Bytes,
+    dec_pcm_scratch: Bytes,
+    pkt_scratch: Bytes,
+    frames_encoded: u64,
+    frames_decoded: u64,
+    squad_frames_mixed: u64,
+    proximity_frames_mixed: u64,
+    total_encoded_bytes: u64,
+}
+
+pub fn create_voip_pipeline(opus_f: Foreign[opus_native.Opus]) -> Result[VoipPipeline,
+    opus_native.Error] {
+    let mut enc = opus_native.encoder(opus_f, Mono)?
+    opus_native.set_bitrate(mut enc, VOIP_TARGET_BITRATE_BPS)?
+    opus_native.set_complexity(mut enc, VOIP_COMPLEXITY)?
+    opus_native.set_fec(mut enc, true)?
+    opus_native.set_dtx(mut enc, true)?
+    opus_native.set_packet_loss_percent(mut enc, VOIP_EXPECTED_LOSS_PCT)?
+    let mut decoders: List[opus_native.Decoder] = list.with_capacity(VOIP_MAX_TALKERS)
+    for _ in 0u64 .. VOIP_MAX_TALKERS {
+        let dec = match opus_native.decoder(opus_f, Mono) {
+            Ok(take d) => take d,
+            Error(e) => {
+                opus_native.destroy_encoder(take enc)
+                return Error(e)
+            },
+        }
+        list.push(mut decoders, take dec)
+    }
+    Ok(VoipPipeline(
+        encoder: take enc,
+        decoders: take decoders,
+        slot_speaker_ids: [game_rules.INVALID_PLAYER_ID; 6],
+        slot_positions: [math3d.vec3.zero(); 6],
+        enc_scratch: alloc_zero_bytes(client_core.VOIP_FRAME_MAX_BYTES),
+        dec_pcm_scratch: alloc_zero_bytes(VOIP_FRAME_SAMPLES * 4u64),
+        pkt_scratch: list.with_capacity(client_core.VOIP_FRAME_MAX_BYTES),
+        frames_encoded: 0u64,
+        frames_decoded: 0u64,
+        squad_frames_mixed: 0u64,
+        proximity_frames_mixed: 0u64,
+        total_encoded_bytes: 0u64,
+    ))
+}
+
+pub fn destroy_voip_pipeline(take vp: VoipPipeline) {
+    let VoipPipeline(encoder: take enc, decoders: take decs, ..) = take vp
+    opus_native.destroy_encoder(take enc)
+    let _ = take decs
+}
+
+/// Registers or updates a remote speaker's world position (in meters) for proximity 3D audio.
+pub fn voip_set_speaker_position(mut vp: VoipPipeline, speaker_id: u16, pos_m: math3d.Vec3) {
+    let slot = resolve_speaker_slot(mut vp, speaker_id)
+    vp.slot_positions[slot] = pos_m
+}
+
+fn resolve_speaker_slot(mut vp: VoipPipeline, speaker_id: u16) -> u64 {
+    let mut free: u64 = VOIP_MAX_TALKERS
+    for i in 0u64 .. VOIP_MAX_TALKERS {
+        if vp.slot_speaker_ids[i] == speaker_id {
+            return i
+        }
+        if vp.slot_speaker_ids[i] == game_rules.INVALID_PLAYER_ID && free == VOIP_MAX_TALKERS {
+            free = i
+        }
+    }
+    let chosen = if free < VOIP_MAX_TALKERS {
+        free
+    } else {
+        let sid_u64: u64 = int.widen(speaker_id)
+        sid_u64 % VOIP_MAX_TALKERS
+    }
+    vp.slot_speaker_ids[chosen] = speaker_id
+    chosen
+}
+
+/// Encodes one 20 ms (960-sample) mono f32 PCM frame at 12 kb/s into a `client_core.VoipFrame`.
+pub fn voip_encode_frame(
+    mut vp: VoipPipeline,
+    speaker_id: u16,
+    seq: u16,
+    squad: bool,
+    mono_f32_pcm: Bytes,
+) -> Result[client_core.VoipFrame, opus_native.Error] {
+    let written = opus_native.encode_f32(mut vp.encoder, mono_f32_pcm, mut vp.enc_scratch)?
+    let mut payload: Inline[u8, 160] =[0u8; 160]
+    let copy_len = if written > client_core.VOIP_FRAME_MAX_BYTES {
+        client_core.VOIP_FRAME_MAX_BYTES
+    } else {
+        written
+    }
+    for i in 0u64 .. copy_len {
+        payload[i] = vp.enc_scratch[i]
+    }
+    vp.frames_encoded += 1u64
+    vp.total_encoded_bytes += written
+    Ok(client_core.VoipFrame(
+        seq: seq,
+        speaker_id: speaker_id,
+        squad: squad,
+        len: int.truncate(copy_len),
+        payload: payload,
+    ))
+}
+
+/// Captures one 20 ms mono f32 PCM frame, encodes it with Opus 1.5.2 @ 12 kb/s, and pushes it
+/// into `client_core.VoipHookState`'s outbound queue while PTT is held.
+pub fn voip_capture_and_queue(
+    mut vp: VoipPipeline,
+    mut hook: client_core.VoipHookState,
+    mono_f32_pcm: Bytes,
+    squad: bool,
+) -> Result[u64, opus_native.Error] {
+    let written = opus_native.encode_f32(mut vp.encoder, mono_f32_pcm, mut vp.enc_scratch)?
+    let mut payload: Inline[u8, 160] =[0u8; 160]
+    let copy_len = if written > client_core.VOIP_FRAME_MAX_BYTES {
+        client_core.VOIP_FRAME_MAX_BYTES
+    } else {
+        written
+    }
+    for i in 0u64 .. copy_len {
+        payload[i] = vp.enc_scratch[i]
+    }
+    let queued = client_core.voip_push_outbound(mut hook, payload, int.truncate(copy_len), squad)
+    if queued {
+        vp.frames_encoded += 1u64
+        vp.total_encoded_bytes += written
+        Ok(copy_len)
+    } else {
+        Ok(0u64)
+    }
+}
+
+/// Drains all inbound frames from `client_core.VoipHookState`, decodes each talker through its
+/// dedicated Opus 1.5.2 decoder slot (up to 6 simultaneous talkers), and mixes:
+/// - **Proximity talkers** into `spatial_accum` (3D HRTF + exact L0/AND-mip occlusion; receives A8 reverb).
+/// - **Squad talkers** into `radio_accum` (clear 2D radio mix; no occlusion, no room reverb).
+pub fn voip_drain_and_mix(
+    mut vp: VoipPipeline,
+    mut hook: client_core.VoipHookState,
+    mut eng: AudioEngine,
+    world: voxel.World,
+    mats: voxel.MaterialTable,
+    mut spatial_accum: Bytes,
+    mut radio_accum: Bytes,
+) -> Result[u64, String] {
+    let mut mixed: u64 = 0u64
+    loop {
+        let Some(frame) = client_core.voip_pop_inbound(mut hook) else {
+            break
+        }
+        let pkt_len: u64 = int.widen(frame.len)
+        if pkt_len == 0u64 || pkt_len > client_core.VOIP_FRAME_MAX_BYTES {
+            continue
+        }
+        list.clear(mut vp.pkt_scratch)
+        for i in 0u64 .. pkt_len {
+            let _ = list.push_within(mut vp.pkt_scratch, frame.payload[i])
+        }
+        let slot = resolve_speaker_slot(mut vp, frame.speaker_id)
+        let Ok(decoded_samples) = opus_native.decode_f32(mut vp.decoders[slot], Some(clone(
+            vp.pkt_scratch)), mut vp.dec_pcm_scratch) else {
+            return Error("opus_native.decode_f32 failed on inbound VoIP frame")
+        }
+        if decoded_samples != VOIP_FRAME_SAMPLES {
+            return Error("unexpected decoded Opus frame sample count")
+        }
+        let voice_id = VOIP_VOICE_BASE + slot
+        if frame.squad {
+            // Squad channel: clear 2D radio mix at listener position, no attenuation or occlusion.
+            let Ok(_) = miniaudio.set_voice_spatial(
+                mut eng.mixer,
+                voice_id,
+                to_ma_vec3(eng.listener_pos),
+                miniaudio.Vec3(x: 0.0f32, y: 0.0f32, z: 0.0f32),
+                1.0f32,
+                100.0f32,
+                0.0f32,
+                0.0f32,
+                NoAttenuation,
+                0u64,
+            ) else {
+                return Error("miniaudio.set_voice_spatial failed for squad voice")
+            }
+            let Ok(_) = miniaudio.set_voice_flags(mut eng.mixer, voice_id, true, false,
+                0.7f32) else {
+                return Error("miniaudio.set_voice_flags failed for squad voice")
+            }
+            let Ok(_) = miniaudio.set_voice_occlusion(mut eng.mixer, voice_id, 0.0f32) else {
+                return Error("miniaudio.set_voice_occlusion failed for squad voice")
+            }
+            let Ok(_) = miniaudio.mix_add(mut eng.mixer, voice_id, vp.dec_pcm_scratch,
+                mut radio_accum) else {
+                return Error("miniaudio.mix_add failed for squad voice")
+            }
+            vp.squad_frames_mixed += 1u64
+        } else {
+            // Proximity channel: 3D HRTF spatialized with exact L0/AND-mip voxel occlusion.
+            let sp_pos = vp.slot_positions[slot]
+            let occ = probe_source_occlusion(world, mats, sp_pos, eng.listener_pos)
+            let Ok(_) = miniaudio.set_voice_spatial(
+                mut eng.mixer,
+                voice_id,
+                to_ma_vec3(sp_pos),
+                miniaudio.Vec3(x: 0.0f32, y: 0.0f32, z: 0.0f32),
+                1.5f32,
+                60.0f32,
+                1.0f32,
+                0.0f32,
+                Inverse,
+                64u64,
+            ) else {
+                return Error("miniaudio.set_voice_spatial failed for proximity voice")
+            }
+            let Ok(_) = miniaudio.set_voice_flags(mut eng.mixer, voice_id, true, true, 0.85f32 *
+                occ.transmission) else {
+                return Error("miniaudio.set_voice_flags failed for proximity voice")
+            }
+            let Ok(_) = miniaudio.set_voice_occlusion(mut eng.mixer, voice_id,
+                occ.weighted_thickness) else {
+                return Error("miniaudio.set_voice_occlusion failed for proximity voice")
+            }
+            let Ok(_) = miniaudio.mix_add(mut eng.mixer, voice_id, vp.dec_pcm_scratch,
+                mut spatial_accum) else {
+                return Error("miniaudio.mix_add failed for proximity voice")
+            }
+            vp.proximity_frames_mixed += 1u64
+        }
+        vp.frames_decoded += 1u64
+        mixed += 1u64
+    }
+    Ok(mixed)
+}
+
+/// Sums `radio_accum` (dry 2D squad VoIP) into `master_stereo` (post-reverb spatial mix) in place.
+pub fn mix_dry_radio_into_master(mut master_stereo: Bytes, radio_accum: Bytes, frames: u64) {
+    let total_samples = frames * 2u64
+    for i in 0u64 .. total_samples {
+        let m = read_f32_le(master_stereo, i)
+        let r = read_f32_le(radio_accum, i)
+        let sum = m + r
+        let clamped = if float.gt(sum, 1.0f32) {
+            1.0f32
+        } else if float.lt(sum, -1.0f32) {
+            -1.0f32
+        } else {
+            sum
+        }
+        write_f32_le(mut master_stereo, i, clamped)
+    }
+}
