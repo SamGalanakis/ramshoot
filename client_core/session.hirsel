@@ -1,0 +1,419 @@
+// Ramshoot client session over real UDP (lane 14003a).
+// `PendingConnection` runs the SipHash cookie + Fleet JoinTicket handshake as a non-blocking state
+// machine (so a single-threaded host can interleave its own work, e.g. a loopback server poll);
+// `finish_connection` derives the AEAD session and yields a `ClientSession` that per tick:
+// predicts + seals + sends the redundant input bundle, and on every Ch 2 snapshot applies Ch 1
+// carves to the replica, reconciles inside `bound bytes 0`, and refreshes the HUD model.
+pub const CLIENT_UDP_SLOTS: u32 = 16u32
+
+pub const CLIENT_UDP_SLOT_BYTES: u32 = 1536u32
+
+pub type ConnState = AwaitChallenge | AwaitConnect | Connected | Rejected(u8)
+
+pub type PendingConnection {
+    sock: UdpSocket,
+    server_addr: Addr,
+    state: ConnState,
+    client_nonce: u64,
+    desired_team: u8,
+    desired_class: u8,
+    ticket: fleet_control.JoinTicket,
+    cookie: u64,
+    response: server.ConnectResponse,
+    tx_buf: Bytes,
+    tx_meta: List[UdpTx],
+    rx_buf: Bytes,
+    rx_pkts: List[UdpPacket],
+    pkt: Bytes,
+}
+
+pub type SessionStats {
+    inputs_sent: u64,
+    snapshots: u64,
+    non_snapshot_packets: u64,
+    open_failures: u64,
+    decode_failures: u64,
+    ch0_events: u64,
+    carves_applied: u64,
+    carved_voxels: u64,
+    highest_pkt_seq: u32,
+    lost_pkts: u64,
+    max_wire_bytes: u64,
+    bound_refusals: u64,
+    clock_hard_snaps: u64,
+    last_snap_hdr: netcode.types.SnapshotHeader,
+}
+
+pub type ClientSession {
+    sock: UdpSocket,
+    server_addr: Addr,
+    client_id: u16,
+    conn_id: u16,
+    tick_hz: u32,
+    net: netcode.transport.NetClient,
+    sealer: packet.Sealer,
+    opener: packet.Opener,
+    predictor: MovementPredictor,
+    replica: VoxelReplica,
+    clock_est: ServerClockEstimate,
+    iv: InterpView,
+    hud: HudModel,
+    voip: VoipHookState,
+    last_ch1_completed: u64,
+    stats: SessionStats,
+    tx_meta: List[UdpTx],
+    rx_buf: Bytes,
+    rx_pkts: List[UdpPacket],
+    pkt: Bytes,
+    open_plain: Bytes,
+    empty_extra: Bytes,
+}
+
+fn empty_snapshot_header() -> netcode.types.SnapshotHeader noalloc {
+    netcode.types.SnapshotHeader(server_tick: 0u32, input_queue_q4: 0i8, input_starved_bits: 0u8,
+        duel_count: 0u8, entity_count: 0u8)
+}
+
+fn send_datagram(mut sock: UdpSocket, to: Addr, data: Bytes, mut meta: List[UdpTx]) -> Result[(),
+    String] waits {
+    list.clear(mut meta)
+    let _ = list.push_within(mut meta, UdpTx(to: to, at: 0u64, len: list.len(data), ecn: 0u8))
+    match host.udp_send(mut sock, data, meta, Never) {
+        Ok(_) => Ok(()),
+        Error(_) => Error("client udp_send failed"),
+    }
+}
+
+fn copy_packet(src: Bytes, at: u64, len: u64, mut out: Bytes) {
+    list.clear(mut out)
+    for i in 0u64 .. len {
+        let _ = list.push_within(mut out, src[at + i])
+    }
+}
+
+// Opens a client socket and sends the padded PKT_CHALLENGE_REQ.
+pub fn begin_connection(network: Net, server_addr: Addr, take ticket: fleet_control.JoinTicket,
+    client_nonce: u64, desired_team: u8, desired_class: u8) -> Result[PendingConnection,
+    String] waits {
+    let opts = UdpOptions(slots: CLIENT_UDP_SLOTS, slot_bytes: CLIENT_UDP_SLOT_BYTES)
+    let Ok(take sock_r) = host.udp_open(network, false, opts) else {
+        return Error("client udp_open failed")
+    }
+    let slots: u64 = int.widen(CLIENT_UDP_SLOTS)
+    let slot_bytes: u64 = int.widen(CLIENT_UDP_SLOT_BYTES)
+    let mut pc = PendingConnection(
+        sock: take sock_r,
+        server_addr: server_addr,
+        state: AwaitChallenge,
+        client_nonce: client_nonce,
+        desired_team: desired_team,
+        desired_class: desired_class,
+        ticket: take ticket,
+        cookie: 0u64,
+        response: server.ConnectResponse(accepted: false, reject_reason: 0u8, client_nonce: 0u64,
+            server_nonce: 0u64, client_id: 0u16, conn_id: 0u16, server_tick: 0u32),
+        tx_buf: list.with_capacity(server.SERVER_MAX_DATAGRAM_BYTES),
+        tx_meta: list.with_capacity(1u64),
+        rx_buf: list.with_capacity(slots * slot_bytes),
+        rx_pkts: list.with_capacity(slots),
+        pkt: list.with_capacity(slot_bytes),
+    )
+    let Ok(_) = netcode.wire.encode_challenge_request(mut pc.tx_buf, client_nonce) else {
+        let _ = take pc
+        return Error("encode_challenge_request failed")
+    }
+    let sent = send_datagram(mut pc.sock, pc.server_addr, pc.tx_buf, mut pc.tx_meta)
+    if let Error(_) = sent {
+        let _ = take pc
+        return Error("client udp_send failed")
+    }
+    Ok(take pc)
+}
+
+// Advances the handshake with whatever arrives before `timeout_ns`. Returns the new state.
+pub fn pending_poll(mut pc: PendingConnection, clk: Clock, timeout_ns: u64) -> Result[ConnState,
+    String] waits {
+    list.clear(mut pc.rx_buf)
+    list.clear(mut pc.rx_pkts)
+    let deadline = host.mono_ns(clk) + timeout_ns
+    let Ok(got) = host.udp_recv(mut pc.sock, mut pc.rx_buf, mut pc.rx_pkts, At(clk,
+        deadline)) else {
+        return Ok(pc.state)
+    }
+    for pi in 0u64 .. got {
+        let UdpPacket(at: p_at, len: p_len, ..) = pc.rx_pkts[pi]
+        copy_packet(pc.rx_buf, p_at, p_len, mut pc.pkt)
+        if p_len == 0u64 {
+            continue
+        }
+        let ptype = pc.pkt[0]
+        match pc.state {
+            AwaitChallenge => {
+                if ptype != netcode.types.PKT_CHALLENGE_RESP {
+                    continue
+                }
+                let Ok((echo_nonce, cookie)) = netcode.wire.decode_challenge_response(pc.pkt) else {
+                    continue
+                }
+                if echo_nonce != pc.client_nonce {
+                    continue
+                }
+                pc.cookie = cookie
+                let req = server.ConnectRequest(client_nonce: pc.client_nonce, cookie: cookie,
+                    desired_team: pc.desired_team, desired_class: pc.desired_class, ticket: clone(
+                    pc.ticket))
+                let _ = server.encode_connect_request(mut pc.tx_buf, take req)?
+                send_datagram(mut pc.sock, pc.server_addr, pc.tx_buf, mut pc.tx_meta)?
+                pc.state = AwaitConnect
+            },
+            AwaitConnect => {
+                if ptype != netcode.types.PKT_CONNECT_RESP {
+                    continue
+                }
+                let resp = server.decode_connect_response(pc.pkt)?
+                if resp.client_nonce != pc.client_nonce {
+                    continue
+                }
+                pc.response = resp
+                pc.state = if resp.accepted {
+                    Connected
+                } else {
+                    Rejected(resp.reject_reason)
+                }
+            },
+            Connected => {},
+            Rejected(_) => {}
+        }
+    }
+    Ok(pc.state)
+}
+
+// Derives the AEAD session from the accepted handshake and builds the full client session.
+pub fn finish_connection(take pc: PendingConnection, map_seed: u64, tick_hz: u32) -> Result[
+    ClientSession, String] {
+    let connected = match pc.state {
+        Connected => true,
+        AwaitChallenge => false,
+        AwaitConnect => false,
+        Rejected(_) => false
+    }
+    if !connected {
+        let _ = take pc
+        return Error("finish_connection before ConnectResponse accepted")
+    }
+    let PendingConnection(sock: take sock, server_addr, response, ticket: take ticket, client_nonce,
+        desired_team, desired_class, tx_meta: take tx_meta, rx_buf: take rx_buf,
+        rx_pkts: take rx_pkts, pkt: take pkt, ..) = take pc
+    let token = server.derive_session_token(ticket.mac, client_nonce, response.server_nonce)
+    let _ = take ticket
+    let Ok((take c_sealer, take c_opener, take s_sealer, take s_opener)) =
+        netcode.wire.make_token_crypto_pair(token) else {
+        let _ = take sock
+        return Error("make_token_crypto_pair failed")
+    }
+    let _ = take s_sealer
+    let _ = take s_opener
+    let cfg = server.ramshoot_net_config(tick_hz)
+    let net = netcode.transport.new_net_client(cfg, response.client_id, response.conn_id)
+    let replica = new_voxel_replica(map_seed)
+    let hud = new_hud_model(response.client_id, desired_team, desired_class, tick_hz,
+        replica.map.layout)
+    Ok(ClientSession(
+        sock: take sock,
+        server_addr: server_addr,
+        client_id: response.client_id,
+        conn_id: response.conn_id,
+        tick_hz: tick_hz,
+        net: take net,
+        sealer: take c_sealer,
+        opener: take c_opener,
+        predictor: new_movement_predictor(tick_hz, desired_class),
+        replica: take replica,
+        clock_est: new_server_clock_estimate(tick_hz),
+        iv: new_interp_view(),
+        hud: take hud,
+        voip: new_voip_hook_state(response.client_id),
+        last_ch1_completed: 0u64,
+        stats: SessionStats(inputs_sent: 0u64, snapshots: 0u64, non_snapshot_packets: 0u64,
+            open_failures: 0u64, decode_failures: 0u64, ch0_events: 0u64, carves_applied: 0u64,
+            carved_voxels: 0u64, highest_pkt_seq: 0u32, lost_pkts: 0u64, max_wire_bytes: 0u64,
+            bound_refusals: 0u64, clock_hard_snaps: 0u64, last_snap_hdr: empty_snapshot_header()),
+        tx_meta: take tx_meta,
+        rx_buf: take rx_buf,
+        rx_pkts: take rx_pkts,
+        pkt: take pkt,
+        open_plain: list.with_capacity(server.SERVER_MAX_DATAGRAM_BYTES),
+        empty_extra: list.with_capacity(0u64),
+    ))
+}
+
+// Real-time duration of the next fixed client tick: netcode's PI+D clock controller stretches or
+// shrinks it by up to 0.8 % (2.0 % in emergencies) to hold the server input-queue target depth.
+pub fn session_next_tick_dt_ns(s: ClientSession) -> u64 {
+    let hz: u64 = int.widen(s.tick_hz)
+    netcode.clock.scale_dt_ns(s.net.clock_ctrl, 1000000000u64 / hz)
+}
+
+// Hirsel gap (upstream hirsel.ai/netcode): `client_step_and_build_input` always runs netcode's own
+// `step_sim` predictor with no pluggable movement model, so the session predicts every tick twice
+// (netcode's discarded copy plus the physics capsule below).
+// One client tick: NetClient assigns the tick and builds the redundant input bundle, the local
+// predictor simulates it (capsule / hull / turret + weapon), then the packet is sealed and sent.
+pub fn session_send_input(mut s: ClientSession, clk: Clock, raw_cmd: netcode.types.InputCmd) ->
+    Result[netcode.types.InputCmd, String] waits {
+    let now_ns = host.mono_ns(clk)
+    let (off, frac) = interp_report_offset(s.iv)
+    let Ok((seq, _)) = netcode.transport.client_step_and_build_input(mut s.net, now_ns, raw_cmd,
+        off, frac) else {
+        return Error("client_step_and_build_input failed")
+    }
+    let mut cmd = raw_cmd
+    cmd.tick = s.net.client_tick
+    let mode = seat_mode_of(s.predictor.current.hull.vehicle_id, s.predictor.current.hull.seat_idx)
+    if seat_interpolates_hull(mode) {
+        let est = clock_estimate_server_tick(s.clock_est, now_ns)
+        if let Some((hx, hy, hz, hyaw)) = interp_vehicle_hull(s.net.remotes,
+            s.predictor.current.hull.vehicle_id, est) {
+            predictor_set_seat_hull(mut s.predictor, hx, hy, hz, hyaw)
+        }
+    }
+    let frame = predictor_step(mut s.predictor, s.replica.map.world, cmd)
+    hud_apply_weapon(mut s.hud, frame.weapon)
+    hud_tick(mut s.hud)
+    let Ok(_) = netcode.transport.client_seal_input(mut s.net, mut s.sealer, seq) else {
+        return Error("client_seal_input failed")
+    }
+    send_datagram(mut s.sock, s.server_addr, s.net.scratch.sealed, mut s.tx_meta)?
+    s.stats.inputs_sent += 1u64
+    Ok(cmd)
+}
+
+// Hirsel gap (upstream hirsel.ai/netcode): `client_handle_snapshot_payload` consumes Ch 0 without
+// surfacing its ControlEvents, so the session decodes the payload a second time with
+// `server.inspect_snapshot_channels` to feed the HUD.
+fn handle_snapshot(mut s: ClientSession, pkt_seq: u32, now_ns: u64) -> Result[(), String] {
+    let Ok(ch) = server.inspect_snapshot_channels(s.open_plain, pkt_seq) else {
+        s.stats.decode_failures += 1u64
+        return Error("inspect_snapshot_channels failed")
+    }
+    let Ok((snap_hdr, action)) = netcode.transport.client_handle_snapshot_payload(mut s.net,
+        pkt_seq, now_ns, 0.0f32, s.open_plain) else {
+        s.stats.decode_failures += 1u64
+        return Error("client_handle_snapshot_payload failed")
+    }
+    match action {
+        InitialSnap(_) => {
+            s.stats.clock_hard_snaps += 1u64
+        },
+        HitchSnap(_) => {
+            s.stats.clock_hard_snaps += 1u64
+        },
+        Slew => {}
+    }
+    if pkt_seq > s.stats.highest_pkt_seq {
+        if s.stats.highest_pkt_seq != 0u32 && pkt_seq > s.stats.highest_pkt_seq + 1u32 {
+            s.stats.lost_pkts += int.widen(pkt_seq - s.stats.highest_pkt_seq - 1u32)
+        }
+        s.stats.highest_pkt_seq = pkt_seq
+    }
+    clock_estimate_on_snapshot(mut s.clock_est, snap_hdr.server_tick, now_ns)
+    // Ch 1: a newly completed reliable block is one 12-byte VoxelCarveCmd for the replica.
+    if s.net.ch1_completed > s.last_ch1_completed {
+        s.last_ch1_completed = s.net.ch1_completed
+        if let Some(cmd) = server.decode_voxel_carve_cmd(s.net.reassembler.buf,
+            s.net.reassembler.total_bytes) {
+            let removed = replica_apply_carve(mut s.replica, cmd)
+            s.stats.carves_applied += 1u64
+            s.stats.carved_voxels += int.widen(removed)
+        }
+    }
+    // Own-player reconciliation (allocation-free, under `bound bytes 0`).
+    let rec = reconcile_bounded(mut s.predictor, s.replica.map.world, ch.own, s.net.client_tick)
+    match rec {
+        Ok(_) => {},
+        Error(()) => {
+            s.stats.bound_refusals += 1u64
+        }
+    }
+    // Ch 0 events -> HUD.
+    let n0: u64 = int.widen(ch.ch0_count)
+    for i in 0u64 .. n0 {
+        hud_apply_control_event(mut s.hud, ch.ch0_events[i])
+    }
+    s.stats.ch0_events += n0
+    hud_apply_own_state(mut s.hud, ch.own, snap_hdr.server_tick)
+    hud_apply_weapon(mut s.hud, s.predictor.current.weapon)
+    s.stats.snapshots += 1u64
+    s.stats.last_snap_hdr = snap_hdr
+    Ok(())
+}
+
+// Drains every datagram that arrives before `timeout_ns` (returns early once one snapshot has been
+// handled and the socket is empty). Returns the number of snapshots handled.
+pub fn session_poll(mut s: ClientSession, clk: Clock, timeout_ns: u64) -> Result[u64,
+    String] waits {
+    list.clear(mut s.rx_buf)
+    list.clear(mut s.rx_pkts)
+    let deadline = host.mono_ns(clk) + timeout_ns
+    let Ok(got) = host.udp_recv(mut s.sock, mut s.rx_buf, mut s.rx_pkts, At(clk, deadline)) else {
+        return Ok(0u64)
+    }
+    let mut handled: u64 = 0u64
+    for pi in 0u64 .. got {
+        let UdpPacket(at: p_at, len: p_len, ..) = s.rx_pkts[pi]
+        copy_packet(s.rx_buf, p_at, p_len, mut s.pkt)
+        if p_len > s.stats.max_wire_bytes {
+            s.stats.max_wire_bytes = p_len
+        }
+        let opened = netcode.wire.open_packet(s.opener, mut s.net.replay,
+            server.SERVER_MAX_DATAGRAM_BYTES, s.pkt, s.empty_extra, mut s.open_plain)
+        let Ok((hdr, _)) = opened else {
+            s.stats.open_failures += 1u64
+            continue
+        }
+        if hdr.pkt_type != netcode.types.PKT_SNAPSHOT {
+            s.stats.non_snapshot_packets += 1u64
+            continue
+        }
+        handle_snapshot(mut s, hdr.pkt_seq, host.mono_ns(clk))?
+        handled += 1u64
+    }
+    Ok(handled)
+}
+
+// Per render frame: rebuild the P3 interpolation view, minimap, VoIP talkers and net telemetry.
+pub fn session_render(mut s: ClientSession, clk: Clock) {
+    let now_ns = host.mono_ns(clk)
+    let est = clock_estimate_server_tick(s.clock_est, now_ns)
+    interp_render_all(mut s.iv, s.net.remotes, est, s.client_id)
+    let me = s.predictor.current
+    hud_set_minimap(mut s.hud, me.capsule.position.x, me.capsule.position.z, me.cmd.yaw_q16, s.iv)
+    voip_expire_talkers(mut s.voip, s.net.client_tick)
+    hud_apply_talkers(mut s.hud, s.voip)
+    let ctrl = s.net.clock_ctrl
+    let rtt_ns: f64 = ctrl.rtt.srtt_ns
+    let jit_ns: f64 = netcode.clock.one_way_jitter_ns(ctrl.rtt)
+    let recv: f64 = float.from_int(s.stats.snapshots)
+    let lost: f64 = float.from_int(s.stats.lost_pkts)
+    let loss = if float.gt(recv + lost, 0.0) {
+        lost / (recv + lost) * 100.0
+    } else {
+        0.0
+    }
+    s.hud.vm.net = NetTelemetry(
+        synced: ctrl.synced,
+        rtt_ms: float.narrow(rtt_ns / 1000000.0),
+        jitter_ms: float.narrow(jit_ns / 1000000.0),
+        loss_pct: float.narrow(loss),
+        clock_slew_pct: float.narrow((ctrl.relative_speed - 1.0) * 100.0),
+        target_depth_ticks: float.narrow(ctrl.target_depth_ticks),
+        duel_count: s.stats.last_snap_hdr.duel_count,
+        entity_count: s.iv.count,
+        reconcile_snaps: s.predictor.stats.snaps,
+        last_reconcile_error_m: s.predictor.stats.last_error_m,
+    )
+}
+
+pub fn close_session(take s: ClientSession) {
+    let _ = take s
+}

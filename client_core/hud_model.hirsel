@@ -1,0 +1,723 @@
+// Ramshoot client HUD model (lane 14003a).
+// - `WeaponPredictor`: a one-row `game_rules` weapon column driven by `game_rules.step_player_weapon`
+//   (fire cadence, recoil kick + recovery, ADS blend, tactical vs empty reload, ammo).
+// - `VoipHookState`: push-to-talk, squad vs proximity routing, 6 active-talker slots and an
+//   encrypted Opus frame pass-through queue (client_core never decodes audio).
+// - `HudViewModel`: the single read model 14003b (HUD) and 14004 (renderer) consume directly.
+pub const HIP_FOV_DEG: f32 = 90.0f32
+
+pub const KILLFEED_ROWS: u64 = 6u64
+
+pub const SCOREBOARD_ROWS: u64 = 8u64
+
+pub const VOIP_TALKER_SLOTS: u64 = 6u64
+
+pub const VOIP_QUEUE_FRAMES: u64 = 8u64
+
+pub const VOIP_FRAME_MAX_BYTES: u64 = 160u64
+
+pub const MINIMAP_MAX_MARKERS: u64 = 48u64
+
+pub const HUD_FLAG_COUNT: u64 = 5u64
+
+pub const HIT_MARKER_TTL_TICKS: u16 = 18u16
+
+pub const VOIP_TALKER_TIMEOUT_TICKS: u32 = 30u32
+
+pub const MINIMAP_SELF: u8 = 0u8
+
+pub const MINIMAP_ENTITY: u8 = 1u8
+
+pub const MINIMAP_FLAG: u8 = 2u8
+
+pub const MAX_TRACKED_PLAYERS: u64 = 254u64
+
+// ---------------------------------------------------------------------------------------------
+// Weapon predictor
+// ---------------------------------------------------------------------------------------------
+pub type WeaponPredictor {
+    ws: Columns[game_rules.WeaponStateRow],
+    class_id: u8,
+    tick_hz: u32,
+}
+
+pub fn empty_weapon_row() -> game_rules.WeaponStateRow {
+    game_rules.WeaponStateRow(
+        active_slot: game_rules.SLOT_PRIMARY,
+        primary_id: game_rules.WPN_ASSAULT_RIFLE,
+        secondary_id: game_rules.WPN_SIDEARM,
+        gadget_id: game_rules.WPN_FRAG_GRENADE,
+        primary_mag: 0u16,
+        primary_reserve: 0u16,
+        secondary_mag: 0u16,
+        secondary_reserve: 0u16,
+        gadget_mag: 0u16,
+        gadget_reserve: 0u16,
+        fire_cooldown_ticks: 0u16,
+        reload_ticks_remaining: 0u16,
+        reload_is_tactical: 0u8,
+        ads_blend: 0.0f32,
+        recoil_pitch: 0.0f32,
+        recoil_yaw: 0.0f32,
+        burst_shot_index: 0u32,
+        switch_cooldown_ticks: 0u16,
+    )
+}
+
+pub fn new_weapon_predictor(class_id: u8, tick_hz: u32) -> WeaponPredictor {
+    let mut ws: Columns[game_rules.WeaponStateRow] = columns.with_capacity(1u64)
+    columns.push(mut ws, empty_weapon_row())
+    game_rules.init_player_weapons(mut ws, 0u64, class_id)
+    WeaponPredictor(ws: take ws, class_id: class_id, tick_hz: tick_hz)
+}
+
+pub fn weapon_predictor_row(wp: WeaponPredictor) -> game_rules.WeaponStateRow {
+    match columns.get(wp.ws, 0u64) {
+        Some(r) => r,
+        None => empty_weapon_row()
+    }
+}
+
+pub fn weapon_command_from_input(cmd: netcode.types.InputCmd) -> game_rules.WeaponCmd {
+    game_rules.WeaponCmd(
+        fire: (cmd.buttons & netcode.types.BTN_FIRE) != 0u16,
+        reload: (cmd.buttons & netcode.types.BTN_RELOAD) != 0u16,
+        ads: (cmd.buttons & netcode.types.BTN_ADS) != 0u16,
+        switch_slot: if cmd.weapon_slot <= game_rules.SLOT_GADGET {
+            cmd.weapon_slot
+        } else {
+            game_rules.SWITCH_NONE
+        },
+    )
+}
+
+// Steps the weapon row `prev` by one tick with the same rules the server runs.
+pub fn weapon_predictor_step(mut wp: WeaponPredictor, prev: game_rules.WeaponStateRow,
+    cmd: netcode.types.InputCmd, move_speed_mps: f32, stance: u8, dt: f32) ->
+    game_rules.WeaponStateRow {
+    let _ = columns.set(mut wp.ws, 0u64, prev)
+    let _ = game_rules.step_player_weapon(mut wp.ws, 0u64, wp.class_id, weapon_command_from_input(
+        cmd), move_speed_mps, stance, wp.tick_hz, dt)
+    weapon_predictor_row(wp)
+}
+
+pub fn weapon_row_active_id(row: game_rules.WeaponStateRow) -> u8 noalloc {
+    if row.active_slot == game_rules.SLOT_SECONDARY {
+        row.secondary_id
+    } else if row.active_slot == game_rules.SLOT_GADGET {
+        row.gadget_id
+    } else {
+        row.primary_id
+    }
+}
+
+pub fn weapon_row_active_mag(row: game_rules.WeaponStateRow) -> u16 noalloc {
+    if row.active_slot == game_rules.SLOT_SECONDARY {
+        row.secondary_mag
+    } else if row.active_slot == game_rules.SLOT_GADGET {
+        row.gadget_mag
+    } else {
+        row.primary_mag
+    }
+}
+
+pub fn weapon_row_active_reserve(row: game_rules.WeaponStateRow) -> u16 noalloc {
+    if row.active_slot == game_rules.SLOT_SECONDARY {
+        row.secondary_reserve
+    } else if row.active_slot == game_rules.SLOT_GADGET {
+        row.gadget_reserve
+    } else {
+        row.primary_reserve
+    }
+}
+
+pub fn weapon_row_with_active_mag(row: game_rules.WeaponStateRow, mag: u16) ->
+    game_rules.WeaponStateRow noalloc {
+    let mut out = row
+    if row.active_slot == game_rules.SLOT_SECONDARY {
+        out.secondary_mag = mag
+    } else if row.active_slot == game_rules.SLOT_GADGET {
+        out.gadget_mag = mag
+    } else {
+        out.primary_mag = mag
+    }
+    out
+}
+
+// Per-weapon ADS field of view (client presentation table; hip FOV is `HIP_FOV_DEG`).
+pub fn ads_fov_deg(weapon_id: u8) -> f32 noalloc {
+    if weapon_id == game_rules.WPN_ASSAULT_RIFLE {
+        70.0f32
+    } else if weapon_id == game_rules.WPN_SMG {
+        74.0f32
+    } else if weapon_id == game_rules.WPN_LMG {
+        68.0f32
+    } else if weapon_id == game_rules.WPN_SNIPER_RIFLE {
+        30.0f32
+    } else if weapon_id == game_rules.WPN_DMR {
+        45.0f32
+    } else if weapon_id == game_rules.WPN_SIDEARM {
+        80.0f32
+    } else if weapon_id == game_rules.WPN_RPG7 {
+        60.0f32
+    } else {
+        HIP_FOV_DEG
+    }
+}
+
+pub fn fov_for_blend(weapon_id: u8, ads_blend: f32) -> f32 noalloc {
+    HIP_FOV_DEG + (ads_fov_deg(weapon_id) - HIP_FOV_DEG) * ads_blend
+}
+
+// ---------------------------------------------------------------------------------------------
+// VoIP hook
+// ---------------------------------------------------------------------------------------------
+pub type VoipTalker {
+    active: bool,
+    player_id: u16,
+    squad: bool,
+    last_tick: u32,
+    frames: u32,
+}
+
+// Opaque, already-encrypted Opus frame (sealed by the VoIP relay; never decoded here).
+pub type VoipFrame {
+    seq: u16,
+    speaker_id: u16,
+    squad: bool,
+    len: u16,
+    payload: Inline[u8, 160],
+}
+
+// Hirsel gap (upstream hirsel.ai/netcode + server): there is no VoIP channel on the wire, so these
+// queues are filled and drained by the host's Opus/AEAD layer and never leave the client yet.
+pub type VoipHookState {
+    ptt_down: bool,
+    squad_channel: bool,
+    proximity_channel: bool,
+    local_id: u16,
+    next_seq: u16,
+    talkers: Inline[VoipTalker, 6],
+    outbound: Inline[VoipFrame, 8],
+    out_head: u64,
+    out_count: u64,
+    inbound: Inline[VoipFrame, 8],
+    in_head: u64,
+    in_count: u64,
+    dropped_frames: u64,
+}
+
+pub fn empty_voip_talker() -> VoipTalker noalloc {
+    VoipTalker(active: false, player_id: game_rules.INVALID_PLAYER_ID, squad: false,
+        last_tick: 0u32, frames: 0u32)
+}
+
+pub fn empty_voip_frame() -> VoipFrame noalloc {
+    VoipFrame(seq: 0u16, speaker_id: game_rules.INVALID_PLAYER_ID, squad: false, len: 0u16,
+        payload: [0u8; 160])
+}
+
+pub fn new_voip_hook_state(local_id: u16) -> VoipHookState {
+    VoipHookState(ptt_down: false, squad_channel: true, proximity_channel: true, local_id: local_id,
+        next_seq: 0u16, talkers: [empty_voip_talker(); 6], outbound: [empty_voip_frame(); 8],
+        out_head: 0u64, out_count: 0u64, inbound: [empty_voip_frame(); 8], in_head: 0u64,
+        in_count: 0u64, dropped_frames: 0u64)
+}
+
+pub fn voip_set_ptt(mut v: VoipHookState, down: bool) noalloc {
+    v.ptt_down = down
+}
+
+pub fn voip_set_channels(mut v: VoipHookState, squad: bool, proximity: bool) noalloc {
+    v.squad_channel = squad
+    v.proximity_channel = proximity
+}
+
+// Queues one locally captured, already-encrypted Opus frame while PTT is held.
+pub fn voip_push_outbound(mut v: VoipHookState, cipher: Inline[u8, 160], len: u16, squad: bool) ->
+    bool noalloc {
+    let len64: u64 = int.widen(len)
+    if !v.ptt_down || len64 > VOIP_FRAME_MAX_BYTES || (squad && !v.squad_channel) || (!squad &&
+        !v.proximity_channel) {
+        return false
+    }
+    if v.out_count >= VOIP_QUEUE_FRAMES {
+        v.dropped_frames += 1u64
+        return false
+    }
+    let idx = (v.out_head + v.out_count) & 7u64
+    v.outbound[idx] = VoipFrame(seq: v.next_seq, speaker_id: v.local_id, squad: squad, len: len,
+        payload: cipher)
+    v.next_seq = int.wrapping_add(v.next_seq, 1u16)
+    v.out_count += 1u64
+    true
+}
+
+pub fn voip_pop_outbound(mut v: VoipHookState) -> Option[VoipFrame] noalloc {
+    if v.out_count == 0u64 {
+        return None
+    }
+    let f = v.outbound[v.out_head]
+    v.out_head = (v.out_head + 1u64) & 7u64
+    v.out_count -= 1u64
+    Some(f)
+}
+
+// Accepts a relayed frame for playback and refreshes the speaker's talker slot.
+pub fn voip_ingest_inbound(mut v: VoipHookState, f: VoipFrame, tick: u32) -> bool noalloc {
+    if (f.squad && !v.squad_channel) || (!f.squad && !v.proximity_channel) {
+        return false
+    }
+    if v.in_count >= VOIP_QUEUE_FRAMES {
+        v.dropped_frames += 1u64
+        return false
+    }
+    let idx = (v.in_head + v.in_count) & 7u64
+    v.inbound[idx] = f
+    v.in_count += 1u64
+    let mut slot: u64 = VOIP_TALKER_SLOTS
+    let mut free: u64 = VOIP_TALKER_SLOTS
+    let mut oldest: u64 = 0u64
+    for i in 0u64 .. VOIP_TALKER_SLOTS {
+        let t = v.talkers[i]
+        if t.active && t.player_id == f.speaker_id {
+            slot = i
+        }
+        if !t.active && free == VOIP_TALKER_SLOTS {
+            free = i
+        }
+        if t.last_tick < v.talkers[oldest].last_tick {
+            oldest = i
+        }
+    }
+    if slot == VOIP_TALKER_SLOTS {
+        slot = if free < VOIP_TALKER_SLOTS {
+            free
+        } else {
+            oldest
+        }
+        v.talkers[slot] = VoipTalker(active: true, player_id: f.speaker_id, squad: f.squad,
+            last_tick: tick, frames: 0u32)
+    }
+    let mut t = v.talkers[slot]
+    t.last_tick = tick
+    t.squad = f.squad
+    t.frames += 1u32
+    v.talkers[slot] = t
+    true
+}
+
+pub fn voip_pop_inbound(mut v: VoipHookState) -> Option[VoipFrame] noalloc {
+    if v.in_count == 0u64 {
+        return None
+    }
+    let f = v.inbound[v.in_head]
+    v.in_head = (v.in_head + 1u64) & 7u64
+    v.in_count -= 1u64
+    Some(f)
+}
+
+pub fn voip_expire_talkers(mut v: VoipHookState, tick: u32) noalloc {
+    for i in 0u64 .. VOIP_TALKER_SLOTS {
+        if v.talkers[i].active && tick > v.talkers[i].last_tick + VOIP_TALKER_TIMEOUT_TICKS {
+            v.talkers[i] = empty_voip_talker()
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// HUD view model
+// ---------------------------------------------------------------------------------------------
+pub type HitMarker {
+    active: bool,
+    downed: bool,
+    kill: bool,
+    headshot: bool,
+    target_id: u16,
+    ttl_ticks: u16,
+}
+
+pub type KillfeedRow {
+    valid: bool,
+    kind: u8,
+    actor_id: u16,
+    target_id: u16,
+    weapon_id: u8,
+    team: u8,
+    headshot: bool,
+    server_tick: u32,
+}
+
+pub type FlagHud {
+    id: u8,
+    owner_team: u8,
+    pos_x: f32,
+    pos_z: f32,
+    radius_m: f32,
+}
+
+pub type ScoreRow {
+    player_id: u16,
+    team: u8,
+    kills: u16,
+    downs: u16,
+    deaths: u16,
+}
+
+pub type MinimapMarker {
+    kind: u8,
+    id: u16,
+    team: u8,
+    x: f32,
+    z: f32,
+    yaw_q16: u16,
+}
+
+pub type NetTelemetry {
+    synced: bool,
+    rtt_ms: f32,
+    jitter_ms: f32,
+    loss_pct: f32,
+    clock_slew_pct: f32,
+    target_depth_ticks: f32,
+    duel_count: u8,
+    entity_count: u8,
+    reconcile_snaps: u64,
+    last_reconcile_error_m: f32,
+}
+
+pub type HudViewModel {
+    // Vitals
+    health: u8,
+    armor: u16,
+    life_state: u8,
+    bleeding: bool,
+    downed_server_tick: u32,
+    // Weapon
+    active_slot: u8,
+    weapon_id: u8,
+    mag: u16,
+    reserve: u16,
+    ads_blend: f32,
+    fov_deg: f32,
+    recoil_pitch_deg: f32,
+    recoil_yaw_deg: f32,
+    reloading: bool,
+    reload_tactical: bool,
+    reload_progress: f32,
+    // Conquest
+    flags: Inline[FlagHud, 5],
+    tickets_a: i32,
+    tickets_b: i32,
+    match_clock_s: f32,
+    // Combat feedback
+    hit_marker: HitMarker,
+    killfeed: Inline[KillfeedRow, 6],
+    killfeed_count: u8,
+    scoreboard: Inline[ScoreRow, 8],
+    scoreboard_count: u8,
+    minimap: Inline[MinimapMarker, 48],
+    minimap_count: u8,
+    // VoIP
+    talkers: Inline[VoipTalker, 6],
+    // Network
+    net: NetTelemetry,
+}
+
+// Bookkeeping behind the view model (score tallies, reload span, own identity).
+pub type HudModel {
+    local_id: u16,
+    local_team: u8,
+    class_id: u8,
+    tick_hz: u32,
+    reload_total_ticks: u16,
+    kills: Inline[u16, 254],
+    downs: Inline[u16, 254],
+    deaths: Inline[u16, 254],
+    teams: Inline[u8, 254],
+    events_applied: u64,
+    vm: HudViewModel,
+}
+
+pub fn empty_hit_marker() -> HitMarker noalloc {
+    HitMarker(active: false, downed: false, kill: false, headshot: false,
+        target_id: game_rules.INVALID_PLAYER_ID, ttl_ticks: 0u16)
+}
+
+pub fn empty_killfeed_row() -> KillfeedRow noalloc {
+    KillfeedRow(valid: false, kind: 0u8, actor_id: game_rules.INVALID_PLAYER_ID,
+        target_id: game_rules.INVALID_PLAYER_ID, weapon_id: 0u8, team: 0u8, headshot: false,
+        server_tick: 0u32)
+}
+
+fn empty_score_row() -> ScoreRow noalloc {
+    ScoreRow(player_id: game_rules.INVALID_PLAYER_ID, team: 0u8, kills: 0u16, downs: 0u16,
+        deaths: 0u16)
+}
+
+fn empty_minimap_marker() -> MinimapMarker noalloc {
+    MinimapMarker(kind: 0u8, id: 0u16, team: 0u8, x: 0.0f32, z: 0.0f32, yaw_q16: 0u16)
+}
+
+pub fn new_hud_model(local_id: u16, local_team: u8, class_id: u8, tick_hz: u32,
+    layout: conquest_map.ConquestMapLayout) -> HudModel {
+    let mut flags =[FlagHud(id: 0u8, owner_team: 0u8, pos_x: 0.0f32, pos_z: 0.0f32,
+        radius_m: 0.0f32); 5]
+    for i in 0u64 .. HUD_FLAG_COUNT {
+        let fs = layout.flags[i]
+        flags[i] = FlagHud(id: fs.id, owner_team: game_rules.team_to_u8(fs.initial_owner),
+            pos_x: fs.pos.x, pos_z: fs.pos.z, radius_m: fs.radius_m)
+    }
+    let cs = game_rules.class_spec(class_id)
+    let hvm = HudViewModel(
+        health: 100u8,
+        armor: cs.armor_rating,
+        life_state: game_rules.LIFE_ALIVE,
+        bleeding: false,
+        downed_server_tick: 0u32,
+        active_slot: game_rules.SLOT_PRIMARY,
+        weapon_id: cs.primary_weapon,
+        mag: 0u16,
+        reserve: 0u16,
+        ads_blend: 0.0f32,
+        fov_deg: HIP_FOV_DEG,
+        recoil_pitch_deg: 0.0f32,
+        recoil_yaw_deg: 0.0f32,
+        reloading: false,
+        reload_tactical: false,
+        reload_progress: 0.0f32,
+        flags: flags,
+        tickets_a: game_rules.DEFAULT_TICKETS,
+        tickets_b: game_rules.DEFAULT_TICKETS,
+        match_clock_s: 0.0f32,
+        hit_marker: empty_hit_marker(),
+        killfeed: [empty_killfeed_row(); 6],
+        killfeed_count: 0u8,
+        scoreboard: [empty_score_row(); 8],
+        scoreboard_count: 0u8,
+        minimap: [empty_minimap_marker(); 48],
+        minimap_count: 0u8,
+        talkers: [empty_voip_talker(); 6],
+        net: NetTelemetry(synced: false, rtt_ms: 0.0f32, jitter_ms: 0.0f32, loss_pct: 0.0f32,
+            clock_slew_pct: 0.0f32, target_depth_ticks: 0.0f32, duel_count: 0u8, entity_count: 0u8,
+            reconcile_snaps: 0u64, last_reconcile_error_m: 0.0f32),
+    )
+    HudModel(local_id: local_id, local_team: local_team, class_id: class_id, tick_hz: tick_hz,
+        reload_total_ticks: 0u16, kills: [0u16; 254], downs: [0u16; 254], deaths: [0u16; 254],
+        teams: [0u8; 254], events_applied: 0u64, vm: hvm)
+}
+
+// Weapon block of the HUD from the locally predicted weapon row.
+pub fn hud_apply_weapon(mut h: HudModel, row: game_rules.WeaponStateRow) noalloc {
+    let wid = weapon_row_active_id(row)
+    h.vm.active_slot = row.active_slot
+    h.vm.weapon_id = wid
+    h.vm.mag = weapon_row_active_mag(row)
+    h.vm.reserve = weapon_row_active_reserve(row)
+    h.vm.ads_blend = row.ads_blend
+    h.vm.fov_deg = fov_for_blend(wid, row.ads_blend)
+    h.vm.recoil_pitch_deg = row.recoil_pitch
+    h.vm.recoil_yaw_deg = row.recoil_yaw
+    if row.reload_ticks_remaining > 0u16 {
+        if !h.vm.reloading || row.reload_ticks_remaining > h.reload_total_ticks {
+            h.reload_total_ticks = row.reload_ticks_remaining
+        }
+        h.vm.reloading = true
+        h.vm.reload_tactical = row.reload_is_tactical != 0u8
+        let total: f32 = float.from_int(h.reload_total_ticks)
+        let left: f32 = float.from_int(row.reload_ticks_remaining)
+        h.vm.reload_progress = (total - left) / total
+    } else {
+        if h.vm.reloading {
+            h.vm.reload_progress = 1.0f32
+        }
+        h.vm.reloading = false
+        h.reload_total_ticks = 0u16
+    }
+}
+
+pub fn hud_apply_own_state(mut h: HudModel, own: netcode.types.OwnPlayerState,
+    server_tick: u32) noalloc {
+    h.vm.health = own.health
+    if own.health > 0u8 && h.vm.life_state != game_rules.LIFE_ALIVE {
+        h.vm.life_state = game_rules.LIFE_ALIVE
+    }
+    let t: f32 = float.from_int(server_tick)
+    let hz: f32 = float.from_int(h.tick_hz)
+    h.vm.match_clock_s = t / hz
+}
+
+fn other_team(team: u8) -> u8 noalloc {
+    if team == game_rules.TEAM_A_U8 {
+        game_rules.TEAM_B_U8
+    } else if team == game_rules.TEAM_B_U8 {
+        game_rules.TEAM_A_U8
+    } else {
+        game_rules.TEAM_NONE_U8
+    }
+}
+
+fn push_killfeed(mut h: HudModel, row: KillfeedRow) noalloc {
+    // Newest first: shift rows down, drop the oldest.
+    let mut i: u64 = KILLFEED_ROWS - 1u64
+    while i > 0u64 {
+        h.vm.killfeed[i] = h.vm.killfeed[i - 1u64]
+        i -= 1u64
+    }
+    h.vm.killfeed[0] = row
+    if h.vm.killfeed_count < 6u8 {
+        h.vm.killfeed_count += 1u8
+    }
+}
+
+fn player_index(id: u16) -> Option[u64] noalloc {
+    let i: u64 = int.widen(id)
+    if i < MAX_TRACKED_PLAYERS {
+        Some(i)
+    } else {
+        None
+    }
+}
+
+// Scoreboard top rows: highest kills (then downs, then lowest id) among players seen in events.
+fn rebuild_scoreboard(mut h: HudModel) noalloc {
+    let mut taken: Inline[bool, 254] =[false; 254]
+    let mut rows: u8 = 0u8
+    for r in 0u64 .. SCOREBOARD_ROWS {
+        let mut best: u64 = MAX_TRACKED_PLAYERS
+        for i in 0u64 .. MAX_TRACKED_PLAYERS {
+            if taken[i] || (h.kills[i] == 0u16 && h.downs[i] == 0u16 && h.deaths[i] == 0u16) {
+                continue
+            }
+            if best == MAX_TRACKED_PLAYERS || h.kills[i] > h.kills[best] || (h.kills[i] ==
+                h.kills[best] && h.downs[i] > h.downs[best]) {
+                best = i
+            }
+        }
+        if best == MAX_TRACKED_PLAYERS {
+            h.vm.scoreboard[r] = empty_score_row()
+            continue
+        }
+        taken[best] = true
+        h.vm.scoreboard[r] = ScoreRow(player_id: int.truncate(best), team: h.teams[best],
+            kills: h.kills[best], downs: h.downs[best], deaths: h.deaths[best])
+        rows += 1u8
+    }
+    h.vm.scoreboard_count = rows
+}
+
+// Applies one Ch 0 control event. Hit markers come from the server's lag-compensated resolution
+// (`actor_id == local_id`), never from local fire prediction.
+// Hirsel gap (user space): the server emits no per-hit damage confirmation on Ch 0 (only Downed /
+// Kill), so non-lethal hit markers cannot be shown; nor is ticket bleed, flag capture progress or
+// player bleed state on the wire — tickets here count kill losses only.
+pub fn hud_apply_control_event(mut h: HudModel, ev: netcode.types.ControlEvent) noalloc {
+    h.events_applied += 1u64
+    let team = ev.flags & 15u8
+    let headshot = (ev.flags & 16u8) != 0u8
+    if ev.kind == server.CH0_EV_KILL || ev.kind == server.CH0_EV_DOWNED || ev.kind ==
+        server.CH0_EV_REVIVE {
+        let is_kill = ev.kind == server.CH0_EV_KILL
+        let is_down = ev.kind == server.CH0_EV_DOWNED
+        let weapon_id: u8 = int.truncate(ev.param_a & 255u32)
+        push_killfeed(mut h, KillfeedRow(valid: true, kind: ev.kind, actor_id: ev.actor_id,
+            target_id: ev.target_id, weapon_id: weapon_id, team: team, headshot: headshot,
+            server_tick: ev.param_b))
+        if let Some(ai) = player_index(ev.actor_id) {
+            if is_kill {
+                h.kills[ai] += 1u16
+            }
+            if is_down {
+                h.downs[ai] += 1u16
+            }
+            if team != game_rules.TEAM_NONE_U8 {
+                h.teams[ai] = team
+            }
+        }
+        if let Some(ti) = player_index(ev.target_id) {
+            if is_kill {
+                h.deaths[ti] += 1u16
+                if team != game_rules.TEAM_NONE_U8 {
+                    h.teams[ti] = other_team(team)
+                }
+            }
+        }
+        if is_kill && team != game_rules.TEAM_NONE_U8 {
+            let victim_team = other_team(team)
+            if victim_team == game_rules.TEAM_A_U8 && h.vm.tickets_a > 0i32 {
+                h.vm.tickets_a -= 1i32
+            } else if victim_team == game_rules.TEAM_B_U8 && h.vm.tickets_b > 0i32 {
+                h.vm.tickets_b -= 1i32
+            }
+        }
+        if ev.actor_id == h.local_id && ev.target_id != h.local_id && (is_kill || is_down) {
+            h.vm.hit_marker = HitMarker(active: true, downed: is_down, kill: is_kill,
+                headshot: headshot, target_id: ev.target_id, ttl_ticks: HIT_MARKER_TTL_TICKS)
+        }
+        if ev.target_id == h.local_id {
+            if is_kill {
+                h.vm.life_state = game_rules.LIFE_DEAD
+                h.vm.health = 0u8
+            } else if is_down {
+                h.vm.life_state = game_rules.LIFE_DOWNED
+                h.vm.downed_server_tick = ev.param_b
+                h.vm.health = 0u8
+            } else {
+                h.vm.life_state = game_rules.LIFE_ALIVE
+            }
+        }
+        rebuild_scoreboard(mut h)
+        return
+    }
+    if ev.kind == server.CH0_EV_FLAG_CAPTURED || ev.kind == server.CH0_EV_FLAG_LOST {
+        let fid: u64 = int.widen(ev.param_a)
+        if fid < HUD_FLAG_COUNT {
+            h.vm.flags[fid].owner_team = if ev.kind == server.CH0_EV_FLAG_CAPTURED {
+                team
+            } else {
+                game_rules.TEAM_NONE_U8
+            }
+        }
+    }
+}
+
+// Per-frame decay of transient HUD state (hit marker).
+pub fn hud_tick(mut h: HudModel) noalloc {
+    if h.vm.hit_marker.ttl_ticks > 0u16 {
+        h.vm.hit_marker.ttl_ticks -= 1u16
+        if h.vm.hit_marker.ttl_ticks == 0u16 {
+            h.vm.hit_marker = empty_hit_marker()
+        }
+    }
+}
+
+pub fn hud_apply_talkers(mut h: HudModel, v: VoipHookState) noalloc {
+    h.vm.talkers = v.talkers
+}
+
+pub fn hud_set_minimap(mut h: HudModel, self_x: f32, self_z: f32, self_yaw_q16: u16,
+    iv: InterpView) noalloc {
+    let mut n: u64 = 0u64
+    h.vm.minimap[n] = MinimapMarker(kind: MINIMAP_SELF, id: h.local_id, team: h.local_team,
+        x: self_x, z: self_z, yaw_q16: self_yaw_q16)
+    n += 1u64
+    for i in 0u64 .. HUD_FLAG_COUNT {
+        let f = h.vm.flags[i]
+        h.vm.minimap[n] = MinimapMarker(kind: MINIMAP_FLAG, id: int.widen(f.id), team: f.owner_team,
+            x: f.pos_x, z: f.pos_z, yaw_q16: 0u16)
+        n += 1u64
+    }
+    let count: u64 = int.widen(iv.count)
+    for i in 0u64 .. count {
+        if n >= MINIMAP_MAX_MARKERS {
+            break
+        }
+        let e = iv.entities[i]
+        // Hirsel gap (user space): entity team is not on the Ch 2 wire (`NetEntityState`), so
+        // minimap entity markers carry team 0 (unknown) until the server replicates it.
+        h.vm.minimap[n] = MinimapMarker(kind: MINIMAP_ENTITY, id: e.entity_id, team: 0u8, x: e.x,
+            z: e.z, yaw_q16: e.yaw_q16)
+        n += 1u64
+    }
+    h.vm.minimap_count = int.truncate(n)
+}

@@ -1,0 +1,233 @@
+// Ramshoot P3 per-entity adaptive interpolation (lane 14003a).
+// The 254 x 8-sample rings live in `netcode.transport.NetClient.remotes`
+// (`netcode.predict.RemoteInterpBuffer`): each entity's delay target follows its send class
+// (duel set: 2 ticks; priority-accumulator: twice the observed send cadence, 2..12 ticks) and the
+// rendered delay slews toward it by `priority.DELAY_SLEW_STEP_Q8` per tick, so promotion from
+// background priority into the duel set tightens the delay without a positional jump.
+// This module turns those rings into the render view (pose, send class, seat state) at the
+// client's estimate of server time, and resolves vehicle seat modes.
+pub const MAX_REMOTE_ENTITIES: u64 = 254u64
+
+// Server time estimate never runs further ahead of the newest snapshot than this; sampling holds
+// the newest sample instead of extrapolating.
+pub const MAX_SERVER_EST_LEAD_TICKS: f64 = 4.0
+
+pub type SendClass = DuelSet | AccumPrio
+
+pub type SeatMode = OnFoot | Driver | Gunner | Passenger
+
+pub type RemoteRender {
+    entity_id: u16,
+    x: f32,
+    y: f32,
+    z: f32,
+    yaw_q16: u16,
+    pitch_q16: i16,
+    health: u8,
+    stance: u8,
+    life_state: u8,
+    vehicle_seat: u16,
+    send_class: SendClass,
+    delay_ticks: f32,
+    target_delay_ticks: f32,
+    base_tick: u32,
+    frac: u8,
+}
+
+pub type InterpView {
+    entities: Inline[RemoteRender, 254],
+    count: u8,
+    duel_count: u8,
+    server_est_tick: f64,
+}
+
+pub type ServerClockEstimate {
+    tick_dt_ns: u64,
+    newest_tick: u32,
+    newest_recv_ns: u64,
+    valid: bool,
+}
+
+pub fn empty_remote_render() -> RemoteRender noalloc {
+    RemoteRender(entity_id: 0u16, x: 0.0f32, y: 0.0f32, z: 0.0f32, yaw_q16: 0u16, pitch_q16: 0i16,
+        health: 0u8, stance: 0u8, life_state: 0u8, vehicle_seat: 0u16, send_class: AccumPrio,
+        delay_ticks: 0.0f32, target_delay_ticks: 0.0f32, base_tick: 0u32, frac: 0u8)
+}
+
+pub fn new_interp_view() -> InterpView noalloc {
+    InterpView(entities: [empty_remote_render(); 254], count: 0u8, duel_count: 0u8,
+        server_est_tick: 0.0)
+}
+
+pub fn new_server_clock_estimate(tick_hz: u32) -> ServerClockEstimate noalloc {
+    let hz: u64 = int.widen(tick_hz)
+    ServerClockEstimate(tick_dt_ns: 1000000000u64 / hz, newest_tick: 0u32, newest_recv_ns: 0u64,
+        valid: false)
+}
+
+pub fn clock_estimate_on_snapshot(mut c: ServerClockEstimate, server_tick: u32,
+    now_ns: u64) noalloc {
+    if !c.valid || server_tick > c.newest_tick {
+        c.newest_tick = server_tick
+        c.newest_recv_ns = now_ns
+        c.valid = true
+    }
+}
+
+// Fractional server tick "now" as seen by the client.
+pub fn clock_estimate_server_tick(c: ServerClockEstimate, now_ns: u64) -> f64 noalloc {
+    if !c.valid {
+        return 0.0
+    }
+    let base: f64 = float.from_int(c.newest_tick)
+    if now_ns <= c.newest_recv_ns {
+        return base
+    }
+    let el: f64 = float.from_int(now_ns - c.newest_recv_ns)
+    let dt: f64 = float.from_int(c.tick_dt_ns)
+    let lead = el / dt
+    if float.gt(lead, MAX_SERVER_EST_LEAD_TICKS) {
+        base + MAX_SERVER_EST_LEAD_TICKS
+    } else {
+        base + lead
+    }
+}
+
+fn q8_ticks(q8: u16) -> f32 noalloc {
+    let f: f32 = float.from_int(q8)
+    f / 256.0f32
+}
+
+fn newest_sample(buf: netcode.predict.RemoteInterpBuffer) -> netcode.types.NetEntityState noalloc {
+    let cur: u64 = int.widen(buf.cursor)
+    buf.states[(cur + 7u64) & 7u64]
+}
+
+// Renders one entity ring at `server_est_tick`, or None if it has no samples.
+pub fn interp_render_entity(entity_id: u16, buf: netcode.predict.RemoteInterpBuffer,
+    server_est_tick: f64) -> Option[RemoteRender] {
+    let Some((x, y, z, base_tick, frac)) = netcode.predict.sample_remote_entity(buf,
+        server_est_tick) else {
+        return None
+    }
+    let st = newest_sample(buf)
+    let (yaw, pitch) = netcode.types.unpack_yaw_pitch(st.yaw_pitch)
+    let ash = st.anim_stance_health
+    Some(RemoteRender(
+        entity_id: entity_id,
+        x: x,
+        y: y,
+        z: z,
+        yaw_q16: yaw,
+        pitch_q16: pitch,
+        health: int.truncate(ash & 255u16),
+        stance: int.truncate((ash >> 8u16) & 3u16),
+        life_state: int.truncate((ash >> 10u16) & 3u16),
+        vehicle_seat: st.vehicle_seat,
+        send_class: if buf.in_duel_set {
+            DuelSet
+        } else {
+            AccumPrio
+        },
+        delay_ticks: q8_ticks(buf.interp_delay_q8),
+        target_delay_ticks: q8_ticks(buf.target_delay_q8),
+        base_tick: base_tick,
+        frac: frac,
+    ))
+}
+
+// Rebuilds the compacted render view of every entity ring with samples.
+pub fn interp_render_all(mut iv: InterpView, remotes: List[netcode.predict.RemoteInterpBuffer],
+    server_est_tick: f64, skip_id: u16) {
+    let n = order.min(list.len(remotes), MAX_REMOTE_ENTITIES)
+    let mut count: u64 = 0u64
+    let mut duel: u8 = 0u8
+    for i in 0u64 .. n {
+        let id: u16 = int.truncate(i)
+        if id == skip_id || remotes[i].count == 0u8 {
+            continue
+        }
+        if let Some(r) = interp_render_entity(id, remotes[i], server_est_tick) {
+            if remotes[i].in_duel_set {
+                duel += 1u8
+            }
+            iv.entities[count] = r
+            count += 1u64
+        }
+    }
+    iv.count = int.truncate(count)
+    iv.duel_count = duel
+    iv.server_est_tick = server_est_tick
+}
+
+// The interp offset the client reports in its input bundle so server lag compensation rewinds to
+// what the player saw: the smallest current delay among duel-set entities (2 ticks if none).
+pub fn interp_report_offset(iv: InterpView) -> (u8, u8) {
+    let mut best: f32 = q8_ticks(netcode.priority.DELAY_Q8_DUEL)
+    let mut found = false
+    let n: u64 = int.widen(iv.count)
+    for i in 0u64 .. n {
+        let e = iv.entities[i]
+        match e.send_class {
+            DuelSet => {
+                if !found || float.lt(e.delay_ticks, best) {
+                    best = e.delay_ticks
+                    found = true
+                }
+            },
+            AccumPrio => {}
+        }
+    }
+    let b64: f64 = float.widen(best)
+    let whole = float.floor(b64)
+    let w: Result[u8, FloatError] = float.to_int(float.clamp(whole, 0.0, 255.0))
+    let f: Result[u8, FloatError] = float.to_int(float.clamp(float.round((b64 - whole) * 255.0),
+        0.0, 255.0))
+    let wu = match w {
+        Ok(v) => v,
+        Error(_) => 2u8
+    }
+    let fu = match f {
+        Ok(v) => v,
+        Error(_) => 0u8
+    }
+    (wu, fu)
+}
+
+// Seat modes: Driver predicts the hull; Gunner (seat 1) and Passenger (seat >= 2) interpolate the
+// hull and predict only their own aim.
+pub fn seat_mode_of(vehicle_id: u16, seat_idx: u8) -> SeatMode noalloc {
+    if vehicle_id == 0u16 {
+        OnFoot
+    } else if seat_idx == 0u8 {
+        Driver
+    } else if seat_idx == 1u8 {
+        Gunner
+    } else {
+        Passenger
+    }
+}
+
+pub fn seat_interpolates_hull(mode: SeatMode) -> bool noalloc {
+    match mode {
+        Gunner => true,
+        Passenger => true,
+        OnFoot => false,
+        Driver => false
+    }
+}
+
+// Interpolated hull pose of vehicle entity `vehicle_id` for gunner / passenger seats.
+// Hirsel gap (user space): the server does not simulate or replicate vehicles yet
+// (`OwnPlayerState.vehicle_id` is always 0); the vehicle's entity slot is assumed to equal its id.
+pub fn interp_vehicle_hull(remotes: List[netcode.predict.RemoteInterpBuffer], vehicle_id: u16,
+    server_est_tick: f64) -> Option[(f32, f32, f32, f32)] {
+    let i: u64 = int.widen(vehicle_id)
+    if i >= list.len(remotes) {
+        return None
+    }
+    let Some(r) = interp_render_entity(vehicle_id, remotes[i], server_est_tick) else {
+        return None
+    }
+    Some((r.x, r.y, r.z, netcode.predict.yaw_q16_to_rad(r.yaw_q16)))
+}

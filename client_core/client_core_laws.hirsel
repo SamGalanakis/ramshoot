@@ -1,0 +1,624 @@
+// Ramshoot client core laws (lane 14003a).
+// - Law 1: reconcile snaps the ack frame and replays ack+1..local bit-identically to an oracle
+//   re-simulation from the quantized authoritative state, inside `bound bytes 0`.
+// - Law 2: P3 interpolation follows a linear mover within 1 mm and promotion into the duel set
+//   slews the delay down by <= 64 q8 per tick with no positional jump.
+// - Law 3: weapon predictor fire cadence, recoil, ADS FOV, tactical/empty reload timing and
+//   Ch 0 kill feedback (hit marker + killfeed) in the HUD model.
+// - Law 4: two live ClientSessions against `server.MatchServer` over real loopback UDP.
+fn require(cond: bool, msg: String) -> Result[(), String] {
+    if cond {
+        Ok(())
+    } else {
+        Error(clone(msg))
+    }
+}
+
+const LAW_SEED: u64 = 0x14001a02u64
+
+fn walk_cmd(tick: u32) -> netcode.types.InputCmd {
+    netcode.types.InputCmd(tick: tick, yaw_q16: 0u16, pitch_q16: 0i16, move_x: 0i8, move_y: 127i8,
+        buttons: 0u16, weapon_slot: game_rules.SLOT_PRIMARY, subtick_fire: 0u8)
+}
+
+fn round_i32(v: f32) -> i32 {
+    let w: f64 = float.widen(v)
+    let r: Result[i32, FloatError] = float.to_int(float.round(w))
+    match r {
+        Ok(x) => x,
+        Error(_) => 0i32
+    }
+}
+
+fn round_i16(v: f32) -> i16 {
+    let w: f64 = float.widen(v)
+    let r: Result[i16, FloatError] = float.to_int(float.round(w))
+    match r {
+        Ok(x) => x,
+        Error(_) => 0i16
+    }
+}
+
+// Quantizes a predicted frame to the wire OwnPlayerState the server would send for `ack`.
+fn own_from_frame(f: PredictedFrame, ack: u32) -> netcode.types.OwnPlayerState {
+    let mut own = netcode.types.empty_own_player_state()
+    own.ack_input_tick = ack
+    own.pos_x_mm = round_i32(f.capsule.position.x * 1000.0f32)
+    own.pos_y_mm = round_i32(f.capsule.position.y * 1000.0f32)
+    own.pos_z_mm = round_i32(f.capsule.position.z * 1000.0f32)
+    own.vel_x_cms = round_i16(f.capsule.velocity.x * 100.0f32)
+    own.vel_y_cms = round_i16(f.capsule.velocity.y * 100.0f32)
+    own.vel_z_cms = round_i16(f.capsule.velocity.z * 100.0f32)
+    own.ammo = weapon_row_active_mag(f.weapon)
+    own
+}
+
+fn place_predictor(mut p: MovementPredictor, x: f32, y: f32, z: f32) {
+    let mut cur = p.current
+    cur.capsule.position = physics.math.v3(x, y, z)
+    p.current = cur
+    p.seeded = true
+}
+
+fn same_frame(a: PredictedFrame, b: PredictedFrame) -> bool {
+    let pa = a.capsule.position
+    let pb = b.capsule.position
+    let va = a.capsule.velocity
+    let vb = b.capsule.velocity
+    a.tick == b.tick && float.to_bits32(pa.x) == float.to_bits32(pb.x) && float.to_bits32(pa.y) ==
+        float.to_bits32(pb.y) && float.to_bits32(pa.z) == float.to_bits32(pb.z) && float.to_bits32(
+        va.x) == float.to_bits32(vb.x) && float.to_bits32(va.y) == float.to_bits32(vb.y) &&
+        float.to_bits32(va.z) == float.to_bits32(vb.z) && weapon_row_active_mag(a.weapon) ==
+        weapon_row_active_mag(b.weapon)
+}
+
+@test
+fn law_1_reconcile_snap_and_replay_matches_oracle() -> Result[(), String] {
+    let replica = new_voxel_replica(LAW_SEED)
+    let ack: u32 = 12u32
+    let local: u32 = 20u32
+    // Client and "server" (oracle) start together on the Flag B apron; the server's copy is
+    // displaced 0.5 m at tick 8 (e.g. an authoritative shove the client could not predict).
+    let mut client = new_movement_predictor(60u32, game_rules.CLASS_ASSAULT)
+    let mut server_side = new_movement_predictor(60u32, game_rules.CLASS_ASSAULT)
+    place_predictor(mut client, 26.0f32, 4.0f32, 51.0f32)
+    place_predictor(mut server_side, 26.0f32, 4.0f32, 51.0f32)
+    for t in 1u32 ..= local {
+        let _ = predictor_step(mut client, replica.map.world, walk_cmd(t))
+        if t <= ack {
+            let _ = predictor_step(mut server_side, replica.map.world, walk_cmd(t))
+            if t == 8u32 {
+                let mut shoved = server_side.current
+                shoved.capsule.position.x += 0.5f32
+                server_side.current = shoved
+            }
+        }
+    }
+    let own = own_from_frame(server_side.current, ack)
+    let Some(client_ack_frame) = history_get(client.history, ack) else {
+        return Error("client history lost the ack frame")
+    }
+    // Oracle: a fresh predictor continuing from the quantized authoritative ack state.
+    let mut oracle = new_movement_predictor(60u32, game_rules.CLASS_ASSAULT)
+    oracle.current = apply_authoritative(client_ack_frame, own)
+    oracle.seeded = true
+    for t in (ack + 1u32) ..= local {
+        let _ = predictor_step(mut oracle, replica.map.world, walk_cmd(t))
+    }
+    let Ok(outcome) = reconcile_bounded(mut client, replica.map.world, own, local) else {
+        return Error("reconcile refused under bound bytes 0")
+    }
+    let replayed = match outcome {
+        Corrected(n) => n,
+        Seeded => 999u32,
+        InSync => 999u32,
+        HardReset => 999u32
+    }
+    require(replayed == local - ack, "reconcile must replay exactly ack+1..=local")?
+    require(client.stats.snaps == 1u64 && float.gt(client.stats.last_error_m, 0.4f32),
+        "a 0.5 m divergence must be detected and snapped once")?
+    require(!float.gt(client.stats.last_post_error_m, RECONCILE_EPSILON_M),
+        "corrected ack frame must sit on the authoritative state")?
+    require(same_frame(client.current, oracle.current),
+        "replayed frame must be bit-identical to the oracle re-simulation")?
+    // The replay rewrote history: every replayed tick now matches the oracle path.
+    let Some(h_local) = history_get(client.history, local) else {
+        return Error("replayed local frame missing from history")
+    }
+    require(same_frame(h_local, oracle.current), "history must hold the replayed frames")?
+    // Agreement within quantization: no snap, no replay.
+    let mut agree = new_movement_predictor(60u32, game_rules.CLASS_ASSAULT)
+    place_predictor(mut agree, 26.0f32, 4.0f32, 51.0f32)
+    for t in 1u32 ..= local {
+        let _ = predictor_step(mut agree, replica.map.world, walk_cmd(t))
+    }
+    let Some(agree_ack) = history_get(agree.history, ack) else {
+        return Error("agree history lost the ack frame")
+    }
+    let before = agree.current
+    let Ok(o2) = reconcile_bounded(mut agree, replica.map.world, own_from_frame(agree_ack, ack),
+        local) else {
+        return Error("in-sync reconcile refused under bound bytes 0")
+    }
+    let in_sync = match o2 {
+        InSync => true,
+        Seeded => false,
+        Corrected(_) => false,
+        HardReset => false
+    }
+    require(in_sync && agree.stats.snaps == 0u64 && agree.stats.replayed_ticks == 0u64,
+        "state within quantization must not snap or replay")?
+    require(same_frame(agree.current, before), "in-sync reconcile must not move the player")?
+    // An ack older than the 128-slot window hard-resets onto authority.
+    let mut stale = new_movement_predictor(60u32, game_rules.CLASS_ASSAULT)
+    place_predictor(mut stale, 26.0f32, 4.0f32, 51.0f32)
+    for t in 1u32 ..= 140u32 {
+        let _ = predictor_step(mut stale, replica.map.world, walk_cmd(t))
+    }
+    let Ok(o3) = reconcile_bounded(mut stale, replica.map.world, own_from_frame(server_side.current,
+        5u32), 140u32) else {
+        return Error("stale reconcile refused under bound bytes 0")
+    }
+    let reset = match o3 {
+        HardReset => true,
+        Seeded => false,
+        InSync => false,
+        Corrected(_) => false
+    }
+    require(reset && stale.stats.hard_resets == 1u64, "ack outside 128 slots must hard reset")?
+    let _ = take replica
+    Ok(())
+}
+
+fn mover_state(tick: u32) -> netcode.types.NetEntityState {
+    let t: i32 = int.truncate(tick)
+    let mut s = netcode.types.empty_entity_state()
+    s.pos_x_mm = t * 100i32
+    s.pos_y_mm = 4000i32
+    s.pos_z_mm = 51000i32
+    s
+}
+
+@test
+fn law_2_p3_interp_tracks_mover_and_duel_promotion_slews() -> Result[(), String] {
+    let mut buf = netcode.predict.empty_remote_interp_buffer()
+    let mut prev_delay: u16 = buf.interp_delay_q8
+    let mut prev_x: f32 = 0.0f32
+    let mut have_prev_x = false
+    let mut peak_delay: u16 = 0u16
+    for t in 1u32 ..= 120u32 {
+        let duel = t > 60u32
+        // Background priority sends every 4 ticks; once promoted to the duel set, every tick.
+        if duel || t % 4u32 == 0u32 {
+            netcode.predict.push_remote_sample(mut buf, t, mover_state(t), duel)
+        }
+        netcode.predict.step_remote_delay_slew(mut buf)
+        let d = buf.interp_delay_q8
+        let step: u16 = if d > prev_delay {
+            d - prev_delay
+        } else {
+            prev_delay - d
+        }
+        require(step <= netcode.priority.DELAY_SLEW_STEP_Q8, "delay slewed faster than 64 q8/tick")?
+        if duel {
+            require(d <= prev_delay, "duel promotion delay must decrease monotonically")?
+        }
+        if d > peak_delay {
+            peak_delay = d
+        }
+        prev_delay = d
+        if t < 40u32 {
+            continue
+        }
+        let est: f64 = float.from_int(t)
+        let Some(r) = interp_render_entity(7u16, buf, est) else {
+            return Error("ring with samples must render")
+        }
+        let df: f64 = float.from_int(d)
+        let render_t = est - df / 256.0
+        let expect: f32 = float.narrow(render_t * 0.1)
+        require(!float.gt(float.abs(r.x - expect), 0.001f32),
+            "interpolated x off the mover by > 1 mm")?
+        let newest_t: f64 = float.from_int(buf.last_server_tick)
+        let newest: f32 = float.narrow(newest_t * 0.1)
+        require(!float.gt(r.x, newest + 0.0005f32),
+            "interpolation extrapolated past newest sample")?
+        if have_prev_x {
+            let dx = r.x - prev_x
+            require(!float.lt(dx, -0.0005f32) && !float.gt(dx, 0.1300f32),
+                "render position jumped during delay slew")?
+        }
+        prev_x = r.x
+        have_prev_x = true
+        let duel_class = match r.send_class {
+            DuelSet => true,
+            AccumPrio => false
+        }
+        require(duel_class == duel, "render send class must follow the ring")?
+    }
+    require(peak_delay >= 1536u16, "background cadence of 4 ticks must widen delay to >= 6 ticks")?
+    require(buf.interp_delay_q8 == netcode.priority.DELAY_Q8_DUEL,
+        "duel-set delay must settle at 2 ticks")?
+    Ok(())
+}
+
+fn fire_cmd(buttons: u16) -> netcode.types.InputCmd {
+    netcode.types.InputCmd(tick: 0u32, yaw_q16: 0u16, pitch_q16: 0i16, move_x: 0i8, move_y: 0i8,
+        buttons: buttons, weapon_slot: game_rules.SLOT_PRIMARY, subtick_fire: 0u8)
+}
+
+fn reload_ticks(mut wp: WeaponPredictor, mut row: game_rules.WeaponStateRow, mut h: HudModel) ->
+    Result[u32, String] {
+    row = weapon_predictor_step(mut wp, row, fire_cmd(netcode.types.BTN_RELOAD), 0.0f32,
+        game_rules.STANCE_STAND, 1.0f32 / 60.0f32)
+    hud_apply_weapon(mut h, row)
+    require(h.vm.reloading, "reload press must start a reload")?
+    let mut ticks: u32 = 0u32
+    let mut last_progress: f32 = h.vm.reload_progress
+    while row.reload_ticks_remaining > 0u16 && ticks < 400u32 {
+        row = weapon_predictor_step(mut wp, row, fire_cmd(0u16), 0.0f32, game_rules.STANCE_STAND,
+            1.0f32 / 60.0f32)
+        hud_apply_weapon(mut h, row)
+        require(!float.lt(h.vm.reload_progress, last_progress), "reload progress must be monotone")?
+        last_progress = h.vm.reload_progress
+        ticks += 1u32
+    }
+    Ok(ticks)
+}
+
+@test
+fn law_3_weapon_predictor_and_hud_feedback() -> Result[(), String] {
+    let dt: f32 = 1.0f32 / 60.0f32
+    let replica = new_voxel_replica(LAW_SEED)
+    let mut h = new_hud_model(3u16, game_rules.TEAM_A_U8, game_rules.CLASS_ASSAULT, 60u32,
+        replica.map.layout)
+    let mut wp = new_weapon_predictor(game_rules.CLASS_ASSAULT, 60u32)
+    let mut row = weapon_predictor_row(wp)
+    require(weapon_row_active_mag(row) == 30u16 && weapon_row_active_reserve(row) == 150u16,
+        "Assault AR spawns with 30 + 150")?
+    // Full-auto for 30 ticks under `bound bytes 0`: one shot per 5 ticks (720 rpm @ 60 Hz).
+    let mut shot_ticks: Inline[u32, 8] =[0u32; 8]
+    let mut shots: u64 = 0u64
+    let mut peak_recoil: f32 = 0.0f32
+    let burst = bound bytes 0 {
+        for t in 1u32 ..= 30u32 {
+            let before = weapon_row_active_mag(row)
+            row = weapon_predictor_step(mut wp, row, fire_cmd(netcode.types.BTN_FIRE), 0.0f32,
+                game_rules.STANCE_STAND, dt)
+            if weapon_row_active_mag(row) < before && shots < 8u64 {
+                shot_ticks[shots] = t
+                shots += 1u64
+            }
+            if float.gt(row.recoil_pitch, peak_recoil) {
+                peak_recoil = row.recoil_pitch
+            }
+        }
+    }
+    let Ok(_) = burst else {
+        return Error("weapon predictor allocated under bound bytes 0")
+    }
+    require(shots == 6u64, "30 ticks of full-auto must fire 6 rounds")?
+    for i in 1u64 .. shots {
+        require(shot_ticks[i] - shot_ticks[i - 1u64] == 5u32, "AR fire interval must be 5 ticks")?
+    }
+    require(weapon_row_active_mag(row) == 24u16 && float.gt(peak_recoil, 0.0f32),
+        "6 shots must spend 6 rounds and kick recoil")?
+    // Recoil recovers once the trigger is released.
+    let mut last_recoil = row.recoil_pitch
+    for _ in 0u32 .. 60u32 {
+        row = weapon_predictor_step(mut wp, row, fire_cmd(0u16), 0.0f32, game_rules.STANCE_STAND,
+            dt)
+        require(!float.gt(row.recoil_pitch, last_recoil), "recoil must recover monotonically")?
+        last_recoil = row.recoil_pitch
+    }
+    require(float.lt(last_recoil, peak_recoil * 0.05f32), "recoil must recover after 1 s")?
+    // ADS: 0.22 s / 1.25 class multiplier -> fully aimed by tick 11, FOV 90 -> 70.
+    let mut ads_ticks: u32 = 0u32
+    while float.lt(row.ads_blend, 1.0f32) && ads_ticks < 60u32 {
+        row = weapon_predictor_step(mut wp, row, fire_cmd(netcode.types.BTN_ADS), 0.0f32,
+            game_rules.STANCE_STAND, dt)
+        ads_ticks += 1u32
+    }
+    hud_apply_weapon(mut h, row)
+    require(ads_ticks == 11u32, "Assault ADS must complete in 11 ticks")?
+    require(float.eq(h.vm.fov_deg, 70.0f32), "AR full ADS FOV must be 70 deg")?
+    for _ in 0u32 .. 20u32 {
+        row = weapon_predictor_step(mut wp, row, fire_cmd(0u16), 0.0f32, game_rules.STANCE_STAND,
+            dt)
+    }
+    hud_apply_weapon(mut h, row)
+    require(float.eq(h.vm.fov_deg, HIP_FOV_DEG), "released ADS must return to hip FOV")?
+    // Tactical reload (rounds in mag): round(1.9 s / 1.2 * 60) = 95 ticks, chambered 30 + 1.
+    let tac = reload_ticks(mut wp, mut row, mut h)?
+    row = weapon_predictor_row(wp)
+    require(tac == 95u32, "tactical reload must take 95 ticks")?
+    require(weapon_row_active_mag(row) == 31u16 && weapon_row_active_reserve(row) == 143u16,
+        "tactical reload must fill to 31 from reserve")?
+    require(!h.vm.reloading && float.eq(h.vm.reload_progress, 1.0f32), "HUD reload must complete")?
+    // Empty the magazine, then empty reload: round(2.6 s / 1.2 * 60) = 130 ticks, fills to 30.
+    let mut guard: u32 = 0u32
+    while weapon_row_active_mag(row) > 0u16 && guard < 400u32 {
+        row = weapon_predictor_step(mut wp, row, fire_cmd(netcode.types.BTN_FIRE), 0.0f32,
+            game_rules.STANCE_STAND, dt)
+        guard += 1u32
+    }
+    for _ in 0u32 .. 10u32 {
+        row = weapon_predictor_step(mut wp, row, fire_cmd(0u16), 0.0f32, game_rules.STANCE_STAND,
+            dt)
+    }
+    require(weapon_row_active_mag(row) == 0u16 && row.reload_ticks_remaining == 0u16,
+        "magazine must run dry without auto-reload")?
+    let empty = reload_ticks(mut wp, mut row, mut h)?
+    row = weapon_predictor_row(wp)
+    require(empty == 130u32, "empty reload must take 130 ticks")?
+    require(weapon_row_active_mag(row) == 30u16 && weapon_row_active_reserve(row) == 113u16,
+        "empty reload must fill to 30 from reserve")?
+    // Ch 0 headshot kill by the local player: hit marker, killfeed, scoreboard, tickets.
+    let tickets_b = h.vm.tickets_b
+    let ev = netcode.types.ControlEvent(seq: 1u16, kind: server.CH0_EV_KILL,
+        flags: game_rules.TEAM_A_U8 | 16u8, actor_id: 3u16, target_id: 7u16, param_a: int.widen(
+        game_rules.WPN_ASSAULT_RIFLE), param_b: 900u32)
+    hud_apply_control_event(mut h, ev)
+    let hm = h.vm.hit_marker
+    require(hm.active && hm.kill && hm.headshot && hm.target_id == 7u16,
+        "local headshot kill must show a kill + headshot hit marker")?
+    let kf = h.vm.killfeed[0]
+    require(h.vm.killfeed_count == 1u8 && kf.valid && kf.actor_id == 3u16 && kf.target_id == 7u16 &&
+        kf.headshot && kf.weapon_id == game_rules.WPN_ASSAULT_RIFLE,
+        "killfeed row 0 must show the kill")?
+    require(h.vm.tickets_b == tickets_b - 1i32, "a Team B death must bleed one Team B ticket")?
+    // A kill by someone else must not raise the local hit marker.
+    for _ in 0u16 .. HIT_MARKER_TTL_TICKS {
+        hud_tick(mut h)
+    }
+    require(!h.vm.hit_marker.active, "hit marker must expire after its TTL")?
+    hud_apply_control_event(mut h, netcode.types.ControlEvent(seq: 2u16, kind: server.CH0_EV_KILL,
+        flags: game_rules.TEAM_B_U8, actor_id: 9u16, target_id: 4u16, param_a: 0u32,
+        param_b: 901u32))
+    require(!h.vm.hit_marker.active && h.vm.killfeed_count == 2u8,
+        "remote kills feed the killfeed but not the local hit marker")?
+    let _ = take wp
+    let _ = take replica
+    Ok(())
+}
+
+fn connect_session(network: Net, clk: Clock, mut srv: server.MatchServer,
+    take ticket: fleet_control.JoinTicket, nonce: u64, team: u8, class_id: u8, now_ms: u64) ->
+    Result[ClientSession, String] waits {
+    let mut pc = begin_connection(network, srv.bound_addr, take ticket, nonce, team, class_id)?
+    let mut done = false
+    for _ in 0u32 .. 8u32 {
+        let _ = server.server_poll_udp(mut srv, clk, now_ms, 50000000u64, 4u64)
+        let st = pending_poll(mut pc, clk, 100000000u64)?
+        match st {
+            Connected => {
+                done = true
+                break
+            },
+            Rejected(_) => {
+                let _ = take pc
+                return Error("server rejected the client handshake")
+            },
+            AwaitChallenge => {},
+            AwaitConnect => {}
+        }
+    }
+    if !done {
+        let _ = take pc
+        return Error("client handshake did not complete")
+    }
+    finish_connection(take pc, LAW_SEED, srv.tick_hz)
+}
+
+fn gadget_cmd(t: u32, yaw: u16, fire: bool) -> netcode.types.InputCmd {
+    netcode.types.InputCmd(
+        tick: t,
+        yaw_q16: yaw,
+        pitch_q16: 0i16,
+        move_x: 0i8,
+        move_y: 0i8,
+        buttons: if fire {
+            netcode.types.BTN_FIRE
+        } else {
+            0u16
+        },
+        weapon_slot: game_rules.SLOT_GADGET,
+        subtick_fire: if fire {
+            128u8
+        } else {
+            0u8
+        },
+    )
+}
+
+@test
+fn law_4_live_udp_client_sessions_against_match_server(clk: Clock, network: Net, out: Stdout) ->
+    Result[(), String] waits {
+    let now_ms: u64 = 20000u64
+    let match_id: u64 = 14002u64
+    let cfg = server.MatchServerConfig(
+        match_id: match_id,
+        seed: LAW_SEED,
+        zone: "eu-central",
+        tick_hz: 60u32,
+        bind_addr: Addr(ip: net.LOCALHOST_V4, port: 0u16),
+        cookie_k0: 0x14001a1122334455u64,
+        cookie_k1: 0x99aabbccddeeff14u64,
+        ticket_key: fleet_control.directory_signing_key(),
+        enable_fow: true,
+    )
+    let Ok(take srv_r) = server.new_match_server(network, clk, cfg) else {
+        return Error("failed to bind MatchServer for Law 4")
+    }
+    let mut srv = take srv_r
+    let key = fleet_control.directory_signing_key()
+    let t0 = fleet_control.sign_join_ticket(key, match_id, 1u64, "eng-alpha", now_ms,
+        fleet_control.DIRECTORY_TICKET_TTL_MS)
+    let mut s0 = connect_session(network, clk, mut srv, take t0, 0xE001u64, game_rules.TEAM_A_U8,
+        game_rules.CLASS_ENGINEER, now_ms)?
+    let t1 = fleet_control.sign_join_ticket(key, match_id, 2u64, "recon-bravo", now_ms,
+        fleet_control.DIRECTORY_TICKET_TTL_MS)
+    let mut s1 = connect_session(network, clk, mut srv, take t1, 0xE002u64, game_rules.TEAM_B_U8,
+        game_rules.CLASS_RECON, now_ms)?
+    require(s0.client_id != s1.client_id, "server must assign distinct client ids")?
+    // Same scenario as server Law 2: Engineer on Flag B fires an RPG-7 into the B-2 West Hall wall
+    // beside the Recon, carving SWISS WORKS, downing the Recon and completing the Flag B capture.
+    game_rules.set_player_position(mut srv.rules, 0u64, 23.0f32, 4.0f32, 49.0f32)
+    game_rules.set_player_position(mut srv.rules, 1u64, 23.0f32, 4.0f32, 46.2f32)
+    srv.rules.conquest.points[1].progress = 95.0f32
+    let _ = server.server_step_fow(mut srv, now_ms)
+    let mut saw_hit_feedback = false
+    let mut max_duel: u8 = 0u8
+    let mut gadget_before: u16 = 0u16
+    let mut gadget_min: u16 = 65535u16
+    let mut max_entities: u8 = 0u8
+    let mut saw_sphere = false
+    let mut sphere = empty_carve_cmd()
+    for t in 1u32 ..= 60u32 {
+        let fire = t >= 18u32 && t <= 22u32
+        let _ = session_send_input(mut s0, clk, gadget_cmd(t, 49152u16, fire))?
+        let _ = session_send_input(mut s1, clk, gadget_cmd(t, 16384u16, false))?
+        let _ = server.server_poll_udp(mut srv, clk, now_ms, 5000000u64, 4u64)
+        let rep = server.server_step_and_send_tick(mut srv, clk)
+        require(rep.bound_zero_ok, "Law 4 server hot tick tripped bound bytes 0")?
+        let _ = session_poll(mut s0, clk, 50000000u64)?
+        let _ = session_poll(mut s1, clk, 50000000u64)?
+        session_render(mut s0, clk)
+        session_render(mut s1, clk)
+        if s0.replica.last_carve.op == voxel.CMD_SPHERE_CARVE {
+            saw_sphere = true
+            sphere = s0.replica.last_carve
+        }
+        if s0.hud.vm.hit_marker.active || s0.hud.vm.killfeed_count > 0u8 {
+            saw_hit_feedback = true
+        }
+        if s0.stats.last_snap_hdr.duel_count > max_duel {
+            max_duel = s0.stats.last_snap_hdr.duel_count
+        }
+        if s0.iv.count > max_entities {
+            max_entities = s0.iv.count
+        }
+        if t == 17u32 {
+            gadget_before = s0.hud.vm.mag
+        }
+        if t >= 18u32 && s0.hud.vm.active_slot == game_rules.SLOT_GADGET && s0.hud.vm.mag <
+            gadget_min {
+            gadget_min = s0.hud.vm.mag
+        }
+    }
+    // Drain: the server streams one Ch 1 carve per tick, so keep ticking (idle) until its queue is
+    // empty and the last carve has been delivered.
+    let mut drain: u32 = 0u32
+    let mut idle_after: u32 = 0u32
+    while drain < 120u32 && idle_after < 3u32 {
+        let t = 61u32 + drain
+        let _ = session_send_input(mut s0, clk, gadget_cmd(t, 49152u16, false))?
+        let _ = session_send_input(mut s1, clk, gadget_cmd(t, 16384u16, false))?
+        let _ = server.server_poll_udp(mut srv, clk, now_ms, 5000000u64, 4u64)
+        let rep = server.server_step_and_send_tick(mut srv, clk)
+        require(rep.bound_zero_ok, "Law 4 drain tick tripped bound bytes 0")?
+        let _ = session_poll(mut s0, clk, 50000000u64)?
+        let _ = session_poll(mut s1, clk, 50000000u64)?
+        if srv.ch1_q_len == 0u64 {
+            idle_after += 1u32
+        }
+        drain += 1u32
+    }
+    let st = s0.stats
+    let ps = s0.predictor.stats
+    let ctrl = s0.net.clock_ctrl
+    let mut line = string.with_capacity(256u64)
+    string.push(mut line, "law4 snaps_rx=")
+    string.push_u64(mut line, st.snapshots)
+    string.push(mut line, " inputs=")
+    string.push_u64(mut line, st.inputs_sent)
+    string.push(mut line, " ch0=")
+    string.push_u64(mut line, st.ch0_events)
+    string.push(mut line, " carves=")
+    string.push_u64(mut line, st.carves_applied)
+    string.push(mut line, " carved_vox=")
+    string.push_u64(mut line, st.carved_voxels)
+    string.push(mut line, " dirty=")
+    string.push_u64(mut line, int.widen(replica_dirty_count(s0.replica)))
+    string.push(mut line, " checks=")
+    string.push_u64(mut line, ps.checks)
+    string.push(mut line, " in_sync=")
+    string.push_u64(mut line, ps.in_sync)
+    string.push(mut line, " rec_snaps=")
+    string.push_u64(mut line, ps.snaps)
+    string.push(mut line, " hard=")
+    string.push_u64(mut line, ps.hard_resets)
+    string.push(mut line, " replayed=")
+    string.push_u64(mut line, ps.replayed_ticks)
+    string.push(mut line, " ammo_fix=")
+    string.push_u64(mut line, ps.ammo_corrections)
+    string.push(mut line, " rtt_samples=")
+    string.push_u64(mut line, int.widen(ctrl.rtt.samples))
+    string.push(mut line, " max_duel=")
+    string.push_u64(mut line, int.widen(max_duel))
+    string.push(mut line, " entities=")
+    string.push_u64(mut line, int.widen(max_entities))
+    string.push(mut line, " lost=")
+    string.push_u64(mut line, st.lost_pkts)
+    string.push(mut line, " max_wire=")
+    string.push_u64(mut line, st.max_wire_bytes)
+    string.push(mut line, " drain=")
+    string.push_u64(mut line, int.widen(drain))
+    string.push(mut line, "\n")
+    let _ = stdout.write(out, line)
+    require(st.snapshots >= 55u64 && s1.stats.snapshots >= 55u64,
+        "both sessions must decode >= 55 of 60 live snapshots")?
+    require(st.open_failures == 0u64 && st.decode_failures == 0u64, "no AEAD or decode failures")?
+    require(st.max_wire_bytes <= server.SERVER_MAX_DATAGRAM_BYTES, "snapshot exceeded 1,200 B MTU")?
+    // Ch 1: every reliable carve block the server broadcast reached the replica (no loss, no
+    // duplicate application), including the RPG-7 radius-5 sphere carve.
+    // Hirsel gap (server, user space): `MatchServer` drains its 64-entry Ch 1 FIFO one carve per
+    // tick and `push_pending_carve` silently drops collapse bricks once it is full, so the replica
+    // cannot converge on the authoritative world after a large structural collapse.
+    require(st.carves_applied == srv.stats.carves_broadcast && st.carves_applied >= 1u64,
+        "replica must apply every broadcast Ch 1 carve exactly once")?
+    require(saw_sphere && sphere.param == 5u8, "replica must receive the RPG-7 sphere carve")?
+    // Independent geometric oracle: the sphere carve leaves every voxel within radius 5 of its
+    // center as air, both in the replica and in the authoritative world.
+    let cx: i32 = int.widen(sphere.x)
+    let cy: i32 = int.widen(sphere.y)
+    let cz: i32 = int.widen(sphere.z)
+    let mut ball: u64 = 0u64
+    let mut ball_bad: u64 = 0u64
+    for dy in -5i32 ..= 5i32 {
+        for dz in -5i32 ..= 5i32 {
+            for dx in -5i32 ..= 5i32 {
+                if dx * dx + dy * dy + dz * dz > 25i32 {
+                    continue
+                }
+                ball += 1u64
+                if voxel.world_is_solid(s0.replica.map.world, cx + dx, cy + dy, cz + dz) ||
+                    voxel.world_is_solid(srv.map.world, cx + dx, cy + dy, cz + dz) {
+                    ball_bad += 1u64
+                }
+            }
+        }
+    }
+    require(ball > 400u64 && ball_bad == 0u64,
+        "sphere carve must leave its ball air on both sides")?
+    require(replica_dirty_contains(s0.replica, voxel.voxel_to_chunk(cx, cy, cz)),
+        "the impact chunk must be marked dirty for remesh")?
+    // Ch 0: the Engineer's RPG downed the Recon (hit feedback) and Flag B went to Team A.
+    require(st.ch0_events >= 2u64 && saw_hit_feedback, "Ch 0 combat feedback must reach the HUD")?
+    require(s0.hud.vm.flags[1].owner_team == game_rules.TEAM_A_U8,
+        "Flag B capture must show Team A ownership on the HUD")?
+    require(gadget_min < gadget_before, "predicted RPG ammo must decrement")?
+    require(ctrl.synced && ctrl.rtt.samples >= 3u32, "clock controller must sync over UDP")?
+    require(s0.hud.vm.net.synced && float.gt(s0.hud.vm.net.rtt_ms, 0.0f32),
+        "HUD net telemetry must reflect the synced clock")?
+    require(max_entities >= 1u8, "the other player must render through P3 interpolation")?
+    require(ps.checks >= 55u64 && !float.gt(ps.last_post_error_m, RECONCILE_EPSILON_M),
+        "every snapshot must reconcile and land on authority")?
+    require(st.bound_refusals == 0u64 && s1.stats.bound_refusals == 0u64 &&
+        srv.stats.bound_zero_refusals == 0u64, "no bound bytes 0 refusals on client or server")?
+    let _ = max_duel
+    close_session(take s0)
+    close_session(take s1)
+    let _ = take srv
+    Ok(())
+}
