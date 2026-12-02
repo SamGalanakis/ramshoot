@@ -1,0 +1,207 @@
+// Ramshoot — Procedural Conquest Town, Bridges & Structural Destruction Laws.
+fn require(cond: bool, msg: String) -> Result[(), String] {
+    if cond {
+        Ok(())
+    } else {
+        Error(clone(msg))
+    }
+}
+
+// Law 1: All 5 capture flags (A-E), all Team A/B HQ spawns, and all 6 vehicle spawn pads
+// stand on solid terrain/deck with >= 2.0 m (4 voxels) clear headroom; both bridges span
+// the central river cleanly without gaps.
+@test
+fn law_layout_spawns_and_bridges_valid() -> Result[(), String] {
+    let g = generate_riverfront_map(0x14002b001u64)
+    require(voxel.world_chunk_count(g.world) == MAP_CHUNKS, "expected 128 pre-materialized chunks")?
+    require(g.solid_voxels > 400000u64,
+        "generated town map should have substantial solid geometry")?
+    // All 5 flags A-E stand on solid ground/deck with >= 2 m headroom.
+    for fi in 0u64 .. FLAG_COUNT {
+        let f = g.layout.flags[fi]
+        require(position_has_solid_ground_and_headroom(g.world, f.pos, 4i32),
+            "capture flag lacks solid ground or 2 m headroom")?
+        require(float.gt(f.radius_m, 4.0f32), "capture flag radius too small")?
+    }
+    // All Team A & Team B HQ spawns stand on solid ground with >= 2 m headroom.
+    for si in 0u64 .. HQ_SPAWNS_PER_TEAM {
+        require(position_has_solid_ground_and_headroom(g.world, g.layout.team_a_spawns[si].pos,
+            4i32), "Team A HQ spawn lacks solid ground or 2 m headroom")?
+        require(position_has_solid_ground_and_headroom(g.world, g.layout.team_b_spawns[si].pos,
+            4i32), "Team B HQ spawn lacks solid ground or 2 m headroom")?
+    }
+    // All 6 vehicle spawn pads (Jeep, Tank, Heli x 2 teams) stand on solid ground with >= 4 m headroom.
+    for vi in 0u64 .. VEHICLE_PAD_COUNT {
+        require(position_has_solid_ground_and_headroom(g.world, g.layout.vehicle_pads[vi].pos,
+            8i32), "vehicle spawn pad lacks solid ground or clear headroom")?
+    }
+    // Verify central river is open air across the canal away from bridges (x = 40, y = 4, z = 128).
+    require(!voxel.world_is_solid(g.world, 40i32, 4i32, 128i32),
+        "river canal should be open water/air away from bridges")?
+    // Verify both bridges span the entire river continuously (z = 112..144) with clear headroom.
+    let road_mid_x = (g.layout.road_bridge_x0 + g.layout.road_bridge_x1) / 2i32
+    let foot_mid_x = (g.layout.footbridge_x0 + g.layout.footbridge_x1) / 2i32
+    let mut z = 112i32
+    while z < 144i32 {
+        require(voxel.world_is_solid(g.world, road_mid_x, g.layout.road_bridge_deck_y + 1i32, z),
+            "central vehicle road bridge has a gap over the river")?
+        require(!voxel.world_is_solid(g.world, road_mid_x, g.layout.road_bridge_deck_y + 2i32, z),
+            "central vehicle road bridge deck is obstructed")?
+        require(voxel.world_is_solid(g.world, foot_mid_x, g.layout.footbridge_deck_y, z),
+            "east footbridge has a gap over the river")?
+        require(!voxel.world_is_solid(g.world, foot_mid_x, g.layout.footbridge_deck_y + 1i32, z),
+            "east footbridge deck is obstructed")?
+        z += 1i32
+    }
+    // Verify `init_riverfront_match` wires all 5 flags into `game_rules.ConquestState`.
+    let conquest = init_riverfront_match(0x14002b001u64, 60u32)
+    require(conquest.point_count == 5u8, "ConquestState must have 5 capture points (A-E)")?
+    // Verify Industrial Works palette, `RIVET FIELD` Signal Red truss, Cobalt Blue walkways,
+    // and projected SDF stencil decal anchors.
+    require(industrial_works_rgba(COLOR_WARM_CONCRETE) == PALETTE_WARM_CONCRETE,
+        "WarmConcrete palette mismatch")?
+    require(industrial_works_rgba(COLOR_SIGNAL_RED) == PALETTE_SIGNAL_RED,
+        "SignalRed palette mismatch")?
+    require(industrial_works_rgba(COLOR_COBALT_BLUE) == PALETTE_COBALT_BLUE,
+        "CobaltBlue palette mismatch")?
+    require(voxel.world_material(g.world, road_mid_x, g.layout.road_bridge_deck_y, 128i32) ==
+        MAT_SIGNAL_RED_STEEL, "RIVET FIELD road bridge girder must use Signal Red steel")?
+    require(voxel.world_material(g.world, 128i32, GROUND_TOP_Y + 8i32, 38i32) == MAT_COBALT_WALKWAY,
+        "SWISS WORKS A3 skybridge must use Cobalt Blue walkway material")?
+    require(g.layout.stencil_count == 16u8, "expected 16 SDF stencil decal anchors")?
+    for si in 0u64 .. MAX_STENCIL_DECALS {
+        let st = g.layout.stencils[si]
+        let nlen = math3d.vec3.length(st.normal)
+        require(float.ge(nlen, 0.99f32) && float.le(nlen, 1.01f32),
+            "SDF stencil decal normal must be unit length")?
+        require(float.gt(st.scale_m, 0.5f32), "SDF stencil decal scale must be positive")?
+    }
+    Ok(())
+}
+
+// Law 2: Firing RPG-7 at a building wall carves voxels, marks affected chunks dirty, and
+// produces non-empty binary greedy mesh output directly via `hirsel.ai/voxel`.
+@test
+fn law_rpg7_carve_dirty_chunk_and_binary_greedy_mesh() -> Result[(), String] {
+    let mut g = generate_riverfront_map(0x14002b002u64)
+    let mut d = new_destruction_state(g.world, g.mats)
+    // Target West Apartment Block South exterior wall (x = 46, y = 12, z = 91 -> 23.0 m, 6.0 m, 45.5 m).
+    let hit_m = voxel_to_meters(46i32, 12i32, 91i32)
+    let outcome = apply_weapon_explosion(mut g.world, mut d, g.mats, game_rules.WPN_RPG7, hit_m)
+    require(outcome.carved && outcome.voxels_removed > 20u32,
+        "RPG-7 hit on apartment wall must carve > 20 voxels")?
+    require(outcome.cmd.op == voxel.CMD_SPHERE_CARVE && outcome.cmd.param == 5u8,
+        "RPG-7 must emit 12-byte sphere carve cmd with radius 5")?
+    require(dirty_chunk_count(d) >= 1u8, "carving building wall must mark affected chunks dirty")?
+    // Drain dirty chunk and invoke binary greedy mesher directly with zero adapter.
+    let Some(dirty_cc) = pop_dirty_chunk(mut d) else {
+        return Error("expected at least one dirty chunk")
+    }
+    let mut mesh_out = voxel.mesh_output_new(16384u64)
+    let quads = remesh_dirty_chunk(g.world, dirty_cc, g.mats, true, mut d.mesher_scratch,
+        mut mesh_out)
+    require(quads > 0u32, "binary greedy mesher must produce non-empty quads on dirty chunk")?
+    let quads_u64: u64 = int.widen(quads)
+    require(list.len(mesh_out.quad8_bytes) == quads_u64 * 8u64,
+        "Quad8 byte length must equal quad_count * 8")?
+    require(list.len(mesh_out.quad4_bytes) == quads_u64 * 4u64,
+        "Quad4 byte length must equal quad_count * 4")
+}
+
+// Law 3: Severing all 4 ground-floor concrete support columns of the 4-story Sniper Watchtower
+// with C4 charges triggers `hirsel.ai/voxel` A2 support-forest collapse, clearing detached upper
+// bricks and emitting `CollapseSpawn` descriptors for falling Box3D islands.
+@test
+fn law_c4_sever_watchtower_pillars_triggers_a2_collapse() -> Result[(), String] {
+    let mut g = generate_riverfront_map(0x14002b003u64)
+    let mut d = new_destruction_state(g.world, g.mats)
+    let x0 = g.layout.watchtower_x0
+    let z0 = g.layout.watchtower_z0
+    // Verify upper watchtower (y = 24) is solid before demolition.
+    require(voxel.world_is_solid(g.world, x0 + 1i32, 24i32, z0 + 1i32),
+        "watchtower upper wall should be intact before C4")?
+    // Detonate C4 charges on all 4 ground-floor corner piers (y = 11 => mid-pillar).
+    let p0 = voxel_to_meters(x0 + 2i32, 11i32, z0 + 2i32)
+    let p1 = voxel_to_meters(x0 + 14i32, 11i32, z0 + 2i32)
+    let p2 = voxel_to_meters(x0 + 2i32, 11i32, z0 + 14i32)
+    let p3 = voxel_to_meters(x0 + 14i32, 11i32, z0 + 14i32)
+    let o0 = apply_weapon_explosion(mut g.world, mut d, g.mats, game_rules.WPN_C4_CHARGE, p0)
+    let o1 = apply_weapon_explosion(mut g.world, mut d, g.mats, game_rules.WPN_C4_CHARGE, p1)
+    let o2 = apply_weapon_explosion(mut g.world, mut d, g.mats, game_rules.WPN_C4_CHARGE, p2)
+    let o3 = apply_weapon_explosion(mut g.world, mut d, g.mats, game_rules.WPN_C4_CHARGE, p3)
+    require(o0.carved && o1.carved && o2.carved && o3.carved,
+        "all 4 C4 charges must carve watchtower pillars")?
+    // Step the A2 support-forest collapse solver until convergence (bounded steps).
+    let mut total_detached: u32 = 0u32
+    let mut total_cleared: u32 = 0u32
+    for _ in 0u32 .. 16u32 {
+        let tick_res = step_destruction(mut g.world, mut d, DEFAULT_COLLAPSE_STEP_BUDGET)
+        total_detached += tick_res.detached_components
+        total_cleared += tick_res.cleared_voxels
+        if tick_res.converged {
+            break
+        }
+    }
+    require(total_detached > 0u32,
+        "severing watchtower piers must detach upper support components")?
+    require(total_cleared > 500u32, "A2 collapse must clear detached upper watchtower voxels")?
+    require(d.collapse_spawn_count > 0u8, "A2 collapse must emit CollapseSpawn descriptors")?
+    require(!voxel.world_is_solid(g.world, x0 + 1i32, 24i32, z0 + 1i32),
+        "upper watchtower wall should be cleared after A2 collapse")
+}
+
+// Law 4: Determinism — identical seeds produce identical layout + voxel SHA-256 digests,
+// while distinct seeds produce distinct digests.
+@test
+fn law_deterministic_map_generation_digest() -> Result[(), String] {
+    let g1 = generate_riverfront_map(0xCAFEBABE14002bu64)
+    let g2 = generate_riverfront_map(0xCAFEBABE14002bu64)
+    let g3 = generate_riverfront_map(0xDEADBEEF14002bu64)
+    let d1 = map_state_digest(g1.world, g1.layout)
+    let d2 = map_state_digest(g2.world, g2.layout)
+    let d3 = map_state_digest(g3.world, g3.layout)
+    require(d1 == d2, "same seed must produce bit-identical map + voxel SHA-256 digest")?
+    require(d1 != d3, "different seeds must produce distinct procedural map digests")
+}
+
+// Law 5: Hot-path zero-allocation proof — stepping Conquest flag capture, explosive weapon
+// carve, A2 collapse update, and binary greedy remeshing execute strictly inside `bound bytes 0`.
+@test
+fn law_conquest_capture_carve_collapse_bound_bytes_zero() -> Result[(), String] {
+    let mut g = generate_riverfront_map(0x14002b005u64)
+    let mut d = new_destruction_state(g.world, g.mats)
+    let mut conquest = init_riverfront_match(0x14002b005u64, 60u32)
+    let mut transitions: Inline[game_rules.FlagTransition, 8] =
+        [game_rules.empty_flag_transition(); 8]
+    let mut mesh_out = voxel.mesh_output_new(16384u64)
+    let flag_c = g.layout.flags[2].pos
+    let wall_hit = voxel_to_meters(190i32, 12i32, 67i32)
+    let res = bound bytes 0 {
+        // 1. Step Conquest flag capture on Flag C (Central River Bridge Plaza).
+        for _ in 0u32 .. 10u32 {
+            game_rules.conquest_reset_point_counts(mut conquest)
+            game_rules.conquest_accumulate_player_presence(mut conquest, flag_c.x, flag_c.y,
+                flag_c.z, game_rules.u8_to_team(game_rules.TEAM_A_U8))
+            let _ = game_rules.conquest_step_flags(mut conquest, mut transitions)
+            game_rules.conquest_step_phase_and_bleed(mut conquest)
+        }
+        // 2. Detonate FragGrenade on East Market wall + step A2 collapse solver.
+        let exp = apply_weapon_explosion(mut g.world, mut d, g.mats, game_rules.WPN_FRAG_GRENADE,
+            wall_hit)
+        let _ = step_destruction(mut g.world, mut d, 50000u64)
+        // 3. Remesh dirty chunk directly into preallocated MeshOutput.
+        let mut remeshed_quads: u32 = 0u32
+        if let Some(cc) = pop_dirty_chunk(mut d) {
+            remeshed_quads = remesh_dirty_chunk(g.world, cc, g.mats, false, mut d.mesher_scratch,
+                mut mesh_out)
+        }
+        (exp.voxels_removed, remeshed_quads)
+    }
+    let Ok((removed, quads)) = res else {
+        return Error("bound bytes 0 refused Conquest + carve + collapse + remesh hot path")
+    }
+    require(float.gt(conquest.points[2].progress, 0.0f32),
+        "TeamA presence on Flag C must advance capture progress")?
+    require(removed > 0u32, "FragGrenade carve inside bound bytes 0 must remove voxels")?
+    require(quads > 0u32, "remesh inside bound bytes 0 must emit quads")
+}

@@ -23,6 +23,17 @@
 | **Audio & VoIP** | Client-side **`A8` reverb probe rays** + exact `L0`/AND-mip acoustic occlusion + `P6` listener-centered geodesic diffraction; server forwards encrypted Opus packets unopened (preserving pure-Hirsel server replay) with **`P8` Opus DRED + LACE @ 12 kb/s** and 6-talker cap. | Baked acoustics, OR-mip audio occlusion, server-side voice mixing, NoLACE. |
 | **Control Plane** | **Flat Hirsel Fleet:** singleton **`Directory`** Place (server browser + HMAC-SHA256 signed join tickets) + packed **`Squad`** Places (`store@1` durable squad state + `runner@1` live queries + `Room` ephemeral voice/lobby presence) + dedicated **`Match`** Places/hosts running the pure-Hirsel 254-player sim & UDP loop. | External matchmaker microservices, REST polling, heavyweight lobby clusters. |
 
+### 1.1 Visual Direction — Industrial Works (Locked)
+- **Art Bible:** `ART-BIBLE-INDUSTRIAL-WORKS.png` — sunlit brutalist industrial architecture with crisp architectural color-blocking, clean readability at 254-player scale, and zero visual clutter.
+- **Material & Color Palette:**
+  - `WarmConcrete` (`#E6DDD0`): sunlit brutalist halls, piers, parapets, and canal embankments.
+  - `SignalRed` (`#C83E2B`): heavy riveted steel truss spans (`RIVET FIELD` bridge), structural cranes, and primary callout accents.
+  - `CobaltBlue` (`#2C5AA0`): elevated industrial walkways/catwalks, steel stair rails, and directional signage.
+  - `EnamelGreen` (`#2F6F5E`), `SafetyOchre` (`#E3A82B`), and `Terracotta` (`#C95B3C`): factory doors, hazard markings, and brick/terracotta interior partitions.
+- **Projected SDF Stencil Decals:** Crisp resolution-independent SDF stencils (`A3`, `B-2`, `R-17`, `S-6`, directional chevrons, hazard bands) anchored on walls, walkways, and bridge piers via `conquest_map.StencilDecalAnchor` for zero-adapter consumption by `14004` Vulkan/Metal.
+- **Characters & HUD:** Faceted low-poly faction-blocked soldiers with high-contrast numbered backplates and 4 distinct class silhouettes (Assault, Medic, Engineer, Recon); mid-century `POSTER`-inspired `ui_im` HUD (bold geometric typography, flat color-blocked capture bars, minimal killfeed/ammo readout).
+- **Map #1 — `SWISS WORKS` (`A3`) + `RIVET FIELD`:** Brutalist sunlit concrete industrial complex (`SWISS WORKS` `A3`) linked by elevated Cobalt Blue walkways and multi-story breachable halls, divided by a central canal spanned by the destructible Signal Red `RIVET FIELD` steel truss bridge and a secondary footbridge crossing (`conquest_map/`).
+
 ---
 
 ## 2. Package Boundaries & Dependency Graph

@@ -1,0 +1,313 @@
+// Ramshoot — Explosive Weapon -> Voxel Carve, A2 Structural Support-Forest Collapse,
+// Preallocated Dirty-Chunk Tracking (`bound bytes 0`), and Zero-Adapter Binary Greedy Meshing.
+pub const MAX_DIRTY_CHUNKS: u64 = 128u64
+
+pub const MAX_COLLAPSE_SPAWNS: u64 = 32u64
+
+pub const DEFAULT_COLLAPSE_MAX_DEPTH: u16 = 24u16
+
+pub const DEFAULT_COLLAPSE_MAX_NODES: u64 = 32768u64
+
+pub const DEFAULT_COLLAPSE_BUCKET_CAP: u64 = 4096u64
+
+pub const DEFAULT_COLLAPSE_STEP_BUDGET: u64 = 200000u64
+
+// Descriptor for a detached structural collapse island, ready for lane 14002c (Box3D falling
+// debris rigid bodies) and client-side visual collapse spawns.
+pub type CollapseSpawn: cross {
+    cluster_id: u32,
+    pos_m: math3d.Vec3,
+    vel_mps: math3d.Vec3,
+    approx_bricks: u16,
+}
+
+pub type ExplosionOutcome: cross {
+    carved: bool,
+    voxels_removed: u32,
+    dirty_chunks_added: u8,
+    cmd: voxel.VoxelCarveCmd,
+}
+
+// Preallocated destruction & remesh tracking state.
+// Once constructed via `new_destruction_state`, all hot-tick operations (`apply_weapon_explosion`,
+// `step_destruction`, `pop_dirty_chunk`, `remesh_dirty_chunk`) run under `bound bytes 0`.
+// Hirsel gap: `voxel.CollapseSolver` wraps `Cell[CollapseInner]` and is not `send`, so
+// `DestructionState` cannot be marked `: send` and must live on the owning sim unit.
+pub type DestructionState {
+    solver: voxel.CollapseSolver,
+    dirty_chunks: Inline[voxel.ChunkCoord, 128],
+    dirty_count: u8,
+    collapse_spawns: Inline[CollapseSpawn, 32],
+    collapse_spawn_count: u8,
+    out_carves: List[voxel.VoxelCarveCmd],
+    out_debris: List[voxel.DebrisSpawnCmd],
+    air_scratch: voxel.AirFloodScratch,
+    mesher_scratch: voxel.MesherScratch,
+    next_seq: u16,
+    total_explosions: u64,
+    total_carved_voxels: u64,
+    total_collapsed_voxels: u64,
+    total_collapse_clusters: u64,
+}
+
+fn zero_chunk_coord() -> voxel.ChunkCoord {
+    voxel.ChunkCoord(x: 0i32, y: 0i32, z: 0i32)
+}
+
+fn empty_collapse_spawn() -> CollapseSpawn {
+    CollapseSpawn(
+        cluster_id: 0u32,
+        pos_m: math3d.vec3.zero(),
+        vel_mps: math3d.vec3.zero(),
+        approx_bricks: 0u16,
+    )
+}
+
+pub fn new_destruction_state(w: voxel.World, mats: voxel.MaterialTable) -> DestructionState {
+    let solver = voxel.collapse_solver_new(
+        w,
+        GROUND_ANCHOR_Y,
+        DEFAULT_COLLAPSE_MAX_DEPTH,
+        DEFAULT_COLLAPSE_MAX_NODES,
+        DEFAULT_COLLAPSE_BUCKET_CAP,
+        mats,
+    )
+    let out_carves: List[voxel.VoxelCarveCmd] = list.with_capacity(512u64)
+    let out_debris: List[voxel.DebrisSpawnCmd] = list.with_capacity(64u64)
+    DestructionState(
+        solver: solver,
+        dirty_chunks: [zero_chunk_coord(); 128],
+        dirty_count: 0u8,
+        collapse_spawns: [empty_collapse_spawn(); 32],
+        collapse_spawn_count: 0u8,
+        out_carves: take out_carves,
+        out_debris: take out_debris,
+        air_scratch: voxel.air_flood_scratch_new(),
+        mesher_scratch: voxel.mesher_scratch_new(),
+        next_seq: 1u16,
+        total_explosions: 0u64,
+        total_carved_voxels: 0u64,
+        total_collapsed_voxels: 0u64,
+        total_collapse_clusters: 0u64,
+    )
+}
+
+// Maps `game_rules` explosive weapons (RPG7, FragGrenade, C4Charge) into a 12-byte
+// `voxel.VoxelCarveCmd`. Non-explosive weapons return `None`.
+pub fn weapon_explosive_carve_cmd(
+    weapon_id: u8,
+    vx: i16,
+    vy: i16,
+    vz: i16,
+    seq: u16,
+) -> Option[voxel.VoxelCarveCmd] {
+    let Some(spec) = game_rules.weapon_carve_cmd(weapon_id, vx, vy, vz, seq) else {
+        return None
+    }
+    Some(voxel.VoxelCarveCmd(
+        op: spec.op,
+        param: spec.param,
+        flags: spec.flags,
+        x: spec.x,
+        y: spec.y,
+        z: spec.z,
+        seq: spec.seq,
+    ))
+}
+
+// Marks a chunk coordinate dirty in the preallocated `Inline[ChunkCoord, 64]` list (deduplicated).
+// Returns true if newly inserted.
+pub fn mark_chunk_dirty(mut d: DestructionState, coord: voxel.ChunkCoord) -> bool {
+    let count: u64 = int.widen(d.dirty_count)
+    for i in 0u64 .. count {
+        if d.dirty_chunks[i] == coord {
+            return false
+        }
+    }
+    if count >= MAX_DIRTY_CHUNKS {
+        return false
+    }
+    d.dirty_chunks[count] = coord
+    d.dirty_count += 1u8
+    true
+}
+
+pub fn dirty_chunk_count(d: DestructionState) -> u8 {
+    d.dirty_count
+}
+
+// Pops the next dirty chunk coordinate for remeshing (LIFO, zero allocation).
+pub fn pop_dirty_chunk(mut d: DestructionState) -> Option[voxel.ChunkCoord] {
+    if d.dirty_count == 0u8 {
+        return None
+    }
+    d.dirty_count -= 1u8
+    let idx: u64 = int.widen(d.dirty_count)
+    Some(d.dirty_chunks[idx])
+}
+
+pub fn clear_collapse_spawns(mut d: DestructionState) {
+    d.collapse_spawn_count = 0u8
+}
+
+fn clamp_i32(v: i32, lo: i32, hi: i32) -> i32 {
+    if v < lo {
+        lo
+    } else if v > hi {
+        hi
+    } else {
+        v
+    }
+}
+
+fn mark_box_chunks_dirty_and_refresh_air(
+    mut w: voxel.World,
+    mut d: DestructionState,
+    x0: i32,
+    y0: i32,
+    z0: i32,
+    x1: i32,
+    y1: i32,
+    z1: i32,
+) -> u8 {
+    let min_c = voxel.voxel_to_chunk(x0, y0, z0)
+    let max_c = voxel.voxel_to_chunk(x1, y1, z1)
+    let mut added: u8 = 0u8
+    let mut cy = min_c.y
+    while cy <= max_c.y {
+        let mut cz = min_c.z
+        while cz <= max_c.z {
+            let mut cx = min_c.x
+            while cx <= max_c.x {
+                let cc = voxel.ChunkCoord(x: cx, y: cy, z: cz)
+                if let Some(slot) = voxel.world_chunk_slot(w, cc) {
+                    let _ = voxel.update_chunk_air_vis(mut w.chunks[slot], mut d.air_scratch)
+                    if mark_chunk_dirty(mut d, cc) {
+                        added += 1u8
+                    }
+                }
+                cx += 1i32
+            }
+            cz += 1i32
+        }
+        cy += 1i32
+    }
+    added
+}
+
+// Applies an explosive weapon detonation (`WPN_RPG7`, `WPN_FRAG_GRENADE`, `WPN_C4_CHARGE`) at
+// world position `hit_pos_m`: carves voxels via 12-byte `VoxelCarveCmd`, refreshes A3 air_vis,
+// marks touched chunks dirty, and notifies the A2 support-forest collapse solver.
+pub fn apply_weapon_explosion(
+    mut w: voxel.World,
+    mut d: DestructionState,
+    mats: voxel.MaterialTable,
+    weapon_id: u8,
+    hit_pos_m: math3d.Vec3,
+) -> ExplosionOutcome {
+    let vx_i32 = clamp_i32(meters_to_voxel_floor(hit_pos_m.x), 0i32, MAP_SIZE_X - 1i32)
+    let vy_i32 = clamp_i32(meters_to_voxel_floor(hit_pos_m.y), 0i32, MAP_SIZE_Y - 1i32)
+    let vz_i32 = clamp_i32(meters_to_voxel_floor(hit_pos_m.z), 0i32, MAP_SIZE_Z - 1i32)
+    let seq = d.next_seq
+    let Some(cmd) = weapon_explosive_carve_cmd(
+        weapon_id,
+        int.truncate(vx_i32),
+        int.truncate(vy_i32),
+        int.truncate(vz_i32),
+        seq,
+    ) else {
+        return ExplosionOutcome(
+            carved: false,
+            voxels_removed: 0u32,
+            dirty_chunks_added: 0u8,
+            cmd: voxel.VoxelCarveCmd(op: 0u8, param: 0u8, flags: 0u16, x: 0i16, y: 0i16, z: 0i16,
+                seq: 0u16),
+        )
+    }
+    d.next_seq = int.wrapping_add(d.next_seq, 1u16)
+    let removed = voxel.apply_carve_cmd(mut w, cmd)
+    let r: i32 = int.widen(cmd.param)
+    let x0 = clamp_i32(vx_i32 - r, 0i32, MAP_SIZE_X - 1i32)
+    let y0 = clamp_i32(vy_i32 - r, 0i32, MAP_SIZE_Y - 1i32)
+    let z0 = clamp_i32(vz_i32 - r, 0i32, MAP_SIZE_Z - 1i32)
+    let x1 = clamp_i32(vx_i32 + r, 0i32, MAP_SIZE_X - 1i32)
+    let y1 = clamp_i32(vy_i32 + r, 0i32, MAP_SIZE_Y - 1i32)
+    let z1 = clamp_i32(vz_i32 + r, 0i32, MAP_SIZE_Z - 1i32)
+    let dirty_added = mark_box_chunks_dirty_and_refresh_air(mut w, mut d, x0, y0, z0, x1, y1, z1)
+    // Notify A2 support-forest solver over the carved AABB (exclusive upper bound).
+    voxel.collapse_notify_box_carved(d.solver, w, x0, y0, z0, x1 + 1i32, y1 + 1i32, z1 + 1i32, mats)
+    d.total_explosions += 1u64
+    d.total_carved_voxels += int.widen(removed)
+    ExplosionOutcome(
+        carved: removed > 0u32,
+        voxels_removed: removed,
+        dirty_chunks_added: dirty_added,
+        cmd: cmd,
+    )
+}
+
+// Advances the A2 structural support-forest collapse solver within `step_budget` steps.
+// Clears detached bricks from `w`, marks affected chunks dirty, refreshes A3 air_vis, and
+// records `CollapseSpawn` descriptors for lane 14002c (Box3D falling islands).
+pub fn step_destruction(
+    mut w: voxel.World,
+    mut d: DestructionState,
+    step_budget: u64,
+) -> voxel.CollapseTickResult {
+    list.clear(mut d.out_carves)
+    list.clear(mut d.out_debris)
+    let res = voxel.collapse_step(
+        d.solver,
+        mut w,
+        step_budget,
+        8u32,
+        mut d.out_carves,
+        mut d.out_debris,
+    )
+    let n_carves = list.len(d.out_carves)
+    for i in 0u64 .. n_carves {
+        let ccmd = d.out_carves[i]
+        let cc = voxel.ChunkCoord(
+            x: int.widen(ccmd.x),
+            y: int.widen(ccmd.y),
+            z: int.widen(ccmd.z),
+        )
+        if let Some(slot) = voxel.world_chunk_slot(w, cc) {
+            let _ = voxel.update_chunk_air_vis(mut w.chunks[slot], mut d.air_scratch)
+            let _ = mark_chunk_dirty(mut d, cc)
+        }
+    }
+    let n_debris = list.len(d.out_debris)
+    for i in 0u64 .. n_debris {
+        let dcmd = d.out_debris[i]
+        let sc: u64 = int.widen(d.collapse_spawn_count)
+        if sc < MAX_COLLAPSE_SPAWNS {
+            let px = voxel_to_meters(int.widen(dcmd.x), int.widen(dcmd.y), int.widen(dcmd.z))
+            let bricks: u16 = dcmd.vel_packed & 0x3Fu16
+            d.collapse_spawns[sc] = CollapseSpawn(
+                cluster_id: dcmd.cluster_id,
+                pos_m: px,
+                vel_mps: math3d.vec3.new(0.0f32, -1.5f32, 0.0f32),
+                approx_bricks: bricks,
+            )
+            d.collapse_spawn_count += 1u8
+        }
+    }
+    d.total_collapsed_voxels += int.widen(res.cleared_voxels)
+    d.total_collapse_clusters += int.widen(res.debris_clusters)
+    res
+}
+
+// Zero-adapter helper invoking `hirsel.ai/voxel`'s binary greedy mesher directly on a dirty chunk
+// so lane 14004 (Vulkan/Metal renderer) can consume `voxel.MeshOutput` (`Quad8`/`Quad4`) directly.
+pub fn remesh_dirty_chunk(
+    w: voxel.World,
+    coord: voxel.ChunkCoord,
+    mats: voxel.MaterialTable,
+    emit_quad4: bool,
+    mut scratch: voxel.MesherScratch,
+    mut out: voxel.MeshOutput,
+) -> u32 {
+    voxel.mesh_world_chunk(w, coord, mats, emit_quad4, mut scratch, mut out)
+    out.quad_count
+}

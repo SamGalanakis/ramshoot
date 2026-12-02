@@ -1,0 +1,844 @@
+// Ramshoot — Map #1: `SWISS WORKS` (`A3`) + `RIVET FIELD` ("Industrial Works" Visual Direction).
+// Procedural BattleBit-Style Destructible Conquest Complex & Truss Bridges.
+// Pure Hirsel over `hirsel.ai/voxel` (0.5 m voxels, 32^3 chunks, 8 x 2 x 8 = 128 chunks).
+// World dimensions: 256 x 64 x 256 voxels = 128 m x 32 m x 128 m.
+// Coordinate convention: X right (West -> East), Y up, Z forward (North TeamA -> South TeamB).
+pub const MAP_CHUNKS_X: i32 = 8i32
+
+pub const MAP_CHUNKS_Y: i32 = 2i32
+
+pub const MAP_CHUNKS_Z: i32 = 8i32
+
+pub const MAP_CHUNKS: u64 = 128u64
+
+pub const MAP_SIZE_X: i32 = 256i32
+
+pub const MAP_SIZE_Y: i32 = 64i32
+
+pub const MAP_SIZE_Z: i32 = 256i32
+
+pub const VOXEL_SIZE_M: f32 = 0.5f32
+
+pub const INV_VOXEL_SIZE_M: f32 = 2.0f32
+
+// Ground terrain occupies y = 0..8 (top solid voxel y = 7; standing surface y = 8 => 4.0 m).
+pub const GROUND_TOP_Y: i32 = 8i32
+
+pub const GROUND_ANCHOR_Y: i32 = 7i32
+
+// Central river canal occupies z = 114..142 (14 m wide), riverbed at y = 0..2.
+pub const RIVER_Z_MIN: i32 = 114i32
+
+pub const RIVER_Z_MAX: i32 = 142i32
+
+pub const RIVER_BED_TOP_Y: i32 = 2i32
+
+// Conquest map material palette (voxel.MAT_AIR == 0u8).
+pub const MAT_GROUND: u8 = 1u8
+
+pub const MAT_CONCRETE: u8 = 2u8
+
+pub const MAT_BRICK: u8 = 3u8
+
+pub const MAT_WOOD: u8 = 4u8
+
+pub const MAT_STEEL: u8 = 5u8
+
+pub const MAT_GLASS: u8 = 6u8
+
+pub const MAT_SANDBAG: u8 = 7u8
+
+pub const MAT_ASPHALT: u8 = 8u8
+
+// Industrial Works architectural accent materials.
+pub const MAT_COBALT_WALKWAY: u8 = 9u8
+
+pub const MAT_SIGNAL_RED_STEEL: u8 = 10u8
+
+pub const MAT_ENAMEL_GREEN: u8 = 11u8
+
+pub const MAT_SAFETY_OCHRE: u8 = 12u8
+
+// Official "Industrial Works" RGBA32 color palette (0xRRGGBBAA).
+pub const PALETTE_WARM_CONCRETE: u32 = 0xE6DDD0FFu32
+
+pub const PALETTE_SIGNAL_RED: u32 = 0xC83E2BFFu32
+
+pub const PALETTE_COBALT_BLUE: u32 = 0x2C5AA0FFu32
+
+pub const PALETTE_ENAMEL_GREEN: u32 = 0x2F6F5EFFu32
+
+pub const PALETTE_SAFETY_OCHRE: u32 = 0xE3A82BFFu32
+
+pub const PALETTE_TERRACOTTA: u32 = 0xC95B3CFFu32
+
+pub const COLOR_WARM_CONCRETE: u8 = 0u8
+
+pub const COLOR_SIGNAL_RED: u8 = 1u8
+
+pub const COLOR_COBALT_BLUE: u8 = 2u8
+
+pub const COLOR_ENAMEL_GREEN: u8 = 3u8
+
+pub const COLOR_SAFETY_OCHRE: u8 = 4u8
+
+pub const COLOR_TERRACOTTA: u8 = 5u8
+
+pub const FLAG_COUNT: u64 = 5u64
+
+pub const HQ_SPAWNS_PER_TEAM: u64 = 4u64
+
+pub const VEHICLE_PAD_COUNT: u64 = 6u64
+
+pub const MAX_STENCIL_DECALS: u64 = 16u64
+
+pub type VehicleKind: codec + key + cross = Jeep | Tank | Heli
+
+// Projected SDF stencil decal codes for Industrial Works walls, walkways, and bridge piers.
+pub type StencilCode: codec + key + cross = StencilA3 | StencilB2 | StencilR17 | StencilS6
+    | StencilChevron | StencilHazardBand
+
+pub type StencilDecalAnchor: cross {
+    pos: math3d.Vec3,
+    normal: math3d.Vec3,
+    code: StencilCode,
+    color_id: u8,
+    scale_m: f32,
+}
+
+pub fn industrial_works_rgba(color_id: u8) -> u32 {
+    if color_id == COLOR_SIGNAL_RED {
+        PALETTE_SIGNAL_RED
+    } else if color_id == COLOR_COBALT_BLUE {
+        PALETTE_COBALT_BLUE
+    } else if color_id == COLOR_ENAMEL_GREEN {
+        PALETTE_ENAMEL_GREEN
+    } else if color_id == COLOR_SAFETY_OCHRE {
+        PALETTE_SAFETY_OCHRE
+    } else if color_id == COLOR_TERRACOTTA {
+        PALETTE_TERRACOTTA
+    } else {
+        PALETTE_WARM_CONCRETE
+    }
+}
+
+pub type FlagSpec: cross {
+    id: u8,
+    pos: math3d.Vec3,
+    radius_m: f32,
+    initial_owner: game_rules.Team,
+}
+
+pub type SpawnPoint: cross {
+    pos: math3d.Vec3,
+    yaw_rad: f32,
+    team: game_rules.Team,
+}
+
+pub type VehicleSpawnPad: cross {
+    kind: VehicleKind,
+    pos: math3d.Vec3,
+    yaw_rad: f32,
+    team: game_rules.Team,
+}
+
+pub type ConquestMapLayout: cross {
+    seed: u64,
+    flags: Inline[FlagSpec, 5],
+    team_a_spawns: Inline[SpawnPoint, 4],
+    team_b_spawns: Inline[SpawnPoint, 4],
+    vehicle_pads: Inline[VehicleSpawnPad, 6],
+    // Projected SDF stencil decal anchors for 14004 Vulkan/Metal renderer.
+    stencils: Inline[StencilDecalAnchor, 16],
+    stencil_count: u8,
+    // Key structural anchor coordinates (in voxel space) for gameplay & destruction laws.
+    road_bridge_x0: i32,
+    road_bridge_x1: i32,
+    road_bridge_deck_y: i32,
+    footbridge_x0: i32,
+    footbridge_x1: i32,
+    footbridge_deck_y: i32,
+    watchtower_x0: i32,
+    watchtower_z0: i32,
+}
+
+pub type GeneratedMap: send {
+    world: voxel.World,
+    layout: ConquestMapLayout,
+    mats: voxel.MaterialTable,
+    solid_voxels: u64,
+}
+
+pub fn voxel_to_meters(vx: i32, vy: i32, vz: i32) -> math3d.Vec3 {
+    let fx: f32 = float.from_int(vx)
+    let fy: f32 = float.from_int(vy)
+    let fz: f32 = float.from_int(vz)
+    math3d.vec3.new(fx * VOXEL_SIZE_M, fy * VOXEL_SIZE_M, fz * VOXEL_SIZE_M)
+}
+
+pub fn meters_to_voxel_floor(m: f32) -> i32 {
+    let r: Result[i32, FloatError] = float.to_int(float.floor(m * INV_VOXEL_SIZE_M))
+    match r {
+        Ok(v) => v,
+        Error(_) => 0i32,
+    }
+}
+
+pub fn conquest_material_table() -> voxel.MaterialTable {
+    let mut mats = voxel.material_table_new(6u8, 256u16)
+    // Ground and asphalt anchor the A2 support forest at level 0.
+    voxel.material_set(mut mats, MAT_GROUND, 24u8, true, 512u16, false, 1u8)
+    voxel.material_set(mut mats, MAT_ASPHALT, 24u8, true, 512u16, false, 8u8)
+    // Structural building/bridge materials (non-grounded so severing supports triggers A2 collapse).
+    voxel.material_set(mut mats, MAT_CONCRETE, 14u8, false, 448u16, false, 2u8)
+    voxel.material_set(mut mats, MAT_BRICK, 10u8, false, 384u16, false, 3u8)
+    voxel.material_set(mut mats, MAT_WOOD, 6u8, false, 192u16, false, 4u8)
+    voxel.material_set(mut mats, MAT_STEEL, 24u8, false, 512u16, false, 5u8)
+    voxel.material_set(mut mats, MAT_GLASS, 2u8, false, 64u16, false, 6u8)
+    voxel.material_set(mut mats, MAT_SANDBAG, 4u8, false, 256u16, false, 7u8)
+    // Industrial Works accent structural materials.
+    voxel.material_set(mut mats, MAT_COBALT_WALKWAY, 18u8, false, 384u16, false, 9u8)
+    voxel.material_set(mut mats, MAT_SIGNAL_RED_STEEL, 24u8, false, 512u16, false, 10u8)
+    voxel.material_set(mut mats, MAT_ENAMEL_GREEN, 10u8, false, 320u16, false, 11u8)
+    voxel.material_set(mut mats, MAT_SAFETY_OCHRE, 10u8, false, 320u16, false, 12u8)
+    mats
+}
+
+fn next_rng(mut state: u64) -> u64 {
+    state = int.wrapping_add(state, 0x9e3779b97f4a7c15u64)
+    let mut z = state
+    z = int.wrapping_mul(z ^ (z >> 30u64), 0xbf58476d1ce4e5b9u64)
+    z = int.wrapping_mul(z ^ (z >> 27u64), 0x94d049bb133111ebu64)
+    z ^ (z >> 31u64)
+}
+
+// Hirsel gap: `hirsel.ai/voxel` has `carve_box` for bulk clearing but no bulk `fill_box` helper;
+// calling `world_set_voxel` per voxel during map generation recomputes brick mips on every write.
+// Fill `occ_l0`/`materials` directly and call `voxel.recompute_chunk_mips` once per chunk at end.
+fn fill_box(
+    mut w: voxel.World,
+    x0: i32,
+    y0: i32,
+    z0: i32,
+    x1: i32,
+    y1: i32,
+    z1: i32,
+    mat: u8,
+) {
+    let cx0 = if x0 < 0i32 {
+        0i32
+    } else {
+        x0
+    }
+    let cy0 = if y0 < 0i32 {
+        0i32
+    } else {
+        y0
+    }
+    let cz0 = if z0 < 0i32 {
+        0i32
+    } else {
+        z0
+    }
+    let cx1 = if x1 > MAP_SIZE_X {
+        MAP_SIZE_X
+    } else {
+        x1
+    }
+    let cy1 = if y1 > MAP_SIZE_Y {
+        MAP_SIZE_Y
+    } else {
+        y1
+    }
+    let cz1 = if z1 > MAP_SIZE_Z {
+        MAP_SIZE_Z
+    } else {
+        z1
+    }
+    let mut y = cy0
+    while y < cy1 {
+        let mut z = cz0
+        while z < cz1 {
+            let mut x = cx0
+            while x < cx1 {
+                let coord = voxel.voxel_to_chunk(x, y, z)
+                if let Some(slot) = voxel.world_chunk_slot(w, coord) {
+                    let lx = voxel.local_mod32(x)
+                    let ly = voxel.local_mod32(y)
+                    let lz = voxel.local_mod32(z)
+                    let col = voxel.col_index(lx, ly)
+                    let bit: u32 = 1u32 << (int.truncate(lz) : u32)
+                    if mat != voxel.MAT_AIR {
+                        w.chunks[slot].occ_l0[col] = w.chunks[slot].occ_l0[col] | bit
+                    } else {
+                        w.chunks[slot].occ_l0[col] = w.chunks[slot].occ_l0[col] & ~bit
+                    }
+                    w.chunks[slot].materials[voxel.mat_index(lx, ly, lz)] = mat
+                }
+                x += 1i32
+            }
+            z += 1i32
+        }
+        y += 1i32
+    }
+}
+
+// Builds a sandbag barricade along X or Z at ground level y = GROUND_TOP_Y.
+fn build_sandbag_line_x(mut w: voxel.World, x0: i32, x1: i32, z: i32, y_base: i32) {
+    fill_box(mut w, x0, y_base, z, x1, y_base + 2i32, z + 2i32, MAT_SANDBAG)
+    // Add firing slit gaps every 6 voxels on top row.
+    let mut x = x0 + 2i32
+    while x + 2i32 < x1 {
+        fill_box(mut w, x, y_base + 1i32, z, x + 2i32, y_base + 2i32, z + 2i32, voxel.MAT_AIR)
+        x += 6i32
+    }
+}
+
+fn build_sandbag_line_z(mut w: voxel.World, x: i32, z0: i32, z1: i32, y_base: i32) {
+    fill_box(mut w, x, y_base, z0, x + 2i32, y_base + 2i32, z1, MAT_SANDBAG)
+    let mut z = z0 + 2i32
+    while z + 2i32 < z1 {
+        fill_box(mut w, x, y_base + 1i32, z, x + 2i32, y_base + 2i32, z + 2i32, voxel.MAT_AIR)
+        z += 6i32
+    }
+}
+
+// Builds a multi-story destructible building with load-bearing corner concrete pillars,
+// brick/concrete exterior walls, wood floors & roof, glass/open windows, interior staircase,
+// ground-floor doorways, and a rooftop parapet.
+fn build_multistory_building(
+    mut w: voxel.World,
+    x0: i32,
+    z0: i32,
+    width: i32,
+    depth: i32,
+    stories: i32,
+    wall_mat: u8,
+    window_glass: bool,
+) {
+    let story_h: i32 = 8i32 // 4.0 m per floor
+    let y0 = GROUND_TOP_Y
+    let x1 = x0 + width
+    let z1 = z0 + depth
+    let roof_y = y0 + stories * story_h
+    // 1. Exterior walls (2 voxels thick = 1.0 m).
+    fill_box(mut w, x0, y0, z0, x1, roof_y, z0 + 2i32, wall_mat)
+    fill_box(mut w, x0, y0, z1 - 2i32, x1, roof_y, z1, wall_mat)
+    fill_box(mut w, x0, y0, z0, x0 + 2i32, roof_y, z1, wall_mat)
+    fill_box(mut w, x1 - 2i32, y0, z0, x1, roof_y, z1, wall_mat)
+    // 2. Load-bearing reinforced concrete corner pillars (3x3 voxels).
+    fill_box(mut w, x0, y0, z0, x0 + 3i32, roof_y + 2i32, z0 + 3i32, MAT_CONCRETE)
+    fill_box(mut w, x1 - 3i32, y0, z0, x1, roof_y + 2i32, z0 + 3i32, MAT_CONCRETE)
+    fill_box(mut w, x0, y0, z1 - 3i32, x0 + 3i32, roof_y + 2i32, z1, MAT_CONCRETE)
+    fill_box(mut w, x1 - 3i32, y0, z1 - 3i32, x1, roof_y + 2i32, z1, MAT_CONCRETE)
+    // 3. Upper floors & roof (wood slab, 1 voxel thick).
+    let mut s: i32 = 1i32
+    while s <= stories {
+        let fy = y0 + s * story_h
+        fill_box(mut w, x0 + 2i32, fy - 1i32, z0 + 2i32, x1 - 2i32, fy, z1 - 2i32, MAT_WOOD)
+        s += 1i32
+    }
+    // 4. Rooftop parapet (2 voxels high, 1 voxel thick) with crenelated firing notches.
+    fill_box(mut w, x0, roof_y, z0, x1, roof_y + 2i32, z0 + 1i32, MAT_CONCRETE)
+    fill_box(mut w, x0, roof_y, z1 - 1i32, x1, roof_y + 2i32, z1, MAT_CONCRETE)
+    fill_box(mut w, x0, roof_y, z0, x0 + 1i32, roof_y + 2i32, z1, MAT_CONCRETE)
+    fill_box(mut w, x1 - 1i32, roof_y, z0, x1, roof_y + 2i32, z1, MAT_CONCRETE)
+    // 5. Ground-floor doorways on all 4 sides (4 voxels wide x 5 voxels tall = 2.0 m x 2.5 m).
+    let mid_x = x0 + width / 2i32
+    let mid_z = z0 + depth / 2i32
+    fill_box(mut w, mid_x - 2i32, y0, z0, mid_x + 2i32, y0 + 5i32, z0 + 2i32, voxel.MAT_AIR)
+    fill_box(mut w, mid_x - 2i32, y0, z1 - 2i32, mid_x + 2i32, y0 + 5i32, z1, voxel.MAT_AIR)
+    fill_box(mut w, x0, y0, mid_z - 2i32, x0 + 2i32, y0 + 5i32, mid_z + 2i32, voxel.MAT_AIR)
+    fill_box(mut w, x1 - 2i32, y0, mid_z - 2i32, x1, y0 + 5i32, mid_z + 2i32, voxel.MAT_AIR)
+    // 6. Windows on every story along North/South and East/West walls.
+    let win_mat = if window_glass {
+        MAT_GLASS
+    } else {
+        voxel.MAT_AIR
+    }
+    let mut fl: i32 = 0i32
+    while fl < stories {
+        let wy0 = y0 + fl * story_h + 2i32
+        let wy1 = wy0 + 3i32
+        let mut wx = x0 + 5i32
+        while wx + 4i32 <= x1 - 5i32 {
+            // Skip ground-floor doorway zone.
+            if fl > 0i32 || wx + 3i32 < mid_x - 3i32 || wx > mid_x + 3i32 {
+                fill_box(mut w, wx, wy0, z0, wx + 3i32, wy1, z0 + 2i32, voxel.MAT_AIR)
+                fill_box(mut w, wx, wy0, z1 - 2i32, wx + 3i32, wy1, z1, voxel.MAT_AIR)
+                if window_glass {
+                    fill_box(mut w, wx, wy0, z0 + 1i32, wx + 3i32, wy1, z0 + 2i32, win_mat)
+                    fill_box(mut w, wx, wy0, z1 - 2i32, wx + 3i32, wy1, z1 - 1i32, win_mat)
+                }
+            }
+            wx += 6i32
+        }
+        let mut wz = z0 + 5i32
+        while wz + 4i32 <= z1 - 5i32 {
+            if fl > 0i32 || wz + 3i32 < mid_z - 3i32 || wz > mid_z + 3i32 {
+                fill_box(mut w, x0, wy0, wz, x0 + 2i32, wy1, wz + 3i32, voxel.MAT_AIR)
+                fill_box(mut w, x1 - 2i32, wy0, wz, x1, wy1, wz + 3i32, voxel.MAT_AIR)
+                if window_glass {
+                    fill_box(mut w, x0 + 1i32, wy0, wz, x0 + 2i32, wy1, wz + 3i32, win_mat)
+                    fill_box(mut w, x1 - 2i32, wy0, wz, x1 - 1i32, wy1, wz + 3i32, win_mat)
+                }
+            }
+            wz += 6i32
+        }
+        fl += 1i32
+    }
+    // 7. Interior wood staircase climbing along the inner West wall (x0 + 3 .. x0 + 6).
+    let mut st: i32 = 0i32
+    while st < stories {
+        let base_y = y0 + st * story_h
+        // Clear stairwell opening in ceiling above.
+        fill_box(mut w, x0 + 3i32, base_y + story_h - 1i32, z0 + 4i32, x0 + 6i32, base_y + story_h,
+            z0 + 12i32, voxel.MAT_AIR)
+        // Stepped treads rising 1 voxel per Z step.
+        let mut step_i: i32 = 0i32
+        while step_i < story_h {
+            fill_box(mut w, x0 + 3i32, base_y + step_i, z0 + 4i32 + step_i, x0 + 6i32, base_y +
+                step_i + 1i32, z0 + 5i32 + step_i, MAT_WOOD)
+            step_i += 1i32
+        }
+        st += 1i32
+    }
+}
+
+// Builds the 4-story Sniper Watchtower / Bell Tower supported on 4 distinct corner concrete
+// columns (4x4 voxels each at y = 8..16) so severing the columns triggers A2 support-forest
+// collapse of the entire upper tower (y = 16..40).
+fn build_sniper_watchtower(mut w: voxel.World, x0: i32, z0: i32) {
+    let size: i32 = 16i32
+    let x1 = x0 + size
+    let z1 = z0 + size
+    let y0 = GROUND_TOP_Y
+    let deck1_y = y0 + 8i32 // y = 16
+    let deck2_y = y0 + 16i32 // y = 24
+    let deck3_y = y0 + 24i32 // y = 32
+    let roof_y = y0 + 32i32 // y = 40
+    // 4 ground-floor load-bearing corner concrete piers (4x4 voxels, y = 8..16).
+    fill_box(mut w, x0, y0, z0, x0 + 4i32, deck1_y, z0 + 4i32, MAT_CONCRETE)
+    fill_box(mut w, x1 - 4i32, y0, z0, x1, deck1_y, z0 + 4i32, MAT_CONCRETE)
+    fill_box(mut w, x0, y0, z1 - 4i32, x0 + 4i32, deck1_y, z1, MAT_CONCRETE)
+    fill_box(mut w, x1 - 4i32, y0, z1 - 4i32, x1, deck1_y, z1, MAT_CONCRETE)
+    // Upper tower body (3 enclosed/windowed stories above the open ground piers, y = 16..40).
+    fill_box(mut w, x0, deck1_y, z0, x1, roof_y, z0 + 2i32, MAT_BRICK)
+    fill_box(mut w, x0, deck1_y, z1 - 2i32, x1, roof_y, z1, MAT_BRICK)
+    fill_box(mut w, x0, deck1_y, z0, x0 + 2i32, roof_y, z1, MAT_BRICK)
+    fill_box(mut w, x1 - 2i32, deck1_y, z0, x1, roof_y, z1, MAT_BRICK)
+    // Floors at y = 16, 24, 32, and roof at y = 40.
+    fill_box(mut w, x0, deck1_y, z0, x1, deck1_y + 1i32, z1, MAT_CONCRETE)
+    fill_box(mut w, x0 + 2i32, deck2_y, z0 + 2i32, x1 - 2i32, deck2_y + 1i32, z1 - 2i32, MAT_WOOD)
+    fill_box(mut w, x0 + 2i32, deck3_y, z0 + 2i32, x1 - 2i32, deck3_y + 1i32, z1 - 2i32, MAT_WOOD)
+    fill_box(mut w, x0, roof_y, z0, x1, roof_y + 1i32, z1, MAT_WOOD)
+    // Open sniper loopholes on all 4 faces at each upper floor.
+    let floors: Inline[i32, 3] =[deck1_y, deck2_y, deck3_y]
+    for fi in 0u64 .. 3u64 {
+        let fy = floors[fi] + 3i32
+        fill_box(mut w, x0 + 5i32, fy, z0, x1 - 5i32, fy + 3i32, z0 + 2i32, voxel.MAT_AIR)
+        fill_box(mut w, x0 + 5i32, fy, z1 - 2i32, x1 - 5i32, fy + 3i32, z1, voxel.MAT_AIR)
+        fill_box(mut w, x0, fy, z0 + 5i32, x0 + 2i32, fy + 3i32, z1 - 5i32, voxel.MAT_AIR)
+        fill_box(mut w, x1 - 2i32, fy, z0 + 5i32, x1, fy + 3i32, z1 - 5i32, voxel.MAT_AIR)
+    }
+    // Rooftop parapet (y = 41..43).
+    fill_box(mut w, x0, roof_y + 1i32, z0, x1, roof_y + 3i32, z0 + 1i32, MAT_CONCRETE)
+    fill_box(mut w, x0, roof_y + 1i32, z1 - 1i32, x1, roof_y + 3i32, z1, MAT_CONCRETE)
+    fill_box(mut w, x0, roof_y + 1i32, z0, x0 + 1i32, roof_y + 3i32, z1, MAT_CONCRETE)
+    fill_box(mut w, x1 - 1i32, roof_y + 1i32, z0, x1, roof_y + 3i32, z1, MAT_CONCRETE)
+}
+
+// Builds the `RIVET FIELD` Signal Red (#C83E2B) Steel Truss Road Bridge (x = 116..140,
+// z = 112..144) spanning the central canal with concrete piers, overhead steel truss portals,
+// and concrete approach ramps.
+fn build_vehicle_road_bridge(mut w: voxel.World) {
+    let x0: i32 = 116i32
+    let x1: i32 = 140i32
+    let deck_y: i32 = 12i32 // deck occupies y = 12..14 (standing surface y = 14 => 7.0 m)
+    // 4 reinforced WarmConcrete piers rising from riverbed (y = 2) to underside of deck (y = 12).
+    fill_box(mut w, x0 + 2i32, RIVER_BED_TOP_Y, 120i32, x0 + 6i32, deck_y, 124i32, MAT_CONCRETE)
+    fill_box(mut w, x1 - 6i32, RIVER_BED_TOP_Y, 120i32, x1 - 2i32, deck_y, 124i32, MAT_CONCRETE)
+    fill_box(mut w, x0 + 2i32, RIVER_BED_TOP_Y, 132i32, x0 + 6i32, deck_y, 136i32, MAT_CONCRETE)
+    fill_box(mut w, x1 - 6i32, RIVER_BED_TOP_Y, 132i32, x1 - 2i32, deck_y, 136i32, MAT_CONCRETE)
+    // Signal Red riveted steel girders under deck (y = 12) + WarmConcrete road slab (y = 13).
+    fill_box(mut w, x0, deck_y, 112i32, x1, deck_y + 1i32, 144i32, MAT_SIGNAL_RED_STEEL)
+    fill_box(mut w, x0, deck_y + 1i32, 112i32, x1, deck_y + 2i32, 144i32, MAT_CONCRETE)
+    // Side Signal Red steel truss rails (y = 14..16) + truss uprights & overhead portal beams (y = 22..24).
+    fill_box(mut w, x0, deck_y + 2i32, 112i32, x0 + 1i32, deck_y + 4i32, 144i32,
+        MAT_SIGNAL_RED_STEEL)
+    fill_box(mut w, x1 - 1i32, deck_y + 2i32, 112i32, x1, deck_y + 4i32, 144i32,
+        MAT_SIGNAL_RED_STEEL)
+    // Top longitudinal Signal Red truss chords along both sides (y = 22..24).
+    fill_box(mut w, x0, deck_y + 10i32, 114i32, x0 + 2i32, deck_y + 12i32, 142i32,
+        MAT_SIGNAL_RED_STEEL)
+    fill_box(mut w, x1 - 2i32, deck_y + 10i32, 114i32, x1, deck_y + 12i32, 142i32,
+        MAT_SIGNAL_RED_STEEL)
+    // Vertical truss posts + overhead portal cross-braces at z = 114, 122, 132, 140 (clear of Flag C at z=128).
+    let truss_zs: Inline[i32, 4] =[114i32, 122i32, 132i32, 140i32]
+    for ti in 0u64 .. 4u64 {
+        let tz = truss_zs[ti]
+        fill_box(mut w, x0, deck_y + 4i32, tz, x0 + 2i32, deck_y + 12i32, tz + 2i32,
+            MAT_SIGNAL_RED_STEEL)
+        fill_box(mut w, x1 - 2i32, deck_y + 4i32, tz, x1, deck_y + 12i32, tz + 2i32,
+            MAT_SIGNAL_RED_STEEL)
+        fill_box(mut w, x0, deck_y + 10i32, tz, x1, deck_y + 12i32, tz + 2i32, MAT_SIGNAL_RED_STEEL)
+    }
+    // Approach ramps connecting ground (y = 8) to bridge deck (y = 14) on North & South banks.
+    let mut step_i: i32 = 0i32
+    while step_i < 6i32 {
+        let ry = GROUND_TOP_Y + step_i
+        let nz0 = 100i32 + step_i * 2i32
+        fill_box(mut w, x0, GROUND_TOP_Y, nz0, x1, ry + 1i32, nz0 + 2i32, MAT_CONCRETE)
+        let sz0 = 154i32 - step_i * 2i32
+        fill_box(mut w, x0, GROUND_TOP_Y, sz0, x1, ry + 1i32, sz0 + 2i32, MAT_CONCRETE)
+        step_i += 1i32
+    }
+}
+
+// Builds the East Footbridge (Cobalt Blue industrial steel/wood pedestrian bridge, x = 196..204,
+// z = 112..144) supported by 2 concrete piers in the canal.
+fn build_footbridge(mut w: voxel.World) {
+    let x0: i32 = 196i32
+    let x1: i32 = 204i32
+    let deck_y: i32 = 11i32 // deck occupies y = 11..12 (standing surface y = 12 => 6.0 m)
+    // 2 concrete piers in the river (y = 2..11).
+    fill_box(mut w, x0 + 2i32, RIVER_BED_TOP_Y, 122i32, x1 - 2i32, deck_y, 126i32, MAT_CONCRETE)
+    fill_box(mut w, x0 + 2i32, RIVER_BED_TOP_Y, 130i32, x1 - 2i32, deck_y, 134i32, MAT_CONCRETE)
+    // Cobalt Blue walkway deck + steel safety railings spanning z = 112..144.
+    fill_box(mut w, x0, deck_y, 112i32, x1, deck_y + 1i32, 144i32, MAT_COBALT_WALKWAY)
+    fill_box(mut w, x0, deck_y + 1i32, 112i32, x0 + 1i32, deck_y + 3i32, 144i32, MAT_COBALT_WALKWAY)
+    fill_box(mut w, x1 - 1i32, deck_y + 1i32, 112i32, x1, deck_y + 3i32, 144i32, MAT_COBALT_WALKWAY)
+    // Short stepped approaches on North (z = 108..112) and South (z = 144..148) banks.
+    let mut step_i: i32 = 0i32
+    while step_i < 4i32 {
+        let ry = GROUND_TOP_Y + step_i
+        fill_box(mut w, x0, GROUND_TOP_Y, 108i32 + step_i, x1, ry + 1i32, 109i32 + step_i,
+            MAT_COBALT_WALKWAY)
+        fill_box(mut w, x0, GROUND_TOP_Y, 147i32 - step_i, x1, ry + 1i32, 148i32 - step_i,
+            MAT_COBALT_WALKWAY)
+        step_i += 1i32
+    }
+}
+
+// Builds an elevated Cobalt Blue (#2C5AA0) industrial skybridge walkway connecting two halls
+// at y = 16 (4.0 m clearance above ground, keeping Flag A/E courtyards clear underneath).
+fn build_cobalt_walkway_x(mut w: voxel.World, x0: i32, x1: i32, z0: i32, width_z: i32,
+    deck_y: i32) {
+    let z1 = z0 + width_z
+    fill_box(mut w, x0, deck_y, z0, x1, deck_y + 1i32, z1, MAT_COBALT_WALKWAY)
+    fill_box(mut w, x0, deck_y + 1i32, z0, x1, deck_y + 3i32, z0 + 1i32, MAT_COBALT_WALKWAY)
+    fill_box(mut w, x0, deck_y + 1i32, z1 - 1i32, x1, deck_y + 3i32, z1, MAT_COBALT_WALKWAY)
+}
+
+pub fn build_riverfront_layout(seed: u64) -> ConquestMapLayout {
+    // Hirsel gap: sum-type variants from an imported package (`game_rules.TeamA` / `TeamB` /
+    // `TeamNone`) are not resolved via module-qualified `pkg.Variant` syntax; construct via
+    // `game_rules.u8_to_team(...)` helper.
+    let team_none = game_rules.u8_to_team(game_rules.TEAM_NONE_U8)
+    let team_a = game_rules.u8_to_team(game_rules.TEAM_A_U8)
+    let team_b = game_rules.u8_to_team(game_rules.TEAM_B_U8)
+    // 5 Conquest Capture Flags (A-E):
+    //   A: North Warehouse/Factory courtyard (x=128, y=8, z=44)
+    //   B: West Apartment Block plaza        (x=52,  y=8, z=102)
+    //   C: Central River Bridge Plaza        (x=128, y=14, z=128)
+    //   D: East Market & Bell Tower plaza    (x=200, y=8, z=102)
+    //   E: South Depot courtyard             (x=128, y=8, z=212)
+    let flags: Inline[FlagSpec, 5] =[
+        FlagSpec(id: 0u8, pos: voxel_to_meters(128i32, GROUND_TOP_Y, 44i32), radius_m: 10.0f32,
+            initial_owner: team_none),
+        FlagSpec(id: 1u8, pos: voxel_to_meters(52i32, GROUND_TOP_Y, 102i32), radius_m: 9.0f32,
+            initial_owner: team_none),
+        FlagSpec(id: 2u8, pos: voxel_to_meters(128i32, 14i32, 128i32), radius_m: 9.0f32,
+            initial_owner: team_none),
+        FlagSpec(id: 3u8, pos: voxel_to_meters(200i32, GROUND_TOP_Y, 102i32), radius_m: 9.0f32,
+            initial_owner: team_none),
+        FlagSpec(id: 4u8, pos: voxel_to_meters(128i32, GROUND_TOP_Y, 212i32), radius_m: 10.0f32,
+            initial_owner: team_none),
+    ]
+    // Team A HQ spawns (North edge, facing South yaw = +PI/2).
+    let team_a_spawns: Inline[SpawnPoint, 4] =[
+        SpawnPoint(pos: voxel_to_meters(96i32, GROUND_TOP_Y, 14i32), yaw_rad: 1.5707964f32,
+            team: team_a),
+        SpawnPoint(pos: voxel_to_meters(116i32, GROUND_TOP_Y, 14i32), yaw_rad: 1.5707964f32,
+            team: team_a),
+        SpawnPoint(pos: voxel_to_meters(140i32, GROUND_TOP_Y, 14i32), yaw_rad: 1.5707964f32,
+            team: team_a),
+        SpawnPoint(pos: voxel_to_meters(160i32, GROUND_TOP_Y, 14i32), yaw_rad: 1.5707964f32,
+            team: team_a),
+    ]
+    // Team B HQ spawns (South edge, facing North yaw = -PI/2).
+    let team_b_spawns: Inline[SpawnPoint, 4] =[
+        SpawnPoint(pos: voxel_to_meters(96i32, GROUND_TOP_Y, 242i32), yaw_rad: -1.5707964f32,
+            team: team_b),
+        SpawnPoint(pos: voxel_to_meters(116i32, GROUND_TOP_Y, 242i32), yaw_rad: -1.5707964f32,
+            team: team_b),
+        SpawnPoint(pos: voxel_to_meters(140i32, GROUND_TOP_Y, 242i32), yaw_rad: -1.5707964f32,
+            team: team_b),
+        SpawnPoint(pos: voxel_to_meters(160i32, GROUND_TOP_Y, 242i32), yaw_rad: -1.5707964f32,
+            team: team_b),
+    ]
+    // Named vehicle spawn pads (Jeep, Tank, Heli per team) on paved HQ aprons.
+    let vehicle_pads: Inline[VehicleSpawnPad, 6] =[
+        VehicleSpawnPad(kind: Jeep, pos: voxel_to_meters(64i32, GROUND_TOP_Y, 16i32),
+            yaw_rad: 1.5707964f32, team: team_a),
+        VehicleSpawnPad(kind: Tank, pos: voxel_to_meters(128i32, GROUND_TOP_Y, 16i32),
+            yaw_rad: 1.5707964f32, team: team_a),
+        VehicleSpawnPad(kind: Heli, pos: voxel_to_meters(192i32, GROUND_TOP_Y, 16i32),
+            yaw_rad: 1.5707964f32, team: team_a),
+        VehicleSpawnPad(kind: Jeep, pos: voxel_to_meters(64i32, GROUND_TOP_Y, 240i32),
+            yaw_rad: -1.5707964f32, team: team_b),
+        VehicleSpawnPad(kind: Tank, pos: voxel_to_meters(128i32, GROUND_TOP_Y, 240i32),
+            yaw_rad: -1.5707964f32, team: team_b),
+        VehicleSpawnPad(kind: Heli, pos: voxel_to_meters(192i32, GROUND_TOP_Y, 240i32),
+            yaw_rad: -1.5707964f32, team: team_b),
+    ]
+    // Projected SDF stencil decal anchors for `SWISS WORKS` (`A3`) + `RIVET FIELD`.
+    let n_south = math3d.vec3.new(0.0f32, 0.0f32, 1.0f32)
+    let n_north = math3d.vec3.new(0.0f32, 0.0f32, -1.0f32)
+    let n_west = math3d.vec3.new(-1.0f32, 0.0f32, 0.0f32)
+    let n_east = math3d.vec3.new(1.0f32, 0.0f32, 0.0f32)
+    let stencils: Inline[StencilDecalAnchor, 16] =[
+        // `A3` Swiss Works North Hall facade (West & East wings).
+        StencilDecalAnchor(pos: voxel_to_meters(96i32, 16i32, 56i32), normal: n_south,
+            code: StencilA3, color_id: COLOR_SIGNAL_RED, scale_m: 3.0f32),
+        StencilDecalAnchor(pos: voxel_to_meters(156i32, 16i32, 56i32), normal: n_south,
+            code: StencilA3, color_id: COLOR_COBALT_BLUE, scale_m: 3.0f32),
+        // `B-2` West Apartment / Industrial Hall B.
+        StencilDecalAnchor(pos: voxel_to_meters(50i32, 18i32, 92i32), normal: n_south,
+            code: StencilB2, color_id: COLOR_SAFETY_OCHRE, scale_m: 2.5f32),
+        StencilDecalAnchor(pos: voxel_to_meters(68i32, 18i32, 78i32), normal: n_east,
+            code: StencilB2, color_id: COLOR_COBALT_BLUE, scale_m: 2.5f32),
+        // `R-17` Rivet Field Signal Red bridge piers & overhead truss portals.
+        StencilDecalAnchor(pos: voxel_to_meters(118i32, 9i32, 120i32), normal: n_north,
+            code: StencilR17, color_id: COLOR_SIGNAL_RED, scale_m: 2.0f32),
+        StencilDecalAnchor(pos: voxel_to_meters(136i32, 9i32, 136i32), normal: n_south,
+            code: StencilR17, color_id: COLOR_SIGNAL_RED, scale_m: 2.0f32),
+        StencilDecalAnchor(pos: voxel_to_meters(128i32, 23i32, 114i32), normal: n_north,
+            code: StencilR17, color_id: COLOR_WARM_CONCRETE, scale_m: 2.5f32),
+        StencilDecalAnchor(pos: voxel_to_meters(128i32, 23i32, 142i32), normal: n_south,
+            code: StencilR17, color_id: COLOR_WARM_CONCRETE, scale_m: 2.5f32),
+        // `S-6` South Depot complex.
+        StencilDecalAnchor(pos: voxel_to_meters(96i32, 16i32, 200i32), normal: n_north,
+            code: StencilS6, color_id: COLOR_ENAMEL_GREEN, scale_m: 3.0f32),
+        StencilDecalAnchor(pos: voxel_to_meters(156i32, 16i32, 200i32), normal: n_north,
+            code: StencilS6, color_id: COLOR_TERRACOTTA, scale_m: 3.0f32),
+        // Directional chevrons & safety hazard bands on walkways & watchtower.
+        StencilDecalAnchor(pos: voxel_to_meters(128i32, 17i32, 40i32), normal: n_south,
+            code: StencilChevron, color_id: COLOR_COBALT_BLUE, scale_m: 1.5f32),
+        StencilDecalAnchor(pos: voxel_to_meters(128i32, 17i32, 212i32), normal: n_north,
+            code: StencilChevron, color_id: COLOR_COBALT_BLUE, scale_m: 1.5f32),
+        StencilDecalAnchor(pos: voxel_to_meters(224i32, 22i32, 80i32), normal: n_west,
+            code: StencilHazardBand, color_id: COLOR_SAFETY_OCHRE, scale_m: 2.0f32),
+        StencilDecalAnchor(pos: voxel_to_meters(116i32, 14i32, 112i32), normal: n_west,
+            code: StencilHazardBand, color_id: COLOR_SAFETY_OCHRE, scale_m: 2.0f32),
+        StencilDecalAnchor(pos: voxel_to_meters(196i32, 12i32, 112i32), normal: n_west,
+            code: StencilChevron, color_id: COLOR_COBALT_BLUE, scale_m: 1.5f32),
+        StencilDecalAnchor(pos: voxel_to_meters(198i32, 16i32, 92i32), normal: n_south,
+            code: StencilHazardBand, color_id: COLOR_ENAMEL_GREEN, scale_m: 2.0f32),
+    ]
+    ConquestMapLayout(
+        seed: seed,
+        flags: flags,
+        team_a_spawns: team_a_spawns,
+        team_b_spawns: team_b_spawns,
+        vehicle_pads: vehicle_pads,
+        stencils: stencils,
+        stencil_count: 16u8,
+        road_bridge_x0: 116i32,
+        road_bridge_x1: 140i32,
+        road_bridge_deck_y: 12i32,
+        footbridge_x0: 196i32,
+        footbridge_x1: 204i32,
+        footbridge_deck_y: 11i32,
+        watchtower_x0: 224i32,
+        watchtower_z0: 72i32,
+    )
+}
+
+// Wires all 5 Riverfront Conquest capture flags and Team A/B HQ coords into `game_rules.ConquestState`.
+pub fn init_riverfront_match(seed: u64, tick_hz: u32) -> game_rules.ConquestState {
+    let layout = build_riverfront_layout(seed)
+    let mut c = game_rules.new_conquest_state(tick_hz, 0u32, game_rules.DEFAULT_ROUND_TICKS)
+    c.team_a_hq_x = layout.team_a_spawns[0].pos.x
+    c.team_a_hq_y = layout.team_a_spawns[0].pos.y
+    c.team_a_hq_z = layout.team_a_spawns[0].pos.z
+    c.team_b_hq_x = layout.team_b_spawns[0].pos.x
+    c.team_b_hq_y = layout.team_b_spawns[0].pos.y
+    c.team_b_hq_z = layout.team_b_spawns[0].pos.z
+    for i in 0u64 .. FLAG_COUNT {
+        let f = layout.flags[i]
+        let _ = game_rules.add_capture_point(mut c, f.pos.x, f.pos.y, f.pos.z, f.radius_m,
+            f.initial_owner)
+    }
+    c
+}
+
+// Deterministic seeded procedural generator for the 8 x 2 x 8 chunk BattleBit-style Conquest town.
+pub fn generate_riverfront_map(seed: u64) -> GeneratedMap {
+    let mats = conquest_material_table()
+    let layout = build_riverfront_layout(seed)
+    let mut rng = seed ^ 0x52414d53484f4f54u64
+    let mut w = voxel.world_new()
+    // Pre-materialize all 128 chunks (8 x 2 x 8) so hot-tick carves run strictly in `bound bytes 0`.
+    for cy in 0i32 .. MAP_CHUNKS_Y {
+        for cz in 0i32 .. MAP_CHUNKS_Z {
+            for cx in 0i32 .. MAP_CHUNKS_X {
+                let c = voxel.chunk_mixed_empty()
+                let _ = voxel.world_set_chunk(mut w, voxel.ChunkCoord(x: cx, y: cy, z: cz), take c)
+            }
+        }
+    }
+    // 1. Base terrain (y = 0..8) and central East-West River/Canal (z = 114..142, riverbed y = 0..2).
+    fill_box(mut w, 0i32, 0i32, 0i32, MAP_SIZE_X, GROUND_TOP_Y, MAP_SIZE_Z, MAT_GROUND)
+    fill_box(mut w, 0i32, RIVER_BED_TOP_Y, RIVER_Z_MIN, MAP_SIZE_X, GROUND_TOP_Y, RIVER_Z_MAX,
+        voxel.MAT_AIR)
+    // Paved main North-South boulevard and HQ aprons (y = 7).
+    fill_box(mut w, 116i32, GROUND_TOP_Y - 1i32, 8i32, 140i32, GROUND_TOP_Y, 100i32, MAT_ASPHALT)
+    fill_box(mut w, 116i32, GROUND_TOP_Y - 1i32, 156i32, 140i32, GROUND_TOP_Y, 248i32, MAT_ASPHALT)
+    fill_box(mut w, 48i32, GROUND_TOP_Y - 1i32, 8i32, 208i32, GROUND_TOP_Y, 24i32, MAT_ASPHALT)
+    fill_box(mut w, 48i32, GROUND_TOP_Y - 1i32, 232i32, 208i32, GROUND_TOP_Y, 248i32, MAT_ASPHALT)
+    // Concrete canal embankments along both riverbanks.
+    fill_box(mut w, 0i32, RIVER_BED_TOP_Y, RIVER_Z_MIN - 2i32, MAP_SIZE_X, GROUND_TOP_Y,
+        RIVER_Z_MIN, MAT_CONCRETE)
+    fill_box(mut w, 0i32, RIVER_BED_TOP_Y, RIVER_Z_MAX, MAP_SIZE_X, GROUND_TOP_Y, RIVER_Z_MAX +
+        2i32, MAT_CONCRETE)
+    // 2. Two destructible bridges spanning the central canal.
+    build_vehicle_road_bridge(mut w)
+    build_footbridge(mut w)
+    // 3. Seeded facade material choices (still 100% deterministic for a given seed).
+    let r_a = next_rng(mut rng)
+    let r_b = next_rng(mut rng)
+    let r_d = next_rng(mut rng)
+    let r_e = next_rng(mut rng)
+    let mat_north_wh = if (r_a & 1u64) == 0u64 {
+        MAT_CONCRETE
+    } else {
+        MAT_BRICK
+    }
+    let mat_west_apt = if (r_b & 1u64) == 0u64 {
+        MAT_BRICK
+    } else {
+        MAT_CONCRETE
+    }
+    let mat_east_mkt = if (r_d & 1u64) == 0u64 {
+        MAT_BRICK
+    } else {
+        MAT_WOOD
+    }
+    let mat_south_dep = if (r_e & 1u64) == 0u64 {
+        MAT_CONCRETE
+    } else {
+        MAT_BRICK
+    }
+    // 4. Multi-story destructible buildings around Flags A-E (`SWISS WORKS` `A3` complex):
+    // Flag A: `SWISS WORKS` (`A3`) North Industrial Hall wings + elevated Cobalt Blue skybridge.
+    build_multistory_building(mut w, 84i32, 32i32, 28i32, 24i32, 2i32, mat_north_wh, false)
+    build_multistory_building(mut w, 144i32, 32i32, 28i32, 24i32, 2i32, mat_north_wh, false)
+    // Elevated Cobalt Blue walkway connecting West & East wings of SWISS WORKS A3 (y=16, z=36..40, clear of Flag A at z=44).
+    build_cobalt_walkway_x(mut w, 112i32, 144i32, 36i32, 4i32, GROUND_TOP_Y + 8i32)
+    // Flag B: West Industrial Hall (`B-2`, 3-story concrete/terracotta) + courtyard at x=52,z=102.
+    build_multistory_building(mut w, 32i32, 64i32, 36i32, 28i32, 3i32, mat_west_apt, true)
+    // Flag D: East Market Hall (2-story) + 4-story Sniper Watchtower / Bell Tower.
+    build_multistory_building(mut w, 180i32, 66i32, 36i32, 26i32, 2i32, mat_east_mkt, true)
+    build_sniper_watchtower(mut w, layout.watchtower_x0, layout.watchtower_z0)
+    // Flag E: South Depot (`S-6`, 2-story wings + elevated Cobalt Blue walkway at z=216..220).
+    build_multistory_building(mut w, 84i32, 200i32, 28i32, 24i32, 2i32, mat_south_dep, false)
+    build_multistory_building(mut w, 144i32, 200i32, 28i32, 24i32, 2i32, mat_south_dep, false)
+    build_cobalt_walkway_x(mut w, 112i32, 144i32, 216i32, 4i32, GROUND_TOP_Y + 8i32)
+    // South-bank flanking town blocks (SW 3-story apartments & SE 2-story market).
+    build_multistory_building(mut w, 36i32, 160i32, 32i32, 28i32, 3i32, MAT_BRICK, true)
+    build_multistory_building(mut w, 184i32, 160i32, 32i32, 26i32, 2i32, MAT_CONCRETE, true)
+    // 5. Sandbag cover & bridgehead fortifications (with seeded micro-offset).
+    let off_n: i32 = int.narrow(next_rng(mut rng) % 4u64)
+    let off_s: i32 = int.narrow(next_rng(mut rng) % 4u64)
+    build_sandbag_line_x(mut w, 98i32 + off_n, 112i32 + off_n, 104i32, GROUND_TOP_Y)
+    build_sandbag_line_x(mut w, 144i32 + off_n, 158i32 + off_n, 104i32, GROUND_TOP_Y)
+    build_sandbag_line_x(mut w, 98i32 + off_s, 112i32 + off_s, 150i32, GROUND_TOP_Y)
+    build_sandbag_line_x(mut w, 144i32 + off_s, 158i32 + off_s, 150i32, GROUND_TOP_Y)
+    build_sandbag_line_z(mut w, 72i32, 94i32, 108i32, GROUND_TOP_Y)
+    build_sandbag_line_z(mut w, 176i32, 94i32, 108i32, GROUND_TOP_Y)
+    // 6. Seeded street cover crates (strictly clear of flags, HQ spawns, and vehicle pads).
+    let crate_xs: Inline[i32, 4] =[20i32, 80i32, 172i32, 232i32]
+    let crate_zs: Inline[i32, 4] =[46i32, 102i32, 152i32, 206i32]
+    for ci in 0u64 .. 4u64 {
+        let r = next_rng(mut rng)
+        let dx: i32 = int.narrow(r % 4u64)
+        let dz: i32 = int.narrow((r >> 4u64) % 4u64)
+        let cx = crate_xs[ci] + dx
+        let cz = crate_zs[ci] + dz
+        fill_box(mut w, cx, GROUND_TOP_Y, cz, cx + 4i32, GROUND_TOP_Y + 3i32, cz + 4i32, MAT_WOOD)
+    }
+    // 7. Recompute dual OR/AND brick mips, A3 15-bit air connectivity, and count solid voxels.
+    let mut air_scratch = voxel.air_flood_scratch_new()
+    let mut solid_voxels: u64 = 0u64
+    let n_chunks = voxel.world_chunk_count(w)
+    for ci in 0u64 .. n_chunks {
+        voxel.recompute_chunk_mips(mut w.chunks[ci])
+        let _ = voxel.update_chunk_air_vis(mut w.chunks[ci], mut air_scratch)
+        for col in 0u64 .. voxel.CHUNK_COLS {
+            let bits = w.chunks[ci].occ_l0[col]
+            let ones: u64 = int.widen(int.count_ones(bits))
+            solid_voxels += ones
+        }
+    }
+    GeneratedMap(world: take w, layout: layout, mats: mats, solid_voxels: solid_voxels)
+}
+
+// Checks that a world position (in meters) has solid terrain/deck directly beneath it
+// and at least `headroom_voxels` (e.g., 4 voxels = 2.0 m) of clear air above it.
+pub fn position_has_solid_ground_and_headroom(
+    w: voxel.World,
+    pos: math3d.Vec3,
+    headroom_voxels: i32,
+) -> bool {
+    let vx = meters_to_voxel_floor(pos.x)
+    let vy = meters_to_voxel_floor(pos.y)
+    let vz = meters_to_voxel_floor(pos.z)
+    if vy <= 0i32 || !voxel.world_is_solid(w, vx, vy - 1i32, vz) {
+        return false
+    }
+    let mut dy: i32 = 0i32
+    while dy < headroom_voxels {
+        if voxel.world_is_solid(w, vx, vy + dy, vz) {
+            return false
+        }
+        dy += 1i32
+    }
+    true
+}
+
+// Computes a deterministic SHA-256 digest of the map layout + voxel occupancy/materials/air_vis.
+pub fn map_state_digest(w: voxel.World, layout: ConquestMapLayout) -> Inline[u8, 32] {
+    let mut h = std.sha256.start()
+    // Fold seed and flag positions.
+    for b in 0u64 .. 8u64 {
+        std.sha256.add_byte(mut h, int.truncate((layout.seed >> (b * 8u64)) & 0xFFu64))
+    }
+    for fi in 0u64 .. FLAG_COUNT {
+        let f = layout.flags[fi]
+        std.sha256.add_byte(mut h, f.id)
+        let bx = float.to_bits32(f.pos.x)
+        let by = float.to_bits32(f.pos.y)
+        let bz = float.to_bits32(f.pos.z)
+        for s in 0u32 .. 4u32 {
+            std.sha256.add_byte(mut h, int.truncate((bx >> (s * 8u32)) & 0xFFu32))
+            std.sha256.add_byte(mut h, int.truncate((by >> (s * 8u32)) & 0xFFu32))
+            std.sha256.add_byte(mut h, int.truncate((bz >> (s * 8u32)) & 0xFFu32))
+        }
+    }
+    // Fold every chunk's exact L0 occupancy bitplane and A3 air_vis.
+    let n_chunks = voxel.world_chunk_count(w)
+    for ci in 0u64 .. n_chunks {
+        let av = w.chunks[ci].air_vis
+        std.sha256.add_byte(mut h, int.truncate(av & 0xFFu16))
+        std.sha256.add_byte(mut h, int.truncate((av >> 8u16) & 0xFFu16))
+        for col in 0u64 .. voxel.CHUNK_COLS {
+            let word = w.chunks[ci].occ_l0[col]
+            std.sha256.add_byte(mut h, int.truncate(word & 0xFFu32))
+            std.sha256.add_byte(mut h, int.truncate((word >> 8u32) & 0xFFu32))
+            std.sha256.add_byte(mut h, int.truncate((word >> 16u32) & 0xFFu32))
+            std.sha256.add_byte(mut h, int.truncate((word >> 24u32) & 0xFFu32))
+        }
+    }
+    std.sha256.finish(h)
+}
