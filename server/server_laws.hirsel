@@ -57,10 +57,8 @@ fn send_one_udp(
     data: Bytes,
     mut meta: List[UdpTx],
 ) -> Result[u64, String] waits {
-    list.clear(mut meta)
-    let _ = list.push_within(mut meta, UdpTx(to: to, at: 0u64, len: list.len(data), ecn: 0u8,
-        dscp: DSCP_REALTIME))
-    match host.udp_send(mut sock, data, meta, Never) {
+    match netcode_io.udp.udp_send_one(mut sock, to, SERVER_MAX_DATAGRAM_BYTES, data, 0u8,
+        DSCP_REALTIME, mut meta) {
         Ok(n) if n == 1u64 => Ok(n),
         _ => Error("udp_send failed to send one datagram"),
     }
@@ -185,8 +183,8 @@ fn law_1_ticket_handshake_and_replay_security_udp(clk: Clock, network: Net, task
     (), String] waits {
     let now_ms: u64 = 10000u64
     let match_id: u64 = 14001u64
-    let Ok(take srv_r) = new_match_server(network, clk, tasks, default_test_server_cfg(match_id,
-        0x14001a01u64, false)) else {
+    let Ok(take srv_r) = new_match_server(network, clk, tasks,
+        default_test_server_cfg(match_id, 0x14001a01u64, false)) else {
         return Error("failed to bind MatchServer on 127.0.0.1:0")
     }
     let mut srv = take srv_r
@@ -216,8 +214,8 @@ fn law_1_ticket_handshake_and_replay_security_udp(clk: Clock, network: Net, task
     ))?
     let _ = send_one_udp(mut attacker, srv.bound_addr, tx_buf, mut tx_meta)?
     let _ = server_poll_udp(mut srv, clk, now_ms, 50000000u64, 4u64)
-    let r_bad_cookie = decode_connect_response(recv_one_udp(mut attacker, clk, 100000000u64,
-        mut rx_buf, mut rx_pkts)?)?
+    let r_bad_cookie = decode_connect_response(
+        recv_one_udp(mut attacker, clk, 100000000u64, mut rx_buf, mut rx_pkts)?)?
     require(!r_bad_cookie.accepted && r_bad_cookie.reject_reason == REJECT_BAD_COOKIE,
         "forged SipHash cookie was not rejected with REJECT_BAD_COOKIE")?
     require(srv.active_players == 0u16 && srv.stats.cookies_rejected == 1u64,
@@ -227,8 +225,8 @@ fn law_1_ticket_handshake_and_replay_security_udp(clk: Clock, network: Net, task
     let _ = netcode.wire.encode_challenge_request(mut tx_buf, 222u64)
     let _ = send_one_udp(mut attacker, srv.bound_addr, tx_buf, mut tx_meta)?
     let _ = server_poll_udp(mut srv, clk, now_ms, 50000000u64, 4u64)
-    let (_, good_cookie) = result.unwrap(netcode.wire.decode_challenge_response(recv_one_udp(
-        mut attacker, clk, 100000000u64, mut rx_buf, mut rx_pkts)?))
+    let (_, good_cookie) = result.unwrap(netcode.wire.decode_challenge_response(
+        recv_one_udp(mut attacker, clk, 100000000u64, mut rx_buf, mut rx_pkts)?))
     // 2. Expired JoinTicket must be rejected with zero slot allocation.
     let expired_ticket = fleet_control.sign_join_ticket(key, match_id, 1u64, "expired-user",
         1000u64, 1000u64)
@@ -241,8 +239,8 @@ fn law_1_ticket_handshake_and_replay_security_udp(clk: Clock, network: Net, task
     ))?
     let _ = send_one_udp(mut attacker, srv.bound_addr, tx_buf, mut tx_meta)?
     let _ = server_poll_udp(mut srv, clk, now_ms, 50000000u64, 4u64)
-    let r_exp = decode_connect_response(recv_one_udp(mut attacker, clk, 100000000u64, mut rx_buf,
-        mut rx_pkts)?)?
+    let r_exp = decode_connect_response(
+        recv_one_udp(mut attacker, clk, 100000000u64, mut rx_buf, mut rx_pkts)?)?
     require(!r_exp.accepted && r_exp.reject_reason == REJECT_INVALID_TICKET,
         "expired JoinTicket must be rejected")?
     // 3. Tampered JoinTicket MAC must be rejected.
@@ -258,8 +256,8 @@ fn law_1_ticket_handshake_and_replay_security_udp(clk: Clock, network: Net, task
     ))?
     let _ = send_one_udp(mut attacker, srv.bound_addr, tx_buf, mut tx_meta)?
     let _ = server_poll_udp(mut srv, clk, now_ms, 50000000u64, 4u64)
-    let r_tamp = decode_connect_response(recv_one_udp(mut attacker, clk, 100000000u64, mut rx_buf,
-        mut rx_pkts)?)?
+    let r_tamp = decode_connect_response(
+        recv_one_udp(mut attacker, clk, 100000000u64, mut rx_buf, mut rx_pkts)?)?
     require(!r_tamp.accepted && r_tamp.reject_reason == REJECT_INVALID_TICKET,
         "tampered JoinTicket must be rejected")?
     // 4. Wrong-match JoinTicket must be rejected.
@@ -274,8 +272,8 @@ fn law_1_ticket_handshake_and_replay_security_udp(clk: Clock, network: Net, task
     ))?
     let _ = send_one_udp(mut attacker, srv.bound_addr, tx_buf, mut tx_meta)?
     let _ = server_poll_udp(mut srv, clk, now_ms, 50000000u64, 4u64)
-    let r_wrong = decode_connect_response(recv_one_udp(mut attacker, clk, 100000000u64, mut rx_buf,
-        mut rx_pkts)?)?
+    let r_wrong = decode_connect_response(
+        recv_one_udp(mut attacker, clk, 100000000u64, mut rx_buf, mut rx_pkts)?)?
     require(!r_wrong.accepted && r_wrong.reject_reason == REJECT_INVALID_TICKET,
         "wrong-match JoinTicket must be rejected")?
     require(srv.active_players == 0u16 && srv.stats.tickets_rejected == 3u64,
@@ -292,8 +290,8 @@ fn law_1_ticket_handshake_and_replay_security_udp(clk: Clock, network: Net, task
         move_y: 127i8, buttons: 0u16, weapon_slot: game_rules.SLOT_PRIMARY, subtick_fire: 0u8)
     let (seq1, _) = result.unwrap(netcode.transport.client_step_and_build_input(mut cli.net_cli,
         host.mono_ns(clk), cmd, 2u8, 0u8, no_predict))
-    let _ = result.unwrap(netcode.transport.client_seal_input(mut cli.net_cli, mut cli.sealer,
-        seq1))
+    let _ = result.unwrap(
+        netcode.transport.client_seal_input(mut cli.net_cli, mut cli.sealer, seq1))
     let saved_wire: Bytes = clone(cli.net_cli.scratch.sealed)
     let _ = send_one_udp(mut cli.sock, srv.bound_addr, saved_wire, mut tx_meta)?
     let _ = server_poll_udp(mut srv, clk, now_ms, 50000000u64, 4u64)
@@ -306,8 +304,8 @@ fn law_1_ticket_handshake_and_replay_security_udp(clk: Clock, network: Net, task
     // 7. Tampering with a fresh sealed datagram must fail AEAD authentication without replay advance.
     let (seq2, _) = result.unwrap(netcode.transport.client_step_and_build_input(mut cli.net_cli,
         host.mono_ns(clk), cmd, 2u8, 0u8, no_predict))
-    let _ = result.unwrap(netcode.transport.client_seal_input(mut cli.net_cli, mut cli.sealer,
-        seq2))
+    let _ = result.unwrap(
+        netcode.transport.client_seal_input(mut cli.net_cli, mut cli.sealer, seq2))
     let mut bad_wire: Bytes = clone(cli.net_cli.scratch.sealed)
     bad_wire[10] = bad_wire[10] ^ 0x01u8
     let _ = send_one_udp(mut cli.sock, srv.bound_addr, bad_wire, mut tx_meta)?
@@ -331,8 +329,8 @@ fn law_2_combat_ch0_events_and_ch1_destruction_udp(clk: Clock, network: Net, tas
     Result[(), String] waits {
     let now_ms: u64 = 20000u64
     let match_id: u64 = 14002u64
-    let Ok(take srv_r) = new_match_server(network, clk, tasks, default_test_server_cfg(match_id,
-        0x14001a02u64, true)) else {
+    let Ok(take srv_r) = new_match_server(network, clk, tasks,
+        default_test_server_cfg(match_id, 0x14001a02u64, true)) else {
         return Error("failed to bind MatchServer for Law 2")
     }
     let mut srv = take srv_r
@@ -398,8 +396,8 @@ fn law_2_combat_ch0_events_and_ch1_destruction_udp(clk: Clock, network: Net, tas
         )
         let (s0, _) = result.unwrap(netcode.transport.client_step_and_build_input(mut cli0.net_cli,
             now_ns, cmd0, 2u8, 0u8, no_predict))
-        let _ = result.unwrap(netcode.transport.client_seal_input(mut cli0.net_cli, mut cli0.sealer,
-            s0))
+        let _ = result.unwrap(
+            netcode.transport.client_seal_input(mut cli0.net_cli, mut cli0.sealer, s0))
         let _ = send_one_udp(mut cli0.sock, srv.bound_addr, cli0.net_cli.scratch.sealed,
             mut tx_meta)?
         let cmd1 = netcode.types.InputCmd(
@@ -414,8 +412,8 @@ fn law_2_combat_ch0_events_and_ch1_destruction_udp(clk: Clock, network: Net, tas
         )
         let (s1, _) = result.unwrap(netcode.transport.client_step_and_build_input(mut cli1.net_cli,
             now_ns, cmd1, 2u8, 0u8, no_predict))
-        let _ = result.unwrap(netcode.transport.client_seal_input(mut cli1.net_cli, mut cli1.sealer,
-            s1))
+        let _ = result.unwrap(
+            netcode.transport.client_seal_input(mut cli1.net_cli, mut cli1.sealer, s1))
         let _ = send_one_udp(mut cli1.sock, srv.bound_addr, cli1.net_cli.scratch.sealed,
             mut tx_meta)?
         // Server drains inputs, steps authoritative sim + snapshot encode inside `bound bytes 0`.

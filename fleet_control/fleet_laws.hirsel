@@ -13,34 +13,35 @@ fn client_budget() -> runner.client.WorkerBudget {
 }
 
 fn dir_place_config(clock: Clock, random: Random, tasks: Tasks, net: Net, telemetry: Telemetry) ->
-    runner.PlaceConfig[(), DirTables, ()] {
+    runner.PlaceConfig[(), DirTables, (), ()] {
     let mut session = runner.wire_defaults(65536u64, std.http_origin.native_origin())
     session.n_pool = 4194304u64
     runner.PlaceConfig(startup: None, backing: runner.memory_backing(),
-        sizes: store.default_settings(), selection: Current(0u64), place: code.describe(
-        dir_register), n_place: 1048576u64, schema: code.describe(dir_schema), session: session,
-        max_sessions: 4u64, proxies: list.new(), publisher_bytes: Some(4194304u64), listen: Network(
-        std.net.localhost(0u16)), net: net, tasks: tasks, clock: clock, random: random,
-        telemetry: telemetry, stop: runner.Stop(lag_ms: 0u64, grace_ms: 1000u64), wire: None,
-        grants: None, triggers: None, idle: None, http: None, members: None)
+        sizes: store.default_settings(), selection: Current(0u64),
+        place: code.describe(dir_register), n_place: 1048576u64, schema: code.describe(dir_schema),
+        session: session, max_sessions: 4u64, proxies: list.new(), publisher_bytes: Some(
+        4194304u64), listen: Network(std.net.localhost(0u16)), net: net, tasks: tasks, clock: clock,
+        random: random, telemetry: telemetry, stop: runner.Stop(lag_ms: 0u64, grace_ms: 1000u64),
+        wire: None, grants: None, triggers: None, idle: None, http: None, members: None)
 }
 
 fn squad_place_config(clock: Clock, random: Random, tasks: Tasks, net: Net, telemetry: Telemetry) ->
-    runner.PlaceConfig[(), SquadTables, ()] {
+    runner.PlaceConfig[(), SquadTables, (), ()] {
     let mut session = runner.wire_defaults(65536u64, std.http_origin.native_origin())
     session.n_pool = 4194304u64
     session.n_relay = 4194304u64
     runner.PlaceConfig(startup: None, backing: runner.memory_backing(),
-        sizes: store.default_settings(), selection: Current(0u64), place: code.describe(
-        squad_register), n_place: 1048576u64, schema: code.describe(squad_schema), session: session,
-        max_sessions: 4u64, proxies: list.new(), publisher_bytes: Some(4194304u64), listen: Network(
-        std.net.localhost(0u16)), net: net, tasks: tasks, clock: clock, random: random,
-        telemetry: telemetry, stop: runner.Stop(lag_ms: 0u64, grace_ms: 1000u64), wire: None,
-        grants: None, triggers: None, idle: None, http: None, members: None)
+        sizes: store.default_settings(), selection: Current(0u64),
+        place: code.describe(squad_register), n_place: 1048576u64,
+        schema: code.describe(squad_schema), session: session, max_sessions: 4u64,
+        proxies: list.new(), publisher_bytes: Some(4194304u64),
+        listen: Network(std.net.localhost(0u16)), net: net, tasks: tasks, clock: clock,
+        random: random, telemetry: telemetry, stop: runner.Stop(lag_ms: 0u64, grace_ms: 1000u64),
+        wire: None, grants: None, triggers: None, idle: None, http: None, members: None)
 }
 
-fn start_fx[G: send, H: shareable + inert + send, S: send](take cfg: runner.PlaceConfig[G, H, S]) ->
-    Result[runner.fixture.Fixture, String] waits {
+fn start_fx[G: send, H: shareable + inert + send, S: send](take cfg: runner.PlaceConfig[G, H, S,
+    ()]) -> Result[runner.fixture.Fixture, String] waits {
     match runner.fixture.start(take cfg, 5000u64) {
         Ok(take fx) => Ok(take fx),
         Error(Start(e)) => Error(runner.start_text(e)),
@@ -55,15 +56,15 @@ fn law_directory_browser_and_signed_tickets(clock: Clock, random: Random, tasks:
     let fx = start_fx(dir_place_config(clock, random, tasks, net, telemetry))?
     let mut client = result.unwrap(runner.fixture.client(fx, client_budget(), None, 5000u64))
     let slots = result.unwrap(runner.table_slot("matches", code.describe(dir_matches_slot)))
-    let sub = result.unwrap(runner.fixture.subscribe(mut client, runner.fixture.query_entry(
-        code.describe(browse_matches), take slots), (), 5000u64))
+    let sub = result.unwrap(runner.fixture.subscribe(mut client,
+        runner.fixture.query_entry(code.describe(browse_matches), take slots), (), 5000u64))
     let init_seen = result.unwrap(runner.fixture.seen_at(mut client, sub, 0u64, 5000u64))
     require(list.len(init_seen.rows) == 0u64, "fresh directory must have 0 matches")?
     let m101 = MatchListing(match_id: 101u64, zone: "eu-central", map_name: "wakistan_vox",
         endpoint: "10.0.0.11:7777", players: 120u16, max_players: 254u16, tick_hz: 120u16,
         heartbeat_ms: 1000u64, accepting: true)
-    let r1 = result.unwrap(runner.fixture.call(mut client, runner.fixture.transact_entry(
-        code.describe(upsert_match)), take m101, 5000u32))
+    let r1 = result.unwrap(runner.fixture.call(mut client,
+        runner.fixture.transact_entry(code.describe(upsert_match)), take m101, 5000u32))
     let runner.fixture.Replied(answer: take a1, version: v1) = take r1
     let Returned(Ok(_)) = take a1 else {
         return Error("upsert_match 101 failed")
@@ -73,11 +74,12 @@ fn law_directory_browser_and_signed_tickets(clock: Clock, random: Random, tasks:
     let m102 = MatchListing(match_id: 102u64, zone: "us-east", map_name: "foundry_vox",
         endpoint: "10.0.0.12:7777", players: 254u16, max_players: 254u16, tick_hz: 60u16,
         heartbeat_ms: 1000u64, accepting: true)
-    let _ = result.unwrap(runner.fixture.call(mut client, runner.fixture.transact_entry(
-        code.describe(upsert_match)), take m102, 5000u32))
-    let mint_res = result.unwrap(runner.fixture.call(mut client, runner.fixture.transact_entry(
-        code.describe(mint_ticket)), MintTicketReq(match_id: 101u64, squad_id: 7u64,
-        player_id: "alice", now_ms: 2000u64), 5000u32))
+    let _ = result.unwrap(runner.fixture.call(mut client,
+        runner.fixture.transact_entry(code.describe(upsert_match)), take m102, 5000u32))
+    let mint_res = result.unwrap(runner.fixture.call(mut client,
+        runner.fixture.transact_entry(code.describe(mint_ticket)),
+        MintTicketReq(match_id: 101u64, squad_id: 7u64, player_id: "alice", now_ms: 2000u64),
+        5000u32))
     let runner.fixture.Replied(answer: take a_mint, ..) = take mint_res
     let Returned(Ok(take ticket)) = take a_mint else {
         return Error("mint_ticket failed for open match 101")
@@ -93,9 +95,10 @@ fn law_directory_browser_and_signed_tickets(clock: Clock, random: Random, tasks:
     tampered.mac[0] = tampered.mac[0] ^ 0xffu8
     require(!verify_join_ticket(key, take tampered, 101u64, 5000u64),
         "tampered join ticket passed HMAC verification")?
-    let full_res = result.unwrap(runner.fixture.call(mut client, runner.fixture.transact_entry(
-        code.describe(mint_ticket)), MintTicketReq(match_id: 102u64, squad_id: 7u64,
-        player_id: "bob", now_ms: 2000u64), 5000u32))
+    let full_res = result.unwrap(runner.fixture.call(mut client,
+        runner.fixture.transact_entry(code.describe(mint_ticket)),
+        MintTicketReq(match_id: 102u64, squad_id: 7u64, player_id: "bob", now_ms: 2000u64),
+        5000u32))
     let runner.fixture.Replied(answer: take a_full, ..) = take full_res
     let Returned(Error(MatchFull)) = take a_full else {
         return Error("full match 102 did not return MatchFull")
@@ -126,34 +129,34 @@ fn law_squad_place_store_and_room(clock: Clock, random: Random, tasks: Tasks, ne
     let addr = option.unwrap(runner.fixture.status(fx).addr)
     let mut client = result.unwrap(runner.fixture.client(fx, client_budget(), None, 5000u64))
     let slots = result.unwrap(runner.table_slot("squads", code.describe(squad_table_slot)))
-    let sub = result.unwrap(runner.fixture.subscribe(mut client, runner.fixture.query_entry(
-        code.describe(watch_squads), take slots), (), 5000u64))
-    let c_res = result.unwrap(runner.fixture.call(mut client, runner.fixture.transact_entry(
-        code.describe(create_squad)), CreateSquadReq(squad_id: 42u64, leader_id: "alice",
-        zone: "eu-central"), 5000u32))
+    let sub = result.unwrap(runner.fixture.subscribe(mut client,
+        runner.fixture.query_entry(code.describe(watch_squads), take slots), (), 5000u64))
+    let c_res = result.unwrap(runner.fixture.call(mut client,
+        runner.fixture.transact_entry(code.describe(create_squad)),
+        CreateSquadReq(squad_id: 42u64, leader_id: "alice", zone: "eu-central"), 5000u32))
     let runner.fixture.Replied(answer: take ac, ..) = take c_res
     let Returned(Ok(_)) = take ac else {
         return Error("create_squad failed")
     }
-    let j_res = result.unwrap(runner.fixture.call(mut client, runner.fixture.transact_entry(
-        code.describe(join_squad)), JoinSquadReq(squad_id: 42u64, player_id: "bob", role: 1u8),
-        5000u32))
+    let j_res = result.unwrap(runner.fixture.call(mut client,
+        runner.fixture.transact_entry(code.describe(join_squad)),
+        JoinSquadReq(squad_id: 42u64, player_id: "bob", role: 1u8), 5000u32))
     let runner.fixture.Replied(answer: take aj, ..) = take j_res
     let Returned(Ok(_)) = take aj else {
         return Error("join_squad failed")
     }
-    let r_res = result.unwrap(runner.fixture.call(mut client, runner.fixture.transact_entry(
-        code.describe(set_ready)), SetReadyReq(squad_id: 42u64, player_id: "alice", ready: true),
-        5000u32))
+    let r_res = result.unwrap(runner.fixture.call(mut client,
+        runner.fixture.transact_entry(code.describe(set_ready)),
+        SetReadyReq(squad_id: 42u64, player_id: "alice", ready: true), 5000u32))
     let runner.fixture.Replied(answer: take ar, ..) = take r_res
     let Returned(Ok(_)) = take ar else {
         return Error("set_ready failed")
     }
     let ticket = sign_join_ticket(directory_signing_key(), 101u64, 42u64, "alice", 3000u64,
         DIRECTORY_TICKET_TTL_MS)
-    let a_res = result.unwrap(runner.fixture.call(mut client, runner.fixture.transact_entry(
-        code.describe(assign_match)), AssignMatchReq(squad_id: 42u64, match_id: 101u64,
-        ticket: take ticket), 5000u32))
+    let a_res = result.unwrap(runner.fixture.call(mut client,
+        runner.fixture.transact_entry(code.describe(assign_match)),
+        AssignMatchReq(squad_id: 42u64, match_id: 101u64, ticket: take ticket), 5000u32))
     let runner.fixture.Replied(answer: take aa, version: v_final) = take a_res
     let Returned(Ok(_)) = take aa else {
         return Error("assign_match failed")
@@ -162,11 +165,12 @@ fn law_squad_place_store_and_room(clock: Clock, random: Random, tasks: Tasks, ne
     require(list.len(seen.rows) == 1u64, "watch_squads did not deliver squad 42")?
     let raw_row: Bytes = option.unwrap(clone(seen.rows[0].value))
     let rec: SquadRecord = result.unwrap(std.codec.decode(std.codec.of(), raw_row))
-    require(list.len(rec.members) == 2u64 && rec.members[0].ready && rec.assigned_match == Some(
-        101u64), "persisted squad state did not match committed transactions")?
+    require(
+        list.len(rec.members) == 2u64 && rec.members[0].ready && rec.assigned_match == Some(101u64),
+        "persisted squad state did not match committed transactions")?
     // Join two real peers into Squad 42's ephemeral runner.room and exchange SquadSignal messages!
-    let mut room_a: runner.room_client.Room[SquadSignal] = result.unwrap(runner.room_client.join(
-        dial_squad_room(tasks, net, clock, random, addr, 42u64)))
+    let mut room_a: runner.room_client.Room[SquadSignal] = result.unwrap(
+        runner.room_client.join(dial_squad_room(tasks, net, clock, random, addr, 42u64)))
     let mut in_a: List[runner.room_client.RoomIn[Bytes, SquadSignal]] = list.new()
     for _ in 0u64 .. 8u64 {
         if list.len(runner.room_client.member(room_a).roster.peers) == 1u64 {
@@ -176,8 +180,8 @@ fn law_squad_place_store_and_room(clock: Clock, random: Random, tasks: Tasks, ne
     }
     require(list.len(runner.room_client.member(room_a).roster.peers) == 1u64,
         "peer A was not admitted to squad 42 Room")?
-    let mut room_b: runner.room_client.Room[SquadSignal] = result.unwrap(runner.room_client.join(
-        dial_squad_room(tasks, net, clock, random, addr, 42u64)))
+    let mut room_b: runner.room_client.Room[SquadSignal] = result.unwrap(
+        runner.room_client.join(dial_squad_room(tasks, net, clock, random, addr, 42u64)))
     let mut in_b: List[runner.room_client.RoomIn[Bytes, SquadSignal]] = list.new()
     for _ in 0u64 .. 8u64 {
         if list.len(runner.room_client.member(room_b).roster.peers) == 2u64 {

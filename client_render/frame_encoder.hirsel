@@ -329,22 +329,24 @@ pub fn compute_reverse_z_view_proj(
 }
 
 fn write_camera_ubo_mat4(mut fe: FrameEncoderState, vp: math3d.Mat4) {
-    fe.camera_ubo_f32[0] = vp.x.x
-    fe.camera_ubo_f32[1] = vp.x.y
-    fe.camera_ubo_f32[2] = vp.x.z
-    fe.camera_ubo_f32[3] = vp.x.w
-    fe.camera_ubo_f32[4] = vp.y.x
-    fe.camera_ubo_f32[5] = vp.y.y
-    fe.camera_ubo_f32[6] = vp.y.z
-    fe.camera_ubo_f32[7] = vp.y.w
-    fe.camera_ubo_f32[8] = vp.z.x
-    fe.camera_ubo_f32[9] = vp.z.y
-    fe.camera_ubo_f32[10] = vp.z.z
-    fe.camera_ubo_f32[11] = vp.z.w
-    fe.camera_ubo_f32[12] = vp.w.x
-    fe.camera_ubo_f32[13] = vp.w.y
-    fe.camera_ubo_f32[14] = vp.w.z
-    fe.camera_ubo_f32[15] = vp.w.w
+    fe.camera_ubo_f32 = [
+        simd.extract(vp.x, 0),
+        simd.extract(vp.x, 1),
+        simd.extract(vp.x, 2),
+        simd.extract(vp.x, 3),
+        simd.extract(vp.y, 0),
+        simd.extract(vp.y, 1),
+        simd.extract(vp.y, 2),
+        simd.extract(vp.y, 3),
+        simd.extract(vp.z, 0),
+        simd.extract(vp.z, 1),
+        simd.extract(vp.z, 2),
+        simd.extract(vp.z, 3),
+        simd.extract(vp.w, 0),
+        simd.extract(vp.w, 1),
+        simd.extract(vp.w, 2),
+        simd.extract(vp.w, 3),
+    ]
     list.clear(mut fe.camera_ubo_bytes)
     for i in 0u64 .. 16u64 {
         put_f32_le_within(mut fe.camera_ubo_bytes, fe.camera_ubo_f32[i])
@@ -363,7 +365,11 @@ pub fn latch_late_view(mut fe: FrameEncoderState, yaw_rad: f32, pitch_rad: f32,
     fe.late_latches += 1u64
 }
 
-fn normalize_plane(a: f32, b: f32, c: f32, d: f32) -> math3d.Vec4 noalloc {
+fn normalize_plane(p: Simd[f32, 4]) -> math3d.Vec4 noalloc {
+    let a = simd.extract(p, 0)
+    let b = simd.extract(p, 1)
+    let c = simd.extract(p, 2)
+    let d = simd.extract(p, 3)
     let len = float.sqrt(a * a + b * b + c * c)
     if float.gt(len, 1.0e-7f32) {
         let inv = 1.0f32 / len
@@ -377,18 +383,14 @@ fn normalize_plane(a: f32, b: f32, c: f32, d: f32) -> math3d.Vec4 noalloc {
 fn write_cull_uniforms(mut fe: FrameEncoderState, wide_vp: math3d.Mat4, cam_local: math3d.Vec3,
     block_count: u32) {
     // Gribb-Hartmann inward planes for reverse-Z [0, 1] clip depth (`-w<=x<=w, -w<=y<=w, 0<=z<=w`).
-    let p_left = normalize_plane(wide_vp.x.w + wide_vp.x.x, wide_vp.y.w + wide_vp.y.x, wide_vp.z.w +
-        wide_vp.z.x, wide_vp.w.w + wide_vp.w.x)
-    let p_right = normalize_plane(wide_vp.x.w - wide_vp.x.x, wide_vp.y.w - wide_vp.y.x,
-        wide_vp.z.w - wide_vp.z.x, wide_vp.w.w - wide_vp.w.x)
-    let p_bottom = normalize_plane(wide_vp.x.w + wide_vp.x.y, wide_vp.y.w + wide_vp.y.y,
-        wide_vp.z.w + wide_vp.z.y, wide_vp.w.w + wide_vp.w.y)
-    let p_top = normalize_plane(wide_vp.x.w - wide_vp.x.y, wide_vp.y.w - wide_vp.y.y, wide_vp.z.w -
-        wide_vp.z.y, wide_vp.w.w - wide_vp.w.y)
-    let p_near = normalize_plane(wide_vp.x.w - wide_vp.x.z, wide_vp.y.w - wide_vp.y.z, wide_vp.z.w -
-        wide_vp.z.z, wide_vp.w.w - wide_vp.w.z)
-    let p_far = normalize_plane(wide_vp.x.z, wide_vp.y.z, wide_vp.z.z, wide_vp.w.z)
-    let planes: Inline[math3d.Vec4, 6] =[p_left, p_right, p_bottom, p_top, p_near, p_far]
+    let rows = math3d.mat4.transpose(wide_vp)
+    let p_left = normalize_plane(simd.add(rows.w, rows.x))
+    let p_right = normalize_plane(simd.sub(rows.w, rows.x))
+    let p_bottom = normalize_plane(simd.add(rows.w, rows.y))
+    let p_top = normalize_plane(simd.sub(rows.w, rows.y))
+    let p_near = normalize_plane(simd.sub(rows.w, rows.z))
+    let p_far = normalize_plane(rows.z)
+    let planes: Inline[math3d.Vec4, 6] = [p_left, p_right, p_bottom, p_top, p_near, p_far]
     list.clear(mut fe.cull_ubo_bytes)
     for i in 0u64 .. 6u64 {
         let p = planes[i]

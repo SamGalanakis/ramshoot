@@ -65,8 +65,7 @@ fn law_a8_hall_vs_outdoor_reverb_on_swiss_works() -> Result[(), String] {
 /// low-pass cutoff lowered in `hirsel.ai/miniaudio`); carving an RPG-7 breach hole through that
 /// concrete wall restores clear unobstructed direct transmission (`bound bytes 0` hot probe).
 @test
-fn law_dynamic_destruction_restores_line_of_sound(audio_f: Foreign[miniaudio.Audio]) -> Result[(),
-    String] {
+fn law_dynamic_destruction_restores_line_of_sound() -> Result[(), String] {
     let mut g = conquest_map.generate_riverfront_map(0x14004a002u64)
     let mut d = conquest_map.new_destruction_state(g.world, g.mats)
     // Verify material acoustic weight ordering: concrete > brick > wood > glass.
@@ -98,13 +97,12 @@ fn law_dynamic_destruction_restores_line_of_sound(audio_f: Foreign[miniaudio.Aud
     require(float.lt(occ_before.lowpass_cutoff_hz, 8000.0f32),
         "concrete wall must significantly lower low-pass cutoff")?
     // Wire into real `hirsel.ai/miniaudio` mixer occlusion filter and verify cutoff drop.
-    let Ok(take mixer0) = miniaudio.create_mixer(audio_f, 4u64) else {
+    let Ok(take mixer0) = miniaudio.create_mixer(4u64) else {
         return Error("miniaudio.create_mixer failed")
     }
     let mut mixer = take mixer0
     let Ok(ma_cutoff_before) = miniaudio.set_voice_occlusion(mut mixer, 0u64,
         occ_before.weighted_thickness) else {
-        miniaudio.destroy_mixer(take mixer)
         return Error("miniaudio.set_voice_occlusion failed before breach")
     }
     require(float.lt(ma_cutoff_before, 8000.0f32),
@@ -120,7 +118,6 @@ fn law_dynamic_destruction_restores_line_of_sound(audio_f: Foreign[miniaudio.Aud
         probe_source_occlusion(g.world, g.mats, slit_src, slit_dst)
     }
     let Ok(occ_slit) = slit_res else {
-        miniaudio.destroy_mixer(take mixer)
         return Error("bound bytes 0 refused OR-mip peephole occlusion probe")
     }
     require(!occ_slit.occluded && occ_slit.solid_voxels == 0u32,
@@ -136,7 +133,6 @@ fn law_dynamic_destruction_restores_line_of_sound(audio_f: Foreign[miniaudio.Aud
         probe_source_occlusion(g.world, g.mats, shooter_m, listener_m)
     }
     let Ok(occ_after) = after_res else {
-        miniaudio.destroy_mixer(take mixer)
         return Error("bound bytes 0 refused post-breach occlusion probe")
     }
     require(!occ_after.occluded && occ_after.solid_voxels == 0u32,
@@ -145,10 +141,8 @@ fn law_dynamic_destruction_restores_line_of_sound(audio_f: Foreign[miniaudio.Aud
         "post-breach direct transmission must return to 1.0")?
     let Ok(ma_cutoff_after) = miniaudio.set_voice_occlusion(mut mixer, 0u64,
         occ_after.weighted_thickness) else {
-        miniaudio.destroy_mixer(take mixer)
         return Error("miniaudio.set_voice_occlusion failed after breach")
     }
-    miniaudio.destroy_mixer(take mixer)
     require(float.ge(ma_cutoff_after, 19999.0f32),
         "post-breach miniaudio cutoff must restore to full 20 kHz")
 }
@@ -162,7 +156,7 @@ fn law_dynamic_destruction_restores_line_of_sound(audio_f: Foreign[miniaudio.Aud
 fn law_6_talker_opus_voip_and_miniaudio_null_pump(
     audio_f: Foreign[miniaudio.Audio],
     opus_f: Foreign[opus_native.Opus],
-) -> Result[(), String] {
+) -> Result[(), String] waits {
     let g = conquest_map.generate_riverfront_map(0x14004a003u64)
     let Ok(take eng0) = create_audio_engine(audio_f, true) else {
         return Error("create_audio_engine failed")
@@ -176,8 +170,8 @@ fn law_6_talker_opus_voip_and_miniaudio_null_pump(
     let mut hook = client_core.new_voip_hook_state(100u16)
     // Position listener inside SWISS WORKS A3 hall so A8 reverb is active.
     let listener_m = conquest_map.voxel_to_meters(98i32, 11i32, 44i32)
-    let Ok(reverb_env) = engine_update_listener(mut eng, g.world, listener_m, math3d.vec3.new(
-        0.0f32, 0.0f32, -1.0f32), math3d.vec3.zero()) else {
+    let Ok(reverb_env) = engine_update_listener(mut eng, g.world, listener_m,
+        math3d.vec3.new(0.0f32, 0.0f32, -1.0f32), math3d.vec3.zero()) else {
         destroy_voip_pipeline(take vp)
         destroy_audio_engine(take eng)
         return Error("engine_update_listener failed")
@@ -202,8 +196,8 @@ fn law_6_talker_opus_voip_and_miniaudio_null_pump(
     require(popped_out.squad && popped_out.speaker_id == 100u16,
         "outbound VoipFrame metadata mismatch")?
     // Trigger procedural spatial SFX cues (rifle crack, explosion, 2D hit-marker).
-    let Ok(_) = engine_trigger_sfx(mut eng, g.world, g.mats, SfxRifleCrack, math3d.vec3.new(52.0f32,
-        5.5f32, 22.0f32), 0.5f32) else {
+    let Ok(_) = engine_trigger_sfx(mut eng, g.world, g.mats, SfxRifleCrack,
+        math3d.vec3.new(52.0f32, 5.5f32, 22.0f32), 0.5f32) else {
         destroy_voip_pipeline(take vp)
         destroy_audio_engine(take eng)
         return Error("engine_trigger_sfx SfxRifleCrack failed")
@@ -215,9 +209,9 @@ fn law_6_talker_opus_voip_and_miniaudio_null_pump(
         return Error("engine_trigger_sfx SfxHitMarker failed")
     }
     // 6 simultaneous remote talkers: 3 Squad (2D radio) + 3 Proximity (3D spatialized).
-    let speaker_ids: Inline[u16, 6] =[101u16, 102u16, 103u16, 201u16, 202u16, 203u16]
-    let freqs: Inline[f64, 6] =[220.0, 330.0, 440.0, 550.0, 660.0, 770.0]
-    let is_squad: Inline[bool, 6] =[true, true, true, false, false, false]
+    let speaker_ids: Inline[u16, 6] = [101u16, 102u16, 103u16, 201u16, 202u16, 203u16]
+    let freqs: Inline[f64, 6] = [220.0, 330.0, 440.0, 550.0, 660.0, 770.0]
+    let is_squad: Inline[bool, 6] = [true, true, true, false, false, false]
     // Place proximity talkers around the listener inside/near the hall.
     voip_set_speaker_position(mut vp, 201u16, math3d.vec3.new(51.5f32, 5.5f32, 22.0f32))
     voip_set_speaker_position(mut vp, 202u16, math3d.vec3.new(46.5f32, 5.5f32, 20.5f32))

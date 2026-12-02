@@ -83,10 +83,8 @@ fn empty_snapshot_header() -> netcode.types.SnapshotHeader noalloc {
 
 fn send_datagram(mut sock: UdpSocket, to: Addr, data: Bytes, mut meta: List[UdpTx]) -> Result[(),
     String] waits {
-    list.clear(mut meta)
-    let _ = list.push_within(mut meta, UdpTx(to: to, at: 0u64, len: list.len(data), ecn: 0u8,
-        dscp: server.DSCP_REALTIME))
-    match host.udp_send(mut sock, data, meta, Never) {
+    match netcode_io.udp.udp_send_one(mut sock, to, server.SERVER_MAX_DATAGRAM_BYTES, data, 0u8,
+        server.DSCP_REALTIME, mut meta) {
         Ok(_) => Ok(()),
         Error(_) => Error("client udp_send failed"),
     }
@@ -181,8 +179,8 @@ pub fn pending_poll(mut pc: PendingConnection, clk: Clock, timeout_ns: u64) -> R
                 }
                 pc.cookie = cookie
                 let req = server.ConnectRequest(client_nonce: pc.client_nonce, cookie: cookie,
-                    desired_team: pc.desired_team, desired_class: pc.desired_class, ticket: clone(
-                    pc.ticket))
+                    desired_team: pc.desired_team, desired_class: pc.desired_class,
+                    ticket: clone(pc.ticket))
                 let _ = server.encode_connect_request(mut pc.tx_buf, take req)?
                 send_datagram(mut pc.sock, pc.server_addr, pc.tx_buf, mut pc.tx_meta)?
                 pc.state = AwaitConnect
@@ -291,17 +289,17 @@ pub fn session_flush_voip(mut s: ClientSession) -> Result[u64, String] waits {
             payload: vf.payload,
         )
         let _ = server.encode_voip_wire(mut s.voip_tx_plain, wp)?
-        let seq = s.net.next_send_seq
-        s.net.next_send_seq = int.wrapping_add(seq, 1u32)
+        let counter = s.net.next_send_seq
+        s.net.next_send_seq += 1u64
         let hdr = netcode.types.PacketOuterHeader(
             pkt_type: server.PKT_VOIP,
             conn_id: s.conn_id,
-            pkt_seq: seq,
+            pkt_seq: int.truncate(counter),
         )
         let Ok(_) = netcode.wire.seal_packet(
             mut s.sealer,
             hdr,
-            int.widen(seq),
+            counter,
             server.SERVER_MAX_DATAGRAM_BYTES,
             s.voip_tx_plain,
             s.empty_extra,
@@ -507,10 +505,10 @@ pub fn session_render(mut s: ClientSession, clk: Clock) {
 
 pub fn close_session(take session: ClientSession) waits {
     let mut s = take session
-    let seq = s.net.next_send_seq
+    let counter = s.net.next_send_seq
     let header = netcode.types.PacketOuterHeader(pkt_type: netcode.types.PKT_DISCONNECT,
-        conn_id: s.conn_id, pkt_seq: seq)
-    if let Ok(_) = netcode.wire.seal_packet(mut s.sealer, header, int.widen(seq),
+        conn_id: s.conn_id, pkt_seq: int.truncate(counter))
+    if let Ok(_) = netcode.wire.seal_packet(mut s.sealer, header, counter,
         server.SERVER_MAX_DATAGRAM_BYTES, s.empty_extra, s.empty_extra, mut s.voip_tx_sealed) {
         let _ = send_datagram(mut s.sock, s.server_addr, s.voip_tx_sealed, mut s.tx_meta)
     }

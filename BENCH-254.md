@@ -1,9 +1,13 @@
-# Ramshoot — Headless 254-Bot Match Server Benchmark (`BENCH-254.md`)
+# Ramshoot 254-bot match server benchmark
 
-Measured on 2026-12-02 on Linux x86-64, AMD Ryzen 9 5950X, with Hirsel `fe47a88f` and LLVM `--release`.
-`bench_254` and `sim` use `physics@22fce973`, `math3d@c4d97070`, `voxel@99c745eb`, `netcode@706720a7`, and `bitpack@fc9697a1`.
+Measured on 2026-12-02 on Linux x86-64, AMD Ryzen 9 5950X, with Hirsel `d3704d2902216f7b729720c39765a98a5bbaa1f1` and LLVM `--release`.
+The workspace pins `bitpack@0d14540a`, `math3d@33879685`, `voxel@a513615f`,
+`physics@8be3e234`, `netcode@0913b1d6` (including `netcode_io`), `ui_im@b91d2b92`,
+`miniaudio@144647bc`, and `opus_native@ced4ebbf`. Full revisions are in `hirsel.lock`.
 
-Build with `hirsel build bench_254 --release --locked`. The timing run used nine shielded physical cores (CPUs `16-23,28`) and a 2 GiB memory cap. Peak memory was 71 MiB.
+The timing run used nine shielded physical cores (CPUs `16-23,28`) and a 2 GiB memory cap.
+The benchmark process peaked at 60,528 KiB RSS. The toolchain was built on Kiln RE with
+`./.buck2/bin/buck2 build --target-platforms //tools/buck2:release //:hirsel-toolchain --show-full-output`.
 
 ---
 
@@ -30,9 +34,9 @@ Three threading topologies are measured identically at **60 Hz (300 ticks)** and
 
 | Topology | Sim p50 | Sim p95 | Sim p99 | Sim max | **Total p50** | **Total p95** | **Total p99** | **Total max** | `bound bytes 0` Refusals |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| **1-unit** | 4.942 | 5.550 | 5.666 | 5.843 | **22.881** | **24.045** | **24.733** | **25.811** | **0** |
-| **4-shard** | 1.749 | 2.217 | 2.352 | 2.556 | **6.599** | **7.584** | **8.319** | **9.873** | **0** |
-| **8-shard** | 1.217 | 1.603 | 1.852 | 2.749 | **3.810** | **4.463** | **6.084** | **6.601** | **0** |
+| **1-unit** | 5.304 | 5.885 | 6.009 | 6.133 | **24.752** | **25.501** | **25.724** | **26.069** | **0** |
+| **4-shard** | 1.845 | 2.233 | 2.415 | 2.454 | **6.933** | **7.380** | **7.595** | **7.756** | **0** |
+| **8-shard** | 1.211 | 1.582 | 1.695 | 1.718 | **3.864** | **4.221** | **4.414** | **5.962** | **0** |
 
 - Activity (300 ticks): `13,270` shots, `1,455` hits, `180` carves. Packet checksum across all three topologies: **`ee3978713aa7b214`** (bit-identical).
 
@@ -40,15 +44,15 @@ Three threading topologies are measured identically at **60 Hz (300 ticks)** and
 
 | Topology | Sim p50 | Sim p95 | Sim p99 | Sim max | **Total p50** | **Total p95** | **Total p99** | **Total max** | `bound bytes 0` Refusals |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| **1-unit** | 4.908 | 5.412 | 5.521 | 5.683 | **23.284** | **24.382** | **24.882** | **25.438** | **0** |
-| **4-shard** | 1.863 | 2.181 | 2.288 | 2.418 | **6.510** | **7.072** | **7.321** | **8.252** | **0** |
-| **8-shard** | 1.304 | 1.538 | 1.652 | 1.684 | **3.716** | **4.047** | **4.122** | **5.950** | **0** |
+| **1-unit** | 5.140 | 5.550 | 5.956 | 6.238 | **24.391** | **25.157** | **25.962** | **26.364** | **0** |
+| **4-shard** | 2.014 | 2.301 | 2.438 | 2.681 | **7.027** | **7.453** | **7.600** | **7.860** | **0** |
+| **8-shard** | 1.355 | 1.654 | 1.762 | 1.803 | **3.994** | **4.367** | **4.519** | **6.149** | **0** |
 
 - Activity (600 ticks): `26,480` shots, `2,802` hits, `364` carves. Packet checksum across all three topologies: **`cf1b2d5ce30a00e0`** (bit-identical).
 
 ### 120 Hz tick budget passed with 4 and 8 shards
 
-The eight-shard run measured 4.122 ms p99 and 5.950 ms max against the 8.33 ms budget. The four-shard run measured 7.321 ms p99 and 8.252 ms max. Physics reads `voxel.World` directly for both runs. The packet checksums and activity counters match across all three topologies.
+The release benchmark exited successfully. The eight-shard run measured 4.519 ms p99 and 6.149 ms max against the 8.33 ms budget. The four-shard run measured 7.600 ms p99 and 7.860 ms max. Physics reads `voxel.World` directly for both runs. The packet checksums and activity counters match across all three topologies.
 
 ---
 
@@ -61,7 +65,7 @@ The eight-shard run measured 4.122 ms p99 and 5.950 ms max against the 8.33 ms b
 | **`P3` Duel-Set Enemies / Tick** | **16 / 16** | **16 / 16** | `16` every tick | **PASS** |
 | **Worst-Case Entity Age** | **24 ticks** | **25 ticks** | `≤ 30 ticks` | **PASS** |
 | **Hot-Loop Allocations (`bound bytes 0`)** | **`0` refusals** | **`0` refusals** | `0 B` | **PASS** |
-| **120 Hz Sharded Total p99** | — | **`4.122 ms` (8-shard)** | `< 8.33 ms` | **PASS** |
+| **120 Hz Sharded Total p99** | — | **`4.519 ms` (8-shard)** | `< 8.33 ms` | **PASS** |
 
 ---
 
@@ -80,29 +84,35 @@ with eight persistent server shards. All 3,048 inputs arrived and all 3,048 snap
 on their destination sockets. Peak datagram size was 1,200 B. There were zero drops and
 zero `bound bytes 0` refusals.
 
-Measured on the Ryzen 9 5950X with Hirsel `fe47a88f`, LLVM `--release`, and shielded CPUs
+Measured on the Ryzen 9 5950X with Hirsel `d3704d29`, LLVM `--release`, and shielded CPUs
 `16-23,28` with a 2 GiB memory cap. The gate measures server wall time from input ingestion
 through the final UDP send. It requires p99 strictly below 8.33 ms.
 
 | Stage | p50 (ms) | p95 (ms) | p99 (ms) | Max (ms) |
 |---|---:|---:|---:|---:|
-| Authenticated UDP ingress | 0.361 | 0.427 | 0.427 | 0.427 |
-| Movement prep, step and merge | 1.609 | 1.832 | 1.832 | 1.832 |
-| Gameplay and snapshot preparation | 0.362 | 0.423 | 0.423 | 0.423 |
-| Snapshot encoding, AEAD and handoffs | 2.981 | 3.429 | 3.429 | 3.429 |
-| UDP sends | 1.306 | 1.388 | 1.388 | 1.388 |
-| **Total** | **6.502** | **7.467** | **7.467** | **7.467** |
+| Authenticated UDP ingress | 0.368 | 0.490 | 0.490 | 0.490 |
+| Movement prep, step and merge | 1.532 | 1.964 | 1.964 | 1.964 |
+| Gameplay and snapshot preparation | 0.352 | 0.382 | 0.382 | 0.382 |
+| Snapshot encoding, AEAD and handoffs | 2.935 | 3.435 | 3.435 | 3.435 |
+| UDP sends | 1.301 | 1.334 | 1.334 | 1.334 |
+| **Total** | **6.465** | **7.460** | **7.460** | **7.460** |
 
-The slowest movement shard per tick took 1.474 ms at p50 and 1.599 ms at max. The slowest
-snapshot shard took 3.424 ms at p50 and 3.556 ms at max. The lead sends finished batches while
+The slowest movement shard per tick took 1.401 ms at p50 and 1.712 ms at max. The slowest
+snapshot shard took 3.286 ms at p50 and 3.496 ms at max. The lead sends finished batches while
 other shards still encode. The snapshot row excludes time the lead spends in UDP sends.
 Nearest-rank p95 and p99 both select the slowest of the 12 ticks.
 
-Run the gate with the pinned Hirsel binary under the shared timing shield on the benchmark host.
+Build the benchmark and run both release gates on the shielded cores.
 
 ```sh
-HIRSEL=$(readlink -f /workspace/code/ramshoot-toolchain/CURRENT)
+HIRSEL=/workspace/code/ramshoot-toolchain/d3704d29/hirsel
+export TMPDIR=/dev/shm/hirsel-14000g HIRSEL_JOBS=2 HIRSEL_MEMORY_LIMIT=2G
+mkdir -p "$TMPDIR"
 timing=/workspace/code/hirsellang/core/tools/timing_shield.py
+"$HIRSEL" build bench_254 --release --locked -o ./bench_254_bin
+python3 "$timing" run --also 4-7,12,20-23,28 -- \
+  python3 "$timing" scope 2147483648 -- taskset -c 16-23,28 \
+  /usr/bin/time -f 'max_rss_kib=%M' ./bench_254_bin
 python3 "$timing" run --also 4-7,12,20-23,28 -- \
   python3 "$timing" scope 2147483648 -- taskset -c 16-23,28 \
   python3 server/check_live_soak.py --hirsel "$HIRSEL"

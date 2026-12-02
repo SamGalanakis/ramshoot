@@ -41,9 +41,6 @@ pub type SfxVoice: send + cross {
 }
 
 /// Top-level client audio engine owning the `hirsel.ai/miniaudio` device + 3D spatial mixer.
-// Hirsel gap: the pinned `hirsel.ai/miniaudio` archives build the null backend. The native
-// PulseAudio/PipeWire/CoreAudio device backends flip on behind `HMA_ENABLE_DEVICE_BACKENDS`
-// once Compiler 6379 lands in lane 14004b.
 pub type AudioEngine {
     dev: miniaudio.Device,
     mixer: miniaudio.Mixer,
@@ -106,12 +103,7 @@ pub fn clear_pcm_bytes(mut buf: Bytes) {
 
 /// Writes one little-endian f32 sample into `buf` at `sample_index` (4 bytes per sample).
 pub fn write_f32_le(mut buf: Bytes, sample_index: u64, sample: f32) {
-    let bits: u32 = float.to_bits32(sample)
-    let off = sample_index * 4u64
-    buf[off] = int.truncate(bits & 0xFFu32)
-    buf[off + 1u64] = int.truncate((bits >> 8u32) & 0xFFu32)
-    buf[off + 2u64] = int.truncate((bits >> 16u32) & 0xFFu32)
-    buf[off + 3u64] = int.truncate((bits >> 24u32) & 0xFFu32)
+    list.set_word_le(mut buf, sample_index * 4u64, float.to_bits32(sample))
 }
 
 /// Reads one little-endian f32 sample from `buf` at `sample_index`.
@@ -136,17 +128,12 @@ pub fn stereo_rms(buf: Bytes, frames: u64) -> f64 {
 }
 
 /// Creates a 48 kHz stereo `AudioEngine` backed by `hirsel.ai/miniaudio`.
+/// The device opens the default PipeWire or CoreAudio output on start. Pass `true` for headless tests.
 pub fn create_audio_engine(audio_f: Foreign[miniaudio.Audio], use_null_backend: bool) -> Result[
-    AudioEngine, miniaudio.Error] {
-    let mut dev = miniaudio.open_device(audio_f, Playback, AUDIO_CHANNELS, AUDIO_RING_FRAMES,
+    AudioEngine, miniaudio.Error] waits {
+    let mut mixer = miniaudio.create_mixer(MIXER_MAX_VOICES)?
+    let dev = miniaudio.open_device(audio_f, Playback, AUDIO_CHANNELS, AUDIO_RING_FRAMES,
         use_null_backend)?
-    let mut mixer = match miniaudio.create_mixer(audio_f, MIXER_MAX_VOICES) {
-        Ok(take m) => take m,
-        Error(e) => {
-            miniaudio.close_device(take dev)
-            return Error(e)
-        },
-    }
     let zero = math3d.vec3.zero()
     let fwd = math3d.vec3.new(0.0f32, 0.0f32, -1.0f32)
     let _ = miniaudio.set_listener(mut mixer, to_ma_vec3(zero), to_ma_vec3(fwd), to_ma_vec3(zero))
@@ -165,17 +152,16 @@ pub fn create_audio_engine(audio_f: Foreign[miniaudio.Audio], use_null_backend: 
     ))
 }
 
-pub fn destroy_audio_engine(take eng: AudioEngine) {
-    let AudioEngine(dev: take dev, mixer: take mixer, ..) = take eng
+pub fn destroy_audio_engine(take eng: AudioEngine) waits {
+    let AudioEngine(dev: take dev, ..) = take eng
     miniaudio.close_device(take dev)
-    miniaudio.destroy_mixer(take mixer)
 }
 
-pub fn engine_start(mut eng: AudioEngine) -> Result[(), miniaudio.Error] {
+pub fn engine_start(mut eng: AudioEngine) -> Result[(), miniaudio.Error] waits {
     miniaudio.start_device(mut eng.dev)
 }
 
-pub fn engine_stop(mut eng: AudioEngine) -> Result[(), miniaudio.Error] {
+pub fn engine_stop(mut eng: AudioEngine) -> Result[(), miniaudio.Error] waits {
     miniaudio.stop_device(mut eng.dev)
 }
 
