@@ -15,7 +15,7 @@ pub const SERVER_UDP_SLOTS: u32 = 256u32
 
 pub const SERVER_UDP_SLOT_BYTES: u32 = 1536u32
 
-const SERVER_UDP_KERNEL_BUFFER_BYTES: u32 = 2_097_152u32
+pub const DEFAULT_UDP_KERNEL_BUFFER_BYTES: u32 = 2_097_152u32
 
 const UDP_GROUP_RECHECK_NS: u64 = 50000u64
 
@@ -35,6 +35,7 @@ pub type MatchServerConfig: send {
     // Zero selects the default. One runs on the lead unit. Two through eight spawn workers.
     shards: u64,
     bind_addr: Addr,
+    udp_buffer_bytes: u32,
     cookie_k0: u64,
     cookie_k1: u64,
     ticket_key: Bytes,
@@ -130,6 +131,8 @@ pub type MatchServer {
     cookie_k1: u64,
     peers: List[netcode.transport.ServerPeer],
     peer_session: Inline[u64, 254],
+    peer_last_udp_ns: Inline[u64, 254],
+    last_human_udp_ns: u64,
     openers: List[Option[packet.Opener]],
     encoder: Option[ShardEncoder],
     shards: List[MatchShard],
@@ -243,7 +246,7 @@ pub fn new_match_server(
     let hz64: u64 = int.widen(hz)
     let dt_ns = 1000000000u64 / hz64
     let opts = UdpOptions(slots: SERVER_UDP_SLOTS, slot_bytes: SERVER_UDP_SLOT_BYTES,
-        recv_bytes: SERVER_UDP_KERNEL_BUFFER_BYTES, send_bytes: SERVER_UDP_KERNEL_BUFFER_BYTES)
+        recv_bytes: cfg.udp_buffer_bytes, send_bytes: cfg.udp_buffer_bytes)
     let shards = if cfg.shards == 0u64 {
         DEFAULT_MATCH_SHARDS
     } else {
@@ -375,6 +378,8 @@ pub fn new_match_server(
         cookie_k1: cfg.cookie_k1,
         peers: take peers,
         peer_session: [0u64; 254],
+        peer_last_udp_ns: [0u64; 254],
+        last_human_udp_ns: 0u64,
         openers: take openers,
         encoder: take encoder,
         shards: take workers,
@@ -678,6 +683,7 @@ fn handle_challenge_req(mut srv: MatchServer, peer: Addr, now_ns: u64) waits {
     let Ok(client_nonce) = netcode.wire.decode_challenge_request(srv.rx_pkt_scratch) else {
         return
     }
+    srv.last_human_udp_ns = now_ns
     let cookie = netcode.wire.compute_challenge_cookie(
         srv.cookie_k0,
         srv.cookie_k1,
@@ -729,6 +735,7 @@ fn handle_connect_req(mut srv: MatchServer, peer: Addr, now_ns: u64, now_ms: u64
         send_connect_reject(mut srv, peer, req.client_nonce, REJECT_INVALID_TICKET)
         return
     }
+    srv.last_human_udp_ns = now_ns
     let Some(client_id) = find_free_slot(srv) else {
         send_connect_reject(mut srv, peer, req.client_nonce, REJECT_MATCH_FULL)
         return
@@ -752,6 +759,7 @@ fn handle_connect_req(mut srv: MatchServer, peer: Addr, now_ns: u64, now_ms: u64
     player.peer_addr = peer
     srv.peers[slot] = player
     srv.peer_session[slot] = server_nonce
+    srv.peer_last_udp_ns[slot] = now_ns
     let local = replace(mut srv.encoder, None)
     if let Some(take owned) = take local {
         let mut encoder = take owned
@@ -900,6 +908,32 @@ fn relay_voip_packet(mut srv: MatchServer, speaker_slot: u64) waits {
     }
 }
 
+fn release_peer(mut srv: MatchServer, slot: u64) waits {
+    let id: u16 = int.truncate(slot)
+    let _ = vehicles.exit_seat(mut srv.battlefield, id)
+    game_rules.squad_leave(mut srv.rules.squads, mut srv.rules.combatants, slot)
+    srv.peers[slot].active = false
+    srv.openers[slot] = None
+    srv.rules.combatants.life_state[slot] = game_rules.LIFE_DEAD
+    srv.active_players -= 1u16
+    let local = replace(mut srv.encoder, None)
+    if let Some(take owned) = take local {
+        let mut encoder = take owned
+        remove_from_encoder(mut encoder, id)
+        srv.encoder = Some(take encoder)
+    } else {
+        send_shard(srv.shards[shard_for_slot(srv, slot)].requests, Remove(id: id))
+    }
+}
+
+pub fn expire_idle_peers(mut srv: MatchServer, now_ns: u64, idle_ns: u64) waits {
+    for slot in 0u64 .. SERVER_MAX_PLAYERS {
+        if srv.peers[slot].active && now_ns - srv.peer_last_udp_ns[slot] >= idle_ns {
+            release_peer(mut srv, slot)
+        }
+    }
+}
+
 fn handle_sealed_client_packet(mut srv: MatchServer, peer: Addr, now_ns: u64) waits {
     let Ok(hdr) = netcode.wire.read_outer_header(srv.rx_pkt_scratch) else {
         return
@@ -921,22 +955,11 @@ fn handle_sealed_client_packet(mut srv: MatchServer, peer: Addr, now_ns: u64) wa
     )
     match open_res {
         Ok((ohdr, _)) => {
+            srv.last_human_udp_ns = now_ns
+            srv.peer_last_udp_ns[slot] = now_ns
             if ohdr.pkt_type == netcode.types.PKT_DISCONNECT {
-                let _ = vehicles.exit_seat(mut srv.battlefield, int.truncate(slot))
-                game_rules.squad_leave(mut srv.rules.squads, mut srv.rules.combatants, slot)
-                srv.peers[slot].active = false
-                srv.rules.combatants.life_state[slot] = game_rules.LIFE_DEAD
-                srv.active_players -= 1u16
                 let _ = take opener
-                let local = replace(mut srv.encoder, None)
-                if let Some(take owned) = take local {
-                    let mut encoder = take owned
-                    remove_from_encoder(mut encoder, int.truncate(slot))
-                    srv.encoder = Some(take encoder)
-                } else {
-                    send_shard(srv.shards[shard_for_slot(srv, slot)].requests,
-                        Remove(id: int.truncate(slot)))
-                }
+                release_peer(mut srv, slot)
                 return
             }
             srv.openers[slot] = Some(take opener)

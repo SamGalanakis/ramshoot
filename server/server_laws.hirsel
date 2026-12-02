@@ -23,6 +23,7 @@ fn default_test_server_cfg(match_id: u64, seed: u64, enable_fow: bool) -> MatchS
         tick_hz: 60u32,
         shards: 1u64,
         bind_addr: Addr(ip: net.LOCALHOST_V4, port: 0u16),
+        udp_buffer_bytes: DEFAULT_UDP_KERNEL_BUFFER_BYTES,
         cookie_k0: 0x14001a1122334455u64,
         cookie_k1: 0x99aabbccddeeff14u64,
         ticket_key: fleet_control.directory_signing_key(),
@@ -313,6 +314,17 @@ fn law_1_ticket_handshake_and_replay_security_udp(clk: Clock, network: Net, task
     require(srv.stats.auth_failed == 1u64 && srv.stats.inputs_ingested == 1u64,
         "tampered AEAD datagram must be rejected")?
     let _ = take cli
+    // The client went away without a disconnect packet.
+    let cutoff = host.mono_ns(clk) + 30000000000u64
+    expire_idle_peers(mut srv, cutoff, 30000000000u64)
+    require(match_status(srv).humans == 0u16, "unresponsive peer must release its player slot")?
+    let retry_ticket = fleet_control.sign_join_ticket(key, match_id, 8u64, "bob", now_ms,
+        fleet_control.DIRECTORY_TICKET_TTL_MS)
+    let replacement = handshake_one_client(network, clk, mut srv, take retry_ticket, 0xB0B01u64,
+        game_rules.TEAM_A_U8, game_rules.CLASS_ASSAULT, now_ms)?
+    require(replacement.net_cli.client_id == 0u16 && match_status(srv).humans == 1u16,
+        "the next handshake must be able to reuse the abandoned slot")?
+    let _ = take replacement
     close_match_server(take srv)
     Ok(())
 }

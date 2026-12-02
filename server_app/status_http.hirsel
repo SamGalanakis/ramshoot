@@ -1,0 +1,116 @@
+const STATUS_CONNECTIONS: u64 = 16u64
+
+type StatusIdentity: shareable + send {
+    site_region: String,
+    endpoint: String,
+    tick_hz: u32,
+}
+
+type StatusState: send {
+    snapshot: Latest[server.MatchStatus],
+    identity: Arc[StatusIdentity],
+    activity: Sender[()],
+}
+
+type StatusJob: send {
+    listener: Listener,
+    clock: Clock,
+    tasks: Tasks,
+    errors: Stderr,
+    routes: std.router.Router[StatusState],
+    state: StatusState,
+}
+
+type StatusHttp {
+    snapshot: Latest[server.MatchStatus],
+    activity: Receiver[()],
+    job: Task[()],
+}
+
+fn ready_reply() -> Result[std.http.Outcome, std.http.HandlerError] {
+    let mut reply = std.http.response(200u16, b"ok\n", false)?
+    std.http.content_type(mut reply, TextPlain)?
+    std.http.header(mut reply, b"Cache-Control", b"no-store")?
+    Ok(Reply(take reply))
+}
+
+fn ready_route(_req: std.http.Request, _scratch: Region, mut _body: std.http.Responder,
+    _state: StatusState) -> Result[std.http.Outcome, std.http.HandlerError] {
+    ready_reply()
+}
+
+fn health_route(_req: std.http.Request, _scratch: Region, mut _body: std.http.Responder,
+    state: StatusState) -> Result[std.http.Outcome, std.http.HandlerError] {
+    let _ = channel.try_send(state.activity, ())
+    ready_reply()
+}
+
+fn status_route(_req: std.http.Request, _scratch: Region, mut _body: std.http.Responder,
+    state: StatusState) -> Result[std.http.Outcome, std.http.HandlerError] {
+    let _ = channel.try_send(state.activity, ())
+    let live = latest.read(state.snapshot)
+    let mut json = string.from("{\"app\":\"ramshoot\",\"map\":\"SWISS WORKS\",\"region\":")
+    std.json.push_quoted(mut json, state.identity.site_region)
+    string.push(mut json, ",\"udp_endpoint\":")
+    std.json.push_quoted(mut json, state.identity.endpoint)
+    string.push(mut json, ",\"tick_hz\":")
+    string.push_u64(mut json, int.widen(state.identity.tick_hz))
+    string.push(mut json, ",\"players\":")
+    string.push_u64(mut json, int.widen(live.humans))
+    string.push(mut json, ",\"bots\":")
+    string.push_u64(mut json, int.widen(live.bots))
+    string.push(mut json, ",\"max_players\":")
+    string.push_u64(mut json, server.SERVER_MAX_PLAYERS)
+    string.push(mut json, ",\"server_tick\":")
+    string.push_u64(mut json, int.widen(live.tick))
+    string.push(mut json, ",\"tickets_a\":")
+    std.string.push_i64(mut json, int.widen(live.tickets_a))
+    string.push(mut json, ",\"tickets_b\":")
+    std.string.push_i64(mut json, int.widen(live.tickets_b))
+    string.push(mut json, "}\n")
+    let mut reply = std.http.response(200u16, string.into_bytes(take json), false)?
+    std.http.content_type(mut reply, ApplicationJson)?
+    std.http.header(mut reply, b"Cache-Control", b"no-store")?
+    Ok(Reply(take reply))
+}
+
+fn serve_status(take job: StatusJob) waits {
+    let StatusJob(listener: take listener, clock, tasks, errors, routes: take routes,
+        state: take state) = take job
+    let mut listeners: List[Listener] = list.with_capacity(1u64)
+    list.push(mut listeners, take listener)
+    let mut cfg = std.http.defaults()
+    cfg.sockets_max = STATUS_CONNECTIONS
+    cfg.conns_max = STATUS_CONNECTIONS
+    cfg.http_max = STATUS_CONNECTIONS
+    cfg.ip_sockets_max = STATUS_CONNECTIONS
+    let make_state: scoped[view] fn() -> StatusState = fn() -> StatusState {
+        StatusState(snapshot: latest.handle(state.snapshot), identity: arc.share(state.identity),
+            activity: channel.sender(state.activity))
+    }
+    if let Error(_) = std.http.serve_with_factory(take listeners, clock, tasks, errors, take cfg,
+        take routes, 0u64, make_state, None) {
+        print_error(errors, "status HTTP listener stopped")
+    }
+}
+
+fn start_status_http(network: Net, clk: Clock, tasks: Tasks, err: Stderr, addr: Addr, opts: Options,
+    take endpoint: String, initial: server.MatchStatus) -> Result[StatusHttp, String] waits {
+    let mut builder: std.router.Builder[StatusState] = std.router.builder()
+    result.unwrap(std.router.add(mut builder, "GET", "/readyz", std.router.raw(ready_route)))
+    result.unwrap(std.router.add(mut builder, "GET", "/healthz", std.router.raw(health_route)))
+    result.unwrap(std.router.add(mut builder, "GET", "/status.json", std.router.raw(status_route)))
+    let routes = result.unwrap(std.router.build(take builder))
+    let Ok((take listener, _)) = host.listen(network, addr, int.narrow(STATUS_CONNECTIONS)) else {
+        return Error("could not bind the status HTTP listener")
+    }
+    let snapshot = latest.new(arc.new(initial))
+    let identity = arc.new(StatusIdentity(site_region: clone(opts.site_region),
+        endpoint: take endpoint, tick_hz: opts.tick_hz))
+    let (take activity_tx, take activity_rx): (Sender[()], Receiver[()]) = channel.new(1u64)
+    let state = StatusState(snapshot: latest.handle(snapshot), identity: take identity,
+        activity: take activity_tx)
+    let job = task.spawn(tasks, bytes 16777216u64, StatusJob(listener: take listener, clock: clk,
+        tasks: tasks, errors: err, routes: take routes, state: take state), serve_status)
+    Ok(StatusHttp(snapshot: take snapshot, activity: take activity_rx, job: take job))
+}

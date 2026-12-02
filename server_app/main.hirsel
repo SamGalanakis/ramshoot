@@ -1,31 +1,38 @@
 type Options {
     bind_addr: Addr,
+    udp_buffer_bytes: u32,
+    http_bind: Option[Addr],
+    site_region: String,
+    public_endpoint: Option[String],
     tick_hz: u32,
     bots: u16,
     shards: u64,
     max_ticks: u64,
+    idle_shutdown_secs: u64,
     seed: u64,
     match_id: u64,
     enable_fow: bool,
 }
 
 const USAGE: String =
-    "ramshoot-server [--bind IP:PORT] [--tick-hz 60|120] [--bots 0..253] [--shards 1..8] [--max-ticks N] [--seed U64] [--match-id U64] [--no-fow]\n"
+    "ramshoot-server [--bind IP:PORT] [--udp-buffer-bytes N] [--http-bind IP:PORT] [--region NAME] [--public-endpoint HOST:PORT] [--tick-hz 60|120] [--bots 0..253] [--shards 1..8] [--max-ticks N] [--idle-shutdown-secs N] [--seed U64] [--match-id U64] [--no-fow]\n"
 
-fn parse_endpoint(raw: String) -> Result[Addr, String] {
+const PEER_IDLE_NS: u64 = 30000000000u64
+
+fn parse_endpoint(flag: String, raw: String) -> Result[Addr, String] {
     let pair = if std.string.starts_with(raw, "[") {
         std.string.split_once(string.slice(raw, 1u64, list.len(string.as_bytes(raw))), "]:")
     } else {
         std.string.split_once(raw, ":")
     }
     let Some((ip_text, port_text)) = pair else {
-        return Error("--bind expects IP:PORT or [IPv6]:PORT")
+        return Error(cli_error(flag, "expects IP:PORT or [IPv6]:PORT"))
     }
     let Ok(ip) = std.net.parse_ip(ip_text) else {
-        return Error("--bind requires a numeric IP address")
+        return Error(cli_error(flag, "requires a numeric IP address"))
     }
     let Ok(port) = (int.parse(port_text) : Result[u16, ParseError]) else {
-        return Error("--bind requires a port in 0..65535")
+        return Error(cli_error(flag, "requires a port in 0..65535"))
     }
     Ok(Addr(ip: ip, port: port))
 }
@@ -38,9 +45,11 @@ fn cli_error(flag: String, message: String) -> String {
 }
 
 fn parse_options(argv: List[String]) -> Result[Options, String] {
-    let mut opts = Options(bind_addr: Addr(ip: net.LOCALHOST_V4, port: 27015u16), tick_hz: 120u32,
-        bots: 64u16, shards: 8u64, max_ticks: 0u64, seed: 0x52414d53484f4f54u64, match_id: 1u64,
-        enable_fow: true)
+    let mut opts = Options(bind_addr: Addr(ip: net.LOCALHOST_V4, port: 27015u16),
+        udp_buffer_bytes: server.DEFAULT_UDP_KERNEL_BUFFER_BYTES, http_bind: None,
+        site_region: "standalone", public_endpoint: None, tick_hz: 120u32, bots: 64u16,
+        shards: 8u64, max_ticks: 0u64, idle_shutdown_secs: 0u64, seed: 0x52414d53484f4f54u64,
+        match_id: 1u64, enable_fow: true)
     let len = list.len(argv)
     let mut i = 0u64
     while i < len {
@@ -55,14 +64,48 @@ fn parse_options(argv: List[String]) -> Result[Options, String] {
         }
         let raw = argv[i]
         i += 1u64
-        if flag == "--bind" {
-            opts.bind_addr = parse_endpoint(raw)?
-            continue
+        match flag {
+            "--bind" => {
+                opts.bind_addr = parse_endpoint(flag, raw)?
+                continue
+            },
+            "--http-bind" => {
+                opts.http_bind = Some(parse_endpoint(flag, raw)?)
+                continue
+            },
+            "--region" => {
+                if string.byte_len(raw) == 0u64 {
+                    return Error("--region requires a nonempty name")
+                }
+                opts.site_region = clone(raw)
+                continue
+            },
+            "--public-endpoint" => {
+                let Some((_, port)) = std.string.rsplit_once(raw, ":") else {
+                    return Error("--public-endpoint expects HOST:PORT or [IPv6]:PORT")
+                }
+                let address = string.as_bytes(raw)
+                let Ok(number) = (int.parse(port) : Result[u16, ParseError]) else {
+                    return Error("--public-endpoint expects HOST:PORT or [IPv6]:PORT")
+                }
+                if number == 0u16 || !std.http.valid_authority(address) {
+                    return Error("--public-endpoint expects HOST:PORT or [IPv6]:PORT")
+                }
+                opts.public_endpoint = Some(clone(raw))
+                continue
+            },
+            _ => {},
         }
         let Ok(value) = (int.parse(raw) : Result[u64, ParseError]) else {
             return Error(cli_error(flag, "requires an unsigned integer"))
         }
         match flag {
+            "--udp-buffer-bytes" => {
+                if value > 2147483647u64 {
+                    return Error("--udp-buffer-bytes must be in 0..2147483647")
+                }
+                opts.udp_buffer_bytes = int.narrow(value)
+            },
             "--tick-hz" => {
                 if value != 60u64 && value != 120u64 {
                     return Error("--tick-hz must be 60 or 120")
@@ -83,6 +126,9 @@ fn parse_options(argv: List[String]) -> Result[Options, String] {
             },
             "--max-ticks" => {
                 opts.max_ticks = value
+            },
+            "--idle-shutdown-secs" => {
+                opts.idle_shutdown_secs = value
             },
             "--seed" => {
                 opts.seed = value
@@ -140,23 +186,44 @@ fn tick_deadline(start: u64, tick: u64, hz: u64) -> u64 noalloc {
     start + (tick / hz) * 1000000000u64 + (tick % hz) * 1000000000u64 / hz
 }
 
-fn run_server(opts: Options, network: Net, clk: Clock, rnd: Random, tasks: Tasks, out: Stdout) ->
-    Result[server.MatchStatus, String] waits {
+fn run_server(opts: Options, network: Net, clk: Clock, rnd: Random, tasks: Tasks, out: Stdout,
+    err: Stderr) -> Result[server.MatchStatus, String] waits {
     let mut entropy: Bytes = list.with_capacity(16u64)
     host.random(rnd, mut entropy)
     let config = server.MatchServerConfig(match_id: opts.match_id, seed: opts.seed,
-        zone: "standalone", tick_hz: opts.tick_hz, shards: opts.shards, bind_addr: opts.bind_addr,
+        zone: clone(opts.site_region), tick_hz: opts.tick_hz, shards: opts.shards,
+        bind_addr: opts.bind_addr, udp_buffer_bytes: opts.udp_buffer_bytes,
         cookie_k0: list.word_be(entropy, 0u64), cookie_k1: list.word_be(entropy, 8u64),
         ticket_key: fleet_control.directory_signing_key(), enable_fow: opts.enable_fow)
-    let Ok(take opened) = server.new_match_server(network, clk, tasks, config) else {
-        return Error("could not initialize the UDP match server")
+    let mut srv = match server.new_match_server(network, clk, tasks, config) {
+        Ok(take opened) => take opened,
+        Error(cause) => {
+            let mut message = string.from("could not initialize the UDP match server: ")
+            std.net.push_error(mut message, cause, UdpBind, opts.bind_addr)
+            return Error(take message)
+        },
     }
-    let mut srv = take opened
     if let Error(_) = server.fill_bots(mut srv, opts.bots) {
         server.close_match_server(take srv)
         return Error("could not populate the requested bots")
     }
     let heartbeat = server.build_directory_heartbeat(srv, host.wall_ms(clk))
+    let http = if let Some(addr) = opts.http_bind {
+        let endpoint: String = match opts.public_endpoint {
+            Some(endpoint) => clone(endpoint),
+            None => clone(heartbeat.endpoint),
+        }
+        match start_status_http(network, clk, tasks, err, addr, opts, take endpoint,
+            server.match_status(srv)) {
+            Ok(take http) => Some(take http),
+            Error(message) => {
+                server.close_match_server(take srv)
+                return Error(take message)
+            },
+        }
+    } else {
+        None
+    }
     let mut line = string.with_capacity(96u64)
     string.push(mut line, "Listening on ")
     string.push(mut line, heartbeat.endpoint)
@@ -168,10 +235,22 @@ fn run_server(opts: Options, network: Net, clk: Clock, rnd: Random, tasks: Tasks
     string.push_u64(mut line, opts.match_id)
     string.push(mut line, "\n")
     let _ = stdout.write(out, line)
+    let result = run_ticks(mut srv, clk, out, opts, http)
+    server.close_match_server(take srv)
+    if let Some(StatusHttp(job: take job, ..)) = take http {
+        let _ = std.task.cancel_join(take job)
+    }
+    result
+}
+
+fn run_ticks(mut srv: server.MatchServer, clk: Clock, out: Stdout, opts: Options, http: Option[
+    StatusHttp]) -> Result[server.MatchStatus, String] waits {
     let hz: u64 = int.widen(opts.tick_hz)
     let mut samples: List[u64] = list.with_capacity(hz)
     let mut max_bytes = 0u64
     let start = host.mono_ns(clk)
+    let idle_ns = int.saturating_mul(opts.idle_shutdown_secs, 1000000000u64)
+    let mut last_activity_ns = start
     let mut tick = 0u64
     loop {
         tick += 1u64
@@ -185,21 +264,35 @@ fn run_server(opts: Options, network: Net, clk: Clock, rnd: Random, tasks: Tasks
         let _ = server.server_step_fow(mut srv, host.wall_ms(clk))
         let rep = server.server_step_and_send_tick(mut srv, clk)
         if !rep.bound_zero_ok {
-            server.close_match_server(take srv)
             return Error("match tick refused its allocation bound")
         }
         max_bytes = order.max(max_bytes, rep.max_datagram_bytes)
         assert(list.push_within(mut samples, host.mono_ns(clk) - now))
         let done = tick == opts.max_ticks
         if tick % hz == 0u64 || done {
-            print_status(out, server.match_status(srv), mut samples, max_bytes)
+            let sampled_at = host.mono_ns(clk)
+            if idle_ns != 0u64 {
+                server.expire_idle_peers(mut srv, sampled_at, PEER_IDLE_NS)
+            }
+            let status = server.match_status(srv)
+            if let Some(service) = http {
+                if let Ok(()) = channel.try_receive(service.activity) {
+                    last_activity_ns = sampled_at
+                }
+                latest.publish(service.snapshot, arc.new(status))
+            }
+            print_status(out, status, mut samples, max_bytes)
             list.clear(mut samples)
             max_bytes = 0u64
+            last_activity_ns = order.max(last_activity_ns, srv.last_human_udp_ns)
+            if idle_ns != 0u64 && status.humans == 0u16 && sampled_at - last_activity_ns >=
+                idle_ns {
+                let _ = stdout.write(out, "idle timeout reached with 0 humans; scaling to 0\n")
+                return Ok(status)
+            }
         }
         if done {
-            let status = server.match_status(srv)
-            server.close_match_server(take srv)
-            return Ok(status)
+            return Ok(server.match_status(srv))
         }
     }
 }
@@ -230,7 +323,7 @@ pub fn main(argv: Args, network: Net, clk: Clock, rnd: Random, tasks: Tasks, out
             return Error(Exit(status: 2u8))
         },
     }
-    match run_server(opts, network, clk, rnd, tasks, out) {
+    match run_server(opts, network, clk, rnd, tasks, out, err) {
         Ok(_) => Ok(()),
         Error(message) => {
             print_error(err, message)
