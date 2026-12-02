@@ -27,14 +27,14 @@ fn law_carve_cmd_12_byte_roundtrip() -> Result[(), String] {
 @test
 fn law_hot_tick_bound_bytes_zero() -> Result[(), String] {
     let mut m = new_match(0x52414d53484f4f54u64, 60u32)
-    let mut pkt_buf = new_packet_buf()
-    // Run 30 full 254-bot ticks + per-viewer P3 snapshot packing strictly under `bound bytes 0`!
+    // Run 30 full 254-bot ticks + per-viewer `hirsel.ai/netcode` P3 snapshot packing strictly
+    // under `bound bytes 0`!
     let res = bound bytes 0 {
         let mut worst_bytes: u32 = 0u32
         for _ in 0u32 .. 30u32 {
             step_tick(mut m, true)
-            let (stats, take next_buf) = pack_viewer_snapshot_direct(mut m, 0u64, take pkt_buf)
-            pkt_buf = take next_buf
+            sync_net_world(mut m)
+            let stats = pack_viewer_snapshot_direct(mut m, 0u64)
             if stats.wire_bytes > worst_bytes {
                 worst_bytes = stats.wire_bytes
             }
@@ -154,14 +154,17 @@ fn law_a3_face_pair_air_connectivity_detects_internal_wall() -> Result[(), Strin
 @test
 fn law_p3_duel_set_and_zero_starvation() -> Result[(), String] {
     let mut m = new_match(0x1122334455667788u64, 60u32)
-    let mut pkt_buf = new_packet_buf()
+    let mut cli = netcode.transport.new_net_client(default_net_config(60u32), 0u16, 1u16)
     let mut worst_age: u32 = 0u32
     let mut worst_bytes: u32 = 0u32
+    let mut last_seq: u32 = 0u32
     for t in 0u32 .. 60u32 {
         step_tick(mut m, true)
-        let (stats, take next_buf) = pack_viewer_snapshot_direct(mut m, 0u64, take pkt_buf)
-        pkt_buf = take next_buf
-        require(stats.wire_bytes <= 1200u32, "P3 snapshot exceeded 1,200 B MTU")?
+        sync_net_world(mut m)
+        let stats = pack_viewer_snapshot_direct(mut m, 0u64)
+        last_seq = stats.pkt_seq
+        require(stats.wire_bytes > 64u32 && stats.wire_bytes <= 1200u32,
+            "P3 snapshot exceeded 1,200 B MTU or was empty")?
         require(stats.duel_packed == 16u32, "P3 must pack all 16 duel-set enemies every tick")?
         if stats.wire_bytes > worst_bytes {
             worst_bytes = stats.wire_bytes
@@ -169,21 +172,19 @@ fn law_p3_duel_set_and_zero_starvation() -> Result[(), String] {
         if t >= 30u32 && stats.max_age_ticks > worst_age {
             worst_age = stats.max_age_ticks
         }
+        // Feed each snapshot into a real `netcode.transport.NetClient` to verify wire decode
+        // and advance server ACK baselines.
+        let tick64: u64 = int.widen(m.tick)
+        let now_ns = tick64 * m.tick_dt_ns + 15000000u64
+        let Ok((snap_hdr, _)) = netcode.transport.client_handle_snapshot_payload(mut cli, last_seq,
+            now_ns, 0.0f32, m.net.scratch.plain) else {
+            return Error("netcode.transport.client_handle_snapshot_payload failed")
+        }
+        require(snap_hdr.server_tick == m.tick, "decoded SnapshotHeader.server_tick mismatch")?
+        require(snap_hdr.duel_count == 16u8, "decoded SnapshotHeader.duel_count != 16")?
+        let ack = netcode.wire.build_ack_header(cli.ack_tracker, now_ns)
+        let _ = netcode.baseline.process_ack_window(mut m.net.baselines, m.net.world_ring, 0u16,
+            m.tick, ack.ack, ack.ack_bits)
     }
-    // Verify `hirsel.ai/bitpack` reader decodes the final snapshot header + viewer entity cleanly.
-    let codec = new_snapshot_codec()
-    let mut r = bitpack.reader(pkt_buf)
-    let Ok(tick_lo) = bitpack.read_symbol(mut r, codec.m_header_u8) else {
-        return Error("bitpack reader failed on tick_lo")
-    }
-    let Ok(tick_hi) = bitpack.read_symbol(mut r, codec.m_header_u8) else {
-        return Error("bitpack reader failed on tick_hi")
-    }
-    let decoded_tick: u32 = int.narrow(tick_lo | (tick_hi << 8u64))
-    require(decoded_tick == (m.tick & 0xffffu32), "decoded header tick mismatch")?
-    let Ok(own_id) = bitpack.read_symbol(mut r, codec.m_entity_id) else {
-        return Error("bitpack reader failed on own entity id")
-    }
-    require(own_id == 0u64, "first entity in snapshot must be viewer 0")?
     require(worst_age <= 30u32, "priority accumulator violated <= 30-tick zero-starvation bound")
 }

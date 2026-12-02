@@ -21,7 +21,6 @@ pub type ScenarioReport: send {
 
 pub fn run_canonical_scenario() -> ScenarioReport {
     let mut m = sim.new_match(SCENARIO_SEED, SCENARIO_HZ)
-    let mut pkt_buf = sim.new_packet_buf()
     let mut pkt_hash = std.sha256.start()
     let mut max_wire: u32 = 0u32
     for t in 0u32 .. SCENARIO_TICKS {
@@ -38,16 +37,20 @@ pub fn run_canonical_scenario() -> ScenarioReport {
                 m.voxels_carved = int.wrapping_add(m.voxels_carved, int.widen(removed))
                 m.total_carves = int.wrapping_add(m.total_carves, 1u64)
             }
-            // Pack P3 snapshots for viewers 0..16 and fold exact wire bytes into packet SHA-256.
+            sim.sync_net_world(mut m)
+            // Pack `hirsel.ai/netcode` P3 snapshots for viewers 0..16 (with 2-tick RTT ACK baseline
+            // progression) and fold exact wire bytes into packet SHA-256.
             for v in 0u64 .. 16u64 {
-                let (stats, take next_buf) = sim.pack_viewer_snapshot_direct(mut m, v, take pkt_buf)
-                pkt_buf = take next_buf
+                if m.tick >= 3u32 {
+                    let _ = sim.ack_viewer_packet(mut m.net, v, m.tick - 2u32)
+                }
+                let stats = sim.pack_viewer_snapshot_direct(mut m, v)
                 if stats.wire_bytes > max_wire {
                     max_wire = stats.wire_bytes
                 }
-                let blen = list.len(pkt_buf)
+                let blen = list.len(m.net.scratch.plain)
                 for bi in 0u64 .. blen {
-                    std.sha256.add_byte(mut pkt_hash, pkt_buf[bi])
+                    std.sha256.add_byte(mut pkt_hash, m.net.scratch.plain[bi])
                 }
             }
         }

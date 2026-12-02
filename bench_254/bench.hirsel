@@ -47,6 +47,7 @@ type ShardReply: cross {
 }
 
 type ShardWorkerArg: cross {
+    tick_hz: u32,
     v_start: u64,
     v_end: u64,
     ready_tx: Client[Client[ShardReq]],
@@ -85,16 +86,22 @@ fn mix_checksum(acc: u64, viewer: u64, wire_bytes: u32, first_byte: u8, last_byt
 }
 
 // Persistent sharded encoder worker unit (runs on its own OS worker via task.spawn_unit).
-// Owns its disjoint viewer slice's preallocated Columns[ViewerSlot], EncodeScratch, and packet Bytes
-// so every tick's encoding runs strictly under `bound bytes 0`!
+// Owns its preallocated `hirsel.ai/netcode` `NetServer` so every tick's encoding runs strictly
+// under `bound bytes 0`!
+// Hirsel gap: `netcode.transport.NetServer` / `PriorityScheduler` / `ServerBaselines` always
+// allocate full `max_entities * max_entities` tables (~10 MB for 254 players) with no viewer-slice
+// constructor, so sharded encoder units each allocate full tables (~32 MB unit limit).
 fn shard_encoder_worker(take arg: ShardWorkerArg) -> u32 waits {
-    let ShardWorkerArg(v_start, v_end, ready_tx: take ready_tx) = take arg
+    let ShardWorkerArg(tick_hz, v_start, v_end, ready_tx: take ready_tx) = take arg
     let span = v_end - v_start
-    let mut slots: Columns[sim.ViewerSlot] = columns.with_capacity(span * sim.MAX_PLAYERS)
-    columns.fill(mut slots, span * sim.MAX_PLAYERS, sim.ViewerSlot(accum_prio: 0u32,
-        last_sent_tick: 0u32, in_duel_set: 0u8, interp_delay_ticks: 2u8))
-    let mut scratch = sim.new_encode_scratch()
-    let mut pkt_buf = sim.new_packet_buf()
+    let cfg = sim.default_net_config(tick_hz)
+    let mut srv = netcode.transport.new_net_server(cfg, 0x52414d53u64, 0x484f4f54u64)
+    for v in v_start .. v_end {
+        let cid: u16 = int.truncate(v)
+        netcode.transport.activate_peer(mut srv, cid, cid + 1u16, Addr(ip: net.LOCALHOST_V4,
+            port: int.truncate(40000u64 + v)))
+    }
+    let vis_empty: List[u64] = list.with_capacity(0u64)
     let made: Result[(Client[ShardReq], Inbox[ShardReq]), Capacity] = conn.new(4u64, bytes 0)
     let Ok((take req_client, take req_inbox)) = made else {
         return 1u32
@@ -114,11 +121,14 @@ fn shard_encoder_worker(take arg: ShardWorkerArg) -> u32 waits {
                 let mut r_chk: u64 = 0u64
                 let mut r_fail: u32 = 0u32
                 let enc = bound bytes 0 {
+                    sim.ingest_snapshot_frame(mut srv, frame)
                     for local_v in 0u64 .. span {
                         let viewer = v_start + local_v
-                        let (stats, take next_buf) = sim.pack_viewer_snapshot_from_frame(frame,
-                            viewer, mut slots, local_v * sim.MAX_PLAYERS, mut scratch, take pkt_buf)
-                        pkt_buf = take next_buf
+                        if frame.tick >= 3u32 {
+                            let _ = sim.ack_viewer_packet(mut srv, viewer, frame.tick - 2u32)
+                        }
+                        let stats = sim.pack_viewer_snapshot_from_frame(mut srv, frame, viewer,
+                            vis_empty)
                         if stats.wire_bytes < r_min {
                             r_min = stats.wire_bytes
                         }
@@ -131,14 +141,19 @@ fn shard_encoder_worker(take arg: ShardWorkerArg) -> u32 waits {
                         if stats.max_age_ticks > r_age {
                             r_age = stats.max_age_ticks
                         }
-                        let blen = list.len(pkt_buf)
+                        let blen = list.len(srv.scratch.plain)
+                        let first_b = if blen > 0u64 {
+                            srv.scratch.plain[0]
+                        } else {
+                            0u8
+                        }
                         let last_b = if blen > 0u64 {
-                            pkt_buf[blen - 1u64]
+                            srv.scratch.plain[blen - 1u64]
                         } else {
                             0u8
                         }
                         r_chk = r_chk ^ mix_checksum(0x123456789abcdef0u64, viewer,
-                            stats.wire_bytes, pkt_buf[0], last_b)
+                            stats.wire_bytes, first_b, last_b)
                     }
                 }
                 if let Error(_) = enc {
@@ -156,10 +171,9 @@ fn shard_encoder_worker(take arg: ShardWorkerArg) -> u32 waits {
     processed
 }
 
-// 1-Unit baseline: simulation + 254-client P3 snapshot encoding sequentially in one unit.
+// 1-Unit baseline: simulation + 254-client `hirsel.ai/netcode` P3 snapshot encoding sequentially.
 pub fn run_single_unit_bench(clock: Clock, tick_hz: u32, ticks: u32) -> BenchSummary {
     let mut m = sim.new_match(0x52414d53484f4f54u64, tick_hz)
-    let mut pkt_buf = sim.new_packet_buf()
     let ticks_u64: u64 = int.widen(ticks)
     let mut sim_samples: List[u64] = list.with_capacity(ticks_u64)
     let mut tot_samples: List[u64] = list.with_capacity(ticks_u64)
@@ -183,9 +197,12 @@ pub fn run_single_unit_bench(clock: Clock, tick_hz: u32, ticks: u32) -> BenchSum
         }
         let mut tick_chk: u64 = 0u64
         let eres = bound bytes 0 {
+            sim.sync_net_world(mut m)
             for v in 0u64 .. sim.MAX_PLAYERS {
-                let (stats, take next_buf) = sim.pack_viewer_snapshot_direct(mut m, v, take pkt_buf)
-                pkt_buf = take next_buf
+                if m.tick >= 3u32 {
+                    let _ = sim.ack_viewer_packet(mut m.net, v, m.tick - 2u32)
+                }
+                let stats = sim.pack_viewer_snapshot_direct(mut m, v)
                 if stats.wire_bytes < pkt_min {
                     pkt_min = stats.wire_bytes
                 }
@@ -199,14 +216,19 @@ pub fn run_single_unit_bench(clock: Clock, tick_hz: u32, ticks: u32) -> BenchSum
                     max_age = stats.max_age_ticks
                 }
                 list.push(mut pkt_sizes, int.widen(stats.wire_bytes))
-                let blen = list.len(pkt_buf)
+                let blen = list.len(m.net.scratch.plain)
+                let first_b = if blen > 0u64 {
+                    m.net.scratch.plain[0]
+                } else {
+                    0u8
+                }
                 let last_b = if blen > 0u64 {
-                    pkt_buf[blen - 1u64]
+                    m.net.scratch.plain[blen - 1u64]
                 } else {
                     0u8
                 }
                 tick_chk = tick_chk ^ mix_checksum(0x123456789abcdef0u64, v, stats.wire_bytes,
-                    pkt_buf[0], last_b)
+                    first_b, last_b)
             }
         }
         let t2 = host.mono_ns(clock)
@@ -265,8 +287,9 @@ pub fn run_sharded_units_bench(clock: Clock, tasks: Tasks, tick_hz: u32, ticks: 
         let v_start = cursor
         let v_end = cursor + span
         cursor = v_end
-        let arg = ShardWorkerArg(v_start: v_start, v_end: v_end, ready_tx: conn.client(ready_tx))
-        let h = match task.spawn_unit(tasks, bytes 2097152, take arg, shard_encoder_worker) {
+        let arg = ShardWorkerArg(tick_hz: tick_hz, v_start: v_start, v_end: v_end,
+            ready_tx: conn.client(ready_tx))
+        let h = match task.spawn_unit(tasks, bytes 33554432, take arg, shard_encoder_worker) {
             Ok(take t) => t,
             Error(_) => fail("failed to spawn sharded encoder unit"),
         }

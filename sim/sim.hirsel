@@ -1,6 +1,7 @@
-// Ramshoot Wave 1 — Pure-Hirsel 254-Player Deterministic Simulation Kernel,
-// A7 Model-Tagged Bitpack, P3 16-Enemy Duel Set + Priority Accumulator (<= 1,200 B MTU),
-// and Canonical SHA-256 State Hash. Zero allocations on the hot tick (bound bytes 0).
+// Ramshoot — Pure-Hirsel 254-Player Deterministic Simulation Kernel over `hirsel.ai/voxel`,
+// `hirsel.ai/math3d`, and `hirsel.ai/netcode` (P3 16-Enemy Duel Set + Priority Accumulator +
+// Per-Entity Baseline Wire Codec <= 1,200 B MTU), and Canonical SHA-256 State Hash.
+// Zero allocations on the hot tick (`bound bytes 0`).
 pub const MAX_PLAYERS: u64 = 254u64
 
 pub const MAX_PROJECTILES: u64 = 2500u64
@@ -10,44 +11,6 @@ pub const MAX_BODIES: u64 = 16u64
 pub const DUEL_SET_SIZE: u64 = 16u64
 
 pub const MTU_BYTES: u64 = 1200u64
-
-// Guaranteed usable snapshot payload after 7 B AAD + 16 B AEAD + 9 B ACK/hold + 16 B header = 1,152 B.
-pub const MAX_SNAPSHOT_PAYLOAD: u64 = 1152u64
-
-// A7: Model IDs for `(symbol, model)` bitpacking via `hirsel.ai/bitpack`.
-pub const MODEL_HEADER_U8: u32 = 0u32
-
-pub const MODEL_ENTITY_ID: u32 = 1u32
-
-pub const MODEL_DELTA_FLAGS: u32 = 2u32
-
-pub const MODEL_POS_DELTA_Q12: u32 = 3u32
-
-pub const MODEL_VEL_Q10: u32 = 4u32
-
-pub const MODEL_YAW_Q9: u32 = 5u32
-
-pub const MODEL_PITCH_Q7: u32 = 6u32
-
-pub const MODEL_HEALTH_Q7: u32 = 7u32
-
-pub const MODEL_INTERP_CLASS: u32 = 8u32
-
-const POS_DELTA_MIN_M: f32 = -32.0f32
-
-const POS_DELTA_MAX_M: f32 = 31.984375f32
-
-const POS_DELTA_RES_M: f32 = 0.015625f32
-
-const VEL_MIN_M_S: f32 = -32.0f32
-
-const VEL_MAX_M_S: f32 = 31.9375f32
-
-const VEL_RES_M_S: f32 = 0.0625f32
-
-const YAW_RES_RAD: f32 = 0.0125f32
-
-const PITCH_RES_RAD: f32 = 0.025f32
 
 // Columns[PlayerRow] — SoA 254-player simulation state.
 pub type PlayerRow: cross {
@@ -85,50 +48,14 @@ pub type ProjectileRow: cross {
     explosive: u8,
 }
 
-// Per-(viewer, entity) P3 scheduler & priority accumulator state (64,516 rows = 1.03 MB).
-pub type ViewerSlot: cross {
-    accum_prio: u32,
-    last_sent_tick: u32,
-    in_duel_set: u8,
-    interp_delay_ticks: u8,
-}
-
-// Cross-unit immutable read snapshot for sharded packet encoding (bench_254: Latest + Shared).
-pub type SnapshotEntity: cross {
-    px: f32,
-    py: f32,
-    pz: f32,
-    vx: f32,
-    vy: f32,
-    vz: f32,
-    yaw: f32,
-    pitch: f32,
-    health: u16,
-    team: u8,
-    stance: u8,
-    alive: u8,
-}
-
+// Cross-unit immutable read snapshot for sharded `hirsel.ai/netcode` packet encoding
+// (bench_254: `Latest` + zero-copy `Shared[SnapshotFrame]`).
 pub type SnapshotFrame: shareable + cross {
     tick: u32,
-    entities: List[SnapshotEntity],
-}
-
-// A7: Precomputed `hirsel.ai/bitpack` symbol Models and FloatSpecs for zero-alloc snapshot packing.
-// Hirsel gap: `hirsel.ai/bitpack` declares `pub opaque type FloatSpec` without `: send + shareable`,
-// preventing structs that cache precomputed `FloatSpec`s (like `EncodeScratch` / `MatchState`) from
-// carrying `: shareable + send`.
-pub type SnapshotCodec {
-    m_header_u8: bitpack.Model,
-    m_entity_id: bitpack.Model,
-    m_interp_class: bitpack.Model,
-    m_delta_flags: bitpack.Model,
-    m_health_q7: bitpack.Model,
-    spec_pos_delta: bitpack.FloatSpec,
-    spec_vel: bitpack.FloatSpec,
-    spec_yaw: bitpack.FloatSpec,
-    spec_pitch: bitpack.FloatSpec,
-    entity_bits: u64,
+    now_ns: u64,
+    kinematics: List[netcode.priority.EntityKinematics],
+    states: List[netcode.types.NetEntityState],
+    own_states: List[netcode.types.OwnPlayerState],
 }
 
 pub type PackStats: cross {
@@ -137,21 +64,13 @@ pub type PackStats: cross {
     accum_packed: u32,
     total_packed: u32,
     max_age_ticks: u32,
-}
-
-// Preallocated reusable scratch buffers + precomputed bitpack codec for zero-alloc P3 encoding.
-pub type EncodeScratch {
-    cand_score: Inline[u32, 254],
-    cand_id: Inline[u16, 254],
-    duel_ids: Inline[u16, 16],
-    duel_scores: Inline[u32, 16],
-    is_duel: Inline[u8, 254],
-    codec: SnapshotCodec,
+    pkt_seq: u32,
 }
 
 pub type MatchState {
     tick: u32,
     tick_hz: u32,
+    tick_dt_ns: u64,
     dt: f32,
     rng_state: u64,
     world: voxel.World,
@@ -161,8 +80,10 @@ pub type MatchState {
     proj_cursor: u64,
     active_proj_count: u32,
     bodies: Columns[SoftBodyRow],
-    viewer_slots: Columns[ViewerSlot],
-    encode_scratch: EncodeScratch,
+    net: netcode.transport.NetServer,
+    kinematics: List[netcode.priority.EntityKinematics],
+    own_states: List[netcode.types.OwnPlayerState],
+    vis_empty: List[u64],
     total_shots: u64,
     total_hits: u64,
     total_carves: u64,
@@ -170,32 +91,25 @@ pub type MatchState {
     carve_seq: u16,
 }
 
-pub fn new_packet_buf() -> Bytes {
-    list.with_capacity(MTU_BYTES)
-}
-
-pub fn new_snapshot_codec() -> SnapshotCodec {
-    let m_header_u8 = bitpack.model(MODEL_HEADER_U8, 255u64)
-    let m_entity_id = bitpack.model(MODEL_ENTITY_ID, 253u64)
-    let m_interp_class = bitpack.model(MODEL_INTERP_CLASS, 3u64)
-    let m_delta_flags = bitpack.model(MODEL_DELTA_FLAGS, 15u64)
-    let m_health_q7 = bitpack.model(MODEL_HEALTH_Q7, 127u64)
-    let spec_pos_delta = result.unwrap(bitpack.float_spec_model(MODEL_POS_DELTA_Q12,
-        POS_DELTA_MIN_M, POS_DELTA_MAX_M, POS_DELTA_RES_M))
-    let spec_vel = result.unwrap(bitpack.float_spec_model(MODEL_VEL_Q10, VEL_MIN_M_S, VEL_MAX_M_S,
-        VEL_RES_M_S))
-    let spec_yaw = result.unwrap(bitpack.float_spec_model(MODEL_YAW_Q9, 0.0f32, math3d.TAU,
-        YAW_RES_RAD))
-    let spec_pitch = result.unwrap(bitpack.float_spec_model(MODEL_PITCH_Q7, -math3d.FRAC_PI_2,
-        math3d.FRAC_PI_2, PITCH_RES_RAD))
-    let entity_bits: u64 = int.widen(bitpack.model_width(m_entity_id) + bitpack.model_width(
-        m_interp_class) + bitpack.model_width(m_delta_flags) + 3u32 * bitpack.float_spec_bits(
-        spec_pos_delta) + 3u32 * bitpack.float_spec_bits(spec_vel) + bitpack.float_spec_bits(
-        spec_yaw) + bitpack.float_spec_bits(spec_pitch) + bitpack.model_width(m_health_q7))
-    SnapshotCodec(m_header_u8: m_header_u8, m_entity_id: m_entity_id,
-        m_interp_class: m_interp_class, m_delta_flags: m_delta_flags, m_health_q7: m_health_q7,
-        spec_pos_delta: spec_pos_delta, spec_vel: spec_vel, spec_yaw: spec_yaw,
-        spec_pitch: spec_pitch, entity_bits: entity_bits)
+// Hirsel gap: `hirsel.ai/netcode` bundles effectful `transport.udp_send_one` (`Net`) and
+// `fow.spawn_fow_unit` (`Tasks`) in the same package as pure `priority`/`baseline`/`wire`, so
+// pure packages (`sim`, `determinism`) must grant `authority: [Net, Tasks]` on the `netcode`
+// dependency even though they never call those functions (their test suites still run with
+// `grants: []`).
+pub fn default_net_config(tick_hz: u32) -> netcode.types.NetConfig {
+    let hz = if tick_hz == 0u32 {
+        60u32
+    } else {
+        tick_hz
+    }
+    // 72 KB/s at 60 Hz (1,200 B/tick); scale linearly at 120 Hz so each tick retains a full
+    // 1,200 B MTU budget for 16 duel-set enemies + priority accumulator fill.
+    let hz64: u64 = int.widen(hz)
+    let downlink_bps: u64 = hz64 * MTU_BYTES
+    netcode.types.NetConfig(max_entities: MAX_PLAYERS, tick_hz: hz, max_datagram_bytes: MTU_BYTES,
+        downlink_bps: downlink_bps, burst_cap_bytes: MTU_BYTES * 2u64, ch0_budget_bytes: 192u64,
+        ch1_budget_bytes: 256u64, duel_set_max: DUEL_SET_SIZE, max_rewind_ms: 180u64, fow_hz: 30u32,
+        fow_persist_ms: 200u64)
 }
 
 // Deterministic SplitMix64 PRNG (bit-exact across x86-64 and ARM64).
@@ -213,9 +127,71 @@ fn rng_unit_f32(s: u64) -> f32 {
     u32_to_f32(bits) * (1.0f32 / 16777216.0f32)
 }
 
-pub fn new_encode_scratch() -> EncodeScratch {
-    EncodeScratch(cand_score: [0u32; 254], cand_id: [0u16; 254], duel_ids: [0u16; 16],
-        duel_scores: [0u32; 16], is_duel: [0u8; 254], codec: new_snapshot_codec())
+fn f32_to_i32_mm(v: f32) -> i32 {
+    let r: Result[i32, FloatError] = float.to_int(float.round(float.widen(v) * 1000.0))
+    match r {
+        Ok(x) => x,
+        Error(_) => 0i32,
+    }
+}
+
+fn f32_to_i16_cms(v: f32) -> i16 {
+    let r: Result[i16, FloatError] = float.to_int(float.clamp(float.round(float.widen(v) * 100.0),
+        -32767.0, 32767.0))
+    match r {
+        Ok(x) => x,
+        Error(_) => 0i16,
+    }
+}
+
+fn rad_to_pitch_q16(rad: f32) -> i16 {
+    let clamped = float.clamp(float.widen(rad), -1.5707963267948966, 1.5707963267948966)
+    let r: Result[i16, FloatError] = float.to_int(float.clamp(float.round((clamped /
+        1.5707963267948966) * 32767.0), -32767.0, 32767.0))
+    match r {
+        Ok(x) => x,
+        Error(_) => 0i16,
+    }
+}
+
+fn player_kinematics(players: Columns[PlayerRow], i: u64) -> netcode.priority.EntityKinematics {
+    let (sy, cy) = std.float.sin_cos_f32(players.yaw[i])
+    netcode.priority.EntityKinematics(pos_x: players.px[i], pos_y: players.py[i],
+        pos_z: players.pz[i], vel_x: players.vx[i], vel_y: players.vy[i], vel_z: players.vz[i],
+        look_x: cy, look_y: 0.0f32, look_z: sy, team: players.team[i], squad: int.truncate((i >>
+        2u64) & 7u64), vehicle_id: 0u16, active: true, fired_or_damaged: players.fire_cd[i] == 4u8,
+        vehicle_changed: false)
+}
+
+fn player_entity_state(players: Columns[PlayerRow], i: u64) -> netcode.types.NetEntityState {
+    let yaw_q16 = netcode.predict.rad_to_yaw_q16(players.yaw[i])
+    let pitch_q16 = rad_to_pitch_q16(players.pitch[i])
+    let stance_u16: u16 = int.widen(players.stance[i])
+    let stance_bits: u16 = stance_u16 << 8u16
+    let alive_bit: u16 = if players.alive[i] != 0u8 {
+        0x8000u16
+    } else {
+        0u16
+    }
+    let hp_bits: u16 = players.health[i] & 0x00ffu16
+    netcode.types.NetEntityState(pos_x_mm: f32_to_i32_mm(players.px[i]), pos_y_mm: f32_to_i32_mm(
+        players.py[i]), pos_z_mm: f32_to_i32_mm(players.pz[i]), vel_x_cms: f32_to_i16_cms(
+        players.vx[i]), vel_y_cms: f32_to_i16_cms(players.vy[i]), vel_z_cms: f32_to_i16_cms(
+        players.vz[i]), yaw_pitch: netcode.types.pack_yaw_pitch(yaw_q16, pitch_q16),
+        anim_stance_health: alive_bit | stance_bits | hp_bits, vehicle_seat: 0u16,
+        event_seq_type: 0u16)
+}
+
+fn player_own_state(players: Columns[PlayerRow], tick: u32, i: u64) ->
+    netcode.types.OwnPlayerState {
+    netcode.types.OwnPlayerState(ack_input_tick: tick, pos_x_mm: f32_to_i32_mm(players.px[i]),
+        pos_y_mm: f32_to_i32_mm(players.py[i]), pos_z_mm: f32_to_i32_mm(players.pz[i]),
+        vel_x_cms: f32_to_i16_cms(players.vx[i]), vel_y_cms: f32_to_i16_cms(players.vy[i]),
+        vel_z_cms: f32_to_i16_cms(players.vz[i]), stance_flags: int.widen(players.stance[i]),
+        vehicle_id: 0u16, seat_idx: 0u8, health: int.truncate(players.health[i] & 0x00ffu16),
+        ammo: 30u16, fire_cooldown_ticks: players.fire_cd[i], teleport_seq: 0u8, veh_pos_x_mm: 0i32,
+        veh_pos_y_mm: 0i32, veh_pos_z_mm: 0i32, veh_vel_x_cms: 0i16, veh_vel_y_cms: 0i16,
+        veh_vel_z_cms: 0i16, veh_yaw_q16: 0u16)
 }
 
 pub fn new_match(seed: u64, tick_hz: u32) -> MatchState {
@@ -225,6 +201,8 @@ pub fn new_match(seed: u64, tick_hz: u32) -> MatchState {
         tick_hz
     }
     let dt = 1.0f32 / u32_to_f32(hz)
+    let hz64: u64 = int.widen(hz)
+    let tick_dt_ns: u64 = 1000000000u64 / hz64
     let mut rng = if seed == 0u64 {
         0x52414d53484f4f54u64
     } else {
@@ -268,16 +246,24 @@ pub fn new_match(seed: u64, tick_hz: u32) -> MatchState {
             vz: bvz, yaw: 0.0f32, ang_vel_y: 0.2f32, half_extent: 1.2f32, inv_mass: 0.001f32,
             stiffness_hz: 15.0f32, damping_ratio: 0.85f32, active: 1u8))
     }
-    let total_slots = MAX_PLAYERS * MAX_PLAYERS
-    let mut viewer_slots: Columns[ViewerSlot] = columns.with_capacity(total_slots)
-    columns.fill(mut viewer_slots, total_slots, ViewerSlot(accum_prio: 0u32, last_sent_tick: 0u32,
-        in_duel_set: 0u8, interp_delay_ticks: 2u8))
-    MatchState(tick: 0u32, tick_hz: hz, dt: dt, rng_state: rng, world: take world,
-        air_scratch: voxel.air_flood_scratch_new(), players: take players,
+    let cfg = default_net_config(hz)
+    let mut net_srv = netcode.transport.new_net_server(cfg, 0x52414d53u64, 0x484f4f54u64)
+    for i in 0u64 .. MAX_PLAYERS {
+        let cid: u16 = int.truncate(i)
+        netcode.transport.activate_peer(mut net_srv, cid, cid + 1u16, Addr(ip: net.LOCALHOST_V4,
+            port: int.truncate(40000u64 + i)))
+    }
+    let mut kinematics: List[netcode.priority.EntityKinematics] = list.with_capacity(MAX_PLAYERS)
+    list.fill(mut kinematics, MAX_PLAYERS, netcode.priority.empty_kinematics())
+    let mut own_states: List[netcode.types.OwnPlayerState] = list.with_capacity(MAX_PLAYERS)
+    list.fill(mut own_states, MAX_PLAYERS, netcode.types.empty_own_player_state())
+    let vis_empty: List[u64] = list.with_capacity(0u64)
+    MatchState(tick: 0u32, tick_hz: hz, tick_dt_ns: tick_dt_ns, dt: dt, rng_state: rng,
+        world: take world, air_scratch: voxel.air_flood_scratch_new(), players: take players,
         projectiles: take projectiles, proj_cursor: 0u64, active_proj_count: 0u32,
-        bodies: take bodies, viewer_slots: take viewer_slots, encode_scratch: new_encode_scratch(),
-        total_shots: 0u64, total_hits: 0u64, total_carves: 0u64, voxels_carved: 0u64,
-        carve_seq: 0u16)
+        bodies: take bodies, net: take net_srv, kinematics: take kinematics,
+        own_states: take own_states, vis_empty: take vis_empty, total_shots: 0u64, total_hits: 0u64,
+        total_carves: 0u64, voxels_carved: 0u64, carve_seq: 0u16)
 }
 
 fn spawn_projectile(mut m: MatchState, owner: u64, pos: math3d.Vec3, vel: math3d.Vec3,
@@ -474,349 +460,114 @@ pub fn step_tick(mut m: MatchState, bot_ai: bool) {
     step_soft_bodies(m.world, mut m.bodies, dt)
 }
 
-pub fn capture_snapshot_frame(m: MatchState) -> SnapshotFrame {
-    let mut ents: List[SnapshotEntity] = list.with_capacity(MAX_PLAYERS)
-    for i in 0u64 .. MAX_PLAYERS {
-        list.push(mut ents, SnapshotEntity(px: m.players.px[i], py: m.players.py[i],
-            pz: m.players.pz[i], vx: m.players.vx[i], vy: m.players.vy[i], vz: m.players.vz[i],
-            yaw: m.players.yaw[i], pitch: m.players.pitch[i], health: m.players.health[i],
-            team: m.players.team[i], stance: m.players.stance[i], alive: m.players.alive[i]))
-    }
-    SnapshotFrame(tick: m.tick, entities: take ents)
-}
-
-fn pack_one_entity(mut w: bitpack.Writer, codec: SnapshotCodec, eid: u64, v_pos: math3d.Vec3,
-    e: SnapshotEntity, interp_class: u64) -> bool {
-    if bitpack.bits_written(w) + codec.entity_bits > MAX_SNAPSHOT_PAYLOAD * 8u64 {
-        return false
-    }
-    let rel = math3d.vec3.sub(math3d.vec3.new(e.px, e.py, e.pz), v_pos)
-    let yaw_wrapped = std.float.clamp_f32(std.float.rem_euclid_f32(e.yaw, math3d.TAU), 0.0f32,
-        math3d.TAU)
-    let pitch_clamped = std.float.clamp_f32(e.pitch, -math3d.FRAC_PI_2, math3d.FRAC_PI_2)
-    let health_u64: u64 = int.widen(e.health & 0x7fu16)
-    let _ = bitpack.write_symbol(mut w, eid, codec.m_entity_id)
-    let _ = bitpack.write_symbol(mut w, interp_class, codec.m_interp_class)
-    let _ = bitpack.write_symbol(mut w, 0xfu64, codec.m_delta_flags)
-    // Hirsel gap: `bitpack.write_float_spec` runs a 3-point f64 `decode_quant_f32` neighbor search
-    // on every call even when `FloatSpec` is on an exact power-of-2 grid (`is_exact_grid`), adding
-    // ~1.6x encoding overhead on 254-bot 1-unit snapshots; sharding across 4-8 units keeps 120 Hz
-    // p99 well under 8.33 ms.
-    let _ = bitpack.write_float_spec(mut w, std.float.clamp_f32(rel.x, POS_DELTA_MIN_M,
-        POS_DELTA_MAX_M), codec.spec_pos_delta)
-    let _ = bitpack.write_float_spec(mut w, std.float.clamp_f32(rel.y, POS_DELTA_MIN_M,
-        POS_DELTA_MAX_M), codec.spec_pos_delta)
-    let _ = bitpack.write_float_spec(mut w, std.float.clamp_f32(rel.z, POS_DELTA_MIN_M,
-        POS_DELTA_MAX_M), codec.spec_pos_delta)
-    let _ = bitpack.write_float_spec(mut w, std.float.clamp_f32(e.vx, VEL_MIN_M_S, VEL_MAX_M_S),
-        codec.spec_vel)
-    let _ = bitpack.write_float_spec(mut w, std.float.clamp_f32(e.vy, VEL_MIN_M_S, VEL_MAX_M_S),
-        codec.spec_vel)
-    let _ = bitpack.write_float_spec(mut w, std.float.clamp_f32(e.vz, VEL_MIN_M_S, VEL_MAX_M_S),
-        codec.spec_vel)
-    let _ = bitpack.write_float_spec(mut w, yaw_wrapped, codec.spec_yaw)
-    let _ = bitpack.write_float_spec(mut w, pitch_clamped, codec.spec_pitch)
-    let _ = bitpack.write_symbol(mut w, health_u64, codec.m_health_q7)
-    true
-}
-
-fn score_dist_weight(d2: f32) -> u32 {
-    if float.le(d2, 225.0f32) {
-        4096u32
-    } else if float.le(d2, 3600.0f32) {
-        2048u32
-    } else if float.le(d2, 22500.0f32) {
-        1024u32
-    } else {
-        384u32
-    }
-}
-
-fn score_fov_factor(d2: f32, dot_num: f32) -> u32 {
-    if float.lt(d2, 1.0f32) {
-        12u32
-    } else if float.gt(dot_num, 0.0f32) && float.ge(dot_num * dot_num, 0.93f32 * d2) {
-        12u32
-    } else if float.gt(dot_num, 0.0f32) && float.ge(dot_num * dot_num, 0.25f32 * d2) {
-        6u32
-    } else if float.ge(dot_num, 0.0f32) {
-        3u32
-    } else {
-        1u32
-    }
-}
-
-pub fn pack_viewer_snapshot_from_frame(frame: SnapshotFrame, viewer: u64, mut slots: Columns[
-    ViewerSlot], slot_base: u64, mut scratch: EncodeScratch, take pkt_buf: Bytes) -> (PackStats,
-    Bytes) {
-    let v_ent = frame.entities[viewer]
-    let v_pos = math3d.vec3.new(v_ent.px, v_ent.py, v_ent.pz)
-    let (v_sy, v_cy) = std.float.sin_cos_f32(v_ent.yaw)
-    let v_fwd = math3d.vec2.new(v_cy, v_sy)
-    for d in 0u64 .. DUEL_SET_SIZE {
-        scratch.duel_scores[d] = 0u32
-        scratch.duel_ids[d] = 0xffffu16
-    }
-    for e in 0u64 .. MAX_PLAYERS {
-        scratch.is_duel[e] = 0u8
-    }
-    let tick = frame.tick
-    let mut max_age: u32 = 0u32
-    let mut cand_n: u64 = 0u64
-    for e in 0u64 .. MAX_PLAYERS {
-        if e == viewer {
-            continue
-        }
-        let ent = frame.entities[e]
-        let delta = math3d.vec3.sub(math3d.vec3.new(ent.px, ent.py, ent.pz), v_pos)
-        let d2 = math3d.vec3.length_squared(delta)
-        let w_dist = score_dist_weight(d2)
-        let dot_num = math3d.vec2.dot(math3d.vec2.new(delta.x, delta.z), v_fwd)
-        let fov_num = score_fov_factor(d2, dot_num)
-        let mut delta_p = (w_dist * fov_num) >> 2u32
-        let s_idx = slot_base + e
-        let age = int.saturating_sub(tick, slots.last_sent_tick[s_idx])
-        if age > max_age {
-            max_age = age
-        }
-        if age > 15u32 {
-            let over = age - 15u32
-            let boost = int.saturating_mul(64u32, int.saturating_mul(over, over))
-            delta_p = int.saturating_add(delta_p, boost)
-        }
-        if delta_p < 16u32 {
-            delta_p = 16u32
-        }
-        let new_prio = int.saturating_add(slots.accum_prio[s_idx], delta_p)
-        slots.accum_prio[s_idx] = new_prio
-        if ent.team != v_ent.team && ent.alive != 0u8 {
-            let close_bonus: u32 = if float.le(d2, 400.0f32) {
-                8192u32
-            } else {
-                0u32
-            }
-            let duel_score = (w_dist * fov_num) + close_bonus
-            if duel_score > scratch.duel_scores[15] {
-                let mut pos: u64 = 15u64
-                while pos > 0u64 && duel_score > scratch.duel_scores[pos - 1u64] {
-                    scratch.duel_scores[pos] = scratch.duel_scores[pos - 1u64]
-                    scratch.duel_ids[pos] = scratch.duel_ids[pos - 1u64]
-                    pos -= 1u64
-                }
-                scratch.duel_scores[pos] = duel_score
-                scratch.duel_ids[pos] = int.narrow(e)
-            }
-        }
-        scratch.cand_score[cand_n] = new_prio
-        scratch.cand_id[cand_n] = int.narrow(e)
-        cand_n += 1u64
-    }
-    // Hirsel gap: `bitpack.Writer` has no `reset(mut w)` method, so zero-alloc reuse across ticks
-    // requires moving a preallocated `Bytes` buffer in via `writer_on(take buf)` and returning it
-    // via `finish(take w)`.
-    let mut buf = take pkt_buf
-    list.clear(mut buf)
-    let mut w = bitpack.writer_on(take buf)
-    let codec = scratch.codec
-    let _ = bitpack.write_symbol(mut w, int.widen(tick & 0xffu32), codec.m_header_u8)
-    let _ = bitpack.write_symbol(mut w, int.widen((tick >> 8u32) & 0xffu32), codec.m_header_u8)
-    let _ = pack_one_entity(mut w, codec, viewer, v_pos, v_ent, 0u64)
-    let mut duel_packed: u32 = 0u32
-    for d in 0u64 .. DUEL_SET_SIZE {
-        let eid_u16 = scratch.duel_ids[d]
-        if eid_u16 == 0xffffu16 {
-            continue
-        }
-        let eid: u64 = int.widen(eid_u16)
-        if pack_one_entity(mut w, codec, eid, v_pos, frame.entities[eid], 1u64) {
-            scratch.is_duel[eid] = 1u8
-            let s_idx = slot_base + eid
-            slots.accum_prio[s_idx] = 0u32
-            slots.last_sent_tick[s_idx] = tick
-            slots.in_duel_set[s_idx] = 1u8
-            slots.interp_delay_ticks[s_idx] = 1u8
-            duel_packed += 1u32
-        }
-    }
-    let mut accum_packed: u32 = 0u32
-    let mut picks: u32 = 0u32
-    while picks < 64u32 {
-        let mut best_idx: u64 = cand_n
-        let mut best_score: u32 = 0u32
-        for k in 0u64 .. cand_n {
-            let eid: u64 = int.widen(scratch.cand_id[k])
-            if scratch.is_duel[eid] == 0u8 {
-                let sc = scratch.cand_score[k]
-                if sc > best_score {
-                    best_score = sc
-                    best_idx = k
-                }
-            }
-        }
-        if best_idx == cand_n {
-            break
-        }
-        let eid: u64 = int.widen(scratch.cand_id[best_idx])
-        scratch.cand_score[best_idx] = 0u32
-        if !pack_one_entity(mut w, codec, eid, v_pos, frame.entities[eid], 2u64) {
-            break
-        }
-        let s_idx = slot_base + eid
-        slots.accum_prio[s_idx] = 0u32
-        slots.last_sent_tick[s_idx] = tick
-        slots.in_duel_set[s_idx] = 0u8
-        slots.interp_delay_ticks[s_idx] = 4u8
-        accum_packed += 1u32
-        picks += 1u32
-    }
-    let out_buf = bitpack.finish(take w)
-    let wire_bytes: u32 = 32u32 + int.narrow(list.len(out_buf))
-    (PackStats(wire_bytes: wire_bytes, duel_packed: duel_packed, accum_packed: accum_packed,
-        total_packed: 1u32 + duel_packed + accum_packed, max_age_ticks: max_age), take out_buf)
-}
-
-pub fn pack_viewer_snapshot_direct(mut m: MatchState, viewer: u64, take pkt_buf: Bytes) -> (
-    PackStats, Bytes) {
-    let v_pos = math3d.vec3.new(m.players.px[viewer], m.players.py[viewer], m.players.pz[viewer])
-    let v_yaw = m.players.yaw[viewer]
-    let v_team = m.players.team[viewer]
-    let (v_sy, v_cy) = std.float.sin_cos_f32(v_yaw)
-    let v_fwd = math3d.vec2.new(v_cy, v_sy)
-    for d in 0u64 .. DUEL_SET_SIZE {
-        m.encode_scratch.duel_scores[d] = 0u32
-        m.encode_scratch.duel_ids[d] = 0xffffu16
-    }
-    for e in 0u64 .. MAX_PLAYERS {
-        m.encode_scratch.is_duel[e] = 0u8
-    }
+// Populate `m.net.world_ring`, `m.kinematics`, and `m.own_states` for `m.tick` with zero heap
+// allocations (`bound bytes 0`).
+pub fn sync_net_world(mut m: MatchState) {
     let tick = m.tick
-    let slot_base = viewer * MAX_PLAYERS
+    m.net.server_tick = tick
+    netcode.baseline.begin_world_tick(mut m.net.world_ring, tick)
+    for i in 0u64 .. MAX_PLAYERS {
+        m.kinematics[i] = player_kinematics(m.players, i)
+        m.own_states[i] = player_own_state(m.players, tick, i)
+        netcode.baseline.set_world_entity(mut m.net.world_ring, tick, int.truncate(i),
+            player_entity_state(m.players, i))
+    }
+}
+
+pub fn capture_snapshot_frame(m: MatchState) -> SnapshotFrame {
+    let tick = m.tick
+    let tick64: u64 = int.widen(tick)
+    let now_ns = tick64 * m.tick_dt_ns
+    let mut kinematics: List[netcode.priority.EntityKinematics] = list.with_capacity(MAX_PLAYERS)
+    let mut states: List[netcode.types.NetEntityState] = list.with_capacity(MAX_PLAYERS)
+    let mut own_states: List[netcode.types.OwnPlayerState] = list.with_capacity(MAX_PLAYERS)
+    for i in 0u64 .. MAX_PLAYERS {
+        list.push(mut kinematics, player_kinematics(m.players, i))
+        list.push(mut states, player_entity_state(m.players, i))
+        list.push(mut own_states, player_own_state(m.players, tick, i))
+    }
+    SnapshotFrame(tick: tick, now_ns: now_ns, kinematics: take kinematics, states: take states,
+        own_states: take own_states)
+}
+
+// Copy a zero-copy `Shared[SnapshotFrame]`'s world entity states into a shard encoder's
+// `netcode.transport.NetServer` world ring strictly inside `bound bytes 0`.
+pub fn ingest_snapshot_frame(mut srv: netcode.transport.NetServer, frame: SnapshotFrame) {
+    srv.server_tick = frame.tick
+    netcode.baseline.begin_world_tick(mut srv.world_ring, frame.tick)
+    for i in 0u64 .. MAX_PLAYERS {
+        netcode.baseline.set_world_entity(mut srv.world_ring, frame.tick, int.truncate(i),
+            frame.states[i])
+    }
+}
+
+fn max_viewer_age(sched: netcode.priority.PriorityScheduler, viewer: u64, tick: u32) -> u32 {
+    let base = viewer * MAX_PLAYERS
     let mut max_age: u32 = 0u32
-    let mut cand_n: u64 = 0u64
     for e in 0u64 .. MAX_PLAYERS {
         if e == viewer {
             continue
         }
-        let delta = math3d.vec3.sub(math3d.vec3.new(m.players.px[e], m.players.py[e],
-            m.players.pz[e]), v_pos)
-        let d2 = math3d.vec3.length_squared(delta)
-        let w_dist = score_dist_weight(d2)
-        let dot_num = math3d.vec2.dot(math3d.vec2.new(delta.x, delta.z), v_fwd)
-        let fov_num = score_fov_factor(d2, dot_num)
-        let mut delta_p = (w_dist * fov_num) >> 2u32
-        let s_idx = slot_base + e
-        let age = int.saturating_sub(tick, m.viewer_slots.last_sent_tick[s_idx])
+        let age = int.saturating_sub(tick, sched.slots.last_sent_tick[base + e])
         if age > max_age {
             max_age = age
         }
-        if age > 15u32 {
-            let over = age - 15u32
-            let boost = int.saturating_mul(64u32, int.saturating_mul(over, over))
-            delta_p = int.saturating_add(delta_p, boost)
-        }
-        if delta_p < 16u32 {
-            delta_p = 16u32
-        }
-        let new_prio = int.saturating_add(m.viewer_slots.accum_prio[s_idx], delta_p)
-        m.viewer_slots.accum_prio[s_idx] = new_prio
-        if m.players.team[e] != v_team && m.players.alive[e] != 0u8 {
-            let close_bonus: u32 = if float.le(d2, 400.0f32) {
-                8192u32
-            } else {
-                0u32
-            }
-            let duel_score = (w_dist * fov_num) + close_bonus
-            if duel_score > m.encode_scratch.duel_scores[15] {
-                let mut pos: u64 = 15u64
-                while pos > 0u64 && duel_score > m.encode_scratch.duel_scores[pos - 1u64] {
-                    m.encode_scratch.duel_scores[pos] = m.encode_scratch.duel_scores[pos - 1u64]
-                    m.encode_scratch.duel_ids[pos] = m.encode_scratch.duel_ids[pos - 1u64]
-                    pos -= 1u64
-                }
-                m.encode_scratch.duel_scores[pos] = duel_score
-                m.encode_scratch.duel_ids[pos] = int.narrow(e)
-            }
-        }
-        m.encode_scratch.cand_score[cand_n] = new_prio
-        m.encode_scratch.cand_id[cand_n] = int.narrow(e)
-        cand_n += 1u64
     }
-    // Hirsel gap: `bitpack.Writer` has no `reset(mut w)` method, so zero-alloc reuse across ticks
-    // requires moving a preallocated `Bytes` buffer in via `writer_on(take buf)` and returning it
-    // via `finish(take w)`.
-    let mut buf = take pkt_buf
-    list.clear(mut buf)
-    let mut w = bitpack.writer_on(take buf)
-    let codec = m.encode_scratch.codec
-    let _ = bitpack.write_symbol(mut w, int.widen(tick & 0xffu32), codec.m_header_u8)
-    let _ = bitpack.write_symbol(mut w, int.widen((tick >> 8u32) & 0xffu32), codec.m_header_u8)
-    let v_snap = SnapshotEntity(px: v_pos.x, py: v_pos.y, pz: v_pos.z, vx: m.players.vx[viewer],
-        vy: m.players.vy[viewer], vz: m.players.vz[viewer], yaw: v_yaw,
-        pitch: m.players.pitch[viewer], health: m.players.health[viewer], team: v_team,
-        stance: m.players.stance[viewer], alive: m.players.alive[viewer])
-    let _ = pack_one_entity(mut w, codec, viewer, v_pos, v_snap, 0u64)
-    let mut duel_packed: u32 = 0u32
-    for d in 0u64 .. DUEL_SET_SIZE {
-        let eid_u16 = m.encode_scratch.duel_ids[d]
-        if eid_u16 == 0xffffu16 {
-            continue
-        }
-        let eid: u64 = int.widen(eid_u16)
-        let e_snap = SnapshotEntity(px: m.players.px[eid], py: m.players.py[eid],
-            pz: m.players.pz[eid], vx: m.players.vx[eid], vy: m.players.vy[eid],
-            vz: m.players.vz[eid], yaw: m.players.yaw[eid], pitch: m.players.pitch[eid],
-            health: m.players.health[eid], team: m.players.team[eid], stance: m.players.stance[eid],
-            alive: m.players.alive[eid])
-        if pack_one_entity(mut w, codec, eid, v_pos, e_snap, 1u64) {
-            m.encode_scratch.is_duel[eid] = 1u8
-            let s_idx = slot_base + eid
-            m.viewer_slots.accum_prio[s_idx] = 0u32
-            m.viewer_slots.last_sent_tick[s_idx] = tick
-            m.viewer_slots.in_duel_set[s_idx] = 1u8
-            m.viewer_slots.interp_delay_ticks[s_idx] = 1u8
-            duel_packed += 1u32
-        }
+    max_age
+}
+
+// Advance server per-entity baselines when a viewer ACKs a previously sent snapshot sequence
+// (strictly zero-alloc, `bound bytes 0`).
+pub fn ack_viewer_packet(mut srv: netcode.transport.NetServer, viewer: u64, ack_seq: u32) -> u64 {
+    let cid: u16 = int.truncate(viewer)
+    netcode.baseline.on_packet_acked(mut srv.baselines, srv.world_ring, cid, srv.server_tick,
+        ack_seq)
+}
+
+// Encode one viewer snapshot through `hirsel.ai/netcode`'s `NetServer` (P3 duel set + priority
+// accumulator + per-entity baselines + bitpack wire codec). Strictly zero-alloc (`bound bytes 0`).
+// Encoded plaintext payload is stored in `srv.scratch.plain`.
+// Hirsel gap: `netcode.transport.server_build_snapshot_plain` calls `measure_entity_bits` on all
+// `max_per_pkt` (~190) candidates without stopping once `rem_bits` can no longer fit an entity,
+// then encodes chosen entities a second time (~20 ms 1-unit for 254 viewers; sharded encoder units
+// keep 120 Hz p99 < 4.5 ms). Also, in unacked `DELTA_FULL_STATE` mode under heavy simultaneous
+// combat (~50 bots firing/tick), `BOOST_COMBAT` (65536) vs `AGE_ESCALATION_COEFF` (64) can push
+// non-firing entities to age 31 before overtaking combat boosts; steady-state ACKed baselines
+// (`DELTA_FROM_ACKED`) keep max age well under 30 ticks.
+pub fn pack_viewer_snapshot_net(mut srv: netcode.transport.NetServer, viewer: u64, now_ns: u64,
+    own_state: netcode.types.OwnPlayerState, kinematics: List[netcode.priority.EntityKinematics],
+    vis_empty: List[u64]) -> PackStats {
+    let tick = srv.server_tick
+    let max_age = max_viewer_age(srv.scheduler, viewer, tick)
+    let cid: u16 = int.truncate(viewer)
+    match netcode.transport.server_build_snapshot_plain(mut srv, cid, now_ns, own_state, kinematics,
+        vis_empty, false, MAX_PLAYERS) {
+        Ok((seq, plain_len, chosen_count)) => {
+            let wire_bytes: u32 = int.narrow(netcode.types.OUTER_HEADER_BYTES + plain_len +
+                netcode.types.AEAD_TAG_BYTES)
+            let duel_cnt: u64 = int.widen(srv.scheduler.duel_counts[viewer])
+            let duel_packed: u64 = order.min(duel_cnt, chosen_count)
+            let accum_packed: u64 = chosen_count - duel_packed
+            PackStats(wire_bytes: wire_bytes, duel_packed: int.narrow(duel_packed),
+                accum_packed: int.narrow(accum_packed), total_packed: 1u32 + int.narrow(
+                chosen_count), max_age_ticks: max_age, pkt_seq: seq)
+        },
+        Error(_) => PackStats(wire_bytes: 0u32, duel_packed: 0u32, accum_packed: 0u32,
+            total_packed: 0u32, max_age_ticks: max_age, pkt_seq: 0u32),
     }
-    let mut accum_packed: u32 = 0u32
-    let mut picks: u32 = 0u32
-    while picks < 64u32 {
-        let mut best_idx: u64 = cand_n
-        let mut best_score: u32 = 0u32
-        for k in 0u64 .. cand_n {
-            let eid: u64 = int.widen(m.encode_scratch.cand_id[k])
-            if m.encode_scratch.is_duel[eid] == 0u8 {
-                let sc = m.encode_scratch.cand_score[k]
-                if sc > best_score {
-                    best_score = sc
-                    best_idx = k
-                }
-            }
-        }
-        if best_idx == cand_n {
-            break
-        }
-        let eid: u64 = int.widen(m.encode_scratch.cand_id[best_idx])
-        m.encode_scratch.cand_score[best_idx] = 0u32
-        let e_snap = SnapshotEntity(px: m.players.px[eid], py: m.players.py[eid],
-            pz: m.players.pz[eid], vx: m.players.vx[eid], vy: m.players.vy[eid],
-            vz: m.players.vz[eid], yaw: m.players.yaw[eid], pitch: m.players.pitch[eid],
-            health: m.players.health[eid], team: m.players.team[eid], stance: m.players.stance[eid],
-            alive: m.players.alive[eid])
-        if !pack_one_entity(mut w, codec, eid, v_pos, e_snap, 2u64) {
-            break
-        }
-        let s_idx = slot_base + eid
-        m.viewer_slots.accum_prio[s_idx] = 0u32
-        m.viewer_slots.last_sent_tick[s_idx] = tick
-        m.viewer_slots.in_duel_set[s_idx] = 0u8
-        m.viewer_slots.interp_delay_ticks[s_idx] = 4u8
-        accum_packed += 1u32
-        picks += 1u32
-    }
-    let out_buf = bitpack.finish(take w)
-    let wire_bytes: u32 = 32u32 + int.narrow(list.len(out_buf))
-    (PackStats(wire_bytes: wire_bytes, duel_packed: duel_packed, accum_packed: accum_packed,
-        total_packed: 1u32 + duel_packed + accum_packed, max_age_ticks: max_age), take out_buf)
+}
+
+pub fn pack_viewer_snapshot_from_frame(mut srv: netcode.transport.NetServer, frame: SnapshotFrame,
+    viewer: u64, vis_empty: List[u64]) -> PackStats {
+    pack_viewer_snapshot_net(mut srv, viewer, frame.now_ns, frame.own_states[viewer],
+        frame.kinematics, vis_empty)
+}
+
+pub fn pack_viewer_snapshot_direct(mut m: MatchState, viewer: u64) -> PackStats {
+    let tick64: u64 = int.widen(m.tick)
+    let now_ns = tick64 * m.tick_dt_ns
+    pack_viewer_snapshot_net(mut m.net, viewer, now_ns, m.own_states[viewer], m.kinematics,
+        m.vis_empty)
 }
 
 fn hash_u32(mut h: std.sha256.Sha256, v: u32) {
