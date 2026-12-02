@@ -2,7 +2,7 @@
 
 **Status:** Locked `/wholehog` Architecture (Sam, 2026-12-01/02)  
 **Target:** 254-player, 60–120 Hz destructible-voxel desktop FPS (macOS Apple Silicon + Linux x86-64/ARM64)  
-**Language & Runtime:** Pure Hirsel simulation, voxel kernel, physics, netcode, and Fleet control plane; minimal native C99/ObjC presentation/GPU/audio bridge (`hgfx_*` + Opus/CoreAudio/PipeWire) on the desktop client only.  
+**Language & Runtime:** The server, simulation, and Fleet control plane run in Hirsel. The desktop client uses native audio through `miniaudio` and `opus_native`, and will use `gfx` for GPU and windowing.
 **Synthesized Authorities:**
 - `PROSPECT-NETCODE.md` (GNS, ioq3, Yojimbo, Lightyear)
 - `PROSPECT-VOXEL-GFX.md` (Binary Greedy Meshing, Niagara, Veloren, Luanti)
@@ -16,7 +16,7 @@
 | Domain | Locked Ruling | Explicitly Rejected |
 |---|---|---|
 | **GPU & Windowing** | **Direct Cocoa + Metal 3** (macOS Apple Silicon) and **Direct Wayland + Vulkan 1.3** (Linux) behind one **27-symbol C99 `hgfx_*` FFI-5 bridge** (zero callbacks into Hirsel, `L2` pinned main thread, `L2b` archive-owned input/audio threads). | `SDL_gpu`, `SDL3`, MoltenVK, `libdecor`, `dlopen` in foreign archives, `.note.dlopen`. |
-| **World Geometry** | **Hybrid:** coarse `0.25–0.5 m` destructible voxel structures (`32³` chunks, `L0`/`L1`/`L2` OR-mip + `A1` AND-mip, `A3` 15-bit face-pair air connectivity, `A2` 16-bit `(brick, component)` depth-bounded Even–Shiloach support forest) + **crisp low-poly instanced meshes** for soldiers, weapons, and vehicles. | `62³` non-pow2 chunks, 6-bit `solid_sides`, voxel-only characters, HDT/Euler-tour dynamic trees, precomputed PVS. |
+| **World Geometry** | **Hybrid:** `0.5 m` destructible voxel structures (`32³` chunks, `L0`/`L1`/`L2` OR-mip + `A1` AND-mip, `A3` 15-bit face-pair air connectivity, `A2` 16-bit `(brick, component)` depth-bounded Even–Shiloach support forest) + **crisp low-poly instanced meshes** for soldiers, weapons, and vehicles. | `62³` non-pow2 chunks, 6-bit `solid_sides`, voxel-only characters, HDT/Euler-tour dynamic trees, precomputed PVS. |
 | **Rendering** | **Forward shading + 4× MSAA + Metal memoryless attachments (`A5`)**, reverse-Z, compute frustum/Hi-Z cull + 8-byte `Quad8` vertex pulling in a 4 KiB page pool, **plain `nextDrawable` + in-engine empty-queue pacer + late-latched view buffer (`A6`)**, build-time **Slang (`slangc`)** shaders (`.spv` + `.metallib`). | TAA / temporal upscaling, deferred G-buffer, Mesh/Task shaders, `CAMetalDisplayLink`, Radiance Cascades, Frame Warp, runtime shader compilation. |
 | **Netcode** | Pure Hirsel over `host.udp_*` + `packet.Sealer`/`Opener`, hard `≤ 1,200 B` UDP MTU, `576 kbit/s` (`72 KB/s`) steady downlink cap/client, **Fable `P3` 16-enemy per-tick duel set** + priority accumulator + per-entity schedule-derived interpolation delay, **`A7` `(symbol, model)` `bitpack`**, **`P1` 30 Hz enemy-only bit-lane Fog-of-War**, per-(viewer, entity) acked baselines, `180 ms` anti-lag-switch hitbox rewind cap. | Whole-frame delta fallback (`oldframe = NULL`), static-priority unreliable discard, adaptive cross-packet entropy coders, dictionary packet compression, sub-tick movement. |
 | **Physics** | **Kinematic swept-capsule infantry** against the voxel pyramid + hierarchical integer/deterministic DDA ballistics + **`A4` Soft Step deterministic rigid-body solver** (4 substeps, position-delta formulation) in pure Hirsel for vehicles and detached building islands. | XPBD, AVBD, external C++/Rust physics engines (Jolt/Rapier/Box2D via FFI — would destroy server replay). |
@@ -36,37 +36,61 @@
 
 ---
 
-## 2. Package Boundaries & Dependency Graph
+## 2. Package boundaries and dependency graph
 
-All simulation, voxel, physics, netcode, and control-plane logic stays **pure Hirsel** (`0` foreign symbols) so servers and headless harnesses retain **full deterministic recording and replay** (`SEM-8`). Only the desktop client shell links native archives once Compiler `6379` lands `L1/L2/L2b/FFI-5`.
+The workspace has 13 members. `server_app` runs the live `server` loop. The isolated `sim`
+kernel has no I/O and feeds `bench_254` and the pinned determinism gate. `client_audio` uses
+the native archives supplied by `hirsel.ai/miniaudio@1` and `hirsel.ai/opus_native@1`.
 
 ```
 ramshoot/
-├── hirsel.hcfg              # Workspace manifest
-├── DESIGN.md                # This canonical architecture spec
-├── BENCH-254.md             # Real measured 254-bot tick/packet/alloc benchmarks
-├── sim/                     # Wave 1: Pure-Hirsel deterministic core (voxel + physics + 254p sim + A7 bitpack + P3 scheduler)
-├── bench_254/               # Wave 1: Headless 254-bot 60/120 Hz benchmark (1 unit vs sharded encoder units)
-├── determinism/             # Wave 1: Cross-target x86-64 / ARM64 SHA-256 state hash gate
-├── fleet_control/           # Wave 1: Flat Fleet Directory Place + packed Squad Place (store@1 + runner@1 + Room)
-├── netcode/                 # Wave 2: Full UDP transport, SipHash cookie handshake, clock PID, lag-comp pose ring, P1 FoW, std.sim.udp laws
-├── voxel_mesh/              # Wave 2: Zero-alloc SIMD binary greedy mesher (<0.2 ms), Quad8/Quad4, 4 KiB page pool, late-join RLE+flate
-├── client_gfx/              # Wave 3 (post-6379): 27-symbol hgfx_* FFI-5 bridge (Metal 3 + Vulkan 1.3 + Cocoa + Wayland + Slang shaders)
-└── client_audio/            # Wave 3 (post-6379): CoreAudio/PipeWire SPSC ring + Opus DRED/LACE + A8/P6 voxel acoustics
+├── hirsel.hcfg       # Workspace manifest
+├── hirsel.lock       # Resolved dependency graph and package pins
+├── BENCH-254.md      # Headless benchmark and live UDP soak measurements
+├── sim/             # Isolated benchmark and determinism kernel
+├── bench_254/       # 254-bot benchmark at 60 and 120 Hz
+├── determinism/     # Pinned state, packet, and combined SHA-256 hashes
+├── fleet_control/   # Directory and Squad Places, join tickets
+├── game_rules/      # Conquest scoring, match phases, weapons, combat
+├── conquest_map/    # SWISS WORKS and RIVET FIELD, carves, collapse
+├── vehicles/        # Jeep, Tank, Heli, rubble, lag-compensated hitboxes
+├── server/          # Authoritative match, UDP sessions, sharded movement and snapshots
+├── server_app/      # Dedicated server CLI and match tick pacing
+├── client_core/     # UDP session, prediction, interpolation, HUD model
+├── client_audio/    # Playback, Opus VoIP, voxel acoustics
+├── client_hud/      # ui_im match HUD, minimap, scoreboard
+└── client_render/   # HGFX commands, chunk page pool, scene instances
 ```
 
-**Core Dependency Rules:**
-- `sim` depends **only** on `std@1` — zero I/O, zero `Net`, zero `Clock`, zero FFI.
-- `determinism` depends on `sim` + `std@1`.
-- `bench_254` depends on `sim` + `std@1` (grants: `Clock`, `Tasks`, `Stdout`).
-- `fleet_control` depends on `std@1`, `store@1`, `runner@1` (pure Hirsel Fleet Places).
+`client_app` is the planned 14th member. Lane 14004c awaits the public `gfx` wrappers for
+desktop GPU, input, and readback operations.
+
+| Member | Direct dependencies |
+|---|---|
+| `sim` | `std@1`, `math3d@1`, `voxel@1`, `physics@1`, `netcode@1` |
+| `bench_254` | `std@1`, `netcode@1`, `sim` |
+| `determinism` | `std@1`, `voxel@1`, `sim` |
+| `fleet_control` | `std@1`, `store@1`, `runner@1` |
+| `game_rules` | `std@1` |
+| `conquest_map` | `std@1`, `math3d@1`, `voxel@1`, `game_rules` |
+| `vehicles` | `std@1`, `physics@1`, `math3d@1`, `voxel@1`, `game_rules`, `conquest_map` |
+| `server` | `std@1`, `netcode@1`, `netcode_io@1`, `bitpack@1`, `math3d@1`, `voxel@1`, `physics@1`, `fleet_control`, `game_rules`, `conquest_map`, `vehicles` |
+| `server_app` | `std@1`, `server`, `fleet_control` |
+| `client_core` | `std@1`, `netcode@1`, `netcode_io@1`, `math3d@1`, `voxel@1`, `physics@1`, `fleet_control`, `game_rules`, `conquest_map`, `server` |
+| `client_audio` | `std@1`, `miniaudio@1`, `opus_native@1`, `voxel@1`, `math3d@1`, `game_rules`, `conquest_map`, `client_core` |
+| `client_hud` | `std@1`, `ui_im@1`, `netcode@1`, `math3d@1`, `client_core`, `game_rules`, `conquest_map`, `server` |
+| `client_render` | `std@1`, `voxel@1`, `math3d@1`, `ui_im@1`, `conquest_map`, `game_rules`, `vehicles`, `client_core`, `client_hud` |
 
 ---
 
 ## 3. Core Subsystem Specifications
 
-### 3.1 Voxel World & Dual Occupancy Pyramids (`sim`, `voxel_mesh`)
-- **Chunk Geometry:** `32³` interior voxels (`0.25–0.5 m` edge; `>> 5`, `& 31` zero-division addressing).
+### 3.1 Voxel world and dual occupancy pyramids
+
+`hirsel.ai/voxel@1` provides voxel storage, carves, collapse, and the SIMD greedy mesher.
+`conquest_map` builds and updates the live map. `sim/voxel.hirsel` builds the benchmark arena.
+
+- **Chunk geometry.** Each `32³` chunk uses a `0.5 m` voxel edge. Coordinates use `>> 5` and `& 31` for chunk and local indices.
 - **Dual Mip Pyramids (`A1`):**
   - `occ_l0`: `1,024 × u32` (`4 KiB`) exact solid occupancy bitplane (`col = (y << 5) | x`, bit `z`).
   - `occ_l1` (**OR-mip**): `Inline[u64, 8]` (`64 B`, 1 cache line) — bit `(by << 3) | bx` of `occ_l1[bz]` is `1` iff **any** voxel in `4×4×4` brick `(bx, by, bz)` is solid. Used by ballistic DDA to **skip empty space**.
@@ -82,15 +106,25 @@ ramshoot/
   - Material-bounded max span (`wood = 6`, `brick = 10`, `concrete = 14`, `steel = 24` bricks) bounds lifetime work to `O(m · D)` (~144 touches/brick max).
   - Two-phase budgeted invalidation + re-anchoring wavefront runs under Hirsel `bound steps` / `bound bytes 0` (`≤ 1.5 ms` p99/tick under 10 simultaneous collapses) and emits fixed **12-byte** `VoxelCarveCmd` / `DebrisSpawnCmd` wire commands.
 
-### 3.2 Physics & Ballistics (`sim`)
-All rigid-body, character and ballistic physics comes from upstream `hirsel.ai/physics@1`; `sim/physics.hirsel` is only the Ramshoot integration layer.
-- **Infantry:** `physics.character` kinematic swept-capsule characters stepped by `physics.step_world_with_voxels` against the arena `voxel.World` at the physics-fixed 0.25 m voxel edge (fixed step `1/60` s or `1/120` s; sub-tick fire timestamp `subtick_fire: u8` stamps shots only, never variable-dt movement).
+### 3.2 Physics and ballistics
+
+`hirsel.ai/physics@1` provides character, rigid-body, and ballistic physics. `server` integrates
+them with `game_rules`, `conquest_map`, and `vehicles`. The benchmark arena uses its own
+integration in `sim/physics.hirsel`.
+
+- **Infantry.** Swept-capsule characters move against the `voxel.World` at a 0.5 m voxel edge and a fixed step of 1/60 s or 1/120 s. `subtick_fire` timestamps shots. The live server can partition character movement across persistent shards.
 - **Ballistics:** `physics.ballistics.ProjectilePool` with `integrate_ballistic_step` + `trace_ballistic_segment` (voxel DDA, material penetration and ricochet), enemy hitbox tests against the tick's `PoseRing` frame, and lag compensation through `rewind_ballistic_query` over 64-tick `PoseRing`s (capped at `180 ms` rewind).
 - **Rigid bodies (vehicles, crates, detached structural islands):** Box3D Soft Step solver in `physics.World` (`physics.create_body`). Cosmetic small debris is client-only and unsynchronized.
 
-### 3.3 Netcode, `P3` Duel Set, `A7` Bitpack & `P1` Fog-of-War (`sim`, `netcode`)
+### 3.3 Netcode, duel set, packing, and fog of war
+
+`server` and `client_core` implement the live UDP match using `hirsel.ai/netcode@1` and its
+`netcode_io@1` subpackage. Clients use dedicated UDP sockets. Server movement and snapshot
+encoding can run across persistent shards, with each shard sending through a socket in the
+same bound UDP endpoint.
+
 - **Transport Envelope (`≤ 1,200 B` Hard MTU):**
-  - `7 B` cleartext AAD (`flags: u8`, `conn_id: u16`, `pkt_seq: u32`) + `16 B` AEAD tag (`packet.Sealer`/`Opener`) + `3–7 B` Yojimbo-compressed 32-bit ACK header + `2 B` `ack_hold_32us` ⇒ **`1,168 B` worst-case usable payload**.
+  - `SERVER_MAX_DATAGRAM_BYTES` sets the 1,200 B cap. Subtracting the 7 B cleartext header, 16 B AEAD tag, up to 7 B ACK header, and 2 B `ack_hold_32us` gives a derived worst-case payload of 1,168 B.
   - Per-client token bucket: **`576 kbit/s` (`72,000 B/s`)** steady downlink, `2,400 B` burst allowance (`146.3 Mbit/s` total server egress for 254 players).
   - Stateless SipHash-2-4 4-second challenge cookies (`≥ 512 B` padded request) + overflow-safe 256-slot replay ring.
 - **Channel Partitioning per Datagram:**
@@ -102,23 +136,32 @@ All rigid-body, character and ballistic physics comes from upstream `hirsel.ai/p
   - Remaining in-scope entities ride the `254 × 254` fixed-point Q8 priority accumulator (`accum_prio += ΔP`) with quadratic age escalation (`64 · (age - 15)²`) proving **`max_age ≤ 30` ticks (zero starvation)**.
   - Client derives each remote entity's interpolation buffer directly from its send class (slewing smoothly on class transition); server lag-comp rewinds each target by the exact schedule-derived delay (capped at `180 ms`) with zero extra per-entity wire fields.
 - **`A7` Model-Tagged `bitpack`:**
-  - Every field write is `pack_symbol(mut buf, value, model_id)`. Wave 1 maps each `model_id` to exact fixed bit widths; Wave 2 prototype `P2` can drop in static order-0 per-field integer rANS (`~4 B` flush overhead) without touching call sites if it beats fixed packing by `≥ 15%` at `< 2%` tick cost.
-- **`P1` Bit-Lane Ray-Bundle Fog-of-War:**
-  - Runs at 30 Hz on a dedicated unit over `Shared`/immutable snapshots (enemy-only symmetric pairs: `127 × 127 = 16,129` segments ⇒ `~4,000` tests/tick at 120 Hz), prefiltered by `A3` air connectivity, walking `u64` 8×8 coherent ray bundles with OR-skip and AND-occlude (`A1`), plus velocity look-ahead expansion and 200 ms visibility hysteresis.
+  - `server/match_server.hirsel` uses `bitpack.reader` for inputs, and `netcode.wire` packs snapshots. The `P2` prototype would compare static order-0 per-field integer rANS with fixed packing. Its targets are at least 15% smaller packets and less than 2% additional tick cost.
+- **`P1` fog of war.** The server's tick loop calls `netcode.fow.step_fow_slice` for the staggered 30 Hz visibility update. The server refreshes the flattened voxel world after carves and keeps vehicles visible. Visibility tests use voxel occupancy with OR-mip skipping and AND-mip occlusion.
 - **Client Clock Sync & Prediction:**
   - Server echoes `input_queue_q4: i8` and `input_starved_bits: u8` every snapshot; client runs a discrete PI+D slew controller clamped to `±0.8%` normal (`±2.0%` emergency) with `input_delay_ticks = 0`.
   - Redundant reverse-delta `InputCmd` bundle (`cmd_count = 4..16` ACK-driven, `~25 B` typical) survives 15-packet bursts with zero dropped inputs.
   - Vehicle reconciliation: Driver predicts hull + steering; Passenger/Gunner interpolates hull and predicts turret angles locally, rewinding both hull and targets on fire.
 
-### 3.4 Direct Metal 3 & Direct Vulkan 1.3 GPU Bridge (`client_gfx`, Post-`6379`)
-- **27-Symbol Zero-Callback C99 ABI (`hgfx_*`):**
-  - Single Hirsel-encoded command stream (`hgfx_frame_encode`) + late-latched camera upload (`hgfx_frame_latch_and_submit`) pays the FFI-6 lock **twice per frame**, never per draw.
+### 3.4 Rendering and the native GPU bridge
+
+`client_render` emits and validates an 18-opcode HGFX command stream. It builds the
+camera and culling data, streams voxel pages, and packs soldier, vehicle, rubble, viewmodel,
+and SDF decal records. Scene rendering and the `client_hud` draw list share a selectable
+output texture, which defaults to the swapchain. `latch_late_view` updates the camera
+uniforms before submission.
+
+The following GPU, shader, and windowing requirements apply to the `client_app` integration
+with `hirsel.ai/gfx`.
+
+- **27-symbol zero-callback C99 bridge target.**
+  - `hgfx_frame_encode` takes the Hirsel command stream. `hgfx_frame_latch_and_submit` takes the late-latched camera data. The target is two FFI-6 locks per frame.
   - Typed FFI-5 slice uploads (`hgfx_upload_u8`, `hgfx_upload_u32`, `hgfx_upload_f32`) write directly into Apple Silicon `MTLResourceStorageModeShared | WriteCombined` (0 blit copies) or Vulkan persistently mapped ReBAR/staging rings.
 - **Rendering Pipeline (`A5` + `A6`):**
   - Forward shading, **4× MSAA**, **memoryless** depth & MSAA color attachments on Metal, reverse-Z `D32_SFLOAT` (`GREATER_EQUAL`), zero `discard` on opaque voxels (alpha-to-coverage for cutouts), **no TAA**, **no Mesh/Task shaders**.
-  - Binary greedy mesher (`<0.2 ms/chunk`, `bound bytes 0`, `Simd[u64, 4]`) outputs 8-byte `Quad8` (and 4-byte `Quad4` for LOD/shadow) into a 4 KiB GPU page pool (`65,536` pages = 256 MiB, O(1) free-stack + 3-frame retire ring).
+  - The `hirsel.ai/voxel@1` binary greedy mesher uses `Simd[u64, 4]` and outputs 8-byte `Quad8` records, with 4-byte `Quad4` records for LOD and shadows. `client_render/chunk_pool.hirsel` manages 4 KiB GPU pages with an O(1) free stack and a three-frame retire ring. The default is 2,048 pages (8 MiB), with a ceiling of 65,536 pages (256 MiB).
   - AO diagonal flip executes in the vertex shader over a single static 6 KiB `uint16_t` index buffer; camera-chunk integer subtraction eliminates crack epsilons.
-  - Presentation (`A6`): Plain `nextDrawable` (Metal) / `IMMEDIATE` or `MAILBOX` + `VK_EXT_present_timing` (Vulkan) with in-engine empty-queue pacer and 64-byte late-latched view UBO. **No `CAMetalDisplayLink`** (measured 37 ms vs 6.9–13.6 ms).
+  - Presentation uses plain `nextDrawable` on Metal and `IMMEDIATE` or `MAILBOX` with `VK_EXT_present_timing` on Vulkan. `A6` pairs an empty-queue pacer with a 64-byte late-latched view UBO.
 - **Shaders (`slangc` Build-Time Only):**
   - Single Slang source compiles offline to SPIR-V 1.6 (`-fvk-use-scalar-layout`) and Metal 3.1 `.metallib`, enforcing 4 CI guardrails: `WTexture2D` (never `RWTexture2D`), `SV_VulkanInstanceID`, portable wave subset (no `WaveMulti*`/`WaveMask*`/`WaveShuffle`), and 32-bit atomics only.
   - Zero runtime shader compiles: `MTLBinaryArchive` (`FailOnBinaryArchiveMiss` in CI) + `VK_EXT_graphics_pipeline_library` / persisted `VkPipelineCache`.
@@ -127,7 +170,7 @@ All rigid-body, character and ballistic physics comes from upstream `hirsel.ai/p
   - `hgfx_win_wayland.c` (~1,000 LOC): `libwayland-client` + `zwp_relative_pointer_v1` + `zwp_pointer_constraints_v1` (`NULL` region) + `wp_fractional_scale_v1` + `libxkbcommon` + raw evdev scancodes (and NEVER binds `wp_tearing_control_v1` directly on a Vulkan surface).
   - Exact Compiler `6379` L1 symbol allowlists (181 macOS symbols incl. 18 `libSystem` additions; 70 Linux gfx/win/input + 30 PipeWire symbols) live in `PROSPECT-DIRECT-METAL-VULKAN.md §7`.
 
-### 3.5 Flat Hirsel Fleet Control Plane (`fleet_control`)
+### 3.5 Fleet control plane and dedicated server
 - **`Directory` Singleton Place (`store@1` + `runner@1`):**
   - Durable `matches` table (`match_id -> MatchListing` with region, map, mode, endpoint, players/max_players, tick_hz, heartbeat_ms, status).
   - Live `query` subscription streams server-browser updates directly to clients.
@@ -136,42 +179,77 @@ All rigid-body, character and ballistic physics comes from upstream `hirsel.ai/p
   - Durable `squads` table tracks up to 8 members per squad, leader, ready bitmask, selected region, and active `match_id` + `JoinTicket` assignment.
   - Live `query` syncs squad roster/ready state; `runner.room` provides ephemeral low-latency squad lobby/voice signaling (`SquadSignal`: `ReadyPing | VoiceOffer | ChatText | MatchReady`) with automatic roster revision tracking.
 - **Dedicated `Match` Place/Host:**
-  - Pure-Hirsel 254-player simulation + batched UDP server (`host.udp_bind_group`), registering heartbeats with `Directory` and verifying `JoinTicket` signatures offline without round-tripping to `Directory` during play.
+  - `server` runs the 254-player simulation and batched UDP loop. It verifies join tickets locally and can build a `MatchListing` for the Directory. The standalone `server_app` CLI uses that listing to report its bound endpoint and map.
+  - `server_app` configures bind address, tick rate, bot count, and shard count. Its defaults are 120 Hz, 64 bots, and eight shards. Bots seek conquest objectives and can crew Jeeps, Tanks, and Helicopters.
+
+### 3.6 Client session, HUD, and audio
+
+`client_core` owns the UDP session, predicts local movement and weapons, interpolates the
+remote scene, and maintains the HUD model. `client_hud` uses `ui_im@1` to build the minimap,
+scoreboard, and in-match overlays.
+
+`client_audio` uses the `miniaudio@1` SPSC playback ring on PipeWire and CoreAudio.
+It mixes 48 kHz stereo SFX with HRTF, exact `L0`/AND-mip occlusion, and `A8` listener reverb.
+`opus_native@1` encodes 20 ms mono VoIP frames at a configured 32 kb/s and provides DRED and
+LACE. The client mixes squad voice as dry radio and spatializes proximity voice. The `P8`
+12 kb/s target remains part of the audio design.
 
 ---
 
-## 4. Exact Performance, Memory & Wire Budgets
+## 4. Performance, memory, and wire budgets
+
+The 120 Hz tick budget is 8.33 ms. The live soak covers authenticated input ingestion through
+the final UDP send. Both rows use release measurements from [BENCH-254.md](BENCH-254.md).
+
+| Workload | Ticks | p50 | p99 | Max |
+|---|---:|---:|---:|---:|
+| `bench_254`, 254 bots, 8 shards | 600 | 3.99 ms | 4.52 ms | 6.15 ms |
+| Live loopback soak, 254 authenticated UDP sockets, 8 shards | 120 | 5.62 ms | 6.24 ms | 6.53 ms |
+
+Both runs recorded zero `bound bytes 0` refusals. The live soak delivered all 30,480 inputs
+and 30,480 snapshots, with a maximum datagram of 1,200 B.
 
 | Budget | Target | Enforcement / Verification |
 |---|---|---|
-| **Server Tick Wall-Clock (254 bots)** | `≤ 8.33 ms` @ 120 Hz (`≤ 16.67 ms` @ 60 Hz); target `< 4.0 ms` p99 sim+encode | `bench_254` release run on host (`BENCH-254.md`) |
+| **Server tick wall time** | `≤ 8.33 ms` at 120 Hz and `≤ 16.67 ms` at 60 Hz | `bench_254` and the live UDP soak |
 | **Hot-Tick Heap Allocations** | **`0 B`** per tick (sim + DDA + carve + Soft Step + packet pack) | Enforced by Hirsel `bound bytes 0 { ... }` |
-| **Max UDP Datagram** | **`≤ 1,200 B`** (`1,168 B` worst-case payload) | Asserted per packet in `sim` + `bench_254` laws |
+| **Max UDP datagram** | `≤ 1,200 B` (derived worst-case payload of 1,168 B) | `server` and `client_core` laws check `SERVER_MAX_DATAGRAM_BYTES` |
 | **Client Downlink Cap** | **`576 kbit/s` (`72,000 B/s`)** steady (`2,400 B` burst) | Token bucket + `P3` duel set + priority accumulator |
 | **Total Server Egress (254p)** | **`≤ 146.3 Mbit/s` (`18.3 MB/s`)** | `254 × 576 kbit/s` |
 | **Netcode Server RAM (254p)** | **`~6.5 MB`** flat preallocated (`Columns[T]` + `Inline`) | Preallocated at match init; zero runtime growth |
-| **Chunk Remesh Latency** | **`< 0.20 ms` p99** (`< 0.12 ms` median) per `32³` chunk | Wave 2 `voxel_mesh` `Simd[u64, 4]` mesher under `bound bytes 0` |
+| **Chunk remesh latency** | `< 0.20 ms` p99 and `< 0.12 ms` median per `32³` chunk | `hirsel.ai/voxel@1` `Simd[u64, 4]` mesher under `bound bytes 0` |
 | **10-Building Collapse Step** | **`≤ 1.5 ms` p99/tick** | Budgeted `A2` Even–Shiloach forest under `bound steps` |
-| **Client Frame Time** | **`≤ 4.17 ms`** (240 Hz) / **`≤ 8.33 ms`** (120 Hz) | Wave 3 `client_gfx` forward 4× MSAA + Hi-Z + `A6` pacer |
-| **Cross-ISA Determinism** | **Bit-identical SHA-256** across x86-64 Linux & ARM64 macOS | `determinism` gate (Fable Prototype Step 2) |
+| **Client frame time** | `≤ 8.33 ms` (120 Hz) | Pending `client_app` measurement with forward 4× MSAA, Hi-Z, and the `A6` pacer |
+| **Cross-ISA determinism** | Bit-identical SHA-256 across x86-64 Linux and ARM64 macOS | `determinism` checks the pinned state, packet, and combined hashes |
 
 ---
 
-## 5. Wave 1 → Wave 3 Delivery Roadmap
+## 5. Delivery roadmap
 
-### Wave 1 — Zero-Blocker Pure-Hirsel Core (This Milestone)
-- Canonical `DESIGN.md` synthesizing all 4 summit reports and locked rulings.
-- `sim`: Pure-Hirsel `Columns[T]` 254-player SoA state, `32³` chunks with `L0`/`L1`/`L2` OR-mip + `A1` AND-mip + `A3` 15-bit air connectivity + `A2` 16-bit `(brick, component)` support checks, 12-byte deterministic `VoxelCarveCmd`, swept-capsule infantry, 2,500-projectile hierarchical DDA ballistics, `A4` Soft Step deterministic rigid-body solver, `A7` `(symbol, model)` `bitpack`, `P3` 16-enemy duel-set + priority accumulator `≤ 1,200 B` packer, all running under `bound bytes 0`.
-- `bench_254`: Headless 254-bot server benchmark (60 Hz & 120 Hz), comparing 1-unit vs sharded encoder units (`Latest[T]` + `Shared[T]` + `task.spawn_unit`), recording real measured wall-clock p50/p95/p99 ms, 0 allocations, and packet byte fills in `BENCH-254.md`.
-- `determinism`: Seeded 254-bot + carve + projectile + Soft-Step canonical SHA-256 hash gate ready for x86-64 Linux vs ARM64 macOS CI.
-- `fleet_control`: `Directory` singleton Place (server browser + HMAC-SHA256 signed join tickets) and packed `Squad` Place (`store@1` + `runner@1` + `Room`) with passing live socket laws.
+### Wave 1 — Core and verification
 
-### Wave 2 — Full Pure-Hirsel Netcode, Voxel Mesher & Frontier Prototypes (`P1`–`P3`, `P6`)
-- `netcode`: Complete UDP framing over `host.udp_bind_group` + `packet.Sealer`/`Opener`, SipHash stateless handshake, 256-slot replay ring, server-queue-depth clock PID, per-(viewer, entity) acked baselines + burst-loss recovery, 64-tick `1.04 MB` lag-comp pose ring, and all 7 `std.sim.udp` Gilbert–Elliott verification laws.
-- `voxel_mesh`: `Simd[u64, 4]` binary greedy mesher (`<0.2 ms`), `Quad8`/`Quad4` packing, O(1) 4 KiB page-pool allocator, full multi-chunk `A2` Even–Shiloach collapse job scheduler, and RLE+`std.flate` late-join streaming.
-- Prototype decisions: `P1` bit-lane ray-bundle Fog-of-War benchmark, `P2` static order-0 per-field rANS vs fixed `bitpack`, `P3` duel-set lag-comp error under 15% Gilbert–Elliott loss, `P6` 64³ geodesic diffraction flood.
+`sim`, `bench_254`, and `determinism` provide the isolated 254-bot scenario, the 60/120 Hz
+topology comparison, and the pinned hash gate. `fleet_control` provides the Directory and
+Squad Places and signed join tickets.
 
-### Wave 3 — Native Client Shell (Unblocked by Compiler `6379` `L1/L2/L2b/FFI-5`)
-- `client_gfx`: `hgfx_vulkan.c` + `hgfx_win_wayland.c` (Linux Vulkan 1.3 + Wayland) and `hgfx_metal.m` + `hgfx_win_macos.m` (macOS Metal 3 + Cocoa), Slang build-time shader pipeline (`.spv` + `.metallib`), and `P4`/`P5`/`P7`/`P9` GPU benchmarks.
-- `client_audio`: CoreAudio + PipeWire SPSC audio ring, pinned `libopus` 1.5 with `P8` DRED + LACE @ 12 kb/s, and `A8` reverb probe + exact L0/AND-mip occlusion.
-- Playable 254-player cross-platform macOS + Linux client connected to live Hirsel Fleet `Directory`/`Squad`/`Match` Places.
+### Wave 2 — Live match and client libraries
+
+The live match runs `game_rules`, `conquest_map`, and `vehicles` through `server` and the
+dedicated `server_app` CLI. UDP transport comes from `hirsel.ai/netcode@1` and
+`netcode_io@1`. The mesher comes from `hirsel.ai/voxel@1`, with page allocation and upload
+spans in `client_render`. `client_core`, `client_hud`, and `client_render` cover session
+handling, prediction, UI, and command encoding. `client_audio` already links the native
+playback and Opus archives.
+
+### Wave 3 — Native desktop client
+
+Lane 14004c adds `client_app` once `hirsel.ai/gfx` exposes the public wrappers for frame
+submission, input, shader and pipeline creation, uploads, and readback. The shell integrates
+Vulkan 1.3 with Wayland and Metal 3 with Cocoa, offline Slang shaders, and the existing audio
+and UDP session libraries. Its headless laws cover SWISS WORKS rendering and a live loopback
+session. The remaining delivery target is a 254-player Linux and macOS client connected
+to the Fleet Directory, Squad, and Match services.
+
+Prototype gates cover `P1` fog-of-war cost, `P2` fixed packing versus rANS, `P3` duel-set
+rewind under burst loss, `P6` geodesic diffraction, and the `P4`, `P5`, `P7`, and `P9`
+GPU measurements.
