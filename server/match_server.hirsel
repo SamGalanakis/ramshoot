@@ -1,0 +1,1161 @@
+// Ramshoot Authoritative UDP Match Server (`SWISS WORKS` `A3` + `RIVET FIELD`).
+// Integrates:
+// - Real `host.udp_bind` / `host.udp_recv` / `host.udp_send` sockets
+// - `fleet_control.verify_join_ticket` offline HMAC-SHA256 admission (zero slot alloc on reject)
+// - `hirsel.ai/netcode` SipHash-2-4 stateless cookies, 256-slot replay rings, AEAD `packet.Sealer`/
+//   `Opener`, P3 16-enemy duel-set & priority accumulator, P1 Fog-of-War visibility hook,
+//   Ch 0 combat/flag events, Ch 1 reliable 12-byte `VoxelCarveCmd`, Ch 2 `<= 1,200 B` snapshots,
+//   and server-queue-depth clock sync feedback (`input_queue_q4`, `input_starved_bits`)
+// - `conquest_map` (`SWISS WORKS` `A3` + `RIVET FIELD`) + `game_rules` 254p Conquest simulation
+// - `bound bytes 0` enforcement across the entire inner simulation + snapshot-encode hot tick
+pub const SERVER_UDP_SLOTS: u32 = 256u32
+
+pub const SERVER_UDP_SLOT_BYTES: u32 = 1536u32
+
+pub const MAX_PENDING_CARVES: u64 = 32u64
+
+pub const MAX_RAYCAST_DIST_M: f32 = 72.0f32
+
+pub const RAYCAST_STEP_M: f32 = 0.25f32
+
+pub const PLAYER_EYE_HEIGHT_M: f32 = 1.5f32
+
+pub const PLAYER_WALK_MPS: f32 = 5.5f32
+
+pub const PLAYER_SPRINT_MPS: f32 = 8.2f32
+
+// Per-peer AEAD crypto resources (linear resource container stored in a preallocated 254-slot list).
+pub type PeerCrypto {
+    sealer: packet.Sealer,
+    opener: packet.Opener,
+}
+
+pub type MatchServerConfig: send {
+    match_id: u64,
+    seed: u64,
+    zone: String,
+    tick_hz: u32,
+    bind_addr: Addr,
+    cookie_k0: u64,
+    cookie_k1: u64,
+    ticket_key: Bytes,
+    enable_fow: bool,
+}
+
+pub type HotTickReport: key + send + cross {
+    server_tick: u32,
+    active_players: u16,
+    snapshots_built: u32,
+    max_datagram_bytes: u64,
+    carves_emitted: u32,
+    ch0_events_emitted: u32,
+    explosions_triggered: u32,
+    bound_zero_ok: bool,
+}
+
+pub type ServerStats: key + send + cross {
+    handshakes_completed: u64,
+    tickets_rejected: u64,
+    cookies_rejected: u64,
+    replays_rejected: u64,
+    auth_failed: u64,
+    inputs_ingested: u64,
+    snapshots_sent: u64,
+    max_datagram_sent: u64,
+    carves_broadcast: u64,
+    ch0_events_broadcast: u64,
+    bound_zero_refusals: u64,
+}
+
+pub fn empty_server_stats() -> ServerStats noalloc {
+    ServerStats(
+        handshakes_completed: 0u64,
+        tickets_rejected: 0u64,
+        cookies_rejected: 0u64,
+        replays_rejected: 0u64,
+        auth_failed: 0u64,
+        inputs_ingested: 0u64,
+        snapshots_sent: 0u64,
+        max_datagram_sent: 0u64,
+        carves_broadcast: 0u64,
+        ch0_events_broadcast: 0u64,
+        bound_zero_refusals: 0u64,
+    )
+}
+
+pub type MatchServer {
+    match_id: u64,
+    zone: String,
+    map_name: String,
+    tick_hz: u32,
+    tick_dt_ns: u64,
+    match_start_ns: u64,
+    bound_addr: Addr,
+    ticket_key: Bytes,
+    server_nonce_seq: u64,
+    sock: UdpSocket,
+    net_srv: netcode.transport.NetServer,
+    peer_crypto: List[Option[PeerCrypto]],
+    active_players: u16,
+    peer_yaw: Inline[u16, 254],
+    peer_pitch: Inline[i16, 254],
+    peer_vel_x: Inline[f32, 254],
+    peer_vel_y: Inline[f32, 254],
+    peer_vel_z: Inline[f32, 254],
+    peer_ack_input_tick: Inline[u32, 254],
+    peer_fired_this_tick: Inline[bool, 254],
+    peer_pre_slot: Inline[u8, 254],
+    peer_pre_wpn: Inline[u8, 254],
+    peer_pre_mag: Inline[u16, 254],
+    map: conquest_map.GeneratedMap,
+    destruction: conquest_map.DestructionState,
+    rules: game_rules.ConquestMatch,
+    fow_engine: netcode.fow.FowEngine,
+    fow_flat: netcode.fow.FlatVoxelWorld,
+    fow_entities: List[netcode.fow.FowEntity],
+    use_fow: bool,
+    fow_world_dirty: bool,
+    kinematics: List[netcode.priority.EntityKinematics],
+    rx_buf: Bytes,
+    rx_pkts: List[UdpPacket],
+    rx_pkt_scratch: Bytes,
+    open_plain: Bytes,
+    empty_extra: Bytes,
+    ctrl_tx_buf: Bytes,
+    ctrl_tx_meta: List[UdpTx],
+    tx_batch_buf: Bytes,
+    tx_batch_meta: List[UdpTx],
+    tx_chunk_meta: List[UdpTx],
+    // Hirsel gap: `hirsel.ai/netcode` `ServerPeer` stores only one `ch1_frag` slot instead of a
+    // Ch 1 fragment FIFO queue, so multiple destruction commands on the same tick would overwrite
+    // each other; buffer 12-byte `VoxelCarveCmd`s in a zero-alloc 64-slot FIFO drained 1/tick.
+    ch1_carve_queue: Inline[voxel.VoxelCarveCmd, 64],
+    ch1_q_head: u64,
+    ch1_q_len: u64,
+    next_ch1_block_id: u16,
+    last_event_total_pushed: u64,
+    stats: ServerStats,
+}
+
+fn zero_carve_cmd() -> voxel.VoxelCarveCmd noalloc {
+    voxel.VoxelCarveCmd(op: 0u8, param: 0u8, flags: 0u16, x: 0i16, y: 0i16, z: 0i16, seq: 0u16)
+}
+
+fn yaw_pitch_to_look(yaw_q16: u16, pitch_q16: i16) -> (f32, f32, f32) {
+    let yaw_f: f64 = float.from_int(yaw_q16)
+    let pitch_f: f64 = float.from_int(pitch_q16)
+    let yaw_rad: f64 = (yaw_f / 65536.0) * 6.283185307179586
+    let pitch_rad: f64 = (pitch_f / 32768.0) * 1.5707963267948966
+    let (sy, cy) = float.sin_cos(yaw_rad)
+    let (sp, cp) = float.sin_cos(pitch_rad)
+    (float.narrow(cy * cp), float.narrow(sp), float.narrow(sy * cp))
+}
+
+fn f32_to_mm(v: f32) -> i32 {
+    let r: Result[i32, FloatError] = float.to_int(float.round(float.widen(v) * 1000.0))
+    match r {
+        Ok(x) => x,
+        Error(_) => 0i32,
+    }
+}
+
+fn f32_to_cms(v: f32) -> i16 {
+    let r: Result[i16, FloatError] = float.to_int(float.clamp(float.round(float.widen(v) * 100.0),
+        -32767.0, 32767.0))
+    match r {
+        Ok(x) => x,
+        Error(_) => 0i16,
+    }
+}
+
+fn clamp_f32(v: f32, lo: f32, hi: f32) -> f32 noalloc {
+    if float.lt(v, lo) {
+        lo
+    } else if float.gt(v, hi) {
+        hi
+    } else {
+        v
+    }
+}
+
+// Binds a real UDP socket and initializes the full SWISS WORKS (A3) + RIVET FIELD authoritative
+// match server with preallocated zero-alloc hot-tick buffers.
+pub fn new_match_server(
+    network: Net,
+    clk: Clock,
+    cfg: MatchServerConfig,
+) -> Result[MatchServer, NetError] waits {
+    let hz = if cfg.tick_hz == 0u32 {
+        60u32
+    } else {
+        cfg.tick_hz
+    }
+    let hz64: u64 = int.widen(hz)
+    let dt_ns = 1000000000u64 / hz64
+    // Hirsel gap (Runtime 9107): `UdpOptions` currently sets userspace recv batch slots/slot_bytes
+    // only; once Runtime 9107 exposes `SO_RCVBUF`/`SO_SNDBUF` sizing and DSCP marking (EF/CS4),
+    // configure >= 4 MiB kernel socket buffers here for 254-player burst headroom.
+    let opts = UdpOptions(slots: SERVER_UDP_SLOTS, slot_bytes: SERVER_UDP_SLOT_BYTES)
+    let (take sock, bound_addr) = host.udp_bind(network, cfg.bind_addr, opts)?
+    let net_cfg = ramshoot_net_config(hz)
+    let net_srv = netcode.transport.new_net_server(net_cfg, cfg.cookie_k0, cfg.cookie_k1)
+    let mut peer_crypto: List[Option[PeerCrypto]] = list.with_capacity(SERVER_MAX_PLAYERS)
+    for _ in 0u64 .. SERVER_MAX_PLAYERS {
+        list.push(mut peer_crypto, None)
+    }
+    let map = conquest_map.generate_riverfront_map(cfg.seed)
+    let destruction = conquest_map.new_destruction_state(map.world, map.mats)
+    let mut rules = game_rules.new_conquest_match(cfg.seed, hz, 0u32,
+        game_rules.DEFAULT_ROUND_TICKS)
+    rules.conquest = conquest_map.init_riverfront_match(cfg.seed, hz)
+    // Mark all 254 combatant slots dead/inactive until a client is admitted via JoinTicket.
+    for i in 0u64 .. SERVER_MAX_PLAYERS {
+        rules.combatants.life_state[i] = game_rules.LIFE_DEAD
+        rules.combatants.respawn_cooldown_ticks[i] = 0u16
+    }
+    let fow_cfg = netcode.fow.FowConfig(
+        max_entities: SERVER_MAX_PLAYERS,
+        fow_hz: SERVER_FOW_HZ,
+        server_hz: hz,
+        persist_ms: SERVER_FOW_PERSIST_MS,
+        voxel_size_m: conquest_map.VOXEL_SIZE_M,
+        look_ahead_s: 0.15f32,
+        half_width_m: 0.4f32,
+        height_m: 1.8f32,
+        max_air_chunk_radius: 6i32,
+    )
+    let fow_engine = netcode.fow.new_fow_engine(fow_cfg)
+    let fow_flat = netcode.fow.flatten_voxel_world(map.world)
+    let mut fow_entities: List[netcode.fow.FowEntity] = list.with_capacity(SERVER_MAX_PLAYERS)
+    for i in 0u64 .. SERVER_MAX_PLAYERS {
+        let mut fe = netcode.fow.empty_fow_entity()
+        fe.entity_id = int.truncate(i)
+        list.push(mut fow_entities, fe)
+    }
+    let mut kinematics: List[netcode.priority.EntityKinematics] = list.with_capacity(
+        SERVER_MAX_PLAYERS)
+    list.fill(mut kinematics, SERVER_MAX_PLAYERS, netcode.priority.empty_kinematics())
+    let rx_slots_u64: u64 = int.widen(SERVER_UDP_SLOTS)
+    let rx_slot_bytes_u64: u64 = int.widen(SERVER_UDP_SLOT_BYTES)
+    let rx_cap: u64 = rx_slots_u64 * rx_slot_bytes_u64
+    let tx_cap: u64 = SERVER_MAX_PLAYERS * SERVER_MAX_DATAGRAM_BYTES
+    Ok(MatchServer(
+        match_id: cfg.match_id,
+        zone: clone(cfg.zone),
+        map_name: SERVER_MAP_DISPLAY_NAME,
+        tick_hz: hz,
+        tick_dt_ns: dt_ns,
+        match_start_ns: host.mono_ns(clk),
+        bound_addr: bound_addr,
+        ticket_key: clone(cfg.ticket_key),
+        server_nonce_seq: cfg.seed ^ 0xA5A55A5A14001A01u64,
+        sock: take sock,
+        net_srv: take net_srv,
+        peer_crypto: take peer_crypto,
+        active_players: 0u16,
+        peer_yaw: [0u16; 254],
+        peer_pitch: [0i16; 254],
+        peer_vel_x: [0.0f32; 254],
+        peer_vel_y: [0.0f32; 254],
+        peer_vel_z: [0.0f32; 254],
+        peer_ack_input_tick: [0u32; 254],
+        peer_fired_this_tick: [false; 254],
+        peer_pre_slot: [0u8; 254],
+        peer_pre_wpn: [0u8; 254],
+        peer_pre_mag: [0u16; 254],
+        map: take map,
+        destruction: take destruction,
+        rules: take rules,
+        fow_engine: take fow_engine,
+        fow_flat: take fow_flat,
+        fow_entities: take fow_entities,
+        use_fow: cfg.enable_fow,
+        fow_world_dirty: false,
+        kinematics: take kinematics,
+        rx_buf: list.with_capacity(rx_cap),
+        rx_pkts: list.with_capacity(int.widen(SERVER_UDP_SLOTS)),
+        rx_pkt_scratch: list.with_capacity(int.widen(SERVER_UDP_SLOT_BYTES)),
+        open_plain: list.with_capacity(SERVER_MAX_DATAGRAM_BYTES),
+        empty_extra: list.with_capacity(0u64),
+        ctrl_tx_buf: list.with_capacity(SERVER_MAX_DATAGRAM_BYTES),
+        ctrl_tx_meta: list.with_capacity(1u64),
+        tx_batch_buf: list.with_capacity(tx_cap),
+        tx_batch_meta: list.with_capacity(SERVER_MAX_PLAYERS),
+        tx_chunk_meta: list.with_capacity(64u64),
+        ch1_carve_queue: [zero_carve_cmd(); 64],
+        ch1_q_head: 0u64,
+        ch1_q_len: 0u64,
+        next_ch1_block_id: 1u16,
+        last_event_total_pushed: 0u64,
+        stats: empty_server_stats(),
+    ))
+}
+
+// Builds a live `fleet_control.MatchListing` heartbeat payload for the `Directory` Place.
+pub fn build_directory_heartbeat(srv: MatchServer, now_ms: u64) -> fleet_control.MatchListing {
+    let max_p: u16 = int.truncate(SERVER_MAX_PLAYERS)
+    fleet_control.MatchListing(
+        match_id: srv.match_id,
+        zone: clone(srv.zone),
+        map_name: clone(srv.map_name),
+        endpoint: format_addr_endpoint(srv.bound_addr),
+        players: srv.active_players,
+        max_players: max_p,
+        tick_hz: int.truncate(srv.tick_hz),
+        heartbeat_ms: now_ms,
+        accepting: srv.active_players < max_p,
+    )
+}
+
+fn find_free_slot(srv: MatchServer) -> Option[u16] noalloc {
+    for i in 0u64 .. SERVER_MAX_PLAYERS {
+        if !srv.net_srv.peers[i].active {
+            return Some(int.truncate(i))
+        }
+    }
+    None
+}
+
+fn find_slot_by_conn_id(srv: MatchServer, conn_id: u16) -> Option[u64] noalloc {
+    if conn_id == 0u16 {
+        return None
+    }
+    let hint: u64 = int.widen((conn_id - 1u16) & 255u16)
+    if hint < SERVER_MAX_PLAYERS && srv.net_srv.peers[hint].active &&
+        srv.net_srv.peers[hint].conn_id == conn_id {
+        return Some(hint)
+    }
+    for i in 0u64 .. SERVER_MAX_PLAYERS {
+        if srv.net_srv.peers[i].active && srv.net_srv.peers[i].conn_id == conn_id {
+            return Some(i)
+        }
+    }
+    None
+}
+
+fn send_control_datagram(mut srv: MatchServer, to: Addr) -> bool waits {
+    let n = list.len(srv.ctrl_tx_buf)
+    if n == 0u64 || n > SERVER_MAX_DATAGRAM_BYTES {
+        return false
+    }
+    list.clear(mut srv.ctrl_tx_meta)
+    let _ = list.push_within(mut srv.ctrl_tx_meta, UdpTx(to: to, at: 0u64, len: n, ecn: 0u8))
+    match host.udp_send(mut srv.sock, srv.ctrl_tx_buf, srv.ctrl_tx_meta, Never) {
+        Ok(sent) => sent == 1u64,
+        Error(_) => false,
+    }
+}
+
+fn place_admitted_player(mut srv: MatchServer, slot: u64, team_req: u8, class_req: u8) {
+    let team_u8 = if team_req == game_rules.TEAM_A_U8 || team_req == game_rules.TEAM_B_U8 {
+        team_req
+    } else if (slot & 1u64) == 0u64 {
+        game_rules.TEAM_A_U8
+    } else {
+        game_rules.TEAM_B_U8
+    }
+    let class_u8 = if class_req < game_rules.CLASS_COUNT {
+        class_req
+    } else {
+        int.truncate(slot % 4u64)
+    }
+    let cs = game_rules.class_spec(class_u8)
+    let sp = if team_u8 == game_rules.TEAM_A_U8 {
+        srv.map.layout.team_a_spawns[slot % conquest_map.HQ_SPAWNS_PER_TEAM]
+    } else {
+        srv.map.layout.team_b_spawns[slot % conquest_map.HQ_SPAWNS_PER_TEAM]
+    }
+    srv.rules.combatants.team[slot] = team_u8
+    srv.rules.combatants.class_id[slot] = class_u8
+    srv.rules.combatants.px[slot] = sp.pos.x
+    srv.rules.combatants.py[slot] = sp.pos.y
+    srv.rules.combatants.pz[slot] = sp.pos.z
+    srv.rules.combatants.move_speed_mps[slot] = 0.0f32
+    srv.rules.combatants.stance[slot] = game_rules.STANCE_STAND
+    srv.rules.combatants.hp[slot] = game_rules.MAX_HP
+    srv.rules.combatants.armor[slot] = cs.armor_rating
+    srv.rules.combatants.life_state[slot] = game_rules.LIFE_ALIVE
+    srv.rules.combatants.bleeding[slot] = 0u8
+    srv.rules.combatants.downed_ticks[slot] = 0u16
+    srv.rules.combatants.respawn_cooldown_ticks[slot] = 0u16
+    srv.rules.combatants.in_combat_ticks[slot] = 0u16
+    game_rules.init_player_weapons(mut srv.rules.weapons, slot, class_u8)
+    srv.peer_vel_x[slot] = 0.0f32
+    srv.peer_vel_y[slot] = 0.0f32
+    srv.peer_vel_z[slot] = 0.0f32
+    srv.peer_yaw[slot] = if team_u8 == game_rules.TEAM_A_U8 {
+        16384u16
+    } else {
+        49152u16
+    }
+    srv.peer_pitch[slot] = 0i16
+    srv.peer_ack_input_tick[slot] = 0u32
+    srv.peer_fired_this_tick[slot] = false
+}
+
+fn handle_challenge_req(mut srv: MatchServer, peer: Addr, now_ns: u64) waits {
+    let Ok(client_nonce) = netcode.wire.decode_challenge_request(srv.rx_pkt_scratch) else {
+        return
+    }
+    // Stateless SipHash-2-4 cookie: zero slot allocation before client proves return routability.
+    let cookie = netcode.wire.compute_challenge_cookie(
+        srv.net_srv.cookie_k0,
+        srv.net_srv.cookie_k1,
+        now_ns,
+        peer,
+    )
+    list.clear(mut srv.ctrl_tx_buf)
+    if let Ok(_) = netcode.wire.encode_challenge_response(mut srv.ctrl_tx_buf, client_nonce,
+        cookie) {
+        let _ = send_control_datagram(mut srv, peer)
+    }
+}
+
+fn send_connect_reject(mut srv: MatchServer, peer: Addr, client_nonce: u64, reason: u8) waits {
+    let resp = ConnectResponse(
+        accepted: false,
+        reject_reason: reason,
+        client_nonce: client_nonce,
+        server_nonce: 0u64,
+        client_id: 0u16,
+        conn_id: 0u16,
+        server_tick: srv.net_srv.server_tick,
+    )
+    if let Ok(_) = encode_connect_response(mut srv.ctrl_tx_buf, resp) {
+        let _ = send_control_datagram(mut srv, peer)
+    }
+}
+
+fn handle_connect_req(mut srv: MatchServer, peer: Addr, now_ns: u64, now_ms: u64) waits {
+    let Ok(take req) = decode_connect_request(srv.rx_pkt_scratch) else {
+        return
+    }
+    // 1. Verify stateless SipHash-2-4 anti-spoof cookie before touching any session state.
+    if !netcode.wire.verify_challenge_cookie(
+        srv.net_srv.cookie_k0,
+        srv.net_srv.cookie_k1,
+        now_ns,
+        peer,
+        req.cookie,
+    ) {
+        srv.stats.cookies_rejected += 1u64
+        send_connect_reject(mut srv, peer, req.client_nonce, REJECT_BAD_COOKIE)
+        return
+    }
+    // 2. Verify Fleet Directory HMAC-SHA256 JoinTicket offline (zero slot alloc on reject).
+    if !fleet_control.verify_join_ticket(srv.ticket_key, clone(req.ticket), srv.match_id, now_ms) {
+        srv.stats.tickets_rejected += 1u64
+        send_connect_reject(mut srv, peer, req.client_nonce, REJECT_INVALID_TICKET)
+        return
+    }
+    // 3. Allocate a free slot in the 254-player table.
+    let Some(client_id) = find_free_slot(srv) else {
+        send_connect_reject(mut srv, peer, req.client_nonce, REJECT_MATCH_FULL)
+        return
+    }
+    let slot: u64 = int.widen(client_id)
+    let conn_id: u16 = client_id + 1u16
+    srv.server_nonce_seq = int.wrapping_add(srv.server_nonce_seq, 0x9e3779b97f4a7c15u64)
+    let server_nonce = srv.server_nonce_seq
+    let token = derive_session_token(req.ticket.mac, req.client_nonce, server_nonce)
+    let Ok((take _cs, take _co, take s_sealer, take s_opener)) =
+        netcode.wire.make_token_crypto_pair(token) else {
+        send_connect_reject(mut srv, peer, req.client_nonce, REJECT_BAD_PACKET)
+        return
+    }
+    let _ = take _cs
+    let _ = take _co
+    srv.peer_crypto[slot] = Some(PeerCrypto(sealer: take s_sealer, opener: take s_opener))
+    netcode.transport.activate_peer(mut srv.net_srv, client_id, conn_id, peer)
+    place_admitted_player(mut srv, slot, req.desired_team, req.desired_class)
+    srv.active_players += 1u16
+    srv.stats.handshakes_completed += 1u64
+    let resp = ConnectResponse(
+        accepted: true,
+        reject_reason: REJECT_NONE,
+        client_nonce: req.client_nonce,
+        server_nonce: server_nonce,
+        client_id: client_id,
+        conn_id: conn_id,
+        server_tick: srv.net_srv.server_tick,
+    )
+    if let Ok(_) = encode_connect_response(mut srv.ctrl_tx_buf, resp) {
+        let _ = send_control_datagram(mut srv, peer)
+    }
+}
+
+fn handle_sealed_client_packet(mut srv: MatchServer, peer: Addr, now_ns: u64) {
+    let Ok(hdr) = netcode.wire.read_outer_header(srv.rx_pkt_scratch) else {
+        return
+    }
+    let Some(slot) = find_slot_by_conn_id(srv, hdr.conn_id) else {
+        return
+    }
+    let crypto_opt = replace(mut srv.peer_crypto[slot], None)
+    let Some(take cr) = take crypto_opt else {
+        return
+    }
+    let open_res = netcode.wire.open_packet(
+        cr.opener,
+        mut srv.net_srv.peers[slot].replay,
+        SERVER_MAX_DATAGRAM_BYTES,
+        srv.rx_pkt_scratch,
+        srv.empty_extra,
+        mut srv.open_plain,
+    )
+    match open_res {
+        Ok((ohdr, _)) => {
+            if ohdr.pkt_type == netcode.types.PKT_DISCONNECT {
+                srv.net_srv.peers[slot].active = false
+                srv.rules.combatants.life_state[slot] = game_rules.LIFE_DEAD
+                if srv.active_players > 0u16 {
+                    srv.active_players -= 1u16
+                }
+                let _ = take cr
+                return
+            }
+            srv.peer_crypto[slot] = Some(take cr)
+            if ohdr.pkt_type == netcode.types.PKT_INPUT {
+                let cid: u16 = int.truncate(slot)
+                if let Ok(_) = netcode.transport.server_handle_input_payload(
+                    mut srv.net_srv,
+                    cid,
+                    ohdr.pkt_seq,
+                    peer,
+                    now_ns,
+                    srv.open_plain,
+                ) {
+                    srv.stats.inputs_ingested += 1u64
+                }
+            }
+        },
+        Error(e) => {
+            srv.peer_crypto[slot] = Some(take cr)
+            match e {
+                ReplayRejected => {
+                    srv.stats.replays_rejected += 1u64
+                },
+                AuthFailed => {
+                    srv.stats.auth_failed += 1u64
+                },
+                _ => {},
+            }
+        },
+    }
+}
+
+// Drains inbound UDP datagrams from the bound socket up to `wait_until` and dispatches handshake,
+// ticket admission, and AEAD-authenticated input packets.
+// Hirsel gap (Runtime 9107): `host.udp_recv` lacks a non-blocking `host.udp_try_recv` variant,
+// so draining an already-queued kernel socket requires passing an already-expired `At(clk, now_ns)`
+// deadline and catching `Error(TimedOut)`.
+pub fn server_poll_udp(
+    mut srv: MatchServer,
+    clk: Clock,
+    now_ms: u64,
+    wait_ns: u64,
+    max_batches: u64,
+) -> u64 waits {
+    let mut total_pkts: u64 = 0u64
+    for batch in 0u64 .. max_batches {
+        let now_ns = host.mono_ns(clk)
+        let deadline_ns = if batch == 0u64 {
+            now_ns + wait_ns
+        } else {
+            now_ns
+        }
+        list.clear(mut srv.rx_buf)
+        list.clear(mut srv.rx_pkts)
+        let got = match host.udp_recv(
+            mut srv.sock,
+            mut srv.rx_buf,
+            mut srv.rx_pkts,
+            At(clk, deadline_ns),
+        ) {
+            Ok(n) => n,
+            Error(_) => break,
+        }
+        if got == 0u64 {
+            break
+        }
+        let recv_ns = host.mono_ns(clk)
+        for i in 0u64 .. got {
+            let UdpPacket(peer: p_peer, at: p_at, len: p_len, ..) = srv.rx_pkts[i]
+            if p_len == 0u64 || p_len > int.widen(SERVER_UDP_SLOT_BYTES) {
+                continue
+            }
+            list.clear(mut srv.rx_pkt_scratch)
+            for b in 0u64 .. p_len {
+                let _ = list.push_within(mut srv.rx_pkt_scratch, srv.rx_buf[p_at + b])
+            }
+            let pkt_type = srv.rx_pkt_scratch[0]
+            if pkt_type == netcode.types.PKT_CHALLENGE_REQ {
+                handle_challenge_req(mut srv, p_peer, recv_ns)
+            } else if pkt_type == netcode.types.PKT_CONNECT_REQ {
+                handle_connect_req(mut srv, p_peer, recv_ns, now_ms)
+            } else if pkt_type == netcode.types.PKT_INPUT || pkt_type ==
+                netcode.types.PKT_DISCONNECT {
+                handle_sealed_client_packet(mut srv, p_peer, recv_ns)
+            }
+            total_pkts += 1u64
+        }
+    }
+    total_pkts
+}
+
+// Steps P1 Fog-of-War visibility (re-flattens voxel world after destruction if dirty, then runs
+// one staggered 30 Hz visibility slice).
+// Hirsel gap: `hirsel.ai/netcode` `fow.step_fow_slice` allocates temporary `boxes`/`futs` lists
+// per call instead of using preallocated scratch on `FowEngine`, so FoW updates run on the
+// outer tick cadence while the inner sim+encode hot tick stays strictly inside `bound bytes 0`.
+pub fn server_step_fow(mut srv: MatchServer, now_ms: u64) -> u64 {
+    if !srv.use_fow {
+        return 0u64
+    }
+    if srv.fow_world_dirty {
+        srv.fow_flat = netcode.fow.flatten_voxel_world(srv.map.world)
+        srv.fow_world_dirty = false
+    }
+    for i in 0u64 .. SERVER_MAX_PLAYERS {
+        let active = srv.net_srv.peers[i].active && srv.rules.combatants.life_state[i] ==
+            game_rules.LIFE_ALIVE
+        srv.fow_entities[i] = netcode.fow.FowEntity(
+            entity_id: int.truncate(i),
+            team: srv.rules.combatants.team[i],
+            active: active,
+            pos_x: srv.rules.combatants.px[i],
+            pos_y: srv.rules.combatants.py[i],
+            pos_z: srv.rules.combatants.pz[i],
+            vel_x: srv.peer_vel_x[i],
+            vel_y: srv.peer_vel_y[i],
+            vel_z: srv.peer_vel_z[i],
+        )
+    }
+    netcode.fow.step_fow_slice(mut srv.fow_engine, srv.fow_flat, srv.fow_entities, now_ms)
+}
+
+// Deterministic zero-alloc ray march against `SWISS WORKS` voxels for RPG-7 / C4 / Frag impact.
+fn raycast_voxel_hit(
+    w: voxel.World,
+    ox: f32,
+    oy: f32,
+    oz: f32,
+    dx: f32,
+    dy: f32,
+    dz: f32,
+    max_dist_m: f32,
+) -> Option[math3d.Vec3] {
+    let mut dist = 0.5f32
+    while float.le(dist, max_dist_m) {
+        let px = ox + dx * dist
+        let py = oy + dy * dist
+        let pz = oz + dz * dist
+        let vx = conquest_map.meters_to_voxel_floor(px)
+        let vy = conquest_map.meters_to_voxel_floor(py)
+        let vz = conquest_map.meters_to_voxel_floor(pz)
+        if vx < 0i32 || vx >= conquest_map.MAP_SIZE_X || vy < 0i32 || vy >=
+            conquest_map.MAP_SIZE_Y || vz < 0i32 || vz >= conquest_map.MAP_SIZE_Z {
+            return None
+        }
+        if voxel.world_is_solid(w, vx, vy, vz) {
+            return Some(math3d.vec3.new(px, py, pz))
+        }
+        dist += RAYCAST_STEP_M
+    }
+    None
+}
+
+// Zero-alloc ray-vs-enemy hit check for ballistic weapons.
+fn find_ballistic_hit_enemy(
+    srv: MatchServer,
+    shooter: u64,
+    ox: f32,
+    oy: f32,
+    oz: f32,
+    dx: f32,
+    dy: f32,
+    dz: f32,
+    max_dist_m: f32,
+) -> (Option[u16], f32) {
+    let s_team = srv.rules.combatants.team[shooter]
+    let mut best_id: Option[u16] = None
+    let mut best_t: f32 = max_dist_m
+    for e in 0u64 .. SERVER_MAX_PLAYERS {
+        if e == shooter || !srv.net_srv.peers[e].active {
+            continue
+        }
+        if srv.rules.combatants.life_state[e] != game_rules.LIFE_ALIVE ||
+            srv.rules.combatants.team[e] == s_team {
+            continue
+        }
+        let ex = srv.rules.combatants.px[e] - ox
+        let ey = (srv.rules.combatants.py[e] + 1.0f32) - oy
+        let ez = srv.rules.combatants.pz[e] - oz
+        let t = ex * dx + ey * dy + ez * dz
+        if float.le(t, 0.0f32) || float.ge(t, best_t) {
+            continue
+        }
+        let px = ex - dx * t
+        let py = ey - dy * t
+        let pz = ez - dz * t
+        let perp_sq = px * px + py * py + pz * pz
+        if float.le(perp_sq, 0.75f32 * 0.75f32) {
+            best_t = t
+            best_id = Some(int.truncate(e))
+        }
+    }
+    (best_id, best_t)
+}
+
+fn push_pending_carve(mut srv: MatchServer, cmd: voxel.VoxelCarveCmd) noalloc {
+    if srv.ch1_q_len < 64u64 {
+        let tail = (srv.ch1_q_head + srv.ch1_q_len) & 63u64
+        srv.ch1_carve_queue[tail] = cmd
+        srv.ch1_q_len += 1u64
+    }
+}
+
+fn pop_pending_carve(mut srv: MatchServer) -> Option[voxel.VoxelCarveCmd] noalloc {
+    if srv.ch1_q_len == 0u64 {
+        return None
+    }
+    let cmd = srv.ch1_carve_queue[srv.ch1_q_head]
+    srv.ch1_q_head = (srv.ch1_q_head + 1u64) & 63u64
+    srv.ch1_q_len -= 1u64
+    Some(cmd)
+}
+
+fn queue_carve_to_active_peers(mut srv: MatchServer, cmd: voxel.VoxelCarveCmd) -> u32 noalloc {
+    let block_id = srv.next_ch1_block_id
+    srv.next_ch1_block_id = int.wrapping_add(srv.next_ch1_block_id, 1u16)
+    let frag = carve_cmd_to_block_fragment(block_id, cmd)
+    let mut queued: u32 = 0u32
+    for pid in 0u64 .. SERVER_MAX_PLAYERS {
+        if srv.net_srv.peers[pid].active {
+            netcode.transport.queue_block_fragment(mut srv.net_srv, int.truncate(pid), frag)
+            queued += 1u32
+        }
+    }
+    queued
+}
+
+fn queue_ch0_to_active_peers(mut srv: MatchServer, ev: netcode.types.ControlEvent) -> u32 noalloc {
+    let mut queued: u32 = 0u32
+    for pid in 0u64 .. SERVER_MAX_PLAYERS {
+        if srv.net_srv.peers[pid].active {
+            if netcode.transport.queue_control_event(mut srv.net_srv, int.truncate(pid), ev) {
+                queued += 1u32
+            }
+        }
+    }
+    queued
+}
+
+fn inner_hot_tick(mut srv: MatchServer, sim_now_ns: u64) -> HotTickReport {
+    srv.net_srv.server_tick = int.wrapping_add(srv.net_srv.server_tick, 1u32)
+    let tick = srv.net_srv.server_tick
+    let dt = srv.rules.dt
+    list.clear(mut srv.tx_batch_buf)
+    list.clear(mut srv.tx_batch_meta)
+    // 1. Consume each active client's input command, update clock-sync queue telemetry, apply
+    //    kinematic movement, and prepare `game_rules.WeaponCmd`.
+    for pid in 0u64 .. SERVER_MAX_PLAYERS {
+        srv.peer_fired_this_tick[pid] = false
+        if !srv.net_srv.peers[pid].active {
+            game_rules.set_weapon_cmd(mut srv.rules, pid, game_rules.idle_weapon_cmd())
+            continue
+        }
+        let cons = netcode.input.consume_server_tick(mut srv.net_srv.peers[pid].input_ring, tick)
+        netcode.clock.record_queue_depth(mut srv.net_srv.peers[pid].queue_mon,
+            cons.queue_depth_ticks)
+        if !cons.starved {
+            srv.peer_ack_input_tick[pid] = cons.cmd.tick
+        }
+        let cmd = cons.cmd
+        srv.peer_yaw[pid] = cmd.yaw_q16
+        srv.peer_pitch[pid] = cmd.pitch_q16
+        let (lx, _ly, lz) = yaw_pitch_to_look(cmd.yaw_q16, 0i16)
+        let fwd_f: f32 = float.from_int(cmd.move_y)
+        let strafe_f: f32 = float.from_int(cmd.move_x)
+        let fwd_in: f32 = fwd_f / 127.0f32
+        let strafe_in: f32 = strafe_f / 127.0f32
+        let sprinting = (cmd.buttons & netcode.types.BTN_SPRINT) != 0u16
+        let cs = game_rules.class_spec(srv.rules.combatants.class_id[pid])
+        let base_speed = (if sprinting {
+            PLAYER_SPRINT_MPS
+        } else {
+            PLAYER_WALK_MPS
+        }) * cs.move_speed_mult
+        let right_x = -lz
+        let right_z = lx
+        let mut vx = (lx * fwd_in + right_x * strafe_in) * base_speed
+        let mut vz = (lz * fwd_in + right_z * strafe_in) * base_speed
+        let speed = float.sqrt(vx * vx + vz * vz)
+        if float.gt(speed, base_speed) && float.gt(speed, 0.001f32) {
+            let scale = base_speed / speed
+            vx *= scale
+            vz *= scale
+        }
+        if srv.rules.combatants.life_state[pid] == game_rules.LIFE_ALIVE {
+            let nx = clamp_f32(srv.rules.combatants.px[pid] + vx * dt, 2.0f32, 126.0f32)
+            let nz = clamp_f32(srv.rules.combatants.pz[pid] + vz * dt, 2.0f32, 126.0f32)
+            let nvx = conquest_map.meters_to_voxel_floor(nx)
+            let nvy = conquest_map.meters_to_voxel_floor(srv.rules.combatants.py[pid])
+            let nvz = conquest_map.meters_to_voxel_floor(nz)
+            if !voxel.world_is_solid(srv.map.world, nvx, nvy, nvz) && !voxel.world_is_solid(
+                srv.map.world, nvx, nvy + 1i32, nvz) {
+                srv.rules.combatants.px[pid] = nx
+                srv.rules.combatants.pz[pid] = nz
+            }
+            srv.peer_vel_x[pid] = vx
+            srv.peer_vel_y[pid] = 0.0f32
+            srv.peer_vel_z[pid] = vz
+            srv.rules.combatants.move_speed_mps[pid] = speed
+            srv.rules.combatants.stance[pid] = if (cmd.buttons & netcode.types.BTN_PRONE) != 0u16 {
+                game_rules.STANCE_PRONE
+            } else if (cmd.buttons & netcode.types.BTN_CROUCH) != 0u16 {
+                game_rules.STANCE_CROUCH
+            } else {
+                game_rules.STANCE_STAND
+            }
+        } else {
+            srv.peer_vel_x[pid] = 0.0f32
+            srv.peer_vel_y[pid] = 0.0f32
+            srv.peer_vel_z[pid] = 0.0f32
+            srv.rules.combatants.move_speed_mps[pid] = 0.0f32
+        }
+        let sw_slot = if cmd.weapon_slot <= game_rules.SLOT_GADGET {
+            cmd.weapon_slot
+        } else {
+            game_rules.SWITCH_NONE
+        }
+        game_rules.set_weapon_cmd(
+            mut srv.rules,
+            pid,
+            game_rules.WeaponCmd(
+                fire: (cmd.buttons & netcode.types.BTN_FIRE) != 0u16,
+                reload: (cmd.buttons & netcode.types.BTN_RELOAD) != 0u16,
+                ads: (cmd.buttons & netcode.types.BTN_ADS) != 0u16,
+                switch_slot: sw_slot,
+            ),
+        )
+        srv.peer_pre_slot[pid] = srv.rules.weapons.active_slot[pid]
+        srv.peer_pre_wpn[pid] = game_rules.active_weapon_id(srv.rules.weapons, pid)
+        srv.peer_pre_mag[pid] = game_rules.active_weapon_mag(srv.rules.weapons, pid)
+    }
+    // 2. Step authoritative Conquest rules, weapons, bleeding, and flag capture transitions.
+    game_rules.step_conquest_tick(mut srv.rules)
+    // 3. Resolve fired shots: explosive RPG-7/C4/Frag carve `SWISS WORKS` voxels + splash damage;
+    //    ballistic shots resolve direct damage via `game_rules.apply_damage`.
+    let mut explosions_triggered: u32 = 0u32
+    for pid in 0u64 .. SERVER_MAX_PLAYERS {
+        if !srv.net_srv.peers[pid].active || srv.rules.combatants.life_state[pid] !=
+            game_rules.LIFE_ALIVE {
+            continue
+        }
+        let post_slot = srv.rules.weapons.active_slot[pid]
+        let post_mag = game_rules.active_weapon_mag(srv.rules.weapons, pid)
+        if post_slot != srv.peer_pre_slot[pid] || post_mag >= srv.peer_pre_mag[pid] {
+            continue
+        }
+        srv.peer_fired_this_tick[pid] = true
+        let wpn_id = srv.peer_pre_wpn[pid]
+        let spec = game_rules.weapon_spec(wpn_id)
+        let ox = srv.rules.combatants.px[pid]
+        let oy = srv.rules.combatants.py[pid] + PLAYER_EYE_HEIGHT_M
+        let oz = srv.rules.combatants.pz[pid]
+        let (dx, dy, dz) = yaw_pitch_to_look(srv.peer_yaw[pid], srv.peer_pitch[pid])
+        if spec.carve.op != game_rules.CARVE_OP_NONE {
+            let max_r = if wpn_id == game_rules.WPN_C4_CHARGE {
+                12.0f32
+            } else {
+                MAX_RAYCAST_DIST_M
+            }
+            if let Some(hit_pos) = raycast_voxel_hit(srv.map.world, ox, oy, oz, dx, dy, dz, max_r) {
+                let outcome = conquest_map.apply_weapon_explosion(
+                    mut srv.map.world,
+                    mut srv.destruction,
+                    srv.map.mats,
+                    wpn_id,
+                    hit_pos,
+                )
+                explosions_triggered += 1u32
+                if outcome.carved {
+                    push_pending_carve(mut srv, outcome.cmd)
+                    srv.fow_world_dirty = true
+                }
+                // Apply explosive splash damage to enemies within blast radius.
+                let splash_r = spec.carve.splash_radius_m
+                let splash_r_sq = splash_r * splash_r
+                let shooter_team = srv.rules.combatants.team[pid]
+                for vid in 0u64 .. SERVER_MAX_PLAYERS {
+                    if !srv.net_srv.peers[vid].active || srv.rules.combatants.life_state[vid] !=
+                        game_rules.LIFE_ALIVE || srv.rules.combatants.team[vid] == shooter_team {
+                        continue
+                    }
+                    let sdx = srv.rules.combatants.px[vid] - hit_pos.x
+                    let sdy = (srv.rules.combatants.py[vid] + 1.0f32) - hit_pos.y
+                    let sdz = srv.rules.combatants.pz[vid] - hit_pos.z
+                    let d_sq = sdx * sdx + sdy * sdy + sdz * sdz
+                    if float.le(d_sq, splash_r_sq) {
+                        let _ = game_rules.apply_damage(
+                            mut srv.rules,
+                            int.truncate(pid),
+                            int.truncate(vid),
+                            wpn_id,
+                            float.sqrt(d_sq),
+                            HitTorso,
+                        )
+                    }
+                }
+            }
+        } else {
+            let (hit_opt, hit_dist) = find_ballistic_hit_enemy(srv, pid, ox, oy, oz, dx, dy, dz,
+                MAX_RAYCAST_DIST_M)
+            if let Some(vid16) = hit_opt {
+                let _ = game_rules.apply_damage(
+                    mut srv.rules,
+                    int.truncate(pid),
+                    vid16,
+                    wpn_id,
+                    hit_dist,
+                    HitTorso,
+                )
+            }
+        }
+    }
+    // 4. Advance A2 structural support-forest collapse solver (zero-alloc budgeted step).
+    if srv.destruction.total_explosions > 0u64 {
+        let _ = conquest_map.step_destruction(mut srv.map.world, mut srv.destruction, 25000u64)
+        let n_col = list.len(srv.destruction.out_carves)
+        for ci in 0u64 .. n_col {
+            let ccmd = srv.destruction.out_carves[ci]
+            push_pending_carve(mut srv, ccmd)
+            srv.fow_world_dirty = true
+        }
+    }
+    // 5. Enqueue reliable Ch 1 12-byte `VoxelCarveCmd` destruction stream (FIFO, 1/tick so
+    //    `netcode` single-slot `ch1_frag` never overwrites an explosion carve with collapse bricks)
+    //    plus Ch 0 combat/flag events.
+    let mut carves_emitted: u32 = 0u32
+    if let Some(pcmd) = pop_pending_carve(mut srv) {
+        let _ = queue_carve_to_active_peers(mut srv, pcmd)
+        carves_emitted += 1u32
+        srv.stats.carves_broadcast += 1u64
+    }
+    let mut ch0_emitted: u32 = 0u32
+    if srv.rules.events.total_pushed > srv.last_event_total_pushed {
+        let delta = srv.rules.events.total_pushed - srv.last_event_total_pushed
+        let emit_n = order.min(delta, srv.rules.events.count)
+        let mut idx = emit_n
+        while idx > 0u64 {
+            idx -= 1u64
+            if let Some(cev) = game_rules.event_ring_latest(srv.rules.events, idx) {
+                let ctrl_ev = combat_event_to_control_event(cev)
+                let _ = queue_ch0_to_active_peers(mut srv, ctrl_ev)
+                ch0_emitted += 1u32
+                srv.stats.ch0_events_broadcast += 1u64
+            }
+        }
+        srv.last_event_total_pushed = srv.rules.events.total_pushed
+    }
+    // 6. Populate `WorldSnapshotRing` and `EntityKinematics` for P3 duel-set + priority scheduler.
+    netcode.baseline.begin_world_tick(mut srv.net_srv.world_ring, tick)
+    for i in 0u64 .. SERVER_MAX_PLAYERS {
+        let active = srv.net_srv.peers[i].active
+        let (lx, ly, lz) = yaw_pitch_to_look(srv.peer_yaw[i], srv.peer_pitch[i])
+        srv.kinematics[i] = netcode.priority.EntityKinematics(
+            pos_x: srv.rules.combatants.px[i],
+            pos_y: srv.rules.combatants.py[i],
+            pos_z: srv.rules.combatants.pz[i],
+            vel_x: srv.peer_vel_x[i],
+            vel_y: srv.peer_vel_y[i],
+            vel_z: srv.peer_vel_z[i],
+            look_x: lx,
+            look_y: ly,
+            look_z: lz,
+            team: srv.rules.combatants.team[i],
+            squad: srv.rules.combatants.squad_id[i],
+            vehicle_id: 0u16,
+            active: active,
+            fired_or_damaged: srv.peer_fired_this_tick[i] ||
+                srv.rules.combatants.in_combat_ticks[i] > 0u16,
+            vehicle_changed: false,
+        )
+        let hp_clamped: u16 = if srv.rules.combatants.hp[i] < 0i32 {
+            0u16
+        } else if srv.rules.combatants.hp[i] > 255i32 {
+            255u16
+        } else {
+            int.narrow(srv.rules.combatants.hp[i])
+        }
+        let stance_u16: u16 = int.widen(srv.rules.combatants.stance[i] & 3u8)
+        let life_u16: u16 = int.widen(srv.rules.combatants.life_state[i] & 3u8)
+        let ash: u16 = hp_clamped | (stance_u16 << 8u16) | (life_u16 << 10u16)
+        let st = netcode.types.NetEntityState(
+            pos_x_mm: f32_to_mm(srv.rules.combatants.px[i]),
+            pos_y_mm: f32_to_mm(srv.rules.combatants.py[i]),
+            pos_z_mm: f32_to_mm(srv.rules.combatants.pz[i]),
+            vel_x_cms: f32_to_cms(srv.peer_vel_x[i]),
+            vel_y_cms: f32_to_cms(srv.peer_vel_y[i]),
+            vel_z_cms: f32_to_cms(srv.peer_vel_z[i]),
+            yaw_pitch: netcode.types.pack_yaw_pitch(srv.peer_yaw[i], srv.peer_pitch[i]),
+            anim_stance_health: ash,
+            vehicle_seat: 0u16,
+            event_seq_type: if srv.peer_fired_this_tick[i] {
+                1u16
+            } else {
+                0u16
+            },
+        )
+        netcode.baseline.set_world_entity(mut srv.net_srv.world_ring, tick, int.truncate(i), st)
+    }
+    // 7. Build & AEAD-seal `<= 1,200 B` snapshots for all active clients into `tx_batch_buf`.
+    let mut snapshots_built: u32 = 0u32
+    let mut max_dgram: u64 = 0u64
+    for pid in 0u64 .. SERVER_MAX_PLAYERS {
+        if !srv.net_srv.peers[pid].active {
+            continue
+        }
+        let pid16: u16 = int.truncate(pid)
+        let hp_u8: u8 = if srv.rules.combatants.hp[pid] < 0i32 {
+            0u8
+        } else if srv.rules.combatants.hp[pid] > 255i32 {
+            255u8
+        } else {
+            int.narrow(srv.rules.combatants.hp[pid])
+        }
+        let cd_u8: u8 = if srv.rules.weapons.fire_cooldown_ticks[pid] > 63u16 {
+            63u8
+        } else {
+            int.truncate(srv.rules.weapons.fire_cooldown_ticks[pid])
+        }
+        let own = netcode.types.OwnPlayerState(
+            ack_input_tick: srv.peer_ack_input_tick[pid],
+            pos_x_mm: f32_to_mm(srv.rules.combatants.px[pid]),
+            pos_y_mm: f32_to_mm(srv.rules.combatants.py[pid]),
+            pos_z_mm: f32_to_mm(srv.rules.combatants.pz[pid]),
+            vel_x_cms: f32_to_cms(srv.peer_vel_x[pid]),
+            vel_y_cms: f32_to_cms(srv.peer_vel_y[pid]),
+            vel_z_cms: f32_to_cms(srv.peer_vel_z[pid]),
+            stance_flags: int.widen(srv.rules.combatants.stance[pid]),
+            vehicle_id: 0u16,
+            seat_idx: 0u8,
+            health: hp_u8,
+            ammo: game_rules.active_weapon_mag(srv.rules.weapons, pid),
+            fire_cooldown_ticks: cd_u8,
+            teleport_seq: 0u8,
+            veh_pos_x_mm: 0i32,
+            veh_pos_y_mm: 0i32,
+            veh_pos_z_mm: 0i32,
+            veh_vel_x_cms: 0i16,
+            veh_vel_y_cms: 0i16,
+            veh_vel_z_cms: 0i16,
+            veh_yaw_q16: 0u16,
+        )
+        let build_res = netcode.transport.server_build_snapshot_plain(
+            mut srv.net_srv,
+            pid16,
+            sim_now_ns,
+            own,
+            srv.kinematics,
+            srv.fow_engine.matrix.bits,
+            srv.use_fow,
+            SERVER_MAX_PLAYERS,
+        )
+        let Ok((pkt_seq, plain_len, _)) = build_res else {
+            continue
+        }
+        if plain_len == 0u64 {
+            continue
+        }
+        let crypto_opt = replace(mut srv.peer_crypto[pid], None)
+        let Some(take cr_r) = take crypto_opt else {
+            continue
+        }
+        let mut cr = take cr_r
+        let seal_res = netcode.transport.server_seal_snapshot(
+            mut srv.net_srv,
+            mut cr.sealer,
+            pid16,
+            pkt_seq,
+        )
+        srv.peer_crypto[pid] = Some(take cr)
+        let Ok(wlen) = seal_res else {
+            continue
+        }
+        if wlen > SERVER_MAX_DATAGRAM_BYTES {
+            continue
+        }
+        let at = list.len(srv.tx_batch_buf)
+        for bi in 0u64 .. wlen {
+            let _ = list.push_within(mut srv.tx_batch_buf, srv.net_srv.scratch.sealed[bi])
+        }
+        let _ = list.push_within(
+            mut srv.tx_batch_meta,
+            UdpTx(to: srv.net_srv.peers[pid].peer_addr, at: at, len: wlen, ecn: 0u8),
+        )
+        snapshots_built += 1u32
+        if wlen > max_dgram {
+            max_dgram = wlen
+        }
+    }
+    HotTickReport(
+        server_tick: tick,
+        active_players: srv.active_players,
+        snapshots_built: snapshots_built,
+        max_datagram_bytes: max_dgram,
+        carves_emitted: carves_emitted,
+        ch0_events_emitted: ch0_emitted,
+        explosions_triggered: explosions_triggered,
+        bound_zero_ok: true,
+    )
+}
+
+// Runs one authoritative server tick: enforces `bound bytes 0` over the entire inner simulation +
+// snapshot-encode + AEAD-seal hot path, then flushes batched UDP datagrams over `host.udp_send`.
+// Hirsel gap (Runtime 9106): fixed-rate server tick pacing between calls uses `host.sleep_until`;
+// sub-ms sleep precision from Runtime 9106 will tighten 120 Hz (8.33 ms) jitter on live hosts.
+pub fn server_step_and_send_tick(mut srv: MatchServer, clk: Clock) -> HotTickReport waits {
+    let real_now = host.mono_ns(clk)
+    let tick_u64: u64 = int.widen(srv.net_srv.server_tick)
+    let next_tick_u64: u64 = tick_u64 + 1u64
+    let sim_now_ns = order.max(real_now, srv.match_start_ns + next_tick_u64 * srv.tick_dt_ns)
+    let bounded = bound bytes 0 {
+        inner_hot_tick(mut srv, sim_now_ns)
+    }
+    let report = match bounded {
+        Ok(r) => r,
+        Error(_) => {
+            srv.stats.bound_zero_refusals += 1u64
+            HotTickReport(
+                server_tick: srv.net_srv.server_tick,
+                active_players: srv.active_players,
+                snapshots_built: 0u32,
+                max_datagram_bytes: 0u64,
+                carves_emitted: 0u32,
+                ch0_events_emitted: 0u32,
+                explosions_triggered: 0u32,
+                bound_zero_ok: false,
+            )
+        },
+    }
+    // Flush sealed snapshots in bounded `host.udp_send` batches (<= 64 packets/batch).
+    let total_tx = list.len(srv.tx_batch_meta)
+    let mut off: u64 = 0u64
+    while off < total_tx {
+        let chunk_end = order.min(off + 64u64, total_tx)
+        list.clear(mut srv.tx_chunk_meta)
+        for i in off .. chunk_end {
+            let _ = list.push_within(mut srv.tx_chunk_meta, srv.tx_batch_meta[i])
+        }
+        if let Ok(sent) = host.udp_send(mut srv.sock, srv.tx_batch_buf, srv.tx_chunk_meta, Never) {
+            srv.stats.snapshots_sent += sent
+        }
+        off = chunk_end
+    }
+    if report.max_datagram_bytes > srv.stats.max_datagram_sent {
+        srv.stats.max_datagram_sent = report.max_datagram_bytes
+    }
+    report
+}

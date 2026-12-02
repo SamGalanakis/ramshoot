@@ -1,0 +1,396 @@
+// Ramshoot Authoritative UDP Match Server — Wire Protocol Extensions over `hirsel.ai/netcode`.
+// Reuses `hirsel.ai/netcode` packet types, SipHash-2-4 stateless cookies, 256-slot replay rings,
+// AEAD `packet.Sealer`/`packet.Opener`, bitpack codecs, Ch 0 `ControlEvent`, and Ch 1 `BlockFragment`
+// without duplicating any netcode framing logic.
+pub const SERVER_MAX_PLAYERS: u64 = 254u64
+
+pub const SERVER_MAX_DATAGRAM_BYTES: u64 = 1200u64
+
+pub const SERVER_DOWNLINK_BPS: u64 = 72000u64
+
+pub const SERVER_BURST_CAP_BYTES: u64 = 2400u64
+
+pub const SERVER_CH0_BUDGET_BYTES: u64 = 192u64
+
+pub const SERVER_CH1_BUDGET_BYTES: u64 = 256u64
+
+pub const SERVER_DUEL_SET_MAX: u64 = 16u64
+
+pub const SERVER_MAX_REWIND_MS: u64 = 180u64
+
+pub const SERVER_FOW_HZ: u32 = 30u32
+
+pub const SERVER_FOW_PERSIST_MS: u64 = 200u64
+
+pub const SERVER_MAP_DISPLAY_NAME: String = "SWISS WORKS (A3)"
+
+pub const VOXEL_CARVE_WIRE_BYTES: u64 = 12u64
+
+// Connect handshake rejection codes carried in PKT_CONNECT_RESP.
+pub const REJECT_NONE: u8 = 0u8
+
+pub const REJECT_BAD_COOKIE: u8 = 1u8
+
+pub const REJECT_INVALID_TICKET: u8 = 2u8
+
+pub const REJECT_MATCH_FULL: u8 = 3u8
+
+pub const REJECT_BAD_PACKET: u8 = 4u8
+
+// Ch 0 ControlEvent kind tags matching game_rules.event_kind_to_u8 plus server explosion event.
+pub const CH0_EV_KILL: u8 = 0u8
+
+pub const CH0_EV_DOWNED: u8 = 1u8
+
+pub const CH0_EV_REVIVE: u8 = 2u8
+
+pub const CH0_EV_FLAG_CAPTURED: u8 = 3u8
+
+pub const CH0_EV_FLAG_LOST: u8 = 4u8
+
+pub const CH0_EV_VEHICLE_DESTROYED: u8 = 5u8
+
+pub const CH0_EV_SQUAD_ORDER_COMPLETED: u8 = 6u8
+
+pub const CH0_EV_EXPLOSION: u8 = 7u8
+
+pub const CONNECT_REQ_FIXED_BYTES: u64 = 21u64
+
+pub const CONNECT_RESP_BYTES: u64 = 27u64
+
+pub fn ramshoot_net_config(tick_hz: u32) -> netcode.types.NetConfig {
+    let hz = if tick_hz == 0u32 {
+        60u32
+    } else {
+        tick_hz
+    }
+    netcode.types.NetConfig(
+        max_entities: SERVER_MAX_PLAYERS,
+        tick_hz: hz,
+        max_datagram_bytes: SERVER_MAX_DATAGRAM_BYTES,
+        downlink_bps: SERVER_DOWNLINK_BPS,
+        burst_cap_bytes: SERVER_BURST_CAP_BYTES,
+        ch0_budget_bytes: SERVER_CH0_BUDGET_BYTES,
+        ch1_budget_bytes: SERVER_CH1_BUDGET_BYTES,
+        duel_set_max: SERVER_DUEL_SET_MAX,
+        max_rewind_ms: SERVER_MAX_REWIND_MS,
+        fow_hz: SERVER_FOW_HZ,
+        fow_persist_ms: SERVER_FOW_PERSIST_MS,
+    )
+}
+
+// Application-level PKT_CONNECT_REQ payload (carries SipHash cookie + signed Fleet JoinTicket).
+pub type ConnectRequest: send {
+    client_nonce: u64,
+    cookie: u64,
+    desired_team: u8,
+    desired_class: u8,
+    ticket: fleet_control.JoinTicket,
+}
+
+// Application-level PKT_CONNECT_RESP payload (27 bytes fixed).
+pub type ConnectResponse: key + send + cross {
+    accepted: bool,
+    reject_reason: u8,
+    client_nonce: u64,
+    server_nonce: u64,
+    client_id: u16,
+    conn_id: u16,
+    server_tick: u32,
+}
+
+fn push_u16_le(mut out: Bytes, v: u16) noalloc {
+    let _ = list.push_within(mut out, int.truncate(v & 255u16))
+    let _ = list.push_within(mut out, int.truncate((v >> 8u16) & 255u16))
+}
+
+fn push_u32_le(mut out: Bytes, v: u32) noalloc {
+    for s in 0u32 .. 4u32 {
+        let _ = list.push_within(mut out, int.truncate((v >> (s * 8u32)) & 255u32))
+    }
+}
+
+fn push_u64_le(mut out: Bytes, v: u64) noalloc {
+    for s in 0u64 .. 8u64 {
+        let _ = list.push_within(mut out, int.truncate((v >> (s * 8u64)) & 255u64))
+    }
+}
+
+fn read_u16_le(src: Bytes, at: u64) -> u16 noalloc {
+    let b0: u16 = int.widen(src[at])
+    let b1: u16 = int.widen(src[at + 1u64])
+    b0 | (b1 << 8u16)
+}
+
+fn read_u32_le(src: Bytes, at: u64) -> u32 noalloc {
+    let b0: u32 = int.widen(src[at])
+    let b1: u32 = int.widen(src[at + 1u64])
+    let b2: u32 = int.widen(src[at + 2u64])
+    let b3: u32 = int.widen(src[at + 3u64])
+    b0 | (b1 << 8u32) | (b2 << 16u32) | (b3 << 24u32)
+}
+
+fn read_u64_le(src: Bytes, at: u64) -> u64 noalloc {
+    list.word_le(src, at)
+}
+
+pub fn encode_connect_request(mut out: Bytes, req: ConnectRequest) -> Result[u64, String] {
+    list.clear(mut out)
+    let mut ticket_bytes: Bytes = list.with_capacity(256u64)
+    let codec: std.codec.Codec[fleet_control.JoinTicket] = std.codec.of()
+    let Ok(()) = std.codec.encode(codec, mut ticket_bytes, clone(req.ticket)) else {
+        return Error("failed to encode JoinTicket")
+    }
+    let tlen = list.len(ticket_bytes)
+    let total = CONNECT_REQ_FIXED_BYTES + tlen
+    if total > SERVER_MAX_DATAGRAM_BYTES || tlen > 65535u64 {
+        return Error("ConnectRequest exceeds MTU")
+    }
+    list.reserve(mut out, total)
+    let _ = list.push_within(mut out, netcode.types.PKT_CONNECT_REQ)
+    push_u64_le(mut out, req.client_nonce)
+    push_u64_le(mut out, req.cookie)
+    let _ = list.push_within(mut out, req.desired_team)
+    let _ = list.push_within(mut out, req.desired_class)
+    push_u16_le(mut out, int.truncate(tlen))
+    for i in 0u64 .. tlen {
+        let _ = list.push_within(mut out, ticket_bytes[i])
+    }
+    Ok(list.len(out))
+}
+
+pub fn decode_connect_request(src: Bytes) -> Result[ConnectRequest, String] {
+    let n = list.len(src)
+    if n < CONNECT_REQ_FIXED_BYTES || n > SERVER_MAX_DATAGRAM_BYTES {
+        return Error("ConnectRequest length out of bounds")
+    }
+    if src[0] != netcode.types.PKT_CONNECT_REQ {
+        return Error("unexpected packet type for ConnectRequest")
+    }
+    let client_nonce = read_u64_le(src, 1u64)
+    let cookie = read_u64_le(src, 9u64)
+    let desired_team = src[17]
+    let desired_class = src[18]
+    let tlen: u64 = int.widen(read_u16_le(src, 19u64))
+    if CONNECT_REQ_FIXED_BYTES + tlen != n {
+        return Error("ConnectRequest ticket length mismatch")
+    }
+    let ticket_slice = list.slice(src, CONNECT_REQ_FIXED_BYTES, n)
+    let codec: std.codec.Codec[fleet_control.JoinTicket] = std.codec.of()
+    let Ok(take ticket) = std.codec.decode(codec, ticket_slice) else {
+        return Error("failed to decode JoinTicket")
+    }
+    Ok(ConnectRequest(
+        client_nonce: client_nonce,
+        cookie: cookie,
+        desired_team: desired_team,
+        desired_class: desired_class,
+        ticket: take ticket,
+    ))
+}
+
+pub fn encode_connect_response(mut out: Bytes, resp: ConnectResponse) -> Result[u64, String] {
+    list.clear(mut out)
+    if list.capacity(out) < CONNECT_RESP_BYTES {
+        list.reserve(mut out, CONNECT_RESP_BYTES)
+    }
+    let _ = list.push_within(mut out, netcode.types.PKT_CONNECT_RESP)
+    let _ = list.push_within(mut out, if resp.accepted {
+        1u8
+    } else {
+        0u8
+    })
+    let _ = list.push_within(mut out, resp.reject_reason)
+    push_u64_le(mut out, resp.client_nonce)
+    push_u64_le(mut out, resp.server_nonce)
+    push_u16_le(mut out, resp.client_id)
+    push_u16_le(mut out, resp.conn_id)
+    push_u32_le(mut out, resp.server_tick)
+    Ok(list.len(out))
+}
+
+pub fn decode_connect_response(src: Bytes) -> Result[ConnectResponse, String] {
+    if list.len(src) < CONNECT_RESP_BYTES {
+        return Error("ConnectResponse truncated")
+    }
+    if src[0] != netcode.types.PKT_CONNECT_RESP {
+        return Error("unexpected packet type for ConnectResponse")
+    }
+    let accepted = src[1] != 0u8
+    let reject_reason = src[2]
+    let client_nonce = read_u64_le(src, 3u64)
+    let server_nonce = read_u64_le(src, 11u64)
+    let client_id = read_u16_le(src, 19u64)
+    let conn_id = read_u16_le(src, 21u64)
+    let server_tick = read_u32_le(src, 23u64)
+    Ok(ConnectResponse(
+        accepted: accepted,
+        reject_reason: reject_reason,
+        client_nonce: client_nonce,
+        server_nonce: server_nonce,
+        client_id: client_id,
+        conn_id: conn_id,
+        server_tick: server_tick,
+    ))
+}
+
+// Derives a 16-byte AEAD session token from the Fleet-authenticated ticket MAC plus handshake
+// nonces, fed directly into `netcode.wire.make_token_crypto_pair`.
+pub fn derive_session_token(
+    ticket_mac: Inline[u8, 32],
+    client_nonce: u64,
+    server_nonce: u64,
+) -> Bytes {
+    let mut h = std.sha256.start()
+    let domain = b"ramshoot.udp.session.v1"
+    for i in 0u64 .. list.len(domain) {
+        std.sha256.add_byte(mut h, domain[i])
+    }
+    for i in 0u64 .. 32u64 {
+        std.sha256.add_byte(mut h, ticket_mac[i])
+    }
+    for s in 0u64 .. 8u64 {
+        std.sha256.add_byte(mut h, int.truncate((client_nonce >> (s * 8u64)) & 255u64))
+    }
+    for s in 0u64 .. 8u64 {
+        std.sha256.add_byte(mut h, int.truncate((server_nonce >> (s * 8u64)) & 255u64))
+    }
+    let digest = std.sha256.finish(h)
+    let mut token: Bytes = list.with_capacity(16u64)
+    for i in 0u64 .. 16u64 {
+        let _ = list.push_within(mut token, digest[i])
+    }
+    take token
+}
+
+// Packs a 12-byte `voxel.VoxelCarveCmd` into canonical little-endian wire bytes (zero-alloc).
+pub fn encode_voxel_carve_cmd(cmd: voxel.VoxelCarveCmd) -> Inline[u8, 12] noalloc {
+    let mut out: Inline[u8, 12] =[0u8; 12]
+    let xu: u16 = int.truncate(cmd.x)
+    let yu: u16 = int.truncate(cmd.y)
+    let zu: u16 = int.truncate(cmd.z)
+    out[0] = cmd.op
+    out[1] = cmd.param
+    out[2] = int.truncate(cmd.flags & 255u16)
+    out[3] = int.truncate((cmd.flags >> 8u16) & 255u16)
+    out[4] = int.truncate(xu & 255u16)
+    out[5] = int.truncate((xu >> 8u16) & 255u16)
+    out[6] = int.truncate(yu & 255u16)
+    out[7] = int.truncate((yu >> 8u16) & 255u16)
+    out[8] = int.truncate(zu & 255u16)
+    out[9] = int.truncate((zu >> 8u16) & 255u16)
+    out[10] = int.truncate(cmd.seq & 255u16)
+    out[11] = int.truncate((cmd.seq >> 8u16) & 255u16)
+    out
+}
+
+pub fn decode_voxel_carve_cmd(buf: Inline[u8, 4096], total_bytes: u32) -> Option[
+    voxel.VoxelCarveCmd] noalloc {
+    if total_bytes < 12u32 {
+        return None
+    }
+    let op = buf[0]
+    let param = buf[1]
+    let flags: u16 = (int.widen(buf[2]) : u16) | ((int.widen(buf[3]) : u16) << 8u16)
+    let xu: u16 = (int.widen(buf[4]) : u16) | ((int.widen(buf[5]) : u16) << 8u16)
+    let yu: u16 = (int.widen(buf[6]) : u16) | ((int.widen(buf[7]) : u16) << 8u16)
+    let zu: u16 = (int.widen(buf[8]) : u16) | ((int.widen(buf[9]) : u16) << 8u16)
+    let seq: u16 = (int.widen(buf[10]) : u16) | ((int.widen(buf[11]) : u16) << 8u16)
+    Some(voxel.VoxelCarveCmd(
+        op: op,
+        param: param,
+        flags: flags,
+        x: int.truncate(xu),
+        y: int.truncate(yu),
+        z: int.truncate(zu),
+        seq: seq,
+    ))
+}
+
+// Wraps a 12-byte `voxel.VoxelCarveCmd` into a single-fragment Ch 1 `BlockFragment` (zero-alloc).
+pub fn carve_cmd_to_block_fragment(
+    block_id: u16,
+    cmd: voxel.VoxelCarveCmd,
+) -> netcode.types.BlockFragment noalloc {
+    let raw = encode_voxel_carve_cmd(cmd)
+    let mut frag = netcode.types.empty_block_fragment()
+    frag.block_id = block_id
+    frag.frag_idx = 0u8
+    frag.frag_count = 1u8
+    frag.payload_len = 12u16
+    for i in 0u64 .. 12u64 {
+        frag.payload[i] = raw[i]
+    }
+    frag
+}
+
+// Translates a `game_rules.CombatEvent` into a fixed 16-byte Ch 0 `netcode.types.ControlEvent`.
+pub fn combat_event_to_control_event(ev: game_rules.CombatEvent) -> netcode.types.ControlEvent {
+    let hs_bit: u8 = if ev.headshot {
+        16u8
+    } else {
+        0u8
+    }
+    netcode.types.ControlEvent(
+        seq: int.truncate(ev.seq),
+        kind: game_rules.event_kind_to_u8(ev.kind),
+        flags: (ev.team & 15u8) | hs_bit,
+        actor_id: ev.actor_id,
+        target_id: ev.target_id,
+        param_a: int.widen(ev.weapon_or_flag_id),
+        param_b: ev.tick,
+    )
+}
+
+// Hirsel gap: `hirsel.ai/netcode` `transport.client_handle_snapshot_payload` parses Ch 0
+// `ControlEvent` records and increments `cli.ch0_received`, but discards the decoded event
+// structs instead of retaining a ring buffer on `NetClient`. Provide a zero-alloc inspector
+// using `netcode.wire`'s public readers so clients/laws can inspect Ch 0 & Ch 1 payloads.
+pub type DecodedSnapshotChannels: send + cross {
+    snap_hdr: netcode.types.SnapshotHeader,
+    own: netcode.types.OwnPlayerState,
+    ch0_count: u8,
+    ch0_events: Inline[netcode.types.ControlEvent, 16],
+    has_ch1: bool,
+    ch1_frag: netcode.types.BlockFragment,
+}
+
+pub fn inspect_snapshot_channels(plain: Bytes, pkt_seq: u32) -> Result[DecodedSnapshotChannels,
+    netcode.types.WireError] noalloc {
+    let mut r = bitpack.reader(plain)
+    let _ = netcode.wire.read_ack_header(mut r, pkt_seq)?
+    let snap_hdr = netcode.wire.read_snapshot_header(mut r)?
+    let own = netcode.wire.read_own_player_state(mut r)?
+    let ch0_n = netcode.wire.read_sym(mut r, bitpack.model(int.widen(netcode.types.MODEL_CH_COUNT),
+        15u64))?
+    let has_ch1 = netcode.wire.read_sym(mut r, bitpack.model(int.widen(
+        netcode.types.MODEL_BOOL_FLAG), 1u64))? != 0u64
+    let mut evs: Inline[netcode.types.ControlEvent, 16] =[netcode.types.empty_control_event(); 16]
+    for i in 0u64 .. ch0_n {
+        let ev = netcode.wire.read_control_event(mut r)?
+        if i < 16u64 {
+            evs[i] = ev
+        }
+    }
+    let ch1_frag = if has_ch1 {
+        netcode.wire.read_block_fragment(mut r)?
+    } else {
+        netcode.types.empty_block_fragment()
+    }
+    Ok(DecodedSnapshotChannels(
+        snap_hdr: snap_hdr,
+        own: own,
+        ch0_count: int.truncate(ch0_n),
+        ch0_events: evs,
+        has_ch1: has_ch1,
+        ch1_frag: ch1_frag,
+    ))
+}
+
+pub fn format_addr_endpoint(addr: Addr) -> String {
+    let mut out = string.with_capacity(64u64)
+    net.push_ip(mut out, addr.ip)
+    string.push(mut out, ":")
+    string.push_u64(mut out, int.widen(addr.port))
+    take out
+}
