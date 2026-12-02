@@ -75,6 +75,39 @@ The eight-shard run measured 4.122 ms p99 and 5.950 ms max against the 8.33 ms b
 
 ## 5. Dedicated-socket loopback soak
 
-The release server law opened 254 authenticated client sockets and exercised 12 ticks against a 120 Hz schedule. All 3,048 inputs arrived and all 3,048 snapshots decoded on their destination sockets. The largest datagram was 1,200 B, with zero drops and zero `bound bytes 0` refusals.
+The release law opened 254 authenticated UDP client sockets and exercised 12 ticks at 120 Hz
+with eight persistent server shards. All 3,048 inputs arrived and all 3,048 snapshots decoded
+on their destination sockets. Peak datagram size was 1,200 B. There were zero drops and
+zero `bound bytes 0` refusals.
 
-The live server missed its 8.33 ms tick budget. On shielded CPU 16, processing inputs, stepping the match and sending snapshots took 31.332 ms on average and 34.609 ms at worst. An instrumented run measured 4.8–7.4 ms for player movement, 21.1–25.8 ms for snapshot encoding and sealing, and 1.3–1.5 ms for UDP sends. The live match runs these stages serially. The sharded timings above measure the headless simulation.
+Measured on the Ryzen 9 5950X with Hirsel `fe47a88f`, LLVM `--release`, and shielded CPUs
+`16-23,28` with a 2 GiB memory cap. The gate measures server wall time from input ingestion
+through the final UDP send. It requires p99 strictly below 8.33 ms.
+
+| Stage | p50 (ms) | p95 (ms) | p99 (ms) | Max (ms) |
+|---|---:|---:|---:|---:|
+| Authenticated UDP ingress | 0.361 | 0.427 | 0.427 | 0.427 |
+| Movement prep, step and merge | 1.609 | 1.832 | 1.832 | 1.832 |
+| Gameplay and snapshot preparation | 0.362 | 0.423 | 0.423 | 0.423 |
+| Snapshot encoding, AEAD and handoffs | 2.981 | 3.429 | 3.429 | 3.429 |
+| UDP sends | 1.306 | 1.388 | 1.388 | 1.388 |
+| **Total** | **6.502** | **7.467** | **7.467** | **7.467** |
+
+The slowest movement shard per tick took 1.474 ms at p50 and 1.599 ms at max. The slowest
+snapshot shard took 3.424 ms at p50 and 3.556 ms at max. The lead sends finished batches while
+other shards still encode. The snapshot row excludes time the lead spends in UDP sends.
+Nearest-rank p95 and p99 both select the slowest of the 12 ticks.
+
+Run the gate with the pinned Hirsel binary under the shared timing shield on the benchmark host.
+
+```sh
+HIRSEL=$(readlink -f /workspace/code/ramshoot-toolchain/CURRENT)
+timing=/workspace/code/hirsellang/core/tools/timing_shield.py
+python3 "$timing" run --also 4-7,12,20-23,28 -- \
+  python3 "$timing" scope 2147483648 -- taskset -c 16-23,28 \
+  python3 server/check_live_soak.py --hirsel "$HIRSEL"
+```
+
+The check runs `hirsel test server --release --rerun --exact
+ramshoot.ai/server@0/server/law_3_254_bot_loopback_udp_soak` and enforces the timing threshold
+on the executed law's output.

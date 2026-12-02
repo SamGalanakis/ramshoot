@@ -25,17 +25,13 @@ pub const VEHICLE_ENTER_RADIUS_M: f32 = 6.5f32
 
 pub const TANK_HE_SPLASH_RADIUS_M: f32 = 7.0f32
 
-// Per-peer AEAD crypto resources (linear resource container stored in a preallocated 254-slot list).
-pub type PeerCrypto {
-    sealer: packet.Sealer,
-    opener: packet.Opener,
-}
-
 pub type MatchServerConfig: send {
     match_id: u64,
     seed: u64,
     zone: String,
     tick_hz: u32,
+    // Zero selects the default. One runs on the lead unit. Two through eight spawn workers.
+    shards: u64,
     bind_addr: Addr,
     cookie_k0: u64,
     cookie_k1: u64,
@@ -52,6 +48,12 @@ pub type HotTickReport: key + send + cross {
     ch0_events_emitted: u32,
     explosions_triggered: u32,
     bound_zero_ok: bool,
+    movement_ns: u64,
+    movement_worker_ns: u64,
+    gameplay_ns: u64,
+    snapshots_ns: u64,
+    snapshot_worker_ns: u64,
+    udp_ns: u64,
 }
 
 pub type ServerStats: key + send + cross {
@@ -120,8 +122,20 @@ pub type MatchServer {
     ticket_key: Bytes,
     server_nonce_seq: u64,
     sock: UdpSocket,
-    net_srv: netcode.transport.NetServer,
-    peer_crypto: List[Option[PeerCrypto]],
+    server_tick: u32,
+    cookie_k0: u64,
+    cookie_k1: u64,
+    peers: List[netcode.transport.ServerPeer],
+    peer_session: Inline[u64, 254],
+    openers: List[Option[packet.Opener]],
+    encoder: Option[ShardEncoder],
+    shards: List[MatchShard],
+    shard_span: u64,
+    extra_shards: u64,
+    movement: Inline[Option[CapsuleStep], 254],
+    movement_carves: u64,
+    snapshot: SnapshotFrame,
+    batch: DatagramBatch,
     active_players: u16,
     peer_yaw: Inline[u16, 254],
     peer_pitch: Inline[i16, 254],
@@ -155,7 +169,6 @@ pub type MatchServer {
     fow_entities: List[netcode.fow.FowEntity],
     use_fow: bool,
     fow_world_dirty: bool,
-    kinematics: List[netcode.priority.EntityKinematics],
     carve_journal: List[voxel.VoxelCarveCmd],
     carve_cursors: Inline[CarveCursor, 254],
     conquest_sync_cursor: u8,
@@ -164,9 +177,6 @@ pub type MatchServer {
     voip_recv_talkers: List[Inline[u16, 6]],
     voip_recv_ticks: List[Inline[u32, 6]],
     voip_tx_plain: Bytes,
-    voip_tx_sealed: Bytes,
-    voip_tx_buf: Bytes,
-    voip_tx_meta: List[UdpTx],
     rx_buf: Bytes,
     rx_pkts: List[UdpPacket],
     rx_pkt_scratch: Bytes,
@@ -174,8 +184,6 @@ pub type MatchServer {
     empty_extra: Bytes,
     ctrl_tx_buf: Bytes,
     ctrl_tx_meta: List[UdpTx],
-    tx_batch_buf: Bytes,
-    tx_batch_meta: List[UdpTx],
     tx_chunk_meta: List[UdpTx],
     last_event_total_pushed: u64,
     stats: ServerStats,
@@ -230,6 +238,7 @@ fn next_aux_ch0_seq(mut srv: MatchServer) -> u16 noalloc {
 pub fn new_match_server(
     network: Net,
     clk: Clock,
+    tasks: Tasks,
     cfg: MatchServerConfig,
 ) -> Result[MatchServer, NetError] waits {
     let hz = if cfg.tick_hz == 0u32 {
@@ -242,13 +251,49 @@ pub fn new_match_server(
     let opts = UdpOptions(slots: SERVER_UDP_SLOTS, slot_bytes: SERVER_UDP_SLOT_BYTES,
         recv_bytes: SERVER_UDP_KERNEL_BUFFER_BYTES, send_bytes: SERVER_UDP_KERNEL_BUFFER_BYTES)
     let (take sock, bound_addr) = host.udp_bind(network, cfg.bind_addr, opts)?
-    let net_cfg = ramshoot_net_config(hz)
+    let shards = if cfg.shards == 0u64 {
+        DEFAULT_MATCH_SHARDS
+    } else {
+        cfg.shards
+    }
+    if shards > DEFAULT_MATCH_SHARDS {
+        return Error(Refused)
+    }
+    let base_span = SERVER_MAX_PLAYERS / shards
+    let extra_shards = SERVER_MAX_PLAYERS % shards
     let full_slice = netcode.types.ViewerSlice(start: 0u64, end: SERVER_MAX_PLAYERS)
-    let net_srv = result.unwrap(netcode.transport.new_net_server(net_cfg, full_slice, cfg.cookie_k0,
-        cfg.cookie_k1))
-    let mut peer_crypto: List[Option[PeerCrypto]] = list.with_capacity(SERVER_MAX_PLAYERS)
-    for _ in 0u64 .. SERVER_MAX_PLAYERS {
-        list.push(mut peer_crypto, None)
+    let mut workers: List[MatchShard] = list.with_capacity(if shards == 1u64 {
+        0u64
+    } else {
+        shards
+    })
+    let mut encoder: Option[ShardEncoder] = None
+    if shards == 1u64 {
+        encoder = Some(new_shard_encoder(hz, full_slice))
+    } else {
+        let mut start = 0u64
+        for i in 0u64 .. shards {
+            let span = base_span + (if i < extra_shards {
+                1u64
+            } else {
+                0u64
+            })
+            let slice = netcode.types.ViewerSlice(start: start, end: start + span)
+            match new_match_shard(tasks, clk, cfg.seed, hz, slice, i, shards) {
+                Ok(take worker) => list.push(mut workers, take worker),
+                Error(e) => {
+                    close_match_shards(take workers)
+                    return Error(e)
+                },
+            }
+            start += span
+        }
+    }
+    let mut peers: List[netcode.transport.ServerPeer] = list.with_capacity(SERVER_MAX_PLAYERS)
+    let mut openers: List[Option[packet.Opener]] = list.with_capacity(SERVER_MAX_PLAYERS)
+    for i in 0u64 .. SERVER_MAX_PLAYERS {
+        list.push(mut peers, netcode.transport.empty_server_peer(int.truncate(i)))
+        list.push(mut openers, None)
     }
     let map = conquest_map.generate_riverfront_map(cfg.seed)
     let destruction = conquest_map.new_destruction_state(map.world, map.mats)
@@ -304,7 +349,6 @@ pub fn new_match_server(
     let rx_slots_u64: u64 = int.widen(SERVER_UDP_SLOTS)
     let rx_slot_bytes_u64: u64 = int.widen(SERVER_UDP_SLOT_BYTES)
     let rx_cap: u64 = rx_slots_u64 * rx_slot_bytes_u64
-    let tx_cap: u64 = SERVER_MAX_PLAYERS * SERVER_MAX_DATAGRAM_BYTES
     Ok(MatchServer(
         match_id: cfg.match_id,
         map_seed: cfg.seed,
@@ -317,8 +361,27 @@ pub fn new_match_server(
         ticket_key: clone(cfg.ticket_key),
         server_nonce_seq: cfg.seed ^ 0xA5A55A5A14001A01u64,
         sock: take sock,
-        net_srv: take net_srv,
-        peer_crypto: take peer_crypto,
+        server_tick: 0u32,
+        cookie_k0: cfg.cookie_k0,
+        cookie_k1: cfg.cookie_k1,
+        peers: take peers,
+        peer_session: [0u64; 254],
+        openers: take openers,
+        encoder: take encoder,
+        shards: take workers,
+        shard_span: base_span,
+        extra_shards: extra_shards,
+        movement: [None; 254],
+        movement_carves: 0u64,
+        snapshot: SnapshotFrame(tick: 0u32, now_ns: 0u64, use_fow: cfg.enable_fow,
+            visibility: clone(fow_engine.matrix.bits), kinematics: take kinematics,
+            entities: [netcode.types.empty_entity_state(); 326], entity_limit: 0u64,
+            viewers: [None; 254], feedback: list.with_capacity(int.widen(SERVER_UDP_SLOTS))),
+        batch: new_datagram_batch(if shards == 1u64 {
+            SERVER_MAX_PLAYERS
+        } else {
+            0u64
+        }),
         active_players: 0u16,
         peer_yaw: [0u16; 254],
         peer_pitch: [0i16; 254],
@@ -352,7 +415,6 @@ pub fn new_match_server(
         fow_entities: take fow_entities,
         use_fow: cfg.enable_fow,
         fow_world_dirty: false,
-        kinematics: take kinematics,
         carve_journal: list.with_capacity(carve_capacity),
         carve_cursors: [new_carve_cursor(); 254],
         conquest_sync_cursor: 0u8,
@@ -361,9 +423,6 @@ pub fn new_match_server(
         voip_recv_talkers: take voip_recv_talkers,
         voip_recv_ticks: take voip_recv_ticks,
         voip_tx_plain: list.with_capacity(256u64),
-        voip_tx_sealed: list.with_capacity(256u64),
-        voip_tx_buf: list.with_capacity(SERVER_MAX_PLAYERS * 256u64),
-        voip_tx_meta: list.with_capacity(SERVER_MAX_PLAYERS),
         rx_buf: list.with_capacity(rx_cap),
         rx_pkts: list.with_capacity(int.widen(SERVER_UDP_SLOTS)),
         rx_pkt_scratch: list.with_capacity(int.widen(SERVER_UDP_SLOT_BYTES)),
@@ -371,8 +430,6 @@ pub fn new_match_server(
         empty_extra: list.with_capacity(0u64),
         ctrl_tx_buf: list.with_capacity(SERVER_MAX_DATAGRAM_BYTES),
         ctrl_tx_meta: list.with_capacity(1u64),
-        tx_batch_buf: list.with_capacity(tx_cap),
-        tx_batch_meta: list.with_capacity(SERVER_MAX_PLAYERS),
         tx_chunk_meta: list.with_capacity(64u64),
         last_event_total_pushed: 0u64,
         stats: empty_server_stats(),
@@ -383,7 +440,7 @@ pub fn server_max_pending_ch1(srv: MatchServer) -> u64 noalloc {
     let total = list.len(srv.carve_journal)
     let mut pending = 0u64
     for pid in 0u64 .. SERVER_MAX_PLAYERS {
-        if srv.net_srv.peers[pid].active {
+        if srv.peers[pid].active {
             let left = total - srv.carve_cursors[pid].applied
             if left > pending {
                 pending = left
@@ -411,7 +468,7 @@ pub fn build_directory_heartbeat(srv: MatchServer, now_ms: u64) -> fleet_control
 
 fn find_free_slot(srv: MatchServer) -> Option[u16] noalloc {
     for i in 0u64 .. SERVER_MAX_PLAYERS {
-        if !srv.net_srv.peers[i].active {
+        if !srv.peers[i].active {
             return Some(int.truncate(i))
         }
     }
@@ -423,12 +480,11 @@ fn find_slot_by_conn_id(srv: MatchServer, conn_id: u16) -> Option[u64] noalloc {
         return None
     }
     let hint: u64 = int.widen((conn_id - 1u16) & 255u16)
-    if hint < SERVER_MAX_PLAYERS && srv.net_srv.peers[hint].active &&
-        srv.net_srv.peers[hint].conn_id == conn_id {
+    if hint < SERVER_MAX_PLAYERS && srv.peers[hint].active && srv.peers[hint].conn_id == conn_id {
         return Some(hint)
     }
     for i in 0u64 .. SERVER_MAX_PLAYERS {
-        if srv.net_srv.peers[i].active && srv.net_srv.peers[i].conn_id == conn_id {
+        if srv.peers[i].active && srv.peers[i].conn_id == conn_id {
             return Some(i)
         }
     }
@@ -542,8 +598,8 @@ fn handle_challenge_req(mut srv: MatchServer, peer: Addr, now_ns: u64) waits {
         return
     }
     let cookie = netcode.wire.compute_challenge_cookie(
-        srv.net_srv.cookie_k0,
-        srv.net_srv.cookie_k1,
+        srv.cookie_k0,
+        srv.cookie_k1,
         now_ns,
         peer,
     )
@@ -562,7 +618,7 @@ fn send_connect_reject(mut srv: MatchServer, peer: Addr, client_nonce: u64, reas
         server_nonce: 0u64,
         client_id: 0u16,
         conn_id: 0u16,
-        server_tick: srv.net_srv.server_tick,
+        server_tick: srv.server_tick,
         map_seed: 0u64,
         team: game_rules.TEAM_NONE_U8,
         class_id: game_rules.CLASS_ASSAULT,
@@ -577,8 +633,8 @@ fn handle_connect_req(mut srv: MatchServer, peer: Addr, now_ns: u64, now_ms: u64
         return
     }
     if !netcode.wire.verify_challenge_cookie(
-        srv.net_srv.cookie_k0,
-        srv.net_srv.cookie_k1,
+        srv.cookie_k0,
+        srv.cookie_k1,
         now_ns,
         peer,
         req.cookie,
@@ -608,8 +664,22 @@ fn handle_connect_req(mut srv: MatchServer, peer: Addr, now_ns: u64, now_ms: u64
     }
     let _ = take _cs
     let _ = take _co
-    srv.peer_crypto[slot] = Some(PeerCrypto(sealer: take s_sealer, opener: take s_opener))
-    netcode.transport.activate_peer(mut srv.net_srv, client_id, conn_id, peer)
+    srv.openers[slot] = Some(take s_opener)
+    let mut player = netcode.transport.empty_server_peer(client_id)
+    player.active = true
+    player.conn_id = conn_id
+    player.peer_addr = peer
+    srv.peers[slot] = player
+    srv.peer_session[slot] = server_nonce
+    let local = replace(mut srv.encoder, None)
+    if let Some(take owned) = take local {
+        let mut encoder = take owned
+        admit_to_encoder(mut encoder, client_id, conn_id, peer, take s_sealer)
+        srv.encoder = Some(take encoder)
+    } else {
+        send_shard(srv.shards[shard_for_slot(srv, slot)].requests, Admit(id: client_id,
+            conn_id: conn_id, addr: peer, sealer: take s_sealer))
+    }
     place_admitted_player(mut srv, slot, req.desired_team, req.desired_class)
     for vi in 0u16 .. int.narrow(srv.battlefield.slot_count) {
         netcode.fow.vis_set(mut srv.fow_engine.matrix, client_id, SERVER_VEHICLE_ENTITY_BASE + vi,
@@ -624,7 +694,7 @@ fn handle_connect_req(mut srv: MatchServer, peer: Addr, now_ns: u64, now_ms: u64
         server_nonce: server_nonce,
         client_id: client_id,
         conn_id: conn_id,
-        server_tick: srv.net_srv.server_tick,
+        server_tick: srv.server_tick,
         map_seed: srv.map_seed,
         team: srv.rules.combatants.team[slot],
         class_id: srv.rules.combatants.class_id[slot],
@@ -684,11 +754,11 @@ fn relay_voip_packet(mut srv: MatchServer, speaker_slot: u64) waits {
     let sp_y = srv.rules.combatants.py[speaker_slot]
     let sp_z = srv.rules.combatants.pz[speaker_slot]
     let prox_r_sq = VOIP_PROXIMITY_RADIUS_M * VOIP_PROXIMITY_RADIUS_M
-    let tick = srv.net_srv.server_tick
-    list.clear(mut srv.voip_tx_buf)
-    list.clear(mut srv.voip_tx_meta)
+    let tick = srv.server_tick
+    let mut recipients: Inline[Option[Addr], 254] =[None; 254]
+    let mut any_recipients = false
     for dst in 0u64 .. SERVER_MAX_PLAYERS {
-        if dst == speaker_slot || !srv.net_srv.peers[dst].active {
+        if dst == speaker_slot || !srv.peers[dst].active {
             continue
         }
         let eligible = if stamped.squad {
@@ -707,53 +777,45 @@ fn relay_voip_packet(mut srv: MatchServer, speaker_slot: u64) waits {
             srv.stats.voip_talker_cap_drops += 1u64
             continue
         }
-        let crypto_opt = replace(mut srv.peer_crypto[dst], None)
-        let Some(take cr_r) = take crypto_opt else {
-            continue
-        }
-        let mut cr = take cr_r
-        let seq = srv.net_srv.peers[dst].next_send_seq
-        srv.net_srv.peers[dst].next_send_seq = int.wrapping_add(seq, 1u32)
-        let hdr = netcode.types.PacketOuterHeader(
-            pkt_type: PKT_VOIP,
-            conn_id: srv.net_srv.peers[dst].conn_id,
-            pkt_seq: seq,
-        )
-        let seal_res = netcode.wire.seal_packet(
-            mut cr.sealer,
-            hdr,
-            int.widen(seq),
-            SERVER_MAX_DATAGRAM_BYTES,
-            srv.voip_tx_plain,
-            srv.empty_extra,
-            mut srv.voip_tx_sealed,
-        )
-        srv.peer_crypto[dst] = Some(take cr)
-        let Ok(wlen) = seal_res else {
-            continue
-        }
-        let at = list.len(srv.voip_tx_buf)
-        for bi in 0u64 .. wlen {
-            let _ = list.push_within(mut srv.voip_tx_buf, srv.voip_tx_sealed[bi])
-        }
-        let _ = list.push_within(
-            mut srv.voip_tx_meta,
-            UdpTx(to: srv.net_srv.peers[dst].peer_addr, at: at, len: wlen, ecn: 0u8,
-                dscp: DSCP_REALTIME),
-        )
+        recipients[dst] = Some(srv.peers[dst].peer_addr)
+        any_recipients = true
     }
-    let total_tx = list.len(srv.voip_tx_meta)
-    let mut off: u64 = 0u64
-    while off < total_tx {
-        let chunk_end = order.min(off + 64u64, total_tx)
-        list.clear(mut srv.tx_chunk_meta)
-        for i in off .. chunk_end {
-            let _ = list.push_within(mut srv.tx_chunk_meta, srv.voip_tx_meta[i])
+    if !any_recipients {
+        return
+    }
+    let frame = VoiceFrame(plain: clone(srv.voip_tx_plain), recipients: recipients)
+    let local = replace(mut srv.encoder, None)
+    if let Some(take owned) = take local {
+        let mut encoder = take owned
+        let bounded = bound bytes 0 {
+            encode_voice(mut encoder, frame, mut srv.batch)
         }
-        if let Ok(sent) = host.udp_send(mut srv.sock, srv.voip_tx_buf, srv.tx_chunk_meta, Never) {
-            srv.stats.voip_packets_relayed += sent
+        srv.encoder = Some(take encoder)
+        if let Error(_) = bounded {
+            srv.stats.bound_zero_refusals += 1u64
+        } else {
+            srv.stats.voip_packets_relayed += flush_batch(mut srv.sock, srv.batch,
+                mut srv.tx_chunk_meta)
         }
-        off = chunk_end
+    } else {
+        let voice = shared.new(take frame)
+        let count = list.len(srv.shards)
+        let (take reply, take replies) = datagram_channel(count)
+        for i in 0u64 .. count {
+            send_shard(srv.shards[i].requests, EncodeVoice(frame: shared.share(voice),
+                reply: conn.client(reply)))
+        }
+        drop(take voice)
+        drop(take reply)
+        for _ in 0u64 .. count {
+            let batch = receive_batch(replies)
+            if batch.bounded {
+                srv.stats.voip_packets_relayed += flush_batch(mut srv.sock, batch,
+                    mut srv.tx_chunk_meta)
+            } else {
+                srv.stats.bound_zero_refusals += 1u64
+            }
+        }
     }
 }
 
@@ -764,13 +826,13 @@ fn handle_sealed_client_packet(mut srv: MatchServer, peer: Addr, now_ns: u64) wa
     let Some(slot) = find_slot_by_conn_id(srv, hdr.conn_id) else {
         return
     }
-    let crypto_opt = replace(mut srv.peer_crypto[slot], None)
-    let Some(take cr) = take crypto_opt else {
+    let opener_opt = replace(mut srv.openers[slot], None)
+    let Some(take opener) = take opener_opt else {
         return
     }
     let open_res = netcode.wire.open_packet(
-        cr.opener,
-        mut srv.net_srv.peers[slot].replay,
+        opener,
+        mut srv.peers[slot].replay,
         SERVER_MAX_DATAGRAM_BYTES,
         srv.rx_pkt_scratch,
         srv.empty_extra,
@@ -781,43 +843,30 @@ fn handle_sealed_client_packet(mut srv: MatchServer, peer: Addr, now_ns: u64) wa
             if ohdr.pkt_type == netcode.types.PKT_DISCONNECT {
                 let _ = vehicles.exit_seat(mut srv.battlefield, int.truncate(slot))
                 game_rules.squad_leave(mut srv.rules.squads, mut srv.rules.combatants, slot)
-                srv.net_srv.peers[slot].active = false
+                srv.peers[slot].active = false
                 srv.rules.combatants.life_state[slot] = game_rules.LIFE_DEAD
-                if srv.active_players > 0u16 {
-                    srv.active_players -= 1u16
+                srv.active_players -= 1u16
+                let _ = take opener
+                let local = replace(mut srv.encoder, None)
+                if let Some(take owned) = take local {
+                    let mut encoder = take owned
+                    remove_from_encoder(mut encoder, int.truncate(slot))
+                    srv.encoder = Some(take encoder)
+                } else {
+                    send_shard(srv.shards[shard_for_slot(srv, slot)].requests, Remove(
+                        id: int.truncate(slot)))
                 }
-                let _ = take cr
                 return
             }
-            srv.peer_crypto[slot] = Some(take cr)
+            srv.openers[slot] = Some(take opener)
             if ohdr.pkt_type == netcode.types.PKT_INPUT {
-                let cid: u16 = int.truncate(slot)
-                if let Ok(_) = netcode.transport.server_handle_input_payload(
-                    mut srv.net_srv,
-                    cid,
-                    ohdr.pkt_seq,
-                    peer,
-                    now_ns,
-                    srv.open_plain,
-                ) {
-                    srv.stats.inputs_ingested += 1u64
-                    if srv.carve_cursors[slot].sent_bits != 0u32 {
-                        let mut reader = bitpack.reader(srv.open_plain)
-                        if let Ok(ack) = netcode.wire.read_ack_header(mut reader, ohdr.pkt_seq) {
-                            acknowledge_carves(mut srv.carve_cursors[slot], ack)
-                            // An ACK can arrive while a duplicate was queued for a starved snapshot.
-                            if srv.carve_cursors[slot].count == 0u64 {
-                                srv.net_srv.peers[slot].ch1_len = 0u64
-                            }
-                        }
-                    }
-                }
+                ingest_peer_input(mut srv, slot, peer, now_ns, ohdr.pkt_seq)
             } else if ohdr.pkt_type == PKT_VOIP {
                 relay_voip_packet(mut srv, slot)
             }
         },
         Error(e) => {
-            srv.peer_crypto[slot] = Some(take cr)
+            srv.openers[slot] = Some(take opener)
             match e {
                 ReplayRejected => {
                     srv.stats.replays_rejected += 1u64
@@ -828,6 +877,34 @@ fn handle_sealed_client_packet(mut srv: MatchServer, peer: Addr, now_ns: u64) wa
                 _ => {},
             }
         },
+    }
+}
+
+// Read the validated input bundle once. Replication feedback is applied in arrival order by
+// the viewer's encoder against the same snapshot tick it refers to.
+fn ingest_peer_input(mut srv: MatchServer, slot: u64, addr: Addr, now_ns: u64, seq: u32) {
+    let mut reader = bitpack.reader(srv.open_plain)
+    let Ok(ack) = netcode.wire.read_ack_header(mut reader, seq) else {
+        return
+    }
+    let Ok(bundle) = netcode.wire.read_input_bundle(mut reader, SERVER_MAX_ENTITIES) else {
+        return
+    }
+    srv.peers[slot].peer_addr = addr
+    srv.peers[slot].packets_recv_total += 1u64
+    netcode.wire.record_received_seq(mut srv.peers[slot].ack_tracker, seq, now_ns)
+    netcode.clock.note_client_packet_arrival(mut srv.peers[slot].queue_mon, now_ns)
+    if ack.ack_bits != 0u32 || bundle.nack_count != 0u8 {
+        list.push(mut srv.snapshot.feedback, ViewerFeedback(id: int.truncate(slot),
+            session: srv.peer_session[slot], ack: ack, nack_count: bundle.nack_count,
+            nack_ids: bundle.nack_ids))
+    }
+    if let Ok(_) = netcode.input.ingest_bundle(mut srv.peers[slot].input_ring, srv.server_tick,
+        bundle) {
+        srv.stats.inputs_ingested += 1u64
+        if srv.carve_cursors[slot].sent_bits != 0u32 {
+            acknowledge_carves(mut srv.carve_cursors[slot], ack)
+        }
     }
 }
 
@@ -863,9 +940,9 @@ pub fn server_poll_udp(
                 continue
             }
             list.clear(mut srv.rx_pkt_scratch)
-            for b in 0u64 .. p_len {
-                let _ = list.push_within(mut srv.rx_pkt_scratch, srv.rx_buf[p_at + b])
-            }
+            assert(list.fill_within(mut srv.rx_pkt_scratch, p_len, 0u8))
+            list.copy_from_slice(mut srv.rx_pkt_scratch, 0u64, list.slice(srv.rx_buf, p_at, p_at +
+                p_len))
             let pkt_type = srv.rx_pkt_scratch[0]
             if pkt_type == netcode.types.PKT_CHALLENGE_REQ {
                 handle_challenge_req(mut srv, p_peer, recv_ns)
@@ -893,7 +970,7 @@ pub fn server_step_fow(mut srv: MatchServer, now_ms: u64) -> u64 {
     }
     let res = bound bytes 0 {
         for i in 0u64 .. SERVER_MAX_PLAYERS {
-            let active = srv.net_srv.peers[i].active && srv.rules.combatants.life_state[i] ==
+            let active = srv.peers[i].active && srv.rules.combatants.life_state[i] ==
                 game_rules.LIFE_ALIVE
             srv.fow_entities[i] = netcode.fow.FowEntity(
                 entity_id: int.truncate(i),
@@ -947,25 +1024,16 @@ fn acknowledge_carves(mut cursor: CarveCursor, ack: netcode.types.AckHeader) noa
     }
 }
 
-fn prepare_carve_block(mut srv: MatchServer, pid: u64) -> bool {
+fn prepare_carve_block(mut srv: MatchServer, pid: u64) -> Option[netcode.types.BlockFragment] {
     let mut cursor = srv.carve_cursors[pid]
     if cursor.applied == list.len(srv.carve_journal) {
-        return false
-    }
-    if srv.net_srv.peers[pid].ch1_len > 0u64 {
-        return true
+        return None
     }
     if cursor.count == 0u64 {
         cursor.count = order.min(CH1_CARVES_PER_BLOCK, list.len(srv.carve_journal) - cursor.applied)
     }
-    let frag = carve_block(srv.carve_journal, cursor.applied, cursor.count, cursor.block_id)
-    let Ok(()) = netcode.transport.queue_block_fragment(mut srv.net_srv, int.truncate(pid),
-        frag) else {
-        srv.stats.ch1_queue_overflows += 1u64
-        return false
-    }
     srv.carve_cursors[pid] = cursor
-    true
+    Some(carve_block(srv.carve_journal, cursor.applied, cursor.count, cursor.block_id))
 }
 
 fn mark_carve_sent(mut cursor: CarveCursor, seq: u32) noalloc {
@@ -980,13 +1048,16 @@ fn mark_carve_sent(mut cursor: CarveCursor, seq: u32) noalloc {
 
 fn queue_ch0_to_peer(mut srv: MatchServer, pid: u64, ev: netcode.types.ControlEvent,
     reserve_slots: u8) -> bool noalloc {
-    if pid >= SERVER_MAX_PLAYERS || !srv.net_srv.peers[pid].active {
+    if pid >= SERVER_MAX_PLAYERS || !srv.peers[pid].active {
         return false
     }
-    if srv.net_srv.peers[pid].ch0_count + reserve_slots >= 8u8 {
+    if srv.peers[pid].ch0_count + reserve_slots >= 8u8 {
         return false
     }
-    netcode.transport.queue_control_event(mut srv.net_srv, int.truncate(pid), ev)
+    let index: u64 = int.widen(srv.peers[pid].ch0_count)
+    srv.peers[pid].ch0_queue[index] = ev
+    srv.peers[pid].ch0_count += 1u8
+    true
 }
 
 fn queue_ch0_to_active_peers(mut srv: MatchServer, ev: netcode.types.ControlEvent,
@@ -1157,7 +1228,7 @@ fn apply_explosion_splash(
     let shooter_team = srv.rules.combatants.team[shooter_pid]
     let shooter_id: u16 = int.truncate(shooter_pid)
     for vid in 0u64 .. SERVER_MAX_PLAYERS {
-        if !srv.net_srv.peers[vid].active || srv.rules.combatants.life_state[vid] !=
+        if !srv.peers[vid].active || srv.rules.combatants.life_state[vid] !=
             game_rules.LIFE_ALIVE || srv.rules.combatants.team[vid] == shooter_team {
             continue
         }
@@ -1193,7 +1264,7 @@ fn nearest_revive_target(srv: MatchServer, pid: u64) -> Option[u64] noalloc {
     let mut best_dist = game_rules.REVIVE_RANGE_M * game_rules.REVIVE_RANGE_M
     let mut best: Option[u64] = None
     for other in 0u64 .. SERVER_MAX_PLAYERS {
-        if srv.net_srv.peers[other].active && srv.rules.combatants.life_state[other] ==
+        if srv.peers[other].active && srv.rules.combatants.life_state[other] ==
             game_rules.LIFE_DOWNED && srv.rules.combatants.team[other] == my_team {
             let dx = srv.rules.combatants.px[other] - px
             let dy = srv.rules.combatants.py[other] - py
@@ -1235,13 +1306,9 @@ fn player_rewind_tick(srv: MatchServer, pid: u64) -> u32 noalloc {
     }
 }
 
-fn inner_hot_tick(mut srv: MatchServer, sim_now_ns: u64) -> HotTickReport {
-    srv.net_srv.server_tick = int.wrapping_add(srv.net_srv.server_tick, 1u32)
-    let tick = srv.net_srv.server_tick
-    let dt = srv.rules.dt
-    let gravity = player_gravity()
-    list.clear(mut srv.tx_batch_buf)
-    list.clear(mut srv.tx_batch_meta)
+fn prepare_movement(mut srv: MatchServer) {
+    srv.server_tick = int.wrapping_add(srv.server_tick, 1u32)
+    let tick = srv.server_tick
     // Reset vehicle drive inputs so unoccupied vehicles brake cleanly.
     for vi in 0u64 .. SERVER_MAX_VEHICLES {
         srv.battlefield.veh_inputs[vi] = physics.vehicle.VEHICLE_INPUT_ZERO
@@ -1250,15 +1317,15 @@ fn inner_hot_tick(mut srv: MatchServer, sim_now_ns: u64) -> HotTickReport {
     //    step unified `hirsel.ai/physics` swept-capsule movement for on-foot players, and prepare
     //    `game_rules.WeaponCmd`.
     for pid in 0u64 .. SERVER_MAX_PLAYERS {
+        srv.movement[pid] = None
         srv.peer_fired_this_tick[pid] = false
-        if !srv.net_srv.peers[pid].active {
+        if !srv.peers[pid].active {
             game_rules.set_weapon_cmd(mut srv.rules, pid, game_rules.idle_weapon_cmd())
             continue
         }
         let pid16: u16 = int.truncate(pid)
-        let cons = netcode.input.consume_server_tick(mut srv.net_srv.peers[pid].input_ring, tick)
-        netcode.clock.record_queue_depth(mut srv.net_srv.peers[pid].queue_mon,
-            cons.queue_depth_ticks)
+        let cons = netcode.input.consume_server_tick(mut srv.peers[pid].input_ring, tick)
+        netcode.clock.record_queue_depth(mut srv.peers[pid].queue_mon, cons.queue_depth_ticks)
         if !cons.starved {
             srv.peer_ack_input_tick[pid] = cons.cmd.tick
             srv.peer_interp_offset[pid] = cons.interp_tick_offset
@@ -1341,29 +1408,8 @@ fn inner_hot_tick(mut srv: MatchServer, sim_now_ns: u64) -> HotTickReport {
             game_rules.set_weapon_cmd(mut srv.rules, pid, game_rules.idle_weapon_cmd())
         } else if alive {
             // Unified `hirsel.ai/physics` kinematic swept-capsule step (bit-identical to client_core).
-            let ch_in = character_input_from_cmd(cmd)
-            let next_ch = step_player_capsule(
-                srv.peer_chars[pid],
-                ch_in,
-                srv.map.world,
-                srv.char_bodies,
-                gravity,
-                dt,
-            )
-            srv.peer_chars[pid] = next_ch
-            srv.rules.combatants.px[pid] = next_ch.position.x
-            srv.rules.combatants.py[pid] = next_ch.position.y
-            srv.rules.combatants.pz[pid] = next_ch.position.z
-            srv.peer_last_px[pid] = next_ch.position.x
-            srv.peer_last_py[pid] = next_ch.position.y
-            srv.peer_last_pz[pid] = next_ch.position.z
-            srv.peer_vel_x[pid] = next_ch.velocity.x
-            srv.peer_vel_y[pid] = next_ch.velocity.y
-            srv.peer_vel_z[pid] = next_ch.velocity.z
-            let spd = float.sqrt(next_ch.velocity.x * next_ch.velocity.x + next_ch.velocity.z *
-                next_ch.velocity.z)
-            srv.rules.combatants.move_speed_mps[pid] = spd
-            srv.rules.combatants.stance[pid] = character_stance_to_u8(next_ch.stance)
+            srv.movement[pid] = Some(CapsuleStep(character: srv.peer_chars[pid],
+                input: character_input_from_cmd(cmd)))
             let sw_slot = if cmd.weapon_slot <= game_rules.SLOT_GADGET {
                 cmd.weapon_slot
             } else {
@@ -1390,11 +1436,32 @@ fn inner_hot_tick(mut srv: MatchServer, sim_now_ns: u64) -> HotTickReport {
         srv.peer_pre_wpn[pid] = game_rules.active_weapon_id(srv.rules.weapons, pid)
         srv.peer_pre_mag[pid] = game_rules.active_weapon_mag(srv.rules.weapons, pid)
     }
+}
+
+fn merge_capsule(mut srv: MatchServer, pid: u64, next_ch: physics.character.Character) {
+    srv.peer_chars[pid] = next_ch
+    srv.rules.combatants.px[pid] = next_ch.position.x
+    srv.rules.combatants.py[pid] = next_ch.position.y
+    srv.rules.combatants.pz[pid] = next_ch.position.z
+    srv.peer_last_px[pid] = next_ch.position.x
+    srv.peer_last_py[pid] = next_ch.position.y
+    srv.peer_last_pz[pid] = next_ch.position.z
+    srv.peer_vel_x[pid] = next_ch.velocity.x
+    srv.peer_vel_y[pid] = next_ch.velocity.y
+    srv.peer_vel_z[pid] = next_ch.velocity.z
+    let spd = float.sqrt(next_ch.velocity.x * next_ch.velocity.x + next_ch.velocity.z *
+        next_ch.velocity.z)
+    srv.rules.combatants.move_speed_mps[pid] = spd
+    srv.rules.combatants.stance[pid] = character_stance_to_u8(next_ch.stance)
+}
+
+fn finish_gameplay(mut srv: MatchServer, sim_now_ns: u64) -> HotTickReport {
+    let tick = srv.server_tick
     // 2. Step Box3D vehicles + rubble + sync seated occupant positions + record 262-slot PoseRing.
     vehicles.step_battlefield(mut srv.battlefield, srv.map.world)
     vehicles.sync_occupant_positions(srv.battlefield, mut srv.rules)
     for pid in 0u64 .. SERVER_MAX_PLAYERS {
-        if !srv.net_srv.peers[pid].active {
+        if !srv.peers[pid].active {
             continue
         }
         let (vslot, _) = vehicles.find_player_seat(srv.battlefield, int.truncate(pid))
@@ -1415,7 +1482,7 @@ fn inner_hot_tick(mut srv: MatchServer, sim_now_ns: u64) -> HotTickReport {
     vehicles.record_combat_frame(mut srv.combat_bridge, srv.battlefield, srv.rules)
     for pid in 0u64 .. SERVER_MAX_PLAYERS {
         let buttons = srv.peer_cur_buttons[pid]
-        if (buttons & (BTN_BANDAGE | BTN_REVIVE)) == 0u16 || !srv.net_srv.peers[pid].active ||
+        if (buttons & (BTN_BANDAGE | BTN_REVIVE)) == 0u16 || !srv.peers[pid].active ||
             srv.rules.combatants.life_state[pid] != game_rules.LIFE_ALIVE {
             continue
         }
@@ -1438,8 +1505,7 @@ fn inner_hot_tick(mut srv: MatchServer, sim_now_ns: u64) -> HotTickReport {
     let mut explosions_triggered: u32 = 0u32
     let carve_start = list.len(srv.carve_journal)
     for pid in 0u64 .. SERVER_MAX_PLAYERS {
-        if !srv.net_srv.peers[pid].active || srv.rules.combatants.life_state[pid] !=
-            game_rules.LIFE_ALIVE {
+        if !srv.peers[pid].active || srv.rules.combatants.life_state[pid] != game_rules.LIFE_ALIVE {
             continue
         }
         let pid16: u16 = int.truncate(pid)
@@ -1694,7 +1760,7 @@ fn inner_hot_tick(mut srv: MatchServer, sim_now_ns: u64) -> HotTickReport {
         if !srv.peer_ever_admitted[pid] {
             continue
         }
-        let active = srv.net_srv.peers[pid].active
+        let active = srv.peers[pid].active
         let mut hp: u16 = 0u16
         let mut tm = game_rules.TEAM_NONE_U8
         if active {
@@ -1730,10 +1796,12 @@ fn inner_hot_tick(mut srv: MatchServer, sim_now_ns: u64) -> HotTickReport {
         }
         break
     }
-    // 7. Populate `WorldSnapshotRing` & `EntityKinematics` for all 254 players + 8 vehicles!
-    netcode.baseline.begin_world_tick(mut srv.net_srv.world_ring, tick)
+    // 7. Capture kinematics and quantized entity states for the snapshot encoders.
     for i in 0u64 .. SERVER_MAX_PLAYERS {
-        let active = srv.net_srv.peers[i].active
+        let active = srv.peers[i].active
+        if active {
+            srv.snapshot.entity_limit = order.max(srv.snapshot.entity_limit, i + 1u64)
+        }
         let (vslot, vseat) = if active {
             vehicles.find_player_seat(srv.battlefield, int.truncate(i))
         } else {
@@ -1753,7 +1821,7 @@ fn inner_hot_tick(mut srv: MatchServer, sim_now_ns: u64) -> HotTickReport {
         srv.peer_veh_id[i] = vid
         srv.peer_seat_idx[i] = seat_u8
         let (lx, ly, lz) = yaw_pitch_to_look(srv.peer_yaw[i], srv.peer_pitch[i])
-        srv.kinematics[i] = netcode.priority.EntityKinematics(
+        srv.snapshot.kinematics[i] = netcode.priority.EntityKinematics(
             pos_x: srv.rules.combatants.px[i],
             pos_y: srv.rules.combatants.py[i],
             pos_z: srv.rules.combatants.pz[i],
@@ -1809,7 +1877,7 @@ fn inner_hot_tick(mut srv: MatchServer, sim_now_ns: u64) -> HotTickReport {
             vehicle_seat: veh_seat_u16,
             event_seq_type: ev_meta,
         )
-        netcode.baseline.set_world_entity(mut srv.net_srv.world_ring, tick, int.truncate(i), st)
+        srv.snapshot.entities[i] = st
     }
     // Replicate active Box3D vehicles on Ch 2 entity slots `254..261`!
     for vi in 0u64 .. SERVER_MAX_VEHICLES {
@@ -1850,7 +1918,7 @@ fn inner_hot_tick(mut srv: MatchServer, sim_now_ns: u64) -> HotTickReport {
                 },
                 Jeep => 0u16,
             }
-            srv.kinematics[eid] = netcode.priority.EntityKinematics(
+            srv.snapshot.kinematics[eid] = netcode.priority.EntityKinematics(
                 pos_x: pos.x,
                 pos_y: pos.y,
                 pos_z: pos.z,
@@ -1879,16 +1947,18 @@ fn inner_hot_tick(mut srv: MatchServer, sim_now_ns: u64) -> HotTickReport {
                 vehicle_seat: art_u16,
                 event_seq_type: rot_hi,
             )
-            netcode.baseline.set_world_entity(mut srv.net_srv.world_ring, tick, eid16, vst)
+            srv.snapshot.entities[eid] = vst
+            srv.snapshot.entity_limit = order.max(srv.snapshot.entity_limit, eid + 1u64)
         } else {
-            srv.kinematics[eid].active = false
+            srv.snapshot.kinematics[eid].active = false
         }
     }
     for ri in 0u32 .. vehicles.MAX_RUBBLE_CUBES {
+        let eid: u64 = SERVER_RUBBLE_ENTITY_BASE + (int.widen(ri) : u64)
         if !srv.battlefield.rubble.live[ri] {
+            srv.snapshot.kinematics[eid].active = false
             continue
         }
-        let eid: u64 = SERVER_RUBBLE_ENTITY_BASE + (int.widen(ri) : u64)
         let id = srv.battlefield.rubble.bodies[ri]
         let xf = physics.body.get_transform(srv.battlefield.world.bodies, id)
         let vel = vehicles.rubble_velocity_mps(srv.battlefield, ri)
@@ -1902,7 +1972,7 @@ fn inner_hot_tick(mut srv: MatchServer, sim_now_ns: u64) -> HotTickReport {
         kin.vel_y = vel.y
         kin.vel_z = vel.z
         kin.fired_or_damaged = true
-        srv.kinematics[eid] = kin
+        srv.snapshot.kinematics[eid] = kin
         let state = netcode.types.NetEntityState(
             pos_x_mm: f32_to_mm(xf.p.x),
             pos_y_mm: f32_to_mm(xf.p.y),
@@ -1915,17 +1985,18 @@ fn inner_hot_tick(mut srv: MatchServer, sim_now_ns: u64) -> HotTickReport {
             vehicle_seat: 0u16,
             event_seq_type: rot_hi,
         )
-        netcode.baseline.set_world_entity(mut srv.net_srv.world_ring, tick, int.truncate(eid),
-            state)
+        srv.snapshot.entities[eid] = state
+        srv.snapshot.entity_limit = order.max(srv.snapshot.entity_limit, eid + 1u64)
     }
-    // 8. Build & AEAD-seal `<= 1,200 B` snapshots for all active clients into `tx_batch_buf`.
-    let mut snapshots_built: u32 = 0u32
-    let mut max_dgram: u64 = 0u64
+    // Capture the immutable inputs to per-viewer packet building.
+    srv.snapshot.now_ns = sim_now_ns
+    srv.snapshot.tick = tick
+    list.copy_from_slice(mut srv.snapshot.visibility, 0u64, srv.fow_engine.matrix.bits)
     for pid in 0u64 .. SERVER_MAX_PLAYERS {
-        if !srv.net_srv.peers[pid].active {
+        if !srv.peers[pid].active {
+            srv.snapshot.viewers[pid] = None
             continue
         }
-        let pid16: u16 = int.truncate(pid)
         let hp_u8: u8 = if srv.rules.combatants.hp[pid] < 0i32 {
             0u8
         } else if srv.rules.combatants.hp[pid] > 255i32 {
@@ -2000,113 +2071,264 @@ fn inner_hot_tick(mut srv: MatchServer, sim_now_ns: u64) -> HotTickReport {
             veh_vel_z_cms: vvz,
             veh_yaw_q16: vyaw,
         )
-        let has_carves = prepare_carve_block(mut srv, pid)
-        let build_res = netcode.transport.server_build_snapshot_plain(
-            mut srv.net_srv,
-            pid16,
-            sim_now_ns,
-            own,
-            srv.kinematics,
-            srv.fow_engine.matrix.bits,
-            srv.use_fow,
-            SERVER_MAX_ENTITIES,
-        )
-        let Ok((pkt_seq, plain_len, _)) = build_res else {
-            continue
-        }
-        if plain_len == 0u64 {
-            continue
-        }
-        let crypto_opt = replace(mut srv.peer_crypto[pid], None)
-        let Some(take cr_r) = take crypto_opt else {
-            continue
-        }
-        let mut cr = take cr_r
-        let seal_res = netcode.transport.server_seal_snapshot(
-            mut srv.net_srv,
-            mut cr.sealer,
-            pid16,
-            pkt_seq,
-        )
-        srv.peer_crypto[pid] = Some(take cr)
-        let Ok(wlen) = seal_res else {
-            continue
-        }
-        if wlen > SERVER_MAX_DATAGRAM_BYTES {
-            continue
-        }
-        if has_carves {
-            mark_carve_sent(mut srv.carve_cursors[pid], pkt_seq)
-        }
-        let at = list.len(srv.tx_batch_buf)
-        for bi in 0u64 .. wlen {
-            let _ = list.push_within(mut srv.tx_batch_buf, srv.net_srv.scratch.sealed[bi])
-        }
-        let _ = list.push_within(
-            mut srv.tx_batch_meta,
-            UdpTx(to: srv.net_srv.peers[pid].peer_addr, at: at, len: wlen, ecn: 0u8,
-                dscp: DSCP_SNAPSHOT),
-        )
-        snapshots_built += 1u32
-        if wlen > max_dgram {
-            max_dgram = wlen
-        }
+        let carve = prepare_carve_block(mut srv, pid)
+        srv.snapshot.viewers[pid] = Some(ViewerFrame(session: srv.peer_session[pid],
+            addr: srv.peers[pid].peer_addr, ack_tracker: srv.peers[pid].ack_tracker,
+            queue_mon: srv.peers[pid].queue_mon, controls: srv.peers[pid].ch0_queue,
+            control_count: srv.peers[pid].ch0_count, carve: carve, own: own))
     }
     HotTickReport(
         server_tick: tick,
         active_players: srv.active_players,
-        snapshots_built: snapshots_built,
-        max_datagram_bytes: max_dgram,
+        snapshots_built: 0u32,
+        max_datagram_bytes: 0u64,
         carves_emitted: carves_emitted,
         ch0_events_emitted: ch0_emitted,
         explosions_triggered: explosions_triggered,
         bound_zero_ok: true,
+        movement_ns: 0u64,
+        movement_worker_ns: 0u64,
+        gameplay_ns: 0u64,
+        snapshots_ns: 0u64,
+        snapshot_worker_ns: 0u64,
+        udp_ns: 0u64,
     )
 }
 
-// Runs one authoritative server tick: enforces `bound bytes 0` over the entire inner simulation +
-// snapshot-encode + AEAD-seal hot path, then flushes batched UDP datagrams over `host.udp_send`.
-// The caller sets the tick cadence with `host.sleep_until`.
-pub fn server_step_and_send_tick(mut srv: MatchServer, clk: Clock) -> HotTickReport waits {
-    let real_now = host.mono_ns(clk)
-    let tick_u64: u64 = int.widen(srv.net_srv.server_tick)
-    let next_tick_u64: u64 = tick_u64 + 1u64
-    let sim_now_ns = order.max(real_now, srv.match_start_ns + next_tick_u64 * srv.tick_dt_ns)
-    let bounded = bound bytes 0 {
-        inner_hot_tick(mut srv, sim_now_ns)
+fn shard_for_slot(srv: MatchServer, slot: u64) -> u64 noalloc {
+    let extra_span = srv.shard_span + 1u64
+    let extra_slots = srv.extra_shards * extra_span
+    if slot < extra_slots {
+        slot / extra_span
+    } else {
+        srv.extra_shards + (slot - extra_slots) / srv.shard_span
     }
-    let report = match bounded {
-        Ok(r) => r,
-        Error(_) => {
-            srv.stats.bound_zero_refusals += 1u64
-            HotTickReport(
-                server_tick: srv.net_srv.server_tick,
-                active_players: srv.active_players,
-                snapshots_built: 0u32,
-                max_datagram_bytes: 0u64,
-                carves_emitted: 0u32,
-                ch0_events_emitted: 0u32,
-                explosions_triggered: 0u32,
-                bound_zero_ok: false,
-            )
-        },
+}
+
+fn send_shard(to: Client[ShardRequest], take request: ShardRequest) waits {
+    if let Error(_) = conn.send(to, take request) {
+        fail("match shard closed while sending a request")
     }
-    // Flush sealed snapshots in bounded `host.udp_send` batches (<= 64 packets/batch).
-    let total_tx = list.len(srv.tx_batch_meta)
+}
+
+// A phase owns its publishers. If a shard exits early, consuming the other replies closes
+// the inbox instead of leaving the lead waiting for a worker that can no longer respond.
+fn datagram_channel(count: u64) -> (Client[Shared[DatagramBatch]], Inbox[Shared[DatagramBatch]]) {
+    result.unwrap(conn.new(count, bytes 256))
+}
+
+fn receive_batch(from: Inbox[Shared[DatagramBatch]]) -> Shared[DatagramBatch] waits {
+    let Ok(take batch) = conn.receive(from) else {
+        fail("match shard closed while encoding datagrams")
+    }
+    take batch
+}
+
+fn merge_viewer_output(mut srv: MatchServer, batch: DatagramBatch, mut report: HotTickReport) {
+    for i in 0u64 .. batch.viewer_count {
+        let v = batch.viewers[i]
+        let sent: u64 = int.widen(v.controls_sent)
+        let remaining = srv.peers[v.id].ch0_count - v.controls_sent
+        for c in 0u64 .. int.widen(remaining) {
+            srv.peers[v.id].ch0_queue[c] = srv.peers[v.id].ch0_queue[c + sent]
+        }
+        srv.peers[v.id].ch0_count = remaining
+        if let Some(seq) = v.carve_seq {
+            mark_carve_sent(mut srv.carve_cursors[v.id], seq)
+        }
+    }
+    srv.stats.ch1_queue_overflows += batch.ch1_overflows
+    report.snapshots_built += int.narrow(batch.packet_count)
+    report.max_datagram_bytes = order.max(report.max_datagram_bytes, batch.max_bytes)
+}
+
+fn flush_batch(mut sock: UdpSocket, batch: DatagramBatch, mut scratch: List[UdpTx]) -> u64 waits {
+    let mut sent: u64 = 0u64
+    let total = batch.packet_count
     let mut off: u64 = 0u64
-    while off < total_tx {
-        let chunk_end = order.min(off + 64u64, total_tx)
-        list.clear(mut srv.tx_chunk_meta)
-        for i in off .. chunk_end {
-            let _ = list.push_within(mut srv.tx_chunk_meta, srv.tx_batch_meta[i])
+    while off < total {
+        let end = order.min(off + 64u64, total)
+        list.clear(mut scratch)
+        for i in off .. end {
+            assert(list.push_within(mut scratch, batch.packets[i]))
         }
-        if let Ok(sent) = host.udp_send(mut srv.sock, srv.tx_batch_buf, srv.tx_chunk_meta, Never) {
-            srv.stats.snapshots_sent += sent
+        if let Ok(n) = host.udp_send(mut sock, list.slice(batch.data, 0u64, batch.data_len),
+            scratch, Never) {
+            sent += n
         }
-        off = chunk_end
+        off = end
     }
-    if report.max_datagram_bytes > srv.stats.max_datagram_sent {
-        srv.stats.max_datagram_sent = report.max_datagram_bytes
+    sent
+}
+
+fn empty_hot_tick_report(srv: MatchServer) -> HotTickReport noalloc {
+    HotTickReport(server_tick: srv.server_tick, active_players: srv.active_players,
+        snapshots_built: 0u32, max_datagram_bytes: 0u64, carves_emitted: 0u32,
+        ch0_events_emitted: 0u32, explosions_triggered: 0u32, bound_zero_ok: false,
+        movement_ns: 0u64, movement_worker_ns: 0u64, gameplay_ns: 0u64, snapshots_ns: 0u64,
+        snapshot_worker_ns: 0u64, udp_ns: 0u64)
+}
+
+fn inner_hot_tick(mut srv: MatchServer, clk: Clock, sim_now_ns: u64, start_ns: u64) ->
+    HotTickReport {
+    prepare_movement(mut srv)
+    let gravity = player_gravity()
+    for pid in 0u64 .. SERVER_MAX_PLAYERS {
+        if let Some(step) = srv.movement[pid] {
+            let next = step_player_capsule(step.character, step.input, srv.map.world,
+                srv.char_bodies, gravity, srv.rules.dt)
+            merge_capsule(mut srv, pid, next)
+        }
     }
+    let moved_ns = host.mono_ns(clk)
+    let mut report = finish_gameplay(mut srv, sim_now_ns)
+    let gameplay_ns = host.mono_ns(clk)
+    let Some(take owned) = replace(mut srv.encoder, None) else {
+        fail("single-unit match server lost its encoder")
+    }
+    let mut encoder = take owned
+    encode_snapshots(mut encoder, srv.snapshot, mut srv.batch)
+    srv.encoder = Some(take encoder)
+    let batch = replace(mut srv.batch, new_datagram_batch(0u64))
+    merge_viewer_output(mut srv, batch, mut report)
+    srv.batch = take batch
+    list.clear(mut srv.snapshot.feedback)
+    report.movement_ns = moved_ns - start_ns
+    report.gameplay_ns = gameplay_ns - moved_ns
+    report.snapshots_ns = host.mono_ns(clk) - gameplay_ns
     report
+}
+
+fn step_shard_movement(mut srv: MatchServer, mut worker_ns: u64) -> bool waits {
+    let prepared = bound bytes 0 {
+        prepare_movement(mut srv)
+    }
+    if let Error(_) = prepared {
+        return false
+    }
+    let next_carve = list.len(srv.carve_journal)
+    let carves: List[voxel.VoxelCarveCmd] = clone(list.slice(srv.carve_journal, srv.movement_carves,
+        next_carve))
+    let movement = shared.new(MovementFrame(dt: srv.rules.dt, steps: srv.movement,
+        carves: take carves))
+    let count = list.len(srv.shards)
+    for i in 0u64 .. count {
+        send_shard(srv.shards[i].requests, MovePlayers(frame: shared.share(movement)))
+    }
+    drop(take movement)
+    let mut completed: List[Shared[List[Option[physics.character.Character]]]] = list.with_capacity(
+        count)
+    let mut ok = true
+    for i in 0u64 .. count {
+        let Ok(take response) = conn.receive(srv.shards[i].movements) else {
+            fail("match shard closed while stepping capsules")
+        }
+        let MovementOutput(positions: take positions, bounded, compute_ns) = take response
+        worker_ns = order.max(worker_ns, compute_ns)
+        ok = ok && bounded
+        list.push(mut completed, take positions)
+    }
+    if ok {
+        let merged = bound bytes 0 {
+            for pid in 0u64 .. SERVER_MAX_PLAYERS {
+                if let Some(next) = completed[pid % count][pid / count] {
+                    merge_capsule(mut srv, pid, next)
+                }
+            }
+        }
+        ok = bound_succeeded(merged)
+    }
+    srv.movement_carves = next_carve
+    ok
+}
+
+fn step_shard_snapshots(mut srv: MatchServer, clk: Clock, mut report: HotTickReport) waits {
+    let frame: SnapshotFrame = clone(srv.snapshot)
+    let snapshot = shared.new(take frame)
+    let count = list.len(srv.shards)
+    let (take reply, take replies) = datagram_channel(count)
+    for i in 0u64 .. count {
+        send_shard(srv.shards[i].requests, EncodeSnapshots(frame: shared.share(snapshot),
+            reply: conn.client(reply)))
+    }
+    drop(take snapshot)
+    drop(take reply)
+    for _ in 0u64 .. count {
+        let batch = receive_batch(replies)
+        report.snapshot_worker_ns = order.max(report.snapshot_worker_ns, batch.compute_ns)
+        if batch.bounded {
+            let merged = bound bytes 0 {
+                merge_viewer_output(mut srv, batch, mut report)
+            }
+            if bound_succeeded(merged) {
+                let started = host.mono_ns(clk)
+                srv.stats.snapshots_sent += flush_batch(mut srv.sock, batch, mut srv.tx_chunk_meta)
+                report.udp_ns += host.mono_ns(clk) - started
+            } else {
+                report.bound_zero_ok = false
+            }
+        } else {
+            report.bound_zero_ok = false
+        }
+    }
+    list.clear(mut srv.snapshot.feedback)
+}
+
+fn inner_sharded_tick(mut srv: MatchServer, clk: Clock, sim_now_ns: u64, start_ns: u64) ->
+    HotTickReport waits {
+    let mut worker_ns = 0u64
+    if !step_shard_movement(mut srv, mut worker_ns) {
+        return empty_hot_tick_report(srv)
+    }
+    let moved_ns = host.mono_ns(clk)
+    let game = bound bytes 0 {
+        finish_gameplay(mut srv, sim_now_ns)
+    }
+    let Ok(r) = game else {
+        return empty_hot_tick_report(srv)
+    }
+    let mut report = r
+    let gameplay_ns = host.mono_ns(clk)
+    step_shard_snapshots(mut srv, clk, mut report)
+    report.movement_ns = moved_ns - start_ns
+    report.movement_worker_ns = worker_ns
+    report.gameplay_ns = gameplay_ns - moved_ns
+    report.snapshots_ns = host.mono_ns(clk) - gameplay_ns - report.udp_ns
+    report
+}
+
+// Simulation and packet building run under zero-byte bounds. Unit handoffs and socket I/O run
+// between those phases. The caller sets the tick cadence with host.sleep_until.
+pub fn server_step_and_send_tick(mut srv: MatchServer, clk: Clock) -> HotTickReport waits {
+    let start = host.mono_ns(clk)
+    let tick_u64: u64 = int.widen(srv.server_tick)
+    let sim_now_ns = order.max(start, srv.match_start_ns + (tick_u64 + 1u64) * srv.tick_dt_ns)
+    let parallel = list.len(srv.shards) != 0u64
+    let mut report = if parallel {
+        inner_sharded_tick(mut srv, clk, sim_now_ns, start)
+    } else {
+        let bounded = bound bytes 0 {
+            inner_hot_tick(mut srv, clk, sim_now_ns, start)
+        }
+        match bounded {
+            Ok(r) => r,
+            Error(_) => empty_hot_tick_report(srv),
+        }
+    }
+    if !report.bound_zero_ok {
+        srv.stats.bound_zero_refusals += 1u64
+        return report
+    }
+    if !parallel {
+        let flush_start = host.mono_ns(clk)
+        srv.stats.snapshots_sent += flush_batch(mut srv.sock, srv.batch, mut srv.tx_chunk_meta)
+        report.udp_ns = host.mono_ns(clk) - flush_start
+    }
+    srv.stats.max_datagram_sent = order.max(srv.stats.max_datagram_sent, report.max_datagram_bytes)
+    report
+}
+
+pub fn close_match_server(take srv: MatchServer) waits {
+    let MatchServer(shards: take shards, ..) = take srv
+    close_match_shards(take shards)
 }

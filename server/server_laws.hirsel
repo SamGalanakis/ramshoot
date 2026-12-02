@@ -21,6 +21,7 @@ fn default_test_server_cfg(match_id: u64, seed: u64, enable_fow: bool) -> MatchS
         seed: seed,
         zone: "eu-central",
         tick_hz: 60u32,
+        shards: 1u64,
         bind_addr: Addr(ip: net.LOCALHOST_V4, port: 0u16),
         cookie_k0: 0x14001a1122334455u64,
         cookie_k1: 0x99aabbccddeeff14u64,
@@ -180,11 +181,11 @@ fn handshake_one_client(
 // - Valid Fleet JoinTicket completes SipHash cookie handshake + AEAD session setup.
 // - Replayed AEAD datagram is dropped by the 256-slot replay ring; tampered datagram fails AEAD auth.
 @test
-fn law_1_ticket_handshake_and_replay_security_udp(clk: Clock, network: Net) -> Result[(),
-    String] waits {
+fn law_1_ticket_handshake_and_replay_security_udp(clk: Clock, network: Net, tasks: Tasks) -> Result[
+    (), String] waits {
     let now_ms: u64 = 10000u64
     let match_id: u64 = 14001u64
-    let Ok(take srv_r) = new_match_server(network, clk, default_test_server_cfg(match_id,
+    let Ok(take srv_r) = new_match_server(network, clk, tasks, default_test_server_cfg(match_id,
         0x14001a01u64, false)) else {
         return Error("failed to bind MatchServer on 127.0.0.1:0")
     }
@@ -314,7 +315,7 @@ fn law_1_ticket_handshake_and_replay_security_udp(clk: Clock, network: Net) -> R
     require(srv.stats.auth_failed == 1u64 && srv.stats.inputs_ingested == 1u64,
         "tampered AEAD datagram must be rejected")?
     let _ = take cli
-    let _ = take srv
+    close_match_server(take srv)
     Ok(())
 }
 
@@ -326,11 +327,11 @@ fn law_1_ticket_handshake_and_replay_security_udp(clk: Clock, network: Net) -> R
 // - Client receives reliable 12-byte `VoxelCarveCmd` on Ch 1, Conquest flag capture + combat
 //   `ControlEvent` on Ch 0, and valid `<= 1,200 B` snapshot on Ch 2 with clock-sync feedback.
 @test
-fn law_2_combat_ch0_events_and_ch1_destruction_udp(clk: Clock, network: Net) -> Result[(),
-    String] waits {
+fn law_2_combat_ch0_events_and_ch1_destruction_udp(clk: Clock, network: Net, tasks: Tasks) ->
+    Result[(), String] waits {
     let now_ms: u64 = 20000u64
     let match_id: u64 = 14002u64
-    let Ok(take srv_r) = new_match_server(network, clk, default_test_server_cfg(match_id,
+    let Ok(take srv_r) = new_match_server(network, clk, tasks, default_test_server_cfg(match_id,
         0x14001a02u64, true)) else {
         return Error("failed to bind MatchServer for Law 2")
     }
@@ -472,7 +473,7 @@ fn law_2_combat_ch0_events_and_ch1_destruction_udp(clk: Clock, network: Net) -> 
         SERVER_MAX_DATAGRAM_BYTES, "client did not decode all 60 <=1200B Ch 2 snapshots")?
     let _ = take cli0
     let _ = take cli1
-    let _ = take srv
+    close_match_server(take srv)
     Ok(())
 }
 
@@ -499,18 +500,38 @@ fn soak_decode_snapshot(mut bot: TestUdpClient, pkt: Bytes, now_ns: u64, expecte
     Ok(wlen)
 }
 
+fn write_soak_percentiles(out: Stdout, stage: String, take times: List[u64]) waits {
+    let mut sorted = take times
+    list.sort_ordered(mut sorted)
+    let n = list.len(sorted)
+    let mut line = string.with_capacity(128u64)
+    string.push(mut line, "SOAK_254_TIMING_NS ")
+    string.push(mut line, stage)
+    string.push(mut line, " p50=")
+    string.push_u64(mut line, sorted[(n * 50u64 + 99u64) / 100u64 - 1u64])
+    string.push(mut line, " p95=")
+    string.push_u64(mut line, sorted[(n * 95u64 + 99u64) / 100u64 - 1u64])
+    string.push(mut line, " p99=")
+    string.push_u64(mut line, sorted[(n * 99u64 + 99u64) / 100u64 - 1u64])
+    string.push(mut line, " max=")
+    string.push_u64(mut line, sorted[n - 1u64])
+    string.push(mut line, "\n")
+    let _ = stdout.write(out, line)
+}
+
 // Law 3: One dedicated loopback UDP socket per authenticated bot. Each 120 Hz tick
 // sends a burst of 254 inputs and verifies the sealed snapshot on each client's own socket.
 @test
-fn law_3_254_bot_loopback_udp_soak(clk: Clock, network: Net, out: Stdout) -> Result[(),
-    String] waits {
+fn law_3_254_bot_loopback_udp_soak(clk: Clock, network: Net, tasks: Tasks, out: Stdout) -> Result[
+    (), String] waits {
     let bot_count = SERVER_MAX_PLAYERS
     let soak_ticks: u32 = 12u32
     let now_ms: u64 = 30000u64
     let match_id: u64 = 14003u64
     let mut cfg = default_test_server_cfg(match_id, 0x14001a03u64, true)
     cfg.tick_hz = 120u32
-    let Ok(take srv_r) = new_match_server(network, clk, cfg) else {
+    cfg.shards = 0u64
+    let Ok(take srv_r) = new_match_server(network, clk, tasks, cfg) else {
         return Error("failed to bind MatchServer for 254-bot soak")
     }
     let mut srv = take srv_r
@@ -550,9 +571,15 @@ fn law_3_254_bot_loopback_udp_soak(clk: Clock, network: Net, out: Stdout) -> Res
     let mut total_uplink_sent: u64 = 0u64
     let mut total_downlink_decoded: u64 = 0u64
     let mut max_wire_bytes: u64 = 0u64
-    let mut total_ingress_ns: u64 = 0u64
-    let mut total_tick_ns: u64 = 0u64
-    let mut max_tick_ns: u64 = 0u64
+    let soak_ticks_u64: u64 = int.widen(soak_ticks)
+    let mut ingress: List[u64] = list.with_capacity(soak_ticks_u64)
+    let mut movement: List[u64] = list.with_capacity(soak_ticks_u64)
+    let mut movement_work: List[u64] = list.with_capacity(soak_ticks_u64)
+    let mut snapshot_work: List[u64] = list.with_capacity(soak_ticks_u64)
+    let mut gameplay: List[u64] = list.with_capacity(soak_ticks_u64)
+    let mut snapshots: List[u64] = list.with_capacity(soak_ticks_u64)
+    let mut udp: List[u64] = list.with_capacity(soak_ticks_u64)
+    let mut total: List[u64] = list.with_capacity(soak_ticks_u64)
     let start = host.mono_ns(clk)
     for tick in 1u32 ..= soak_ticks {
         let tick_u64: u64 = int.widen(tick)
@@ -593,12 +620,16 @@ fn law_3_254_bot_loopback_udp_soak(clk: Clock, network: Net, out: Stdout) -> Res
         }
         require(got == bot_count && srv.stats.inputs_ingested == total_uplink_sent,
             "server dropped one or more uplink InputCmd datagrams")?
-        total_ingress_ns += host.mono_ns(clk) - tick_start
+        list.push(mut ingress, host.mono_ns(clk) - tick_start)
         let rep = server_step_and_send_tick(mut srv, clk)
         let recv_now = host.mono_ns(clk)
-        let tick_ns = recv_now - tick_start
-        total_tick_ns += tick_ns
-        max_tick_ns = order.max(max_tick_ns, tick_ns)
+        list.push(mut movement, rep.movement_ns)
+        list.push(mut movement_work, rep.movement_worker_ns)
+        list.push(mut snapshot_work, rep.snapshot_worker_ns)
+        list.push(mut gameplay, rep.gameplay_ns)
+        list.push(mut snapshots, rep.snapshots_ns)
+        list.push(mut udp, rep.udp_ns)
+        list.push(mut total, recv_now - tick_start)
         require(rep.bound_zero_ok, "254-bot soak hot tick tripped bound bytes 0")?
         require(rep.snapshots_built == 254u32, "expected 254 sealed snapshots built per tick")?
         require(rep.max_datagram_bytes > 0u64 && rep.max_datagram_bytes <=
@@ -611,7 +642,6 @@ fn law_3_254_bot_loopback_udp_soak(clk: Clock, network: Net, out: Stdout) -> Res
             total_downlink_decoded += 1u64
         }
     }
-    let soak_ticks_u64: u64 = int.widen(soak_ticks)
     let expected = bot_count * soak_ticks_u64
     require(total_uplink_sent == expected && srv.stats.inputs_ingested == expected,
         "expected all 254 inputs on every tick")?
@@ -619,7 +649,9 @@ fn law_3_254_bot_loopback_udp_soak(clk: Clock, network: Net, out: Stdout) -> Res
         "expected all 254 snapshots on every tick")?
     require(srv.stats.bound_zero_refusals == 0u64, "254-bot soak had bound bytes 0 refusals")?
     let mut line = string.with_capacity(256u64)
-    string.push(mut line, "SOAK_254_UDP: sockets=254 hz=120 ticks=")
+    string.push(mut line, "SOAK_254_UDP: sockets=254 hz=120 shards=")
+    string.push_u64(mut line, list.len(srv.shards))
+    string.push(mut line, " ticks=")
     string.push_u64(mut line, soak_ticks_u64)
     string.push(mut line, " uplink=")
     string.push_u64(mut line, total_uplink_sent)
@@ -627,17 +659,19 @@ fn law_3_254_bot_loopback_udp_soak(clk: Clock, network: Net, out: Stdout) -> Res
     string.push_u64(mut line, total_downlink_decoded)
     string.push(mut line, " drops=0 max_bytes=")
     string.push_u64(mut line, max_wire_bytes)
-    string.push(mut line, " avg_ingress_us=")
-    string.push_u64(mut line, total_ingress_ns / soak_ticks_u64 / 1000u64)
-    string.push(mut line, " avg_tick_us=")
-    string.push_u64(mut line, total_tick_ns / soak_ticks_u64 / 1000u64)
-    string.push(mut line, " max_tick_us=")
-    string.push_u64(mut line, max_tick_ns / 1000u64)
     string.push(mut line, " bound0_refusals=")
     string.push_u64(mut line, srv.stats.bound_zero_refusals)
     string.push(mut line, "\n")
     let _ = stdout.write(out, line)
+    write_soak_percentiles(out, "ingress", take ingress)
+    write_soak_percentiles(out, "movement", take movement)
+    write_soak_percentiles(out, "gameplay", take gameplay)
+    write_soak_percentiles(out, "snapshot", take snapshots)
+    write_soak_percentiles(out, "movement_worker", take movement_work)
+    write_soak_percentiles(out, "snapshot_worker", take snapshot_work)
+    write_soak_percentiles(out, "udp", take udp)
+    write_soak_percentiles(out, "total", take total)
     let _ = take bots
-    let _ = take srv
+    close_match_server(take srv)
     Ok(())
 }
