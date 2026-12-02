@@ -341,7 +341,10 @@ fn law_2_full_254p_scene_60_frames_zero_alloc_and_late_latch(out: Stdout) -> Res
     let mut wp = client_core.new_weapon_predictor(game_rules.CLASS_ASSAULT, 60u32)
     let mut wpn_row = client_core.weapon_predictor_row(wp)
     let mut sb = new_scene_buffers()
-    let mut fe = new_frame_encoder(default_resource_ids())
+    let mut resources = default_resource_ids()
+    let offscreen_tex_id = 6u32
+    resources.output_tex_id = offscreen_tex_id
+    let mut fe = new_frame_encoder(resources)
     // Warm up HUD renderer once outside bound (matches client_hud Law 1).
     client_hud.render_hud_frame(mut hud_r, hm.vm, map.layout, 1920.0f32, 1080.0f32)
     // Verify reverse-Z projection polarity explicitly: -z_near -> NDC z=1.0, -z_far -> NDC z=0.0.
@@ -418,6 +421,25 @@ fn law_2_full_254p_scene_60_frames_zero_alloc_and_late_latch(out: Stdout) -> Res
             return Error("encoded frame failed hgfx_cmd_decode validation")
         }
         require(sv.render_passes == 2u32, "frame must emit 3D forward pass + 2D HUD overlay pass")?
+        let mut offset = 0u64
+        let mut saw_resolve = false
+        while offset < cmd_len {
+            let opcode: u16 = list.word_le(fe.cmd_buf, offset)
+            let size: u16 = list.word_le(fe.cmd_buf, offset + 2u64)
+            if opcode == HGFX_OP_BEGIN_RENDER {
+                let color_tex: u32 = list.word_le(fe.cmd_buf, offset + 4u64)
+                let resolve_tex: u32 = list.word_le(fe.cmd_buf, offset + 8u64)
+                if saw_resolve {
+                    require(color_tex == offscreen_tex_id && resolve_tex == HGFX_TEX_ID_NONE,
+                        "HUD must draw directly into the offscreen resolve target")?
+                } else {
+                    require(color_tex == resources.msaa_color_tex_id && resolve_tex ==
+                        offscreen_tex_id, "3D pass must resolve into the offscreen target")?
+                    saw_resolve = true
+                }
+            }
+            offset += int.widen(size)
+        }
         require(sv.dispatches == 1u32 && sv.draws_indirect == 1u32,
             "frame must emit P4 compute cull dispatch + paged indirect voxel draw")?
         require(sv.sdf_decal_draws == 1u32 && sv.sdf_decals_total == 16u32,
