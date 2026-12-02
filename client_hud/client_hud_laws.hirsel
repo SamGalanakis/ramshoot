@@ -1,0 +1,467 @@
+// Ramshoot client HUD laws (lane 14003b).
+// - Law 1: full HUD + minimap + killfeed + open 254p scoreboard renders 120 consecutive frames
+//   at 1920x1080 and 1280x720 with zero allocation (`bound bytes 0` per frame).
+// - Law 2: every emitted vertex is finite, inside its command's scissor, every scissor is inside
+//   the viewport, every index is in range, and every color is an Industrial Works palette color.
+// - Law 3: crosshair spread follows the game_rules cone through the FOV and tightens on ADS.
+// - Law 4: Ch 0 events drive the pixels: a local headshot kill paints an ochre X, a plain kill a
+//   red X, and a flag capture flips the badge from Cobalt to Signal Red.
+// - Law 5: the scoreboard ranks each team by score and always shows the local player's row.
+// - Law 6: identical inputs produce a byte-identical draw list; one ticket changes it.
+fn require(cond: bool, msg: String) -> Result[(), String] {
+    if cond {
+        Ok(())
+    } else {
+        Error(clone(msg))
+    }
+}
+
+const LOCAL_ID: u16 = 7u16
+
+const LAW_SEED: u64 = 0x14003b01u64
+
+fn rgb(c: ui_im.Color) -> u32 noalloc {
+    c.rgba & 0x00ffffffu32
+}
+
+// The seven Industrial Works colors, written out from DESIGN.md 1.1 (independent of hud_render).
+fn on_palette(rgba: u32) -> bool noalloc {
+    let c = rgba & 0x00ffffffu32
+    c == 0xd0dde6u32 || c == 0x241f1cu32 || c == 0x2b3ec8u32 || c == 0xa05a2cu32 || c ==
+        0x5e6f2fu32 || c == 0x2ba8e3u32 || c == 0x3c5bc9u32
+}
+
+fn ev(seq: u16, kind: u8, flags: u8, actor: u16, target: u16, param_a: u32) ->
+    netcode.types.ControlEvent {
+    netcode.types.ControlEvent(seq: seq, kind: kind, flags: flags, actor_id: actor,
+        target_id: target, param_a: param_a, param_b: 600u32)
+}
+
+// A busy mid-match view model built through client_core's real event path.
+fn busy_model(layout: conquest_map.ConquestMapLayout) -> client_core.HudModel {
+    let mut h = client_core.new_hud_model(LOCAL_ID, game_rules.TEAM_A_U8, game_rules.CLASS_ASSAULT,
+        60u32, layout)
+    for i in 0u16 .. 6u16 {
+        let team = if (i & 1u16) == 0u16 {
+            game_rules.TEAM_A_U8
+        } else {
+            game_rules.TEAM_B_U8
+        }
+        client_core.hud_apply_control_event(mut h, ev(i, server.CH0_EV_KILL, team | (if i == 2u16 {
+            16u8
+        } else {
+            0u8
+        }), 20u16 + i, 140u16 + i, int.widen(game_rules.WPN_DMR)))
+    }
+    for _ in 0u16 .. client_core.HIT_MARKER_TTL_TICKS {
+        client_core.hud_tick(mut h)
+    }
+    h.vm.mag = 23u16
+    h.vm.reserve = 90u16
+    h.vm.reloading = true
+    h.vm.reload_tactical = true
+    h.vm.reload_progress = 0.4f32
+    h.vm.match_clock_s = 754.0f32
+    h.vm.bleeding = true
+    for i in 0u64 .. client_core.VOIP_TALKER_SLOTS {
+        h.vm.talkers[i] = client_core.VoipTalker(active: true, player_id: int.truncate(30u64 + i),
+            squad: i < 3u64, last_tick: 1u32, frames: 4u32)
+    }
+    let mut n: u64 = 0u64
+    h.vm.minimap[n] = client_core.MinimapMarker(kind: client_core.MINIMAP_SELF, id: LOCAL_ID,
+        team: game_rules.TEAM_A_U8, x: 40.0f32, z: 30.0f32, yaw_q16: 9000u16)
+    n += 1u64
+    for i in 0u64 .. 40u64 {
+        let fi: f32 = float.from_int(i)
+        h.vm.minimap[n] = client_core.MinimapMarker(kind: client_core.MINIMAP_ENTITY,
+            id: int.truncate(100u64 + i), team: int.truncate(i % 3u64), x: 3.0f32 * fi + 2.0f32,
+            z: 128.0f32 - 3.1f32 * fi, yaw_q16: 0u16)
+        n += 1u64
+    }
+    h.vm.minimap_count = int.truncate(n)
+    h.vm.net = client_core.NetTelemetry(synced: true, rtt_ms: 48.4f32, jitter_ms: 3.2f32,
+        loss_pct: 0.6f32, clock_slew_pct: -0.4f32, target_depth_ticks: 2.0f32, duel_count: 16u8,
+        entity_count: 64u8, reconcile_snaps: 3u64, last_reconcile_error_m: 0.02f32)
+    h
+}
+
+// Full roster: 127 players per team, the local player (Team A) ranked last by score so the
+// scoreboard must pin it; extras drive every optional panel.
+fn busy_extras() -> HudExtras {
+    let mut x = new_hud_extras(LOCAL_ID, game_rules.TEAM_A_U8, game_rules.CLASS_ASSAULT)
+    x.capture_flag = 2u8
+    x.capture_progress = 0.62f32
+    x.capture_team = game_rules.TEAM_A_U8
+    x.contested = true
+    x.damage[0] = DamageTick(active: true, bearing_rad: 0.8f32, intensity: 1.0f32)
+    x.damage[1] = DamageTick(active: true, bearing_rad: -2.6f32, intensity: 0.5f32)
+    x.damage[2] = DamageTick(active: true, bearing_rad: 3.1f32, intensity: 0.3f32)
+    for i in 0u64 .. SQUAD_SLOTS {
+        x.squad[i] = SquadSlot(valid: i < 3u64, player_id: int.truncate(30u64 + i),
+            class_id: int.truncate(i % 4u64), health: int.truncate(100u64 - i * 30u64),
+            life_state: if i == 1u64 {
+            game_rules.LIFE_DOWNED
+        } else {
+            game_rules.LIFE_ALIVE
+        })
+    }
+    x.gadget_count = 2u16
+    x.vehicle = VehicleHud(embarked: true, kind: 1u8, hull_hp: 1300u16, hull_max: 2000u16,
+        seat: 1u8, seats: 4u8)
+    for i in 0u64 .. MAP_CONTACTS {
+        let fi: f32 = float.from_int(i)
+        x.contacts[i] = MapContact(kind: int.truncate(i % 3u64), id: int.truncate(200u64 + i),
+            x: 4.0f32 * fi - 6.0f32, z: 2.0f32 + 4.1f32 * fi)
+    }
+    x.contact_count = 32u8
+    x.scoreboard_open = true
+    let mut rng = std.rand.new(LAW_SEED, 0x9e3779b9u64)
+    for i in 0u64 .. ROSTER_MAX {
+        let team = if (i & 1u64) == 0u64 {
+            game_rules.TEAM_A_U8
+        } else {
+            game_rules.TEAM_B_U8
+        }
+        let id: u16 = if i == 0u64 {
+            LOCAL_ID
+        } else {
+            int.truncate(1000u64 + i)
+        }
+        let score: u32 = if i == 0u64 {
+            0u32
+        } else {
+            int.truncate(1u64 + std.rand.below(mut rng, 400u64))
+        }
+        x.roster[i] = RosterRow(player_id: id, team: team, class_id: int.truncate(i % 4u64),
+            kills: int.truncate(i % 31u64), deaths: int.truncate(i % 17u64), revives: int.truncate(
+            i % 7u64), captures: int.truncate(i % 5u64), score: score)
+    }
+    x.roster_count = 254u16
+    x
+}
+
+// Every vertex referenced by `cmd` is finite and inside its scissor; scissor inside viewport.
+fn check_geometry(dl: ui_im.DrawList, vw: f32, vh: f32) -> Result[(), String] {
+    require(dl.command_count > 0u32 && dl.vertex_count > 0u32 && dl.index_count > 0u32,
+        "frame must emit commands, vertices and indices")?
+    require(dl.vertex_count % 4u32 == 0u32 && dl.index_count == dl.vertex_count / 4u32 * 6u32,
+        "every primitive must be a 4-vertex / 6-index quad")?
+    let eps = 0.01f32
+    let mut covered: u32 = 0u32
+    let nc: u64 = int.widen(dl.command_count)
+    for ci in 0u64 .. nc {
+        let c = ui_im.draw.read_command(dl, ci)
+        require(c.first_index == covered, "commands must tile the index buffer in order")?
+        covered += c.index_count
+        require(c.texture_id == ui_im.TEXTURE_SOLID || c.texture_id == ui_im.TEXTURE_BITMAP_FONT,
+            "only the solid and bitmap-font textures are bound for the HUD")?
+        require(float.ge(c.clip.x, 0.0f32) && float.ge(c.clip.y, 0.0f32) && float.le(c.clip.x +
+            c.clip.w, vw + eps) && float.le(c.clip.y + c.clip.h, vh + eps),
+            "scissor rectangle must lie inside the viewport")?
+        let first: u64 = int.widen(c.first_index)
+        let cnt: u64 = int.widen(c.index_count)
+        for k in first .. first + cnt {
+            let vi = ui_im.draw.read_index(dl, k)
+            require(vi < dl.vertex_count, "index out of vertex range")?
+            let p = ui_im.draw.read_vertex_pos(dl, int.widen(vi))
+            require(std.float.is_finite_f32(p.x) && std.float.is_finite_f32(p.y),
+                "vertex position must be finite")?
+            require(float.ge(p.x, c.clip.x - eps) && float.le(p.x, c.clip.x + c.clip.w + eps) &&
+                float.ge(p.y, c.clip.y - eps) && float.le(p.y, c.clip.y + c.clip.h + eps),
+                "vertex escapes its command scissor")?
+            let uv = ui_im.draw.read_vertex_uv(dl, int.widen(vi))
+            require(float.ge(uv.x, -eps) && float.le(uv.x, 1.0f32 + eps) && float.ge(uv.y, -eps) &&
+                float.le(uv.y, 1.0f32 + eps), "uv must stay inside the atlas")?
+            let fl = ui_im.draw.read_vertex_flags(dl, int.widen(vi))
+            require((fl & 3u32) == c.pipeline_mode, "vertex pipeline bits must match the command")?
+        }
+    }
+    require(covered == dl.index_count, "commands must cover every index")?
+    let nv: u64 = int.widen(dl.vertex_count)
+    for v in 0u64 .. nv {
+        require(on_palette(ui_im.draw.read_vertex_color(dl, v).rgba),
+            "vertex color is off the Industrial Works palette")?
+    }
+    Ok(())
+}
+
+// Number of vertices with `rgb_of(want)` inside `r`.
+fn count_color_in(dl: ui_im.DrawList, r: ui_im.Rect, want: ui_im.Color) -> u64 noalloc {
+    let mut n: u64 = 0u64
+    let nv: u64 = int.widen(dl.vertex_count)
+    for v in 0u64 .. nv {
+        let c = ui_im.draw.read_vertex_color(dl, v)
+        if rgb(c) != rgb(want) || (c.rgba >> 24) == 0u32 {
+            continue
+        }
+        let p = ui_im.draw.read_vertex_pos(dl, v)
+        if float.ge(p.x, r.x) && float.le(p.x, r.x + r.w) && float.ge(p.y, r.y) && float.le(p.y,
+            r.y + r.h) {
+            n += 1u64
+        }
+    }
+    n
+}
+
+// Rightmost vertex x on the reticle's horizontal arm (|y - cy| <= 3, within 200 px).
+fn reticle_right_extent(dl: ui_im.DrawList, c: math3d.Vec2) -> f32 noalloc {
+    let mut best = c.x
+    let nv: u64 = int.widen(dl.vertex_count)
+    for v in 0u64 .. nv {
+        let p = ui_im.draw.read_vertex_pos(dl, v)
+        if float.le(float.abs(p.y - c.y), 3.0f32) && float.gt(p.x, best) && float.lt(p.x - c.x,
+            200.0f32) {
+            best = p.x
+        }
+    }
+    best
+}
+
+/// bug: a per-frame heap allocation anywhere in the HUD path (text formatting, scoreboard
+///      ranking, clip stack, draw-list growth) stutters every frame on the client.
+/// oracle: `bound bytes 0` admits zero bytes; 120 frames per resolution with changing inputs.
+@test
+fn law_1_zero_alloc_120_frames_1080p_and_720p(out: Stdout) -> Result[(), String] {
+    let layout = conquest_map.build_riverfront_layout(LAW_SEED)
+    let mut hm = busy_model(layout)
+    let mut x = busy_extras()
+    let mut r = new_hud_renderer()
+    let dims: Inline[f32, 4] =[1920.0f32, 1080.0f32, 1280.0f32, 720.0f32]
+    for d in 0u64 .. 2u64 {
+        let vw = dims[d * 2u64]
+        let vh = dims[d * 2u64 + 1u64]
+        render_hud_frame(mut r, hm.vm, x, layout, vw, vh)
+        let mut refused: u64 = 0u64
+        let mut max_quads: u64 = 0u64
+        let mut max_glyphs: u64 = 0u64
+        for f in 0u32 .. 120u32 {
+            let ff: f32 = float.from_int(f)
+            hm.vm.match_clock_s = 754.0f32 + ff / 60.0f32
+            hm.vm.ads_blend = std.float.fract_f32(ff / 37.0f32)
+            hm.vm.fov_deg = client_core.fov_for_blend(hm.vm.weapon_id, hm.vm.ads_blend)
+            hm.vm.mag = int.truncate(f % 31u32)
+            x.capture_progress = std.float.fract_f32(ff / 90.0f32)
+            x.roster[int.widen(f % 254u32)].score += 100u32
+            x.scoreboard_open = (f % 10u32) != 9u32
+            let res = bound bytes 0 {
+                render_hud_frame(mut r, hm.vm, x, layout, vw, vh)
+                draw_list_digest(r.ctx.draw_list)
+            }
+            match res {
+                Ok(_) => {},
+                Error(_) => {
+                    refused += 1u64
+                },
+            }
+            let st = draw_stats(r.ctx.draw_list)
+            if st.quads > max_quads {
+                max_quads = st.quads
+            }
+            if st.glyph_quads > max_glyphs {
+                max_glyphs = st.glyph_quads
+            }
+        }
+        require(refused == 0u64, "a HUD frame allocated under bound bytes 0")?
+        require(max_quads > 0u64 && max_glyphs > 0u64, "zero-alloc frames must still draw")?
+        let mut line = string.new()
+        string.push(mut line, "client_hud zero-alloc ")
+        string.push_u64(mut line, round_u64(vw))
+        string.push(mut line, "x")
+        string.push_u64(mut line, round_u64(vh))
+        string.push(mut line, ": 120 frames, 0 refusals, max quads=")
+        string.push_u64(mut line, max_quads)
+        string.push(mut line, " glyphs=")
+        string.push_u64(mut line, max_glyphs)
+        string.push(mut line, " cmds=")
+        string.push_u64(mut line, int.widen(r.ctx.draw_list.command_count))
+        string.push(mut line, "\n")
+        let _ = stdout.write(out, line)
+    }
+    Ok(())
+}
+
+/// bug: an element drawn off-screen, outside its scissor, with NaN/Inf coordinates, a bad
+///      index, or a stray non-palette color (e.g. ui_im's default theme leaking through).
+/// oracle: README draw-list layout read back byte by byte; palette from DESIGN.md 1.1.
+@test
+fn law_2_geometry_scissor_and_palette_invariants() -> Result[(), String] {
+    let layout = conquest_map.build_riverfront_layout(LAW_SEED)
+    let hm = busy_model(layout)
+    let x = busy_extras()
+    let mut r = new_hud_renderer()
+    let dims: Inline[f32, 6] =[1920.0f32, 1080.0f32, 1280.0f32, 720.0f32, 800.0f32, 600.0f32]
+    for d in 0u64 .. 3u64 {
+        let vw = dims[d * 2u64]
+        let vh = dims[d * 2u64 + 1u64]
+        render_hud_frame(mut r, hm.vm, x, layout, vw, vh)
+        check_geometry(r.ctx.draw_list, vw, vh)?
+        // Scoreboard closed: every HUD element still on screen and on palette.
+        let mut closed = x
+        closed.scoreboard_open = false
+        render_hud_frame(mut r, hm.vm, closed, layout, vw, vh)
+        check_geometry(r.ctx.draw_list, vw, vh)?
+    }
+    Ok(())
+}
+
+/// bug: the crosshair ignores the weapon cone / FOV, or fails to tighten when aiming down sights.
+/// oracle: AR spec (hip 3.0 deg, ADS 0.20 deg cone; FOV 90 -> 70) projected by hand at 1080p:
+///         hip tan(1.5 deg)/tan(45 deg)*540 = 14.14 px; ADS tan(0.1 deg)/tan(35 deg)*540 = 1.346 px.
+@test
+fn law_3_crosshair_follows_cone_and_tightens_on_ads() -> Result[(), String] {
+    let layout = conquest_map.build_riverfront_layout(LAW_SEED)
+    let mut hm = busy_model(layout)
+    let mut x = new_hud_extras(LOCAL_ID, game_rules.TEAM_A_U8, game_rules.CLASS_ASSAULT)
+    hm.vm.bleeding = false
+    hm.vm.weapon_id = game_rules.WPN_ASSAULT_RIFLE
+    hm.vm.ads_blend = 0.0f32
+    hm.vm.fov_deg = client_core.fov_for_blend(hm.vm.weapon_id, 0.0f32)
+    let hip_px = reticle_spread_px(hm.vm, x, 1080.0f32)
+    require(float.lt(float.abs(hip_px - 14.14f32), 0.02f32), "hip spread must project to 14.14 px")?
+    let mut r = new_hud_renderer()
+    let c = reticle_center(1920.0f32, 1080.0f32)
+    render_hud_frame(mut r, hm.vm, x, layout, 1920.0f32, 1080.0f32)
+    let hip_ext = reticle_right_extent(r.ctx.draw_list, c)
+    hm.vm.ads_blend = 1.0f32
+    hm.vm.fov_deg = client_core.fov_for_blend(hm.vm.weapon_id, 1.0f32)
+    let ads_px = reticle_spread_px(hm.vm, x, 1080.0f32)
+    require(float.lt(float.abs(ads_px - 1.346f32), 0.02f32), "ADS spread must project to 1.346 px")?
+    render_hud_frame(mut r, hm.vm, x, layout, 1920.0f32, 1080.0f32)
+    let ads_ext = reticle_right_extent(r.ctx.draw_list, c)
+    require(float.gt(hip_ext, c.x + 14.0f32) && float.lt(ads_ext, hip_ext - 8.0f32),
+        "ADS must pull the crosshair arms in by the spread delta and shorter arms")?
+    // Sprinting widens past the standing hip cone.
+    hm.vm.ads_blend = 0.0f32
+    hm.vm.fov_deg = client_core.fov_for_blend(hm.vm.weapon_id, 0.0f32)
+    x.move_speed_mps = 6.0f32
+    render_hud_frame(mut r, hm.vm, x, layout, 1920.0f32, 1080.0f32)
+    require(float.gt(reticle_right_extent(r.ctx.draw_list, c), hip_ext + 4.0f32),
+        "movement spread must widen the crosshair")?
+    Ok(())
+}
+
+/// bug: Ch 0 feedback not reaching the pixels: no hit-marker ticks after a confirmed kill, the
+///      wrong confirmation color, or a captured flag badge keeping its old owner color.
+/// oracle: client_core's real event path (`hud_apply_control_event`), colors from DESIGN.md 1.1.
+@test
+fn law_4_events_drive_hit_marker_and_flag_badge_colors() -> Result[(), String] {
+    let layout = conquest_map.build_riverfront_layout(LAW_SEED)
+    let mut hm = client_core.new_hud_model(LOCAL_ID, game_rules.TEAM_A_U8, game_rules.CLASS_ASSAULT,
+        60u32, layout)
+    let x = new_hud_extras(LOCAL_ID, game_rules.TEAM_A_U8, game_rules.CLASS_ASSAULT)
+    let mut r = new_hud_renderer()
+    let vw = 1920.0f32
+    let vh = 1080.0f32
+    let c = reticle_center(vw, vh)
+    let center_box = ui_im.rect(c.x - 40.0f32, c.y - 40.0f32, 80.0f32, 80.0f32)
+    let ochre = col_ochre()
+    let red = col_red()
+    render_hud_frame(mut r, hm.vm, x, layout, vw, vh)
+    require(count_color_in(r.ctx.draw_list, center_box, ochre) == 0u64 && count_color_in(
+        r.ctx.draw_list, center_box, red) == 0u64, "no hit marker before any confirmation")?
+    // Local headshot kill (flags: Team A | headshot bit).
+    client_core.hud_apply_control_event(mut hm, ev(1u16, server.CH0_EV_KILL, game_rules.TEAM_A_U8 |
+        16u8, LOCAL_ID, 150u16, int.widen(game_rules.WPN_ASSAULT_RIFLE)))
+    render_hud_frame(mut r, hm.vm, x, layout, vw, vh)
+    require(count_color_in(r.ctx.draw_list, center_box, ochre) >= 16u64,
+        "headshot kill must draw four ochre hit-marker ticks")?
+    for _ in 0u16 .. client_core.HIT_MARKER_TTL_TICKS {
+        client_core.hud_tick(mut hm)
+    }
+    render_hud_frame(mut r, hm.vm, x, layout, vw, vh)
+    require(count_color_in(r.ctx.draw_list, center_box, ochre) == 0u64,
+        "hit marker must disappear when its TTL expires")?
+    client_core.hud_apply_control_event(mut hm, ev(2u16, server.CH0_EV_KILL, game_rules.TEAM_A_U8,
+        LOCAL_ID, 151u16, int.widen(game_rules.WPN_ASSAULT_RIFLE)))
+    render_hud_frame(mut r, hm.vm, x, layout, vw, vh)
+    require(count_color_in(r.ctx.draw_list, center_box, red) >= 16u64 && count_color_in(
+        r.ctx.draw_list, center_box, ochre) == 0u64,
+        "body-shot kill must draw a Signal Red confirmation X, not ochre")?
+    // Flag C captured by Team A, then by Team B: badge fill follows the owner.
+    let badge = flag_badge_rect(2u64, vw, vh)
+    client_core.hud_apply_control_event(mut hm, ev(3u16, server.CH0_EV_FLAG_CAPTURED,
+        game_rules.TEAM_A_U8, 0u16, 0u16, 2u32))
+    render_hud_frame(mut r, hm.vm, x, layout, vw, vh)
+    require(count_color_in(r.ctx.draw_list, badge, col_cobalt()) >= 4u64 && count_color_in(
+        r.ctx.draw_list, badge, red) == 0u64, "Team A flag badge must be Cobalt")?
+    client_core.hud_apply_control_event(mut hm, ev(4u16, server.CH0_EV_FLAG_CAPTURED,
+        game_rules.TEAM_B_U8, 0u16, 0u16, 2u32))
+    render_hud_frame(mut r, hm.vm, x, layout, vw, vh)
+    require(count_color_in(r.ctx.draw_list, badge, red) >= 4u64 && count_color_in(r.ctx.draw_list,
+        badge, col_cobalt()) == 0u64, "captured flag badge must flip to Signal Red")?
+    Ok(())
+}
+
+/// bug: scoreboard rows out of score order, a player dropped or duplicated, or the local player
+///      invisible when ranked below the rows that fit.
+/// oracle: pairwise order + membership counted directly from the roster; local row = ochre band.
+@test
+fn law_5_scoreboard_ranks_teams_and_pins_local_row() -> Result[(), String] {
+    let layout = conquest_map.build_riverfront_layout(LAW_SEED)
+    let hm = busy_model(layout)
+    let x = busy_extras()
+    for tm in 1u8 .. 3u8 {
+        let mut order: Inline[u16, 254] =[0u16; 254]
+        let n = rank_team(x, tm, mut order)
+        let mut expect: u64 = 0u64
+        let mut seen: Inline[bool, 254] =[false; 254]
+        for i in 0u64 .. 254u64 {
+            if x.roster[i].team == tm {
+                expect += 1u64
+            }
+        }
+        require(n == expect, "rank_team must return every player of the team")?
+        for k in 0u64 .. n {
+            let a: u64 = int.widen(order[k])
+            require(x.roster[a].team == tm && !seen[a], "ranked rows must be distinct team rows")?
+            seen[a] = true
+            if k + 1u64 < n {
+                let b = x.roster[int.widen(order[k + 1u64])]
+                let ra = x.roster[a]
+                require(ra.score > b.score || (ra.score == b.score && ra.player_id < b.player_id),
+                    "rows must be ordered by score, ties by player id")?
+            }
+        }
+    }
+    let mut r = new_hud_renderer()
+    let vw = 1920.0f32
+    let vh = 1080.0f32
+    let sb = scoreboard_rect(vw, vh)
+    let mut closed = x
+    closed.scoreboard_open = false
+    render_hud_frame(mut r, hm.vm, closed, layout, vw, vh)
+    let closed_stats = draw_stats(r.ctx.draw_list)
+    let closed_ochre = count_color_in(r.ctx.draw_list, sb, col_ochre())
+    render_hud_frame(mut r, hm.vm, x, layout, vw, vh)
+    let open_stats = draw_stats(r.ctx.draw_list)
+    require(open_stats.glyph_quads > closed_stats.glyph_quads + 1000u64 && open_stats.commands >
+        closed_stats.commands, "opening the scoreboard must add the table")?
+    // Local player has score 0 (last of 127): must still be on screen as the ochre band.
+    require(count_color_in(r.ctx.draw_list, sb, col_ochre()) >= closed_ochre + 4u64,
+        "local player's row must be pinned and highlighted")?
+    Ok(())
+}
+
+/// bug: hidden nondeterminism (uninitialized scratch, carried-over state) in the draw list, or a
+///      stale buffer that ignores a changed input.
+/// oracle: two independent renderers and a re-render must agree byte for byte.
+@test
+fn law_6_draw_list_is_deterministic() -> Result[(), String] {
+    let layout = conquest_map.build_riverfront_layout(LAW_SEED)
+    let mut hm = busy_model(layout)
+    let x = busy_extras()
+    let mut a = new_hud_renderer()
+    let mut b = new_hud_renderer()
+    render_hud_frame(mut b, hm.vm, x, layout, 1280.0f32, 720.0f32)
+    render_hud_frame(mut a, hm.vm, x, layout, 1920.0f32, 1080.0f32)
+    render_hud_frame(mut b, hm.vm, x, layout, 1920.0f32, 1080.0f32)
+    let da = draw_list_digest(a.ctx.draw_list)
+    require(da == draw_list_digest(b.ctx.draw_list) && a.ctx.draw_list.vertex_count ==
+        b.ctx.draw_list.vertex_count, "identical inputs must give an identical draw list")?
+    render_hud_frame(mut a, hm.vm, x, layout, 1920.0f32, 1080.0f32)
+    require(draw_list_digest(a.ctx.draw_list) == da, "re-rendering must be idempotent")?
+    hm.vm.tickets_b -= 1i32
+    render_hud_frame(mut a, hm.vm, x, layout, 1920.0f32, 1080.0f32)
+    require(draw_list_digest(a.ctx.draw_list) != da, "a ticket change must change the draw list")?
+    Ok(())
+}

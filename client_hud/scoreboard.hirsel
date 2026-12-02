@@ -1,0 +1,209 @@
+// Tab scoreboard overlay: two-column Team A (Cobalt) vs Team B (Signal Red) poster table for up
+// to 254 players. Each column is ranked by score (ties: lower player id first) with an in-place
+// insertion sort over a stack `Inline[u16, 254]` (no heap), shows as many rows as the viewport
+// fits, and pins the local player's row (Safety Ochre) at the column foot when it ranks below.
+pub fn scoreboard_rect(vw: f32, vh: f32) -> ui_im.Rect noalloc {
+    let u = ui_unit(vh)
+    let max_w = vw - snap(48.0f32 * u)
+    let w0 = snap(1440.0f32 * u)
+    let w = if float.lt(w0, max_w) {
+        w0
+    } else {
+        max_w
+    }
+    let h = vh - snap(200.0f32 * u)
+    ui_im.rect(snap((vw - w) * 0.5f32), snap(110.0f32 * u), w, h)
+}
+
+pub fn scoreboard_row_h(vh: f32) -> f32 noalloc {
+    let r = snap(16.0f32 * ui_unit(vh))
+    if float.lt(r, 11.0f32) {
+        11.0f32
+    } else {
+        r
+    }
+}
+
+fn roster_before(a: RosterRow, b: RosterRow) -> bool noalloc {
+    a.score > b.score || (a.score == b.score && a.player_id < b.player_id)
+}
+
+// Fills `order[0..n)` with roster indices of `team`, best first. Returns n.
+pub fn rank_team(x: HudExtras, team: u8, mut order: Inline[u16, 254]) -> u64 noalloc {
+    let total: u64 = int.widen(x.roster_count)
+    let mut n: u64 = 0u64
+    for i in 0u64 .. ROSTER_MAX {
+        if i >= total {
+            break
+        }
+        let row = x.roster[i]
+        if row.team != team {
+            continue
+        }
+        // Insertion: shift worse rows down.
+        let mut j = n
+        while j > 0u64 {
+            let prev: u64 = int.widen(order[j - 1u64])
+            if roster_before(row, x.roster[prev]) {
+                order[j] = order[j - 1u64]
+                j -= 1u64
+            } else {
+                break
+            }
+        }
+        order[j] = int.truncate(i)
+        n += 1u64
+    }
+    n
+}
+
+fn draw_scoreboard(mut ctx: ui_im.UiContext, mut t: Bytes, vm: client_core.HudViewModel,
+    x: HudExtras, vw: f32, vh: f32) {
+    let u = ui_unit(vh)
+    let ts = text_scale(vh)
+    let pad = snap(12.0f32 * u)
+    // Dim the scene, then the ink poster panel.
+    ui_im.draw.rect_filled(mut ctx, ui_im.rect(0.0f32, 0.0f32, vw, vh), ui_im.color_with_alpha(
+        col_ink(), 120u8))
+    let p = scoreboard_rect(vw, vh)
+    ui_im.draw.rect_filled(mut ctx, p, col_ink())
+    let head_h = snap(48.0f32 * u)
+    let head = ui_im.rect(p.x, p.y, p.w, head_h)
+    ui_im.draw.rect_filled(mut ctx, head, col_concrete())
+    let _ = label(mut ctx, mut t, "SWISS WORKS / CONQUEST", head.x + pad, head.y + (head_h -
+        8.0f32 * ts) * 0.5f32, ts, col_ink())
+    list.clear(mut t)
+    ui_im.draw.fmt_u64_into(mut t, int.widen(x.roster_count))
+    list.append(mut t, string.as_bytes(" PLAYERS"))
+    let pw = text_width(t, ts)
+    draw_t(mut ctx, t, head.x + head.w - pad - pw, head.y + (head_h - 8.0f32 * ts) * 0.5f32, ts,
+        col_ink())
+    let col_w = (p.w - pad * 3.0f32) * 0.5f32
+    let body_y = head.y + head_h + pad
+    let body_h = p.y + p.h - pad - body_y
+    draw_team_column(mut ctx, mut t, vm, x, game_rules.TEAM_A_U8, ui_im.rect(p.x + pad, body_y,
+        col_w, body_h), vh)
+    draw_team_column(mut ctx, mut t, vm, x, game_rules.TEAM_B_U8, ui_im.rect(p.x + pad * 2.0f32 +
+        col_w, body_y, col_w, body_h), vh)
+}
+
+fn draw_team_column(mut ctx: ui_im.UiContext, mut t: Bytes, vm: client_core.HudViewModel,
+    x: HudExtras, team: u8, r: ui_im.Rect, vh: f32) {
+    let u = ui_unit(vh)
+    let ts = text_scale(vh)
+    let accent = team_color(team)
+    let pad = snap(8.0f32 * u)
+    let _ = ui_im.layout.push_clip(mut ctx, r)
+    // Team header: solid faction block with name, ticket count.
+    let hh = snap(36.0f32 * u)
+    let hr = ui_im.rect(r.x, r.y, r.w, hh)
+    ui_im.draw.rect_filled(mut ctx, hr, accent)
+    let _ = label(mut ctx, mut t, if team == game_rules.TEAM_A_U8 {
+        "TEAM A"
+    } else {
+        "TEAM B"
+    }, hr.x + pad, hr.y + (hh - 8.0f32 * ts) * 0.5f32, ts, col_concrete())
+    let tickets = if team == game_rules.TEAM_A_U8 {
+        vm.tickets_a
+    } else {
+        vm.tickets_b
+    }
+    number_r(mut ctx, mut t, nonneg_u64(tickets), hr.x + hr.w - pad, hr.y + (hh - 8.0f32 * ts) *
+        0.5f32, ts, col_concrete())
+    // Column captions.
+    let cy = hr.y + hh + snap(6.0f32 * u)
+    let c_rank = r.x + pad
+    let c_name = r.x + r.w * 0.08f32
+    let c_cls = r.x + r.w * 0.34f32
+    let c_k = r.x + r.w * 0.52f32
+    let c_d = r.x + r.w * 0.62f32
+    let c_rev = r.x + r.w * 0.74f32
+    let c_cap = r.x + r.w * 0.86f32
+    let c_score = r.x + r.w - pad
+    let muted = ui_im.color_with_alpha(col_concrete(), 150u8)
+    let _ = label(mut ctx, mut t, "#", c_rank, cy, 1.0f32, muted)
+    let _ = label(mut ctx, mut t, "PLAYER", c_name, cy, 1.0f32, muted)
+    let _ = label(mut ctx, mut t, "CLASS", c_cls, cy, 1.0f32, muted)
+    label_r(mut ctx, mut t, "K", c_k, cy, 1.0f32, muted)
+    label_r(mut ctx, mut t, "D", c_d, cy, 1.0f32, muted)
+    label_r(mut ctx, mut t, "REV", c_rev, cy, 1.0f32, muted)
+    label_r(mut ctx, mut t, "CAP", c_cap, cy, 1.0f32, muted)
+    label_r(mut ctx, mut t, "SCORE", c_score, cy, 1.0f32, muted)
+    let rule_y = cy + 12.0f32
+    ui_im.draw.rect_filled(mut ctx, ui_im.rect(r.x, rule_y, r.w, 2.0f32), accent)
+    // Rank and lay out rows.
+    let mut order: Inline[u16, 254] =[0u16; 254]
+    let n = rank_team(x, team, mut order)
+    let row_h = scoreboard_row_h(vh)
+    let rows_y = rule_y + 4.0f32
+    let avail = r.y + r.h - rows_y
+    let fit_f = float.floor(avail / row_h)
+    let fit = round_u64(fit_f)
+    let mut local_rank: u64 = n
+    for k in 0u64 .. n {
+        let idx: u64 = int.widen(order[k])
+        if x.roster[idx].player_id == x.local_id {
+            local_rank = k
+        }
+    }
+    let pin_local = local_rank < n && local_rank >= fit && fit > 0u64
+    let shown = if n < fit {
+        n
+    } else {
+        fit
+    }
+    for slot in 0u64 .. shown {
+        let k = if pin_local && slot == shown - 1u64 {
+            local_rank
+        } else {
+            slot
+        }
+        let idx: u64 = int.widen(order[k])
+        let row = x.roster[idx]
+        let sf: f32 = float.from_int(slot)
+        let rr = ui_im.rect(r.x, rows_y + sf * row_h, r.w, row_h)
+        let is_local = row.player_id == x.local_id
+        if is_local {
+            ui_im.draw.rect_filled(mut ctx, rr, col_ochre())
+        } else if (slot & 1u64) == 1u64 {
+            ui_im.draw.rect_filled(mut ctx, rr, ui_im.color_with_alpha(col_concrete(), 20u8))
+        }
+        if pin_local && slot == shown - 1u64 {
+            ui_im.draw.rect_filled(mut ctx, ui_im.rect(rr.x, rr.y, rr.w, 1.0f32), col_concrete())
+        }
+        let fg = if is_local {
+            col_ink()
+        } else {
+            col_concrete()
+        }
+        let ty = rr.y + (row_h - 8.0f32) * 0.5f32
+        let _ = number(mut ctx, mut t, k + 1u64, c_rank, ty, 1.0f32, if is_local {
+            col_ink()
+        } else {
+            muted
+        })
+        player_tag(mut t, row.player_id)
+        draw_t(mut ctx, t, c_name, ty, 1.0f32, fg)
+        let _ = label(mut ctx, mut t, class_short(row.class_id), c_cls, ty, 1.0f32, if is_local {
+            col_ink()
+        } else {
+            class_color(row.class_id)
+        })
+        number_r(mut ctx, mut t, int.widen(row.kills), c_k, ty, 1.0f32, fg)
+        number_r(mut ctx, mut t, int.widen(row.deaths), c_d, ty, 1.0f32, fg)
+        number_r(mut ctx, mut t, int.widen(row.revives), c_rev, ty, 1.0f32, fg)
+        number_r(mut ctx, mut t, int.widen(row.captures), c_cap, ty, 1.0f32, fg)
+        number_r(mut ctx, mut t, int.widen(row.score), c_score, ty, 1.0f32, fg)
+    }
+    ui_im.layout.pop_clip(mut ctx)
+}
+
+// Clamps a ticket count to a non-negative display value.
+pub fn nonneg_u64(v: i32) -> u64 noalloc {
+    if v <= 0i32 {
+        return 0u64
+    }
+    let w: i64 = int.widen(v)
+    let r: u64 = int.truncate(w)
+    r
+}
