@@ -1,14 +1,12 @@
-// Ramshoot client prediction (lane 14003a).
-// - 128-slot `InputHistory` keyed by client tick: InputCmd + predicted capsule, vehicle hull/turret
+// Ramshoot client prediction (lane 14003a + 14001b unified physics capsule).
+// - 128-slot `InputHistory` keyed by client tick: InputCmd + predicted capsule, seat identity
 //   and weapon row per tick.
-// - Local infantry prediction runs the `hirsel.ai/physics` kinematic capsule against the client's
-//   SWISS WORKS `VoxelReplica`; Ch 1 12-byte `VoxelCarveCmd`s are applied to the replica and mark
-//   dirty chunks for the 14004 remesher.
+// - Local infantry prediction runs the EXACT SAME `server.step_player_capsule` (`hirsel.ai/physics`
+//   kinematic swept-capsule at `voxel_size_m = 0.5`) against the client's `SWISS WORKS`
+//   `VoxelReplica` constructed from `server.ConnectResponse.map_seed`.
 // - Reconciliation compares the predicted frame at the server's `ack_input_tick` with the
 //   authoritative `OwnPlayerState`; past `RECONCILE_EPSILON_M` it snaps that frame and replays
 //   inputs ack+1 .. local tick inside `bound bytes 0`.
-// - Seat modes: Infantry predicts the capsule, Driver predicts the hull (`netcode.predict.step_sim`),
-//   Gunner/Passenger takes the hull from interpolation and predicts the turret aim.
 pub const INPUT_HISTORY_SLOTS: u64 = 128u64
 
 const HISTORY_MASK: u64 = 127u64
@@ -18,22 +16,17 @@ pub const RECONCILE_EPSILON_M: f32 = 0.01f32
 pub const MAX_REPLAY_TICKS: u32 = 127u32
 
 // ---------------------------------------------------------------------------------------------
-// Voxel replica (client copy of the authoritative SWISS WORKS world)
+// Voxel replica (client copy of the authoritative SWISS WORKS world built from server map_seed)
 // ---------------------------------------------------------------------------------------------
 pub type VoxelReplica {
     map: conquest_map.GeneratedMap,
     voxel_space: physics.voxel_collide.VoxelSpace,
-    // Reuses the server's dirty-chunk set (`mark_chunk_dirty` / `pop_dirty_chunk`) and A3 air-vis
-    // scratch so 14004 drains it with `conquest_map.remesh_dirty_chunk` unchanged.
     dirty: conquest_map.DestructionState,
     applied_carves: u64,
     carved_voxels: u64,
     last_carve: voxel.VoxelCarveCmd,
 }
 
-// Hirsel gap (user space): `server.ConnectResponse` carries no map seed or world content root, so
-// the client must learn the match seed out of band (Directory listing) to build an identical
-// replica; a mismatched seed silently desynchronizes collision until the first carve.
 pub fn new_voxel_replica(seed: u64) -> VoxelReplica {
     let map = conquest_map.generate_riverfront_map(seed)
     let voxel_space = physics.voxel_collide.voxel_space(map.world, conquest_map.VOXEL_SIZE_M)
@@ -72,7 +65,6 @@ pub fn carve_cmd_voxel_bounds(cmd: voxel.VoxelCarveCmd) -> Option[(i32, i32, i32
         return Some((x, y, z, x + sx - 1i32, y + sy - 1i32, z + sz - 1i32))
     }
     if cmd.op == voxel.CMD_BRICK_CLEAR {
-        // (x, y, z) is the chunk; brick_idx = param | (flags & 1) << 8 selects one 4^3 brick.
         let lo: i32 = int.widen(cmd.param)
         let hi: i32 = int.widen(cmd.flags & 1u16)
         let bi = lo | (hi << 8i32)
@@ -82,7 +74,6 @@ pub fn carve_cmd_voxel_bounds(cmd: voxel.VoxelCarveCmd) -> Option[(i32, i32, i32
         return Some((bx, by, bz, bx + 3i32, by + 3i32, bz + 3i32))
     }
     if cmd.op == voxel.CMD_BRICK_MASK_CLEAR {
-        // (x, y, z) is the chunk; brick_idx = flags & 0x1FF selects one 4^3 brick (masked byte).
         let bi: i32 = int.widen(cmd.flags & 0x1FFu16)
         let bx = x * 32i32 + (bi & 7i32) * 4i32
         let by = y * 32i32 + ((bi >> 3i32) & 7i32) * 4i32
@@ -142,23 +133,8 @@ pub fn replica_dirty_contains(r: VoxelReplica, cc: voxel.ChunkCoord) -> bool {
     false
 }
 
-// 14004 entry point: pops the next dirty chunk to remesh.
 pub fn replica_pop_dirty_chunk(mut r: VoxelReplica) -> Option[voxel.ChunkCoord] {
     conquest_map.pop_dirty_chunk(mut r.dirty)
-}
-
-// ---------------------------------------------------------------------------------------------
-// Native 0.5 m StaticWorld capsule step over `physics.voxel_collide.with_static_world`
-// ---------------------------------------------------------------------------------------------
-// One kinematic capsule step against the map-scale replica world.
-pub fn step_capsule_on_map(ch: physics.character.Character, input: physics.character.CharacterInput,
-    world: voxel.World, space: physics.voxel_collide.VoxelSpace, bodies: physics.body.BodyStore,
-    gravity: physics.math.Vec3, dt: f32) -> physics.character.Character noalloc {
-    physics.voxel_collide.with_static_world(world, space, fn(
-        static_world: physics.shape.StaticWorld) -> physics.character.Character noalloc {
-        let mut next = ch
-        physics.character.step_character(mut next, input, static_world, bodies, gravity, dt)
-    })
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -168,8 +144,9 @@ pub type PredictedFrame {
     tick: u32,
     cmd: netcode.types.InputCmd,
     capsule: physics.character.Character,
-    // Vehicle hull + turret (netcode seat model); for infantry only `vehicle_id`/`seat_idx` matter.
-    hull: netcode.predict.PredictedState,
+    vehicle_id: u16,
+    seat_idx: u8,
+    life_state: u8,
     weapon: game_rules.WeaponStateRow,
 }
 
@@ -184,7 +161,8 @@ pub fn empty_predicted_frame() -> PredictedFrame {
     let mut cap = physics.character.CHARACTER_DEFAULT
     cap.active = true
     PredictedFrame(tick: 0u32, cmd: netcode.types.empty_input_cmd(0u32), capsule: cap,
-        hull: netcode.predict.empty_predicted_state(0u32), weapon: empty_weapon_row())
+        vehicle_id: 0u16, seat_idx: 0u8, life_state: game_rules.LIFE_ALIVE,
+        weapon: empty_weapon_row())
 }
 
 pub fn new_input_history() -> InputHistory {
@@ -234,7 +212,6 @@ pub type ReconcileStats {
     max_replay: u32,
     last_error_m: f32,
     max_error_m: f32,
-    // Error between the corrected ack frame and the authoritative state (<= quantization).
     last_post_error_m: f32,
     ammo_corrections: u64,
     bound_refusals: u64,
@@ -260,7 +237,7 @@ pub fn new_movement_predictor(tick_hz: u32, class_id: u8) -> MovementPredictor {
     MovementPredictor(
         tick_hz: tick_hz,
         dt_s: 1.0f32 / hz_f,
-        gravity: physics.solver.default_solver_config().gravity,
+        gravity: server.player_gravity(),
         bodies: physics.body.new_body_store(1u32),
         history: new_input_history(),
         current: cur,
@@ -272,33 +249,6 @@ pub fn new_movement_predictor(tick_hz: u32, class_id: u8) -> MovementPredictor {
     )
 }
 
-pub fn character_input_from_cmd(cmd: netcode.types.InputCmd) ->
-    physics.character.CharacterInput noalloc {
-    let stance: physics.character.Stance = if (cmd.buttons & netcode.types.BTN_PRONE) != 0u16 {
-        Prone
-    } else if (cmd.buttons & netcode.types.BTN_CROUCH) != 0u16 {
-        Crouch
-    } else {
-        Stand
-    }
-    physics.character.CharacterInput(
-        move_x: cmd.move_x,
-        move_y: cmd.move_y,
-        yaw: netcode.predict.yaw_q16_to_rad(cmd.yaw_q16),
-        jump: (cmd.buttons & netcode.types.BTN_JUMP) != 0u16,
-        sprint: (cmd.buttons & netcode.types.BTN_SPRINT) != 0u16,
-        desired_stance: stance,
-    )
-}
-
-fn stance_u8(st: physics.character.Stance) -> u8 noalloc {
-    match st {
-        Stand => game_rules.STANCE_STAND,
-        Crouch => game_rules.STANCE_CROUCH,
-        Prone => game_rules.STANCE_PRONE
-    }
-}
-
 // Deterministic one-tick simulation of the local player from `prev` under `cmd`.
 fn simulate_frame(prev: PredictedFrame, cmd: netcode.types.InputCmd, world: voxel.World,
     space: physics.voxel_collide.VoxelSpace, mut wp: WeaponPredictor,
@@ -306,33 +256,14 @@ fn simulate_frame(prev: PredictedFrame, cmd: netcode.types.InputCmd, world: voxe
     let mut next = prev
     next.tick = cmd.tick
     next.cmd = cmd
-    let role = netcode.predict.seat_role_of(prev.hull.vehicle_id, prev.hull.seat_idx)
-    match role {
-        Infantry => {
-            next.capsule = step_capsule_on_map(prev.capsule, character_input_from_cmd(cmd), world,
-                space, bodies, gravity, dt)
-            next.hull.tick = cmd.tick
-        },
-        VehicleDriver => {
-            // Driver: the hull is predicted locally from throttle/steer.
-            next.hull = netcode.predict.step_sim(prev.hull, cmd, dt)
-            next.capsule.position = physics.math.v3(next.hull.veh_pos_x, next.hull.veh_pos_y,
-                next.hull.veh_pos_z)
-            next.capsule.velocity = physics.math.v3(next.hull.veh_vel_x, next.hull.veh_vel_y,
-                next.hull.veh_vel_z)
-        },
-        VehicleGunner => {
-            // Gunner / passenger: hull pose comes from interpolation (`predictor_set_seat_hull`),
-            // only the turret aim is predicted.
-            next.hull = netcode.predict.step_sim(prev.hull, cmd, dt)
-            next.capsule.position = physics.math.v3(next.hull.veh_pos_x, next.hull.veh_pos_y,
-                next.hull.veh_pos_z)
-        }
+    if prev.vehicle_id == 0u16 && prev.life_state == game_rules.LIFE_ALIVE {
+        next.capsule = server.step_player_capsule(prev.capsule, server.character_input_from_cmd(
+            cmd), world, space, bodies, gravity, dt)
+        let vel = next.capsule.velocity
+        let move_speed = float.sqrt(vel.x * vel.x + vel.z * vel.z)
+        next.weapon = weapon_predictor_step(mut wp, prev.weapon, cmd, move_speed,
+            server.character_stance_to_u8(next.capsule.stance), dt)
     }
-    let vel = next.capsule.velocity
-    let move_speed = float.sqrt(vel.x * vel.x + vel.z * vel.z)
-    next.weapon = weapon_predictor_step(mut wp, prev.weapon, cmd, move_speed, stance_u8(
-        next.capsule.stance), dt)
     next
 }
 
@@ -346,23 +277,14 @@ pub fn predictor_step(mut p: MovementPredictor, world: voxel.World,
     next
 }
 
-// Gunner / passenger seats: feed the interpolated hull pose of the occupied vehicle.
-pub fn predictor_set_seat_hull(mut p: MovementPredictor, x: f32, y: f32, z: f32,
-    yaw_rad: f32) noalloc {
-    p.current.hull.veh_pos_x = x
-    p.current.hull.veh_pos_y = y
-    p.current.hull.veh_pos_z = z
-    p.current.hull.veh_yaw_rad = yaw_rad
-}
-
 fn mm_to_m(v: i32) -> f32 noalloc {
     let f: f32 = float.from_int(v)
-    f * 0.001f32
+    f / 1000.0f32
 }
 
 fn cms_to_mps(v: i16) -> f32 noalloc {
     let f: f32 = float.from_int(v)
-    f * 0.01f32
+    f / 100.0f32
 }
 
 pub fn authoritative_position(own: netcode.types.OwnPlayerState) -> physics.math.Vec3 noalloc {
@@ -374,29 +296,27 @@ pub fn authoritative_position(own: netcode.types.OwnPlayerState) -> physics.math
     }
 }
 
-fn frame_position(f: PredictedFrame) -> physics.math.Vec3 noalloc {
-    if f.hull.vehicle_id != 0u16 {
-        physics.math.v3(f.hull.veh_pos_x, f.hull.veh_pos_y, f.hull.veh_pos_z)
-    } else {
-        f.capsule.position
-    }
-}
-
-// Overwrites the authoritative parts of `f` (pose, velocity, seat, ammo) from `own`.
+// Overwrites the authoritative parts of `f` (pose, velocity, stance, ground state, seat, ammo).
 pub fn apply_authoritative(f: PredictedFrame, own: netcode.types.OwnPlayerState) ->
     PredictedFrame noalloc {
     let mut out = f
-    let seat_tick = out.hull.tick
-    out.hull = netcode.predict.state_from_own_player(own)
-    out.hull.tick = seat_tick
-    out.hull.turret_yaw_local = f.hull.turret_yaw_local
-    out.hull.turret_pitch_local = f.hull.turret_pitch_local
-    if own.vehicle_id != 0u16 && own.seat_idx == 0u8 {
-        out.capsule.position = authoritative_position(own)
-        out.capsule.velocity = physics.math.v3(out.hull.veh_vel_x, out.hull.veh_vel_y,
-            out.hull.veh_vel_z)
-    } else if own.vehicle_id == 0u16 {
-        out.capsule.position = authoritative_position(own)
+    out.vehicle_id = own.vehicle_id
+    out.seat_idx = own.seat_idx
+    let (stance_u8, life, _, _, _, _, _, grounded) = server.unpack_own_stance_flags(
+        own.stance_flags)
+    out.life_state = life
+    out.capsule.active = true
+    out.capsule.stance = server.u8_to_character_stance(stance_u8)
+    out.capsule.ground_state = if grounded {
+        OnGround
+    } else {
+        InAir
+    }
+    out.capsule.position = authoritative_position(own)
+    if own.vehicle_id != 0u16 {
+        out.capsule.velocity = physics.math.v3(cms_to_mps(own.veh_vel_x_cms), cms_to_mps(
+            own.veh_vel_y_cms), cms_to_mps(own.veh_vel_z_cms))
+    } else {
         out.capsule.velocity = physics.math.v3(cms_to_mps(own.vel_x_cms), cms_to_mps(own.vel_y_cms),
             cms_to_mps(own.vel_z_cms))
     }
@@ -411,12 +331,11 @@ fn dist3(a: physics.math.Vec3, b: physics.math.Vec3) -> f32 noalloc {
     float.sqrt(dx * dx + dy * dy + dz * dz)
 }
 
-// Seeds the predictor from the first authoritative state (or after a clock hard snap).
+// Seeds the predictor from the first authoritative state (replaying any in-flight inputs cleanly).
 pub fn predictor_seed(mut p: MovementPredictor, own: netcode.types.OwnPlayerState,
     local_tick: u32) {
     let mut f = apply_authoritative(p.current, own)
     f.tick = local_tick
-    f.hull.tick = local_tick
     f.cmd = netcode.types.empty_input_cmd(local_tick)
     history_invalidate_all(mut p.history)
     history_record(mut p.history, f)
@@ -424,20 +343,47 @@ pub fn predictor_seed(mut p: MovementPredictor, own: netcode.types.OwnPlayerStat
     p.seeded = true
 }
 
+fn predictor_seed_with_replay(mut p: MovementPredictor, world: voxel.World,
+    space: physics.voxel_collide.VoxelSpace, own: netcode.types.OwnPlayerState, local_tick: u32) {
+    let ack = own.ack_input_tick
+    if ack > 0u32 && local_tick >= ack && (local_tick - ack) <= MAX_REPLAY_TICKS {
+        if let Some(ack_rec) = history_get(p.history, ack) {
+            let mut seeded = apply_authoritative(ack_rec, own)
+            seeded.tick = ack
+            history_record(mut p.history, seeded)
+            let mut prev = seeded
+            let mut t = ack + 1u32
+            while t <= local_tick {
+                let Some(rec) = history_get(p.history, t) else {
+                    break
+                }
+                let next = simulate_frame(prev, rec.cmd, world, space, mut p.weapon, p.bodies,
+                    p.gravity, p.dt_s)
+                history_record(mut p.history, next)
+                prev = next
+                t += 1u32
+            }
+            p.current = prev
+            p.seeded = true
+            return
+        }
+    }
+    predictor_seed(mut p, own, local_tick)
+}
+
 // Reconciles against an authoritative snapshot. Divergence past `RECONCILE_EPSILON_M` (or an ammo
-// mismatch) snaps the ack frame and replays every recorded input ack+1 ..= `local_tick`.
+// or seat mismatch) snaps the ack frame and replays every recorded input ack+1 ..= `local_tick`.
 // Allocation-free; the session runs it inside `bound bytes 0`.
 pub fn reconcile_with_snapshot(mut p: MovementPredictor, world: voxel.World,
     space: physics.voxel_collide.VoxelSpace, own: netcode.types.OwnPlayerState, local_tick: u32) ->
     ReconcileOutcome {
     p.stats.checks += 1u64
     if !p.seeded {
-        predictor_seed(mut p, own, local_tick)
+        predictor_seed_with_replay(mut p, world, space, own, local_tick)
         return Seeded
     }
     let ack = own.ack_input_tick
     let Some(predicted) = history_get(p.history, ack) else {
-        // Ack fell outside the 128-tick window (or precedes a clock snap): adopt authority as-is.
         let mut f = apply_authoritative(p.current, own)
         f.tick = p.current.tick
         p.current = f
@@ -445,14 +391,27 @@ pub fn reconcile_with_snapshot(mut p: MovementPredictor, world: voxel.World,
         p.stats.hard_resets += 1u64
         return HardReset
     }
+    let seat_ok = predicted.vehicle_id == own.vehicle_id && predicted.seat_idx == own.seat_idx
+    if own.vehicle_id != 0u16 && seat_ok {
+        // Vehicle motion and orientation come from authoritative Box3D snapshots.
+        let vehicle_frame = apply_authoritative(predicted, own)
+        history_record(mut p.history, vehicle_frame)
+        p.current = apply_authoritative(p.current, own)
+        p.stats.in_sync += 1u64
+        p.stats.last_error_m = 0.0f32
+        p.stats.last_post_error_m = 0.0f32
+        return InSync
+    }
     let auth_pos = authoritative_position(own)
-    let err = dist3(frame_position(predicted), auth_pos)
+    let err = dist3(predicted.capsule.position, auth_pos)
     p.stats.last_error_m = err
     if float.gt(err, p.stats.max_error_m) {
         p.stats.max_error_m = err
     }
-    let ammo_ok = weapon_row_active_mag(predicted.weapon) == own.ammo
-    if !float.gt(err, RECONCILE_EPSILON_M) && ammo_ok {
+    let (_, life, _, _, _, _, _, _) = server.unpack_own_stance_flags(own.stance_flags)
+    let life_ok = predicted.life_state == life
+    let ammo_ok = own.vehicle_id != 0u16 || weapon_row_active_mag(predicted.weapon) == own.ammo
+    if seat_ok && life_ok && !float.gt(err, RECONCILE_EPSILON_M) && ammo_ok {
         p.stats.in_sync += 1u64
         p.stats.last_post_error_m = err
         return InSync
@@ -461,7 +420,7 @@ pub fn reconcile_with_snapshot(mut p: MovementPredictor, world: voxel.World,
         p.stats.ammo_corrections += 1u64
     }
     let corrected = apply_authoritative(predicted, own)
-    p.stats.last_post_error_m = dist3(frame_position(corrected), auth_pos)
+    p.stats.last_post_error_m = dist3(corrected.capsule.position, auth_pos)
     history_record(mut p.history, corrected)
     let mut prev = corrected
     let mut replayed: u32 = 0u32

@@ -1,20 +1,19 @@
-// Ramshoot P3 per-entity adaptive interpolation (lane 14003a).
-// The 254 x 8-sample rings live in `netcode.transport.NetClient.remotes`
-// (`netcode.predict.RemoteInterpBuffer`): each entity's delay target follows its send class
-// (duel set: 2 ticks; priority-accumulator: twice the observed send cadence, 2..12 ticks) and the
-// rendered delay slews toward it by `priority.DELAY_SLEW_STEP_Q8` per tick, so promotion from
-// background priority into the duel set tightens the delay without a positional jump.
-// This module turns those rings into the render view (pose, send class, seat state) at the
-// client's estimate of server time, and resolves vehicle seat modes.
+// Ramshoot P3 per-entity adaptive interpolation + replicated vehicles & rubble (lane 14003a + 14001b).
+// - Soldier rings `0..254`: live interpolated pose, `team`, `class_id`, `squad_id`, `bleeding`,
+//   `vehicle_seat`, `health`, `stance`, `life_state` decoded directly from Ch 2 `NetEntityState`
+// - Vehicle rings `254..262`: live server-authoritative Box3D vehicle transforms, hull pitch/roll,
+//   Tank turret yaw/pitch, Heli rotor angle, HP %, wrecked state, and occupant mask.
+// - Rubble ring `0..64`: live server-replicated Box3D collapse/breach cubes stepped deterministically
+//   under gravity against the client's `VoxelReplica`.
 pub const MAX_REMOTE_ENTITIES: u64 = 254u64
 
-// Server time estimate never runs further ahead of the newest snapshot than this; sampling holds
-// the newest sample instead of extrapolating.
+pub const MAX_REPLICATED_VEHICLES: u64 = 8u64
+
+pub const MAX_REPLICATED_RUBBLE: u64 = 64u64
+
 pub const MAX_SERVER_EST_LEAD_TICKS: f64 = 4.0
 
 pub type SendClass = DuelSet | AccumPrio
-
-pub type SeatMode = OnFoot | Driver | Gunner | Passenger
 
 pub type RemoteRender {
     entity_id: u16,
@@ -26,7 +25,12 @@ pub type RemoteRender {
     health: u8,
     stance: u8,
     life_state: u8,
-    vehicle_seat: u16,
+    team: u8,
+    class_id: u8,
+    squad_id: u8,
+    bleeding: bool,
+    vehicle_id: u16,
+    seat_idx: u8,
     send_class: SendClass,
     delay_ticks: f32,
     target_delay_ticks: f32,
@@ -34,10 +38,45 @@ pub type RemoteRender {
     frac: u8,
 }
 
+pub type VehicleRender {
+    active: bool,
+    destroyed: bool,
+    slot: u8,
+    kind: u8,
+    team: u8,
+    x: f32,
+    y: f32,
+    z: f32,
+    rotation: math3d.Quat,
+    turret_yaw_rad: f32,
+    turret_pitch_rad: f32,
+    rotor_angle_rad: f32,
+    hp: u16,
+    max_hp: u16,
+    seats: u8,
+    occupied_mask: u8,
+}
+
+pub type RubbleRender {
+    live: bool,
+    x: f32,
+    y: f32,
+    z: f32,
+    vx: f32,
+    vy: f32,
+    vz: f32,
+    material: u8,
+    rotation: math3d.Quat,
+}
+
 pub type InterpView {
     entities: Inline[RemoteRender, 254],
     count: u8,
     duel_count: u8,
+    vehicles: Inline[VehicleRender, 8],
+    vehicle_count: u8,
+    rubble: Inline[RubbleRender, 64],
+    rubble_count: u8,
     server_est_tick: f64,
 }
 
@@ -50,13 +89,35 @@ pub type ServerClockEstimate {
 
 pub fn empty_remote_render() -> RemoteRender noalloc {
     RemoteRender(entity_id: 0u16, x: 0.0f32, y: 0.0f32, z: 0.0f32, yaw_q16: 0u16, pitch_q16: 0i16,
-        health: 0u8, stance: 0u8, life_state: 0u8, vehicle_seat: 0u16, send_class: AccumPrio,
-        delay_ticks: 0.0f32, target_delay_ticks: 0.0f32, base_tick: 0u32, frac: 0u8)
+        health: 0u8, stance: 0u8, life_state: 0u8, team: game_rules.TEAM_NONE_U8,
+        class_id: game_rules.CLASS_ASSAULT, squad_id: game_rules.UNASSIGNED_SQUAD, bleeding: false,
+        vehicle_id: 0u16, seat_idx: 0u8, send_class: AccumPrio, delay_ticks: 0.0f32,
+        target_delay_ticks: 0.0f32, base_tick: 0u32, frac: 0u8)
+}
+
+pub fn empty_vehicle_render() -> VehicleRender noalloc {
+    VehicleRender(active: false, destroyed: false, slot: 0u8, kind: 0u8,
+        team: game_rules.TEAM_NONE_U8, x: 0.0f32, y: 0.0f32, z: 0.0f32,
+        rotation: math3d.quat.identity(), turret_yaw_rad: 0.0f32, turret_pitch_rad: 0.0f32,
+        rotor_angle_rad: 0.0f32, hp: 0u16, max_hp: 0u16, seats: 0u8, occupied_mask: 0u8)
+}
+
+pub fn empty_rubble_render() -> RubbleRender noalloc {
+    RubbleRender(live: false, x: 0.0f32, y: 0.0f32, z: 0.0f32, vx: 0.0f32, vy: 0.0f32, vz: 0.0f32,
+        material: conquest_map.MAT_CONCRETE, rotation: math3d.quat.identity())
 }
 
 pub fn new_interp_view() -> InterpView noalloc {
-    InterpView(entities: [empty_remote_render(); 254], count: 0u8, duel_count: 0u8,
-        server_est_tick: 0.0)
+    InterpView(
+        entities: [empty_remote_render(); 254],
+        count: 0u8,
+        duel_count: 0u8,
+        vehicles: [empty_vehicle_render(); 8],
+        vehicle_count: 0u8,
+        rubble: [empty_rubble_render(); 64],
+        rubble_count: 0u8,
+        server_est_tick: 0.0,
+    )
 }
 
 pub fn new_server_clock_estimate(tick_hz: u32) -> ServerClockEstimate noalloc {
@@ -103,7 +164,7 @@ fn newest_sample(buf: netcode.predict.RemoteInterpBuffer) -> netcode.types.NetEn
     buf.states[(cur + 7u64) & 7u64]
 }
 
-// Renders one entity ring at `server_est_tick`, or None if it has no samples.
+// Renders one soldier entity ring at `server_est_tick`, or None if it has no samples.
 pub fn interp_render_entity(entity_id: u16, buf: netcode.predict.RemoteInterpBuffer,
     server_est_tick: f64) -> Option[RemoteRender] {
     let Some((x, y, z, base_tick, frac)) = netcode.predict.sample_remote_entity(buf,
@@ -112,7 +173,9 @@ pub fn interp_render_entity(entity_id: u16, buf: netcode.predict.RemoteInterpBuf
     }
     let st = newest_sample(buf)
     let (yaw, pitch) = netcode.types.unpack_yaw_pitch(st.yaw_pitch)
-    let ash = st.anim_stance_health
+    let (health, stance, life_state, team, class_id) = server.unpack_player_ash(
+        st.anim_stance_health)
+    let (_, squad_id, bleeding) = server.unpack_player_event_meta(st.event_seq_type)
     Some(RemoteRender(
         entity_id: entity_id,
         x: x,
@@ -120,10 +183,15 @@ pub fn interp_render_entity(entity_id: u16, buf: netcode.predict.RemoteInterpBuf
         z: z,
         yaw_q16: yaw,
         pitch_q16: pitch,
-        health: int.truncate(ash & 255u16),
-        stance: int.truncate((ash >> 8u16) & 3u16),
-        life_state: int.truncate((ash >> 10u16) & 3u16),
-        vehicle_seat: st.vehicle_seat,
+        health: health,
+        stance: stance,
+        life_state: life_state,
+        team: team,
+        class_id: class_id,
+        squad_id: squad_id,
+        bleeding: bleeding,
+        vehicle_id: st.vehicle_seat >> 4u16,
+        seat_idx: int.truncate(st.vehicle_seat & 15u16),
         send_class: if buf.in_duel_set {
             DuelSet
         } else {
@@ -136,10 +204,50 @@ pub fn interp_render_entity(entity_id: u16, buf: netcode.predict.RemoteInterpBuf
     ))
 }
 
-// Rebuilds the compacted render view of every entity ring with samples.
+// Renders one vehicle entity ring (slots `254..262`) at `server_est_tick`.
+pub fn interp_render_vehicle(slot: u8, buf: netcode.predict.RemoteInterpBuffer,
+    server_est_tick: f64) -> Option[VehicleRender] {
+    let Some((x, y, z, _, _)) = netcode.predict.sample_remote_entity(buf, server_est_tick) else {
+        return None
+    }
+    let st = newest_sample(buf)
+    let (hp, kind, team, destroyed) = server.unpack_vehicle_status(st.anim_stance_health)
+    let (rotation, occupied) = server.unpack_body_rotation(st.yaw_pitch, st.event_seq_type)
+    let mut tyaw: f32 = 0.0f32
+    let mut tpitch: f32 = 0.0f32
+    let mut rotor: f32 = 0.0f32
+    if kind == 1u8 {
+        let (ty, tp) = server.unpack_turret_angles(st.vehicle_seat)
+        tyaw = ty
+        tpitch = tp
+    } else if kind == 2u8 {
+        rotor = server.u16_angle_to_rad(st.vehicle_seat)
+    }
+    Some(VehicleRender(
+        active: true,
+        destroyed: destroyed,
+        slot: slot,
+        kind: kind,
+        team: team,
+        x: x,
+        y: y,
+        z: z,
+        rotation: rotation,
+        turret_yaw_rad: tyaw,
+        turret_pitch_rad: tpitch,
+        rotor_angle_rad: rotor,
+        hp: hp,
+        max_hp: server.vehicle_max_hp(kind),
+        seats: server.vehicle_seats(kind),
+        occupied_mask: occupied,
+    ))
+}
+
+// Rebuilds the compacted render view of soldiers (`0..254`) and replicated vehicles (`254..262`).
 pub fn interp_render_all(mut iv: InterpView, remotes: List[netcode.predict.RemoteInterpBuffer],
     server_est_tick: f64, skip_id: u16) {
-    let n = order.min(list.len(remotes), MAX_REMOTE_ENTITIES)
+    let total_remotes = list.len(remotes)
+    let n = order.min(total_remotes, MAX_REMOTE_ENTITIES)
     let mut count: u64 = 0u64
     let mut duel: u8 = 0u8
     for i in 0u64 .. n {
@@ -157,6 +265,44 @@ pub fn interp_render_all(mut iv: InterpView, remotes: List[netcode.predict.Remot
     }
     iv.count = int.truncate(count)
     iv.duel_count = duel
+    let vbase: u64 = int.widen(server.SERVER_VEHICLE_ENTITY_BASE)
+    let mut vcount: u8 = 0u8
+    for vi in 0u64 .. MAX_REPLICATED_VEHICLES {
+        let eid = vbase + vi
+        if eid < total_remotes && remotes[eid].count > 0u8 {
+            if let Some(vr) = interp_render_vehicle(int.truncate(vi), remotes[eid],
+                server_est_tick) {
+                iv.vehicles[vi] = vr
+                vcount += 1u8
+            } else {
+                iv.vehicles[vi] = empty_vehicle_render()
+            }
+        } else {
+            iv.vehicles[vi] = empty_vehicle_render()
+        }
+    }
+    iv.vehicle_count = vcount
+    let mut rubble_count = 0u8
+    for ri in 0u64 .. MAX_REPLICATED_RUBBLE {
+        let eid = server.SERVER_RUBBLE_ENTITY_BASE + ri
+        iv.rubble[ri] = empty_rubble_render()
+        if eid >= total_remotes || remotes[eid].count == 0u8 {
+            continue
+        }
+        let buf = remotes[eid]
+        if let Some((x, y, z, _, _)) = netcode.predict.sample_remote_entity(buf, server_est_tick) {
+            let st = newest_sample(buf)
+            let (rotation, _) = server.unpack_body_rotation(st.yaw_pitch, st.event_seq_type)
+            let vx: f32 = float.from_int(st.vel_x_cms)
+            let vy: f32 = float.from_int(st.vel_y_cms)
+            let vz: f32 = float.from_int(st.vel_z_cms)
+            iv.rubble[ri] = RubbleRender(live: true, x: x, y: y, z: z, vx: vx * 0.01f32, vy: vy *
+                0.01f32, vz: vz * 0.01f32, material: int.truncate(st.anim_stance_health),
+                rotation: rotation)
+            rubble_count += 1u8
+        }
+    }
+    iv.rubble_count = rubble_count
     iv.server_est_tick = server_est_tick
 }
 
@@ -192,42 +338,4 @@ pub fn interp_report_offset(iv: InterpView) -> (u8, u8) {
         Error(_) => 0u8
     }
     (wu, fu)
-}
-
-// Seat modes: Driver predicts the hull; Gunner (seat 1) and Passenger (seat >= 2) interpolate the
-// hull and predict only their own aim.
-pub fn seat_mode_of(vehicle_id: u16, seat_idx: u8) -> SeatMode noalloc {
-    if vehicle_id == 0u16 {
-        OnFoot
-    } else if seat_idx == 0u8 {
-        Driver
-    } else if seat_idx == 1u8 {
-        Gunner
-    } else {
-        Passenger
-    }
-}
-
-pub fn seat_interpolates_hull(mode: SeatMode) -> bool noalloc {
-    match mode {
-        Gunner => true,
-        Passenger => true,
-        OnFoot => false,
-        Driver => false
-    }
-}
-
-// Interpolated hull pose of vehicle entity `vehicle_id` for gunner / passenger seats.
-// Hirsel gap (user space): the server does not simulate or replicate vehicles yet
-// (`OwnPlayerState.vehicle_id` is always 0); the vehicle's entity slot is assumed to equal its id.
-pub fn interp_vehicle_hull(remotes: List[netcode.predict.RemoteInterpBuffer], vehicle_id: u16,
-    server_est_tick: f64) -> Option[(f32, f32, f32, f32)] {
-    let i: u64 = int.widen(vehicle_id)
-    if i >= list.len(remotes) {
-        return None
-    }
-    let Some(r) = interp_render_entity(vehicle_id, remotes[i], server_est_tick) else {
-        return None
-    }
-    Some((r.x, r.y, r.z, netcode.predict.yaw_q16_to_rad(r.yaw_q16)))
 }

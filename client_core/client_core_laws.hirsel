@@ -409,7 +409,7 @@ fn connect_session(network: Net, clk: Clock, mut srv: server.MatchServer,
         let _ = take pc
         return Error("client handshake did not complete")
     }
-    finish_connection(take pc, LAW_SEED, srv.tick_hz)
+    finish_connection(take pc, srv.tick_hz)
 }
 
 fn gadget_cmd(t: u32, yaw: u16, fire: bool) -> netcode.types.InputCmd {
@@ -474,8 +474,6 @@ fn law_4_live_udp_client_sessions_against_match_server(clk: Clock, network: Net,
     let mut gadget_before: u16 = 0u16
     let mut gadget_min: u16 = 65535u16
     let mut max_entities: u8 = 0u8
-    let mut saw_sphere = false
-    let mut sphere = empty_carve_cmd()
     for t in 1u32 ..= 60u32 {
         let fire = t >= 18u32 && t <= 22u32
         let _ = session_send_input(mut s0, clk, gadget_cmd(t, 49152u16, fire))?
@@ -487,10 +485,6 @@ fn law_4_live_udp_client_sessions_against_match_server(clk: Clock, network: Net,
         let _ = session_poll(mut s1, clk, 50000000u64)?
         session_render(mut s0, clk)
         session_render(mut s1, clk)
-        if s0.replica.last_carve.op == voxel.CMD_SPHERE_CARVE {
-            saw_sphere = true
-            sphere = s0.replica.last_carve
-        }
         if s0.hud.vm.hit_marker.active || s0.hud.vm.killfeed_count > 0u8 {
             saw_hit_feedback = true
         }
@@ -575,9 +569,11 @@ fn law_4_live_udp_client_sessions_against_match_server(clk: Clock, network: Net,
     // Ch 1: every reliable carve block the server broadcast reached the replica (no loss, no
     // duplicate application), including the RPG-7 radius-5 sphere carve and any op-2/op-5 collapse
     // clear commands from `ServerPeer`'s built-in Ch 1 FIFO.
-    require(st.carves_applied == srv.stats.carves_broadcast && st.carves_applied >= 1u64,
+    require(st.carves_applied == srv.stats.carves_recorded && st.carves_applied >= 1u64,
         "replica must apply every broadcast Ch 1 carve exactly once")?
-    require(saw_sphere && sphere.param == 5u8, "replica must receive the RPG-7 sphere carve")?
+    let sphere = srv.carve_journal[0]
+    require(sphere.op == voxel.CMD_SPHERE_CARVE && sphere.param == 5u8,
+        "the first authoritative carve must be the RPG-7 sphere")?
     // Independent geometric oracle: the sphere carve leaves every voxel within radius 5 of its
     // center as air, both in the replica and in the authoritative world.
     let cx: i32 = int.widen(sphere.x)
@@ -620,5 +616,241 @@ fn law_4_live_udp_client_sessions_against_match_server(clk: Clock, network: Net,
     close_session(take s0)
     close_session(take s1)
     let _ = take srv
+    Ok(())
+}
+
+fn same_voxel_occupancy(a: voxel.World, b: voxel.World) -> bool {
+    if list.len(a.chunks) != list.len(b.chunks) {
+        return false
+    }
+    for i in 0u64 .. list.len(a.chunks) {
+        for z in 0u64 .. 8u64 {
+            for y in 0u64 .. 8u64 {
+                for x in 0u64 .. 8u64 {
+                    if voxel.chunk_brick_bits(a.chunks[i], x, y, z) != voxel.chunk_brick_bits(
+                        b.chunks[i], x, y, z) {
+                        return false
+                    }
+                }
+            }
+        }
+    }
+    true
+}
+
+@test
+fn law_5_udp_capsule_tank_collapse_squad_voice_and_conquest(clk: Clock, network: Net,
+    out: Stdout) -> Result[(), String] waits {
+    let now_ms = 27000u64
+    let match_id = 14001u64
+    let seed = 0x14001b05u64
+    let cfg = server.MatchServerConfig(match_id: match_id, seed: seed, zone: "eu-central",
+        tick_hz: 60u32, bind_addr: Addr(ip: net.LOCALHOST_V4, port: 0u16),
+        cookie_k0: 0x1400123456557890u64, cookie_k1: 0x14001abcdef12345u64,
+        ticket_key: fleet_control.directory_signing_key(), enable_fow: true)
+    let Ok(take opened) = server.new_match_server(network, clk, cfg) else {
+        return Error("gameplay law could not bind loopback")
+    }
+    let mut srv = take opened
+    // Scenario spawn positions only. Admission, movement, seats and fire all use the live UDP API.
+    srv.map.layout.team_a_spawns[0].pos = math3d.vec3.new(59.0f32, 4.0f32, 8.0f32)
+    srv.map.layout.team_a_spawns[1].pos = math3d.vec3.new(64.0f32, 6.5f32, 53.0f32)
+    srv.rules.conquest.points[2].progress = 95.0f32
+    let key = fleet_control.directory_signing_key()
+    let ticket_a = fleet_control.sign_join_ticket(key, match_id, 11u64, "tank", now_ms,
+        fleet_control.DIRECTORY_TICKET_TTL_MS)
+    let ticket_b = fleet_control.sign_join_ticket(key, match_id, 12u64, "bridge", now_ms,
+        fleet_control.DIRECTORY_TICKET_TTL_MS)
+    let mut a = connect_session(network, clk, mut srv, take ticket_a, 140011u64,
+        game_rules.TEAM_A_U8, game_rules.CLASS_ENGINEER, now_ms)?
+    let mut b = connect_session(network, clk, mut srv, take ticket_b, 140012u64,
+        game_rules.TEAM_A_U8, game_rules.CLASS_MEDIC, now_ms)?
+    require(a.map_seed == seed && b.map_seed == seed && a.replica.map.layout.seed == seed &&
+        b.replica.map.layout.seed == seed, "both clients must generate from the admitted map seed")?
+    require(same_voxel_occupancy(a.replica.map.world, srv.map.world) && same_voxel_occupancy(
+        b.replica.map.world, srv.map.world), "initial voxel maps diverged")?
+    let tank_id = server.SERVER_VEHICLE_ENTITY_BASE + 1u16
+    let mut max_jump_y = 0.0f32
+    let mut crossed_z = 0.0f32
+    let mut exact_moves = 0u64
+    let mut capture_progress_seen = false
+    let mut boarded = false
+    let mut switched = false
+    let mut saw_remote_seat = false
+    let mut saw_box3d_rubble = false
+    let mut saw_remote_class = false
+    let mut saw_roster = false
+    let mut saw_voice = false
+    let mut saw_collapse_batch = false
+    let mut max_pending_carves = 0u64
+    let mut ticks = 0u32
+    // An independently encrypted Opus silence frame. Only this test's send and receive
+    // endpoints hold the inner key. The server sees the outer routing header and ciphertext.
+    let voice_token = string.as_bytes("udp voice law key")
+    let (take voice_sealer_init, take unused_client, take unused_server, take voice_opener) =
+        result.unwrap(netcode.wire.make_token_crypto_pair(voice_token))
+    let _ = take unused_client
+    let _ = take unused_server
+    let mut voice_sealer = take voice_sealer_init
+    let mut opus_silence: Bytes = list.with_capacity(3u64)
+    list.push(mut opus_silence, 0xF8u8)
+    list.push(mut opus_silence, 0xFFu8)
+    list.push(mut opus_silence, 0xFEu8)
+    let no_extra: Bytes = list.new()
+    let mut wire_voice: Bytes = list.with_capacity(server.VOIP_MAX_PAYLOAD_BYTES)
+    let inner = netcode.types.PacketOuterHeader(pkt_type: server.PKT_VOIP, conn_id: 1u16,
+        pkt_seq: 1u32)
+    let voice_len = result.unwrap(netcode.wire.seal_packet(mut voice_sealer, inner, 1u64,
+        server.VOIP_MAX_PAYLOAD_BYTES, opus_silence, no_extra, mut wire_voice))
+    let mut cipher: Inline[u8, 160] =[0u8; 160]
+    for i in 0u64 .. voice_len {
+        cipher[i] = wire_voice[i]
+    }
+    let voice_len16: u16 = int.truncate(voice_len)
+    for t in 1u32 ..= 400u32 {
+        let mut ac = netcode.types.empty_input_cmd(t)
+        ac.yaw_q16 = 24576u16
+        if t == 4u32 {
+            ac.buttons = netcode.types.BTN_USE_SEAT
+        }
+        if t >= 5u32 {
+            ac.weapon_slot = 1u8
+        }
+        if t == 215u32 {
+            ac.buttons = netcode.types.BTN_FIRE
+            ac.subtick_fire = 128u8
+        }
+        if t == 4u32 || t == 7u32 {
+            voip_set_ptt(mut a.voip, true)
+            require(voip_push_outbound(mut a.voip, cipher, voice_len16, t == 7u32),
+                "PTT must queue both Proximity and Squad frames")?
+        }
+        let mut bc = netcode.types.empty_input_cmd(t)
+        bc.yaw_q16 = 16384u16
+        if t >= 5u32 && t <= 205u32 {
+            bc.move_y = 127i8
+            bc.buttons = netcode.types.BTN_SPRINT
+            if t == 28u32 || t == 91u32 {
+                bc.buttons = bc.buttons | netcode.types.BTN_JUMP
+            }
+            if t >= 105u32 && t < 115u32 {
+                bc.buttons = netcode.types.BTN_CROUCH
+            }
+        }
+        let _ = session_send_input(mut a, clk, ac)?
+        let _ = session_send_input(mut b, clk, bc)?
+        let _ = server.server_poll_udp(mut srv, clk, now_ms, 5000000u64, 4u64)
+        let rep = server.server_step_and_send_tick(mut srv, clk)
+        require(rep.bound_zero_ok && rep.max_datagram_bytes <= server.SERVER_MAX_DATAGRAM_BYTES,
+            "gameplay tick must respect zero allocations and MTU")?
+        let _ = session_poll(mut a, clk, 50000000u64)?
+        let _ = session_poll(mut b, clk, 50000000u64)?
+        session_render(mut a, clk)
+        session_render(mut b, clk)
+        ticks = t
+        if t >= 5u32 && t <= 205u32 {
+            let pos = b.predictor.current.capsule.position
+            let auth = srv.peer_chars[1].position
+            if float.to_bits32(pos.x) == float.to_bits32(auth.x) && float.to_bits32(pos.y) ==
+                float.to_bits32(auth.y) && float.to_bits32(pos.z) == float.to_bits32(auth.z) {
+                exact_moves += 1u64
+            }
+            max_jump_y = std.float.max_f32(max_jump_y, auth.y)
+            crossed_z = auth.z
+        }
+        if let Some(frame) = voip_pop_inbound(mut b.voip) {
+            require(frame.speaker_id == a.client_id && frame.squad && frame.len == voice_len16,
+                "Squad relay must stamp the authenticated speaker and preserve the frame size")?
+            let mut received: Bytes = list.with_capacity(voice_len)
+            for i in 0u64 .. voice_len {
+                require(frame.payload[i] == cipher[i], "relay changed an opaque payload byte")?
+                let _ = list.push_within(mut received, frame.payload[i])
+            }
+            let mut voice_replay = netcode.wire.new_replay_protector()
+            let mut decoded: Bytes = list.with_capacity(3u64)
+            let _ = result.unwrap(netcode.wire.open_packet(voice_opener, mut voice_replay,
+                server.VOIP_MAX_PAYLOAD_BYTES, received, no_extra, mut decoded))
+            require(decoded == opus_silence, "the receiver must authenticate the inner Opus frame")?
+            saw_voice = true
+        }
+        let hud = a.hud.vm
+        boarded = boarded || (hud.vehicle.embarked && hud.vehicle.kind == 1u8 && hud.vehicle.seat ==
+            0u8 && hud.vehicle.hull_hp == 1600u16)
+        switched = switched || (hud.vehicle.embarked && hud.vehicle.seat == 1u8)
+        let roster = b.hud.vm
+        saw_roster = saw_roster || (roster.roster_count == 2u16 && roster.squad[0].valid &&
+            roster.squad[0].player_id == a.client_id && roster.squad[0].class_id ==
+            game_rules.CLASS_ENGINEER)
+        let progress = roster.flags[2].progress
+        capture_progress_seen = capture_progress_seen || (float.gt(progress, 95.0f32) && float.lt(
+            progress, 100.0f32))
+        for i in 0u64 .. int.widen(b.iv.count) {
+            let r = b.iv.entities[i]
+            if r.entity_id == a.client_id && r.team == game_rules.TEAM_A_U8 && r.class_id ==
+                game_rules.CLASS_ENGINEER {
+                saw_remote_class = true
+                saw_remote_seat = saw_remote_seat || (r.vehicle_id == tank_id && r.seat_idx == 1u8)
+            }
+        }
+        saw_box3d_rubble = saw_box3d_rubble || (b.iv.rubble_count > 0u8 && a.iv.rubble_count >
+            0u8 && srv.stats.rubble_cubes_spawned > 0u64)
+        let pending = server.server_max_pending_ch1(srv)
+        max_pending_carves = order.max(max_pending_carves, pending)
+        saw_collapse_batch = saw_collapse_batch || pending > server.CH1_CARVES_PER_BLOCK
+        if t > 215u32 && saw_collapse_batch && pending == 0u64 {
+            break
+        }
+    }
+    let mut line = string.with_capacity(256u64)
+    string.push(mut line, "gameplay ticks=")
+    string.push_u64(mut line, int.widen(ticks))
+    string.push(mut line, " movement_snaps=")
+    string.push_u64(mut line, b.predictor.stats.snaps)
+    string.push(mut line, " exact_moves=")
+    string.push_u64(mut line, exact_moves)
+    string.push(mut line, " bridge_z_mm=")
+    string.push_u64(mut line, int.narrow(round_i32(crossed_z * 1000.0f32)))
+    string.push(mut line, " peak_y_mm=")
+    string.push_u64(mut line, int.narrow(round_i32(max_jump_y * 1000.0f32)))
+    string.push(mut line, " tank_he=")
+    string.push_u64(mut line, srv.stats.tank_shells_fired)
+    string.push(mut line, " rubble=")
+    string.push_u64(mut line, srv.stats.rubble_cubes_spawned)
+    string.push(mut line, " ch1_peak=")
+    string.push_u64(mut line, max_pending_carves)
+    string.push(mut line, " ch1_applied_each=")
+    string.push_u64(mut line, a.stats.carves_applied)
+    string.push(mut line, " voip_relayed=")
+    string.push_u64(mut line, srv.stats.voip_packets_relayed)
+    string.push(mut line, "\n")
+    let _ = stdout.write(out, line)
+    require(b.predictor.stats.snaps == 0u64 && b.predictor.stats.hard_resets == 0u64 &&
+        exact_moves >= 195u64 && float.gt(crossed_z, 72.0f32) && float.gt(max_jump_y, 7.5f32),
+        "the capsule must move and jump across the bridge without correction")?
+    require(boarded && switched && saw_remote_seat && saw_remote_class,
+        "Tank entry and gunner seat must replicate with class and team")?
+    require(srv.stats.tank_shells_fired == 1u64 && srv.destruction.total_carved_voxels > 50u64 &&
+        srv.destruction.total_collapsed_voxels > 64u64 && saw_box3d_rubble,
+        "Tank HE must cut the wall, detach voxels and replicate Box3D rubble")?
+    require(saw_collapse_batch && server.server_max_pending_ch1(srv) == 0u64 &&
+        srv.stats.ch1_queue_overflows == 0u64 && a.stats.carves_applied ==
+        srv.stats.carves_recorded && b.stats.carves_applied == srv.stats.carves_recorded &&
+        same_voxel_occupancy(a.replica.map.world, srv.map.world) && same_voxel_occupancy(
+        b.replica.map.world, srv.map.world),
+        "all collapse bricks must reach both clients through the paced Ch 1 stream")?
+    require(saw_voice && a.stats.voip_sent == 2u64 && b.stats.voip_received == 1u64 &&
+        a.stats.voip_received == 0u64 && srv.stats.voip_packets_relayed == 1u64,
+        "exactly the squadmate must receive the encrypted frame")?
+    require(saw_roster && capture_progress_seen && b.hud.vm.flags[2].owner_team ==
+        game_rules.TEAM_A_U8 && b.hud.vm.tickets_a == srv.rules.conquest.tickets_a &&
+        b.hud.vm.tickets_b == srv.rules.conquest.tickets_b,
+        "live HUD must show squad, flag progress, final owner and tickets")?
+    require(a.stats.bound_refusals == 0u64 && b.stats.bound_refusals == 0u64 && a.stats.lost_pkts ==
+        0u64 && b.stats.lost_pkts == 0u64,
+        "loopback must finish with zero drops or bound refusals")?
+    let _ = take voice_opener
+    let _ = take voice_sealer
+    close_session(take a)
+    close_session(take b)
     Ok(())
 }

@@ -1,9 +1,9 @@
-// Ramshoot client session over real UDP (lane 14003a).
-// `PendingConnection` runs the SipHash cookie + Fleet JoinTicket handshake as a non-blocking state
-// machine (so a single-threaded host can interleave its own work, e.g. a loopback server poll);
-// `finish_connection` derives the AEAD session and yields a `ClientSession` that per tick:
-// predicts + seals + sends the redundant input bundle, and on every Ch 2 snapshot applies Ch 1
-// carves to the replica, reconciles inside `bound bytes 0`, and refreshes the HUD model.
+// Ramshoot client session over real UDP (lane 14003a + 14001b full gameplay integration).
+// `PendingConnection` runs the SipHash cookie + Fleet JoinTicket handshake and receives the
+// authoritative `map_seed` from `server.ConnectResponse`; `finish_connection` derives the AEAD
+// session, constructs the exact matching `SWISS WORKS` (`A3`) `VoxelReplica`, and yields a
+// `ClientSession` supporting 0-snap unified capsule prediction, live vehicle/rubble replication,
+// full Ch 0/Ch 1/Ch 2 sync, and encrypted opaque Opus VoIP relay (`server.PKT_VOIP`).
 pub const CLIENT_UDP_SLOTS: u32 = 16u32
 
 pub const CLIENT_UDP_SLOT_BYTES: u32 = 1536u32
@@ -30,6 +30,8 @@ pub type PendingConnection {
 pub type SessionStats {
     inputs_sent: u64,
     snapshots: u64,
+    voip_sent: u64,
+    voip_received: u64,
     non_snapshot_packets: u64,
     open_failures: u64,
     decode_failures: u64,
@@ -49,6 +51,7 @@ pub type ClientSession {
     server_addr: Addr,
     client_id: u16,
     conn_id: u16,
+    map_seed: u64,
     tick_hz: u32,
     net: netcode.transport.NetClient,
     sealer: packet.Sealer,
@@ -59,9 +62,11 @@ pub type ClientSession {
     iv: InterpView,
     hud: HudModel,
     voip: VoipHookState,
-    last_ch1_completed: u64,
+    next_carve_block: u16,
     stats: SessionStats,
     tx_meta: List[UdpTx],
+    voip_tx_plain: Bytes,
+    voip_tx_sealed: Bytes,
     rx_buf: Bytes,
     rx_pkts: List[UdpPacket],
     pkt: Bytes,
@@ -111,7 +116,8 @@ pub fn begin_connection(network: Net, server_addr: Addr, take ticket: fleet_cont
         ticket: take ticket,
         cookie: 0u64,
         response: server.ConnectResponse(accepted: false, reject_reason: 0u8, client_nonce: 0u64,
-            server_nonce: 0u64, client_id: 0u16, conn_id: 0u16, server_tick: 0u32),
+            server_nonce: 0u64, client_id: 0u16, conn_id: 0u16, server_tick: 0u32, map_seed: 0u64,
+            team: game_rules.TEAM_NONE_U8, class_id: game_rules.CLASS_ASSAULT),
         tx_buf: list.with_capacity(server.SERVER_MAX_DATAGRAM_BYTES),
         tx_meta: list.with_capacity(1u64),
         rx_buf: list.with_capacity(slots * slot_bytes),
@@ -141,7 +147,10 @@ pub fn pending_poll(mut pc: PendingConnection, clk: Clock, timeout_ns: u64) -> R
         return Ok(pc.state)
     }
     for pi in 0u64 .. got {
-        let UdpPacket(at: p_at, len: p_len, ..) = pc.rx_pkts[pi]
+        let UdpPacket(peer: src, at: p_at, len: p_len, ..) = pc.rx_pkts[pi]
+        if src != pc.server_addr {
+            continue
+        }
         copy_packet(pc.rx_buf, p_at, p_len, mut pc.pkt)
         if p_len == 0u64 {
             continue
@@ -188,9 +197,10 @@ pub fn pending_poll(mut pc: PendingConnection, clk: Clock, timeout_ns: u64) -> R
     Ok(pc.state)
 }
 
-// Derives the AEAD session from the accepted handshake and builds the full client session.
-pub fn finish_connection(take pc: PendingConnection, map_seed: u64, tick_hz: u32) -> Result[
-    ClientSession, String] {
+// Derives the AEAD session from the accepted handshake and builds the exact matching `SWISS WORKS`
+// (`A3`) `VoxelReplica` automatically from `ConnectResponse.map_seed`.
+pub fn finish_connection(take pc: PendingConnection, tick_hz: u32) -> Result[ClientSession,
+    String] {
     let connected = match pc.state {
         Connected => true,
         AwaitChallenge => false,
@@ -202,8 +212,8 @@ pub fn finish_connection(take pc: PendingConnection, map_seed: u64, tick_hz: u32
         return Error("finish_connection before ConnectResponse accepted")
     }
     let PendingConnection(sock: take sock, server_addr, response, ticket: take ticket, client_nonce,
-        desired_team, desired_class, tx_meta: take tx_meta, rx_buf: take rx_buf,
-        rx_pkts: take rx_pkts, pkt: take pkt, ..) = take pc
+        tx_meta: take tx_meta, rx_buf: take rx_buf, rx_pkts: take rx_pkts, pkt: take pkt, ..) =
+        take pc
     let token = server.derive_session_token(ticket.mac, client_nonce, response.server_nonce)
     let _ = take ticket
     let Ok((take c_sealer, take c_opener, take s_sealer, take s_opener)) =
@@ -214,31 +224,36 @@ pub fn finish_connection(take pc: PendingConnection, map_seed: u64, tick_hz: u32
     let _ = take s_sealer
     let _ = take s_opener
     let cfg = server.ramshoot_net_config(tick_hz)
-    let net = netcode.transport.new_net_client(cfg, response.client_id, response.conn_id)
-    let replica = new_voxel_replica(map_seed)
-    let hud = new_hud_model(response.client_id, desired_team, desired_class, tick_hz,
+    let mut net = netcode.transport.new_net_client(cfg, response.client_id, response.conn_id)
+    net.client_tick = response.server_tick
+    let replica = new_voxel_replica(response.map_seed)
+    let hud = new_hud_model(response.client_id, response.team, response.class_id, tick_hz,
         replica.map.layout)
     Ok(ClientSession(
         sock: take sock,
         server_addr: server_addr,
         client_id: response.client_id,
         conn_id: response.conn_id,
+        map_seed: response.map_seed,
         tick_hz: tick_hz,
         net: take net,
         sealer: take c_sealer,
         opener: take c_opener,
-        predictor: new_movement_predictor(tick_hz, desired_class),
+        predictor: new_movement_predictor(tick_hz, response.class_id),
         replica: take replica,
         clock_est: new_server_clock_estimate(tick_hz),
         iv: new_interp_view(),
         hud: take hud,
         voip: new_voip_hook_state(response.client_id),
-        last_ch1_completed: 0u64,
-        stats: SessionStats(inputs_sent: 0u64, snapshots: 0u64, non_snapshot_packets: 0u64,
-            open_failures: 0u64, decode_failures: 0u64, ch0_events: 0u64, carves_applied: 0u64,
-            carved_voxels: 0u64, highest_pkt_seq: 0u32, lost_pkts: 0u64, max_wire_bytes: 0u64,
-            bound_refusals: 0u64, clock_hard_snaps: 0u64, last_snap_hdr: empty_snapshot_header()),
+        next_carve_block: 1u16,
+        stats: SessionStats(inputs_sent: 0u64, snapshots: 0u64, voip_sent: 0u64,
+            voip_received: 0u64, non_snapshot_packets: 0u64, open_failures: 0u64,
+            decode_failures: 0u64, ch0_events: 0u64, carves_applied: 0u64, carved_voxels: 0u64,
+            highest_pkt_seq: 0u32, lost_pkts: 0u64, max_wire_bytes: 0u64, bound_refusals: 0u64,
+            clock_hard_snaps: 0u64, last_snap_hdr: empty_snapshot_header()),
         tx_meta: take tx_meta,
+        voip_tx_plain: list.with_capacity(256u64),
+        voip_tx_sealed: list.with_capacity(256u64),
         rx_buf: take rx_buf,
         rx_pkts: take rx_pkts,
         pkt: take pkt,
@@ -247,11 +262,46 @@ pub fn finish_connection(take pc: PendingConnection, map_seed: u64, tick_hz: u32
     ))
 }
 
-// Real-time duration of the next fixed client tick: netcode's PI+D clock controller stretches or
-// shrinks it by up to 0.8 % (2.0 % in emergencies) to hold the server input-queue target depth.
 pub fn session_next_tick_dt_ns(s: ClientSession) -> u64 {
     let hz: u64 = int.widen(s.tick_hz)
     netcode.clock.scale_dt_ns(s.net.clock_ctrl, 1000000000u64 / hz)
+}
+
+// Seals and sends any queued opaque encrypted Opus VoIP frames from `s.voip` over `server.PKT_VOIP`.
+pub fn session_flush_voip(mut s: ClientSession) -> Result[u64, String] waits {
+    let mut sent: u64 = 0u64
+    while let Some(vf) = voip_pop_outbound(mut s.voip) {
+        let wp = server.VoipWirePacket(
+            seq: vf.seq,
+            speaker_id: s.client_id,
+            squad: vf.squad,
+            payload_len: vf.len,
+            payload: vf.payload,
+        )
+        let _ = server.encode_voip_wire(mut s.voip_tx_plain, wp)?
+        let seq = s.net.next_send_seq
+        s.net.next_send_seq = int.wrapping_add(seq, 1u32)
+        let hdr = netcode.types.PacketOuterHeader(
+            pkt_type: server.PKT_VOIP,
+            conn_id: s.conn_id,
+            pkt_seq: seq,
+        )
+        let Ok(_) = netcode.wire.seal_packet(
+            mut s.sealer,
+            hdr,
+            int.widen(seq),
+            server.SERVER_MAX_DATAGRAM_BYTES,
+            s.voip_tx_plain,
+            s.empty_extra,
+            mut s.voip_tx_sealed,
+        ) else {
+            return Error("seal_packet failed for PKT_VOIP")
+        }
+        send_datagram(mut s.sock, s.server_addr, s.voip_tx_sealed, mut s.tx_meta)?
+        s.stats.voip_sent += 1u64
+        sent += 1u64
+    }
+    Ok(sent)
 }
 
 fn step_session_input(mut net: netcode.transport.NetClient, mut predictor: MovementPredictor,
@@ -269,22 +319,15 @@ fn step_session_input(mut net: netcode.transport.NetClient, mut predictor: Movem
     Ok((seq, cmd, frame))
 }
 
-// One client tick: NetClient assigns the tick, invokes the local predictor hook once (capsule /
-// hull / turret + weapon) with the merged input, builds the redundant bundle, seals and sends it.
+// One client tick: predicts locally, builds/seals/sends redundant input bundle, and flushes any
+// queued encrypted VoIP frames.
 pub fn session_send_input(mut s: ClientSession, clk: Clock, raw_cmd: netcode.types.InputCmd) ->
     Result[netcode.types.InputCmd, String] waits {
     let now_ns = host.mono_ns(clk)
     let (off, frac) = interp_report_offset(s.iv)
-    let mode = seat_mode_of(s.predictor.current.hull.vehicle_id, s.predictor.current.hull.seat_idx)
-    if seat_interpolates_hull(mode) {
-        let est = clock_estimate_server_tick(s.clock_est, now_ns)
-        if let Some((hx, hy, hz, hyaw)) = interp_vehicle_hull(s.net.remotes,
-            s.predictor.current.hull.vehicle_id, est) {
-            predictor_set_seat_hull(mut s.predictor, hx, hy, hz, hyaw)
-        }
-    }
     let (seq, cmd, frame) = step_session_input(mut s.net, mut s.predictor, s.replica, now_ns,
         raw_cmd, off, frac)?
+    s.hud.local_yaw_q16 = cmd.yaw_q16
     hud_apply_weapon(mut s.hud, frame.weapon)
     hud_tick(mut s.hud)
     let Ok(_) = netcode.transport.client_seal_input(mut s.net, mut s.sealer, seq) else {
@@ -292,12 +335,24 @@ pub fn session_send_input(mut s: ClientSession, clk: Clock, raw_cmd: netcode.typ
     }
     send_datagram(mut s.sock, s.server_addr, s.net.scratch.sealed, mut s.tx_meta)?
     s.stats.inputs_sent += 1u64
+    if s.voip.out_count > 0u64 {
+        let _ = session_flush_voip(mut s)?
+    }
     Ok(cmd)
 }
 
-// Single-pass snapshot decode via `NetClient`: drains Ch 0 from `NetClient.control_ring`,
-// applies newly reassembled Ch 1 carves to the voxel replica, and reconciles via the hook.
+fn note_inbound_seq(mut s: ClientSession, pkt_seq: u32) noalloc {
+    if pkt_seq > s.stats.highest_pkt_seq {
+        if s.stats.highest_pkt_seq != 0u32 && pkt_seq > s.stats.highest_pkt_seq + 1u32 {
+            s.stats.lost_pkts += int.widen(pkt_seq - s.stats.highest_pkt_seq - 1u32)
+        }
+        s.stats.highest_pkt_seq = pkt_seq
+    }
+}
+
 fn handle_snapshot(mut s: ClientSession, pkt_seq: u32, now_ns: u64) -> Result[(), String] {
+    let prior_blocks = s.net.ch1_completed
+    let last_input_tick = s.net.client_tick
     let mut auth_own = netcode.types.empty_own_player_state()
     let Ok((snap_hdr, action)) = netcode.transport.client_handle_snapshot_payload(mut s.net,
         pkt_seq, now_ns, s.open_plain, scoped fn(own: netcode.types.OwnPlayerState,
@@ -308,32 +363,33 @@ fn handle_snapshot(mut s: ClientSession, pkt_seq: u32, now_ns: u64) -> Result[()
         return Error("client_handle_snapshot_payload failed")
     }
     match action {
-        InitialSnap(_) => {
+        Slew => {},
+        _ => {
+            s.net.client_tick = order.max(last_input_tick, s.net.client_tick - 1u32)
             s.stats.clock_hard_snaps += 1u64
         },
-        HitchSnap(_) => {
-            s.stats.clock_hard_snaps += 1u64
-        },
-        Slew => {}
-    }
-    if pkt_seq > s.stats.highest_pkt_seq {
-        if s.stats.highest_pkt_seq != 0u32 && pkt_seq > s.stats.highest_pkt_seq + 1u32 {
-            s.stats.lost_pkts += int.widen(pkt_seq - s.stats.highest_pkt_seq - 1u32)
-        }
-        s.stats.highest_pkt_seq = pkt_seq
     }
     clock_estimate_on_snapshot(mut s.clock_est, snap_hdr.server_tick, now_ns)
-    // Ch 1: a newly completed reliable block is one 12-byte VoxelCarveCmd for the replica.
-    if s.net.ch1_completed > s.last_ch1_completed {
-        s.last_ch1_completed = s.net.ch1_completed
-        if let Some(cmd) = server.decode_voxel_carve_cmd(s.net.reassembler.buf,
-            s.net.reassembler.total_bytes) {
+    if s.net.ch1_completed > prior_blocks && s.net.reassembler.active_block_id ==
+        s.next_carve_block {
+        let total: u64 = int.widen(s.net.reassembler.total_bytes)
+        let count = total / server.VOXEL_CARVE_WIRE_BYTES
+        if count == 0u64 || count > server.CH1_CARVES_PER_BLOCK || total %
+            server.VOXEL_CARVE_WIRE_BYTES != 0u64 {
+            return Error("invalid Ch 1 carve batch size")
+        }
+        for i in 0u64 .. count {
+            let Some(cmd) = server.decode_voxel_carve_cmd(s.net.reassembler.buf,
+                s.net.reassembler.total_bytes, i * server.VOXEL_CARVE_WIRE_BYTES) else {
+                return Error("invalid Ch 1 carve")
+            }
             let removed = replica_apply_carve(mut s.replica, cmd)
             s.stats.carves_applied += 1u64
             s.stats.carved_voxels += int.widen(removed)
         }
+        s.next_carve_block = int.wrapping_add(s.next_carve_block, 1u16)
     }
-    // Own-player reconciliation (allocation-free, under `bound bytes 0`).
+    // Own-player reconciliation (allocation-free, strictly under `bound bytes 0`).
     let rec = reconcile_bounded(mut s.predictor, s.replica.map.world, s.replica.voxel_space,
         auth_own, s.net.client_tick)
     match rec {
@@ -342,8 +398,13 @@ fn handle_snapshot(mut s: ClientSession, pkt_seq: u32, now_ns: u64) -> Result[()
             s.stats.bound_refusals += 1u64
         }
     }
-    // Ch 0 events -> HUD directly from NetClient's built-in control ring.
     while let Some(ev) = netcode.transport.client_next_control_event(mut s.net) {
+        if ev.kind == server.CH0_EV_SCORE_DELTA && (ev.flags & 3u8) == game_rules.TEAM_NONE_U8 {
+            let id: u64 = int.widen(ev.actor_id & 255u16)
+            if id < MAX_REMOTE_ENTITIES {
+                s.net.remotes[id] = netcode.predict.empty_remote_interp_buffer()
+            }
+        }
         hud_apply_control_event(mut s.hud, ev)
         s.stats.ch0_events += 1u64
     }
@@ -354,8 +415,7 @@ fn handle_snapshot(mut s: ClientSession, pkt_seq: u32, now_ns: u64) -> Result[()
     Ok(())
 }
 
-// Drains every datagram that arrives before `timeout_ns` (returns early once one snapshot has been
-// handled and the socket is empty). Returns the number of snapshots handled.
+// Drains inbound UDP datagrams (Ch 2 snapshots + relayed encrypted `PKT_VOIP` payloads).
 pub fn session_poll(mut s: ClientSession, clk: Clock, timeout_ns: u64) -> Result[u64,
     String] waits {
     list.clear(mut s.rx_buf)
@@ -377,6 +437,22 @@ pub fn session_poll(mut s: ClientSession, clk: Clock, timeout_ns: u64) -> Result
             s.stats.open_failures += 1u64
             continue
         }
+        note_inbound_seq(mut s, hdr.pkt_seq)
+        if hdr.pkt_type == server.PKT_VOIP {
+            if let Ok(vp) = server.decode_voip_wire(s.open_plain) {
+                let vf = VoipFrame(
+                    seq: vp.seq,
+                    speaker_id: vp.speaker_id,
+                    squad: vp.squad,
+                    len: vp.payload_len,
+                    payload: vp.payload,
+                )
+                if voip_ingest_inbound(mut s.voip, vf, s.net.client_tick) {
+                    s.stats.voip_received += 1u64
+                }
+            }
+            continue
+        }
         if hdr.pkt_type != netcode.types.PKT_SNAPSHOT {
             s.stats.non_snapshot_packets += 1u64
             continue
@@ -387,7 +463,8 @@ pub fn session_poll(mut s: ClientSession, clk: Clock, timeout_ns: u64) -> Result
     Ok(handled)
 }
 
-// Per render frame: rebuild the P3 interpolation view, minimap, VoIP talkers and net telemetry.
+// Per render frame: rebuild P3 interpolation and refresh
+// minimap/contacts/squad/capture/vehicle HUD, VoIP talkers, and net telemetry.
 pub fn session_render(mut s: ClientSession, clk: Clock) {
     let now_ns = host.mono_ns(clk)
     let est = clock_estimate_server_tick(s.clock_est, now_ns)
@@ -420,6 +497,14 @@ pub fn session_render(mut s: ClientSession, clk: Clock) {
     )
 }
 
-pub fn close_session(take s: ClientSession) {
+pub fn close_session(take session: ClientSession) waits {
+    let mut s = take session
+    let seq = s.net.next_send_seq
+    let header = netcode.types.PacketOuterHeader(pkt_type: netcode.types.PKT_DISCONNECT,
+        conn_id: s.conn_id, pkt_seq: seq)
+    if let Ok(_) = netcode.wire.seal_packet(mut s.sealer, header, int.widen(seq),
+        server.SERVER_MAX_DATAGRAM_BYTES, s.empty_extra, s.empty_extra, mut s.voip_tx_sealed) {
+        let _ = send_datagram(mut s.sock, s.server_addr, s.voip_tx_sealed, mut s.tx_meta)
+    }
     let _ = take s
 }

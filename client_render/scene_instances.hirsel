@@ -13,9 +13,6 @@
 //   5. Instanced mesh records packed in `hirsel.ai/gfx@8f09127`'s exact 64-byte `Instance`
 //      layout (`docs/layouts.md#mesh`: 3x4 affine rows + RGBA8 color + 12 B pad).
 //
-// Hirsel gap (user space, `client_core.RemoteRender`): `NetEntityState` on Ch 2 does not yet
-//   replicate `team` or `class_id`; `SoldierRosterMeta` supplies them when known and falls back
-//   deterministically to entity-id parity/class assignment.
 pub const MAX_SOLDIER_INSTANCES: u64 = 254u64
 
 pub const MAX_VEHICLE_INSTANCES: u64 = 16u64
@@ -69,36 +66,9 @@ pub const INST_FLAG_VIEWMODEL: u32 = 4u32
 
 pub const INST_FLAG_DOWNED: u32 = 8u32
 
-// Per-entity team/class/backplate metadata complementing `client_core.RemoteRender`.
-pub type SoldierMeta: cross {
-    team: u8,
-    class_id: u8,
-    backplate_num: u8,
-}
-
-pub type SoldierRosterMeta: cross {
-    entries: Inline[SoldierMeta, 254],
-}
-
 pub fn backplate_number_for_entity(entity_id: u16) -> u8 noalloc {
     let n: u16 = (entity_id % 99u16) + 1u16
     int.truncate(n)
-}
-
-pub fn default_soldier_roster_meta() -> SoldierRosterMeta noalloc {
-    let mut entries: Inline[SoldierMeta, 254] =[SoldierMeta(team: game_rules.TEAM_A_U8,
-        class_id: game_rules.CLASS_ASSAULT, backplate_num: 1u8); 254]
-    for i in 0u64 .. MAX_SOLDIER_INSTANCES {
-        let team = if (i & 1u64) == 0u64 {
-            game_rules.TEAM_A_U8
-        } else {
-            game_rules.TEAM_B_U8
-        }
-        let class_id: u8 = int.truncate((i >> 1u64) % 4u64)
-        let bp = backplate_number_for_entity(int.truncate(i))
-        entries[i] = SoldierMeta(team: team, class_id: class_id, backplate_num: bp)
-    }
-    SoldierRosterMeta(entries: entries)
 }
 
 pub fn soldier_mesh_for_class(class_id: u8) -> u32 noalloc {
@@ -276,7 +246,6 @@ fn push_instance_checked(mut sb: SceneBuffers, inst: MeshInstance) -> bool noall
 pub fn scene_pack_soldiers(
     mut sb: SceneBuffers,
     iv: client_core.InterpView,
-    roster: SoldierRosterMeta,
     cam_chunk_origin_m: math3d.Vec3,
 ) -> u32 {
     sb.soldier_first = int.truncate(list.len(sb.instances))
@@ -292,21 +261,7 @@ pub fn scene_pack_soldiers(
         if e.life_state == game_rules.LIFE_DEAD {
             continue
         }
-        let eid64: u64 = int.widen(e.entity_id)
-        let meta = if eid64 < MAX_SOLDIER_INSTANCES {
-            roster.entries[eid64]
-        } else {
-            SoldierMeta(
-                team: game_rules.TEAM_A_U8,
-                class_id: game_rules.CLASS_ASSAULT,
-                backplate_num: backplate_number_for_entity(e.entity_id),
-            )
-        }
-        let bp = if meta.backplate_num >= 1u8 && meta.backplate_num <= 99u8 {
-            meta.backplate_num
-        } else {
-            backplate_number_for_entity(e.entity_id)
-        }
+        let bp = backplate_number_for_entity(e.entity_id)
         let yaw_rad = yaw_q16_to_rad(e.yaw_q16)
         let pitch_rad = pitch_q16_to_rad(e.pitch_q16)
         let height_scale = if e.life_state == game_rules.LIFE_DOWNED {
@@ -322,8 +277,8 @@ pub fn scene_pack_soldiers(
         let rot = math3d.quat.from_rotation_y(yaw_rad)
         let scale = math3d.vec3.new(0.65f32, 1.80f32 * height_scale, 0.45f32)
         let model = math3d.mat4.from_trs(rel_pos, rot, scale)
-        let team_stance: u8 = (meta.team & 3u8) | ((e.stance & 3u8) << 2u8) | ((e.life_state &
-            3u8) << 4u8)
+        let team_stance: u8 = (e.team & 3u8) | ((e.stance & 3u8) << 2u8) | ((e.life_state & 3u8) <<
+            4u8)
         let flags = if e.life_state == game_rules.LIFE_DOWNED {
             INST_FLAG_DOWNED
         } else {
@@ -332,10 +287,10 @@ pub fn scene_pack_soldiers(
         let health_f: f32 = float.from_int(e.health)
         let inst = MeshInstance(
             model: model,
-            primary_rgba: soldier_primary_rgba8(meta.team),
-            accent_rgba: soldier_accent_rgba8(meta.class_id),
-            mesh_id: soldier_mesh_for_class(meta.class_id),
-            glyph_and_flags: pack_glyph_and_flags(bp, meta.class_id, team_stance, flags),
+            primary_rgba: soldier_primary_rgba8(e.team),
+            accent_rgba: soldier_accent_rgba8(e.class_id),
+            mesh_id: soldier_mesh_for_class(e.class_id),
+            glyph_and_flags: pack_glyph_and_flags(bp, e.class_id, team_stance, flags),
             aux0: pitch_rad,
             aux1: height_scale,
             aux2: health_f / 100.0f32,
@@ -352,54 +307,31 @@ pub fn scene_pack_soldiers(
 // ---------------------------------------------------------------------------------------------
 // 2. Vehicles (Jeep, Tank + Turret, Heli + Spinning Rotor) & Box3D Cube Rubble (up to 64)
 // ---------------------------------------------------------------------------------------------
-// Builds an orthonormal column-major TRS matrix from chassis `up`, `fwd`, `pos`, and `scale`.
-fn basis_trs_mat4(pos: math3d.Vec3, up_in: math3d.Vec3, fwd_in: math3d.Vec3, scale: math3d.Vec3) ->
-    math3d.Mat4 {
-    let up = match math3d.vec3.try_normalize(up_in) {
-        Some(v) => v,
-        None => math3d.vec3.unit_y(),
-    }
-    let fwd = match math3d.vec3.try_normalize(fwd_in) {
-        Some(v) => v,
-        None => math3d.vec3.unit_z(),
-    }
-    let right = match math3d.vec3.try_normalize(math3d.vec3.cross(up, fwd)) {
-        Some(v) => v,
-        None => math3d.vec3.unit_x(),
-    }
-    let ortho_up = math3d.vec3.cross(fwd, right)
-    math3d.mat4.from_cols(
-        math3d.vec4.new(right.x * scale.x, right.y * scale.x, right.z * scale.x, 0.0f32),
-        math3d.vec4.new(ortho_up.x * scale.y, ortho_up.y * scale.y, ortho_up.z * scale.y, 0.0f32),
-        math3d.vec4.new(fwd.x * scale.z, fwd.y * scale.z, fwd.z * scale.z, 0.0f32),
-        math3d.vec4.new(pos.x, pos.y, pos.z, 1.0f32),
-    )
-}
-
-fn basis_rigid_mat4(pos: math3d.Vec3, up_in: math3d.Vec3, fwd_in: math3d.Vec3) -> math3d.Mat4 {
-    basis_trs_mat4(pos, up_in, fwd_in, math3d.vec3.one())
-}
-
 pub fn scene_pack_vehicles_and_rubble(
     mut sb: SceneBuffers,
-    bf: vehicles.Battlefield,
+    iv: client_core.InterpView,
     cam_chunk_origin_m: math3d.Vec3,
 ) -> (u32, u32) {
     // --- Vehicles ---
     sb.vehicle_first = int.truncate(list.len(sb.instances))
     let mut veh_added: u32 = 0u32
-    let mut si: u32 = 0u32
-    while si < bf.slot_count {
-        let s = bf.slots[si]
+    for si in 0u64 .. client_core.MAX_REPLICATED_VEHICLES {
+        let s = iv.vehicles[si]
         if s.active {
-            let pos_m = vehicles.vehicle_position_m(bf, si)
+            let pos_m = math3d.vec3.new(s.x, s.y, s.z)
             let rel_pos = math3d.vec3.sub(pos_m, cam_chunk_origin_m)
-            let up = vehicles.vehicle_up(bf, si)
-            let fwd = vehicles.vehicle_forward(bf, si)
-            let h = vehicles.kind_half_extents_m(s.kind)
+            let orientation = s.rotation
+            let kind: conquest_map.VehicleKind = if s.kind == 1u8 {
+                Tank
+            } else if s.kind == 2u8 {
+                Heli
+            } else {
+                Jeep
+            }
+            let h = vehicles.kind_half_extents_m(kind)
             let hull_scale = math3d.vec3.scale(h, 2.0f32)
-            let hull_rigid = basis_rigid_mat4(rel_pos, up, fwd)
-            let hull_model = basis_trs_mat4(rel_pos, up, fwd, hull_scale)
+            let hull_rigid = math3d.mat4.from_trs(rel_pos, orientation, math3d.vec3.one())
+            let hull_model = math3d.mat4.from_trs(rel_pos, orientation, hull_scale)
             let primary = if s.destroyed {
                 gfx_ink_slate()
             } else {
@@ -415,32 +347,22 @@ pub fn scene_pack_vehicles_and_rubble(
             } else {
                 INST_FLAG_NONE
             }
-            let hp_frac: f32 = if s.max_hp > 0i32 {
-                let hf: f32 = float.from_int(s.hp)
-                let mf: f32 = float.from_int(s.max_hp)
-                hf / mf
-            } else {
-                0.0f32
-            }
-            let hull_mesh = match s.kind {
+            let hp: f32 = float.from_int(s.hp)
+            let max_hp: f32 = float.from_int(s.max_hp)
+            let hp_frac = hp / max_hp
+            let hull_mesh = match kind {
                 Jeep => MESH_VEHICLE_JEEP_HULL,
                 Tank => MESH_VEHICLE_TANK_HULL,
                 Heli => MESH_VEHICLE_HELI_HULL,
-            }
-            let part_id: u8 = match s.kind {
-                Jeep => 0u8,
-                Tank => 1u8,
-                Heli => 2u8,
             }
             let hull_inst = MeshInstance(
                 model: hull_model,
                 primary_rgba: primary,
                 accent_rgba: accent,
                 mesh_id: hull_mesh,
-                glyph_and_flags: pack_glyph_and_flags(int.truncate(si + 1u32), part_id, s.team,
-                    flags),
-                aux0: s.turret_pitch,
-                aux1: s.turret_yaw,
+                glyph_and_flags: pack_glyph_and_flags(s.slot + 1u8, s.kind, s.team, flags),
+                aux0: s.turret_pitch_rad,
+                aux1: s.turret_yaw_rad,
                 aux2: hp_frac,
                 aux3: 0.0f32,
             )
@@ -448,11 +370,11 @@ pub fn scene_pack_vehicles_and_rubble(
                 veh_added += 1u32
             }
             // Independent articulated sub-parts: Tank turret & Heli spinning main rotor.
-            match s.kind {
+            match kind {
                 Tank => {
                     let pivot_local = math3d.vec3.new(0.0f32, h.y + 0.6f32, 0.0f32)
-                    let q_yaw = math3d.quat.from_rotation_y(s.turret_yaw)
-                    let q_pitch = math3d.quat.from_rotation_x(-s.turret_pitch)
+                    let q_yaw = math3d.quat.from_rotation_y(s.turret_yaw_rad)
+                    let q_pitch = math3d.quat.from_rotation_x(-s.turret_pitch_rad)
                     let q_turret = math3d.quat.mul(q_yaw, q_pitch)
                     let turret_local = math3d.mat4.from_trs(pivot_local, q_turret, math3d.vec3.new(
                         2.0f32, 0.9f32, 4.5f32))
@@ -462,10 +384,9 @@ pub fn scene_pack_vehicles_and_rubble(
                         primary_rgba: primary,
                         accent_rgba: gfx_warm_concrete(),
                         mesh_id: MESH_VEHICLE_TANK_TURRET,
-                        glyph_and_flags: pack_glyph_and_flags(int.truncate(si + 1u32), 11u8, s.team,
-                            flags),
-                        aux0: s.turret_pitch,
-                        aux1: s.turret_yaw,
+                        glyph_and_flags: pack_glyph_and_flags(s.slot + 1u8, 11u8, s.team, flags),
+                        aux0: s.turret_pitch_rad,
+                        aux1: s.turret_yaw_rad,
                         aux2: hp_frac,
                         aux3: 0.0f32,
                     )
@@ -474,13 +395,7 @@ pub fn scene_pack_vehicles_and_rubble(
                     }
                 },
                 Heli => {
-                    // Spinning main rotor: 18 rad/s (~172 RPM) while operational, stopped if wrecked.
-                    let tick_f: f32 = float.from_int(bf.tick)
-                    let rotor_angle = if s.destroyed {
-                        0.0f32
-                    } else {
-                        tick_f * (18.0f32 / 60.0f32)
-                    }
+                    let rotor_angle = s.rotor_angle_rad
                     let mast_local = math3d.vec3.new(0.0f32, h.y + 0.55f32, 0.0f32)
                     let q_rotor = math3d.quat.from_rotation_y(rotor_angle)
                     let rotor_local = math3d.mat4.from_trs(mast_local, q_rotor, math3d.vec3.new(
@@ -491,8 +406,7 @@ pub fn scene_pack_vehicles_and_rubble(
                         primary_rgba: gfx_ink_slate(),
                         accent_rgba: gfx_safety_ochre(),
                         mesh_id: MESH_VEHICLE_HELI_ROTOR,
-                        glyph_and_flags: pack_glyph_and_flags(int.truncate(si + 1u32), 12u8, s.team,
-                            flags),
+                        glyph_and_flags: pack_glyph_and_flags(s.slot + 1u8, 12u8, s.team, flags),
                         aux0: 0.0f32,
                         aux1: rotor_angle,
                         aux2: hp_frac,
@@ -505,32 +419,20 @@ pub fn scene_pack_vehicles_and_rubble(
                 Jeep => {},
             }
         }
-        si += 1u32
     }
     sb.vehicle_count = veh_added
     // --- Box3D Cube Rubble (up to 64 active cubes) ---
     sb.rubble_first = int.truncate(list.len(sb.instances))
     let mut rub_added: u32 = 0u32
     let cube_scale = math3d.vec3.splat(vehicles.RUBBLE_CUBE_M)
-    let tick_f: f32 = float.from_int(bf.tick)
-    let mut ri: u32 = 0u32
-    while ri < vehicles.MAX_RUBBLE_CUBES {
-        if bf.rubble.live[ri] {
-            let pos_m = vehicles.rubble_position_m(bf, ri)
-            let vel_mps = vehicles.rubble_velocity_mps(bf, ri)
+    for ri in 0u64 .. client_core.MAX_REPLICATED_RUBBLE {
+        let r = iv.rubble[ri]
+        if r.live {
+            let pos_m = math3d.vec3.new(r.x, r.y, r.z)
             let rel_pos = math3d.vec3.sub(pos_m, cam_chunk_origin_m)
-            let mat = bf.rubble.material[ri]
-            // Deterministic visual tumble phase driven by ring index & velocity magnitude.
-            let fi: f32 = float.from_int(ri & 7u32)
-            let speed = math3d.vec3.length(vel_mps)
-            let spin_phase = (0.25f32 * fi + 0.08f32 * tick_f) * (if float.gt(speed, 0.05f32) {
-                1.0f32
-            } else {
-                0.2f32
-            })
-            let qx = math3d.quat.from_rotation_x(spin_phase)
-            let qz = math3d.quat.from_rotation_z(spin_phase * 0.7f32)
-            let model = math3d.mat4.from_trs(rel_pos, math3d.quat.mul(qx, qz), cube_scale)
+            let mat = r.material
+            let speed = math3d.vec3.length(math3d.vec3.new(r.vx, r.vy, r.vz))
+            let model = math3d.mat4.from_trs(rel_pos, r.rotation, cube_scale)
             let rub_rgba = material_gfx_rgba8(mat)
             let inst = MeshInstance(
                 model: model,
@@ -547,7 +449,6 @@ pub fn scene_pack_vehicles_and_rubble(
                 rub_added += 1u32
             }
         }
-        ri += 1u32
     }
     sb.rubble_count = rub_added
     (veh_added, rub_added)

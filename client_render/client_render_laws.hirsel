@@ -27,14 +27,17 @@ fn require(cond: bool, msg: String) -> Result[(), String] {
     }
 }
 
-fn build_254_interp_view() -> (client_core.InterpView, SoldierRosterMeta) {
+fn build_254_interp_view(layout: conquest_map.ConquestMapLayout) -> client_core.InterpView {
     let mut iv = client_core.new_interp_view()
-    let roster = default_soldier_roster_meta()
     for i in 0u64 .. MAX_SOLDIER_INSTANCES {
         let fi: f32 = float.from_int(i)
         let row: f32 = float.from_int(i / 16u64)
         let col: f32 = float.from_int(i % 16u64)
-        let team = roster.entries[i].team
+        let team = if (i & 1u64) == 0u64 {
+            game_rules.TEAM_A_U8
+        } else {
+            game_rules.TEAM_B_U8
+        }
         let px = 20.0f32 + col * 5.5f32
         let py = 4.0f32
         let pz = if team == game_rules.TEAM_A_U8 {
@@ -67,7 +70,12 @@ fn build_254_interp_view() -> (client_core.InterpView, SoldierRosterMeta) {
             },
             stance: stance,
             life_state: life,
-            vehicle_seat: 0u16,
+            team: team,
+            class_id: int.truncate((i >> 1u64) % 4u64),
+            squad_id: game_rules.UNASSIGNED_SQUAD,
+            bleeding: false,
+            vehicle_id: 0u16,
+            seat_idx: 0u8,
             send_class: if i < 16u64 {
                 DuelSet
             } else {
@@ -82,39 +90,38 @@ fn build_254_interp_view() -> (client_core.InterpView, SoldierRosterMeta) {
     iv.count = 254u8
     iv.duel_count = 16u8
     iv.server_est_tick = 102.5
-    (iv, roster)
-}
-
-fn build_active_battlefield(map: conquest_map.GeneratedMap) -> vehicles.Battlefield {
-    let mut bf = vehicles.new_battlefield(map.world)
-    // Spawn Jeep (slot 0), Tank (slot 1), Heli (slot 2) on Team A pads.
-    let s_jeep = vehicles.spawn_vehicle_on_pad(mut bf, map.layout.vehicle_pads[0])
-    let s_tank = vehicles.spawn_vehicle_on_pad(mut bf, map.layout.vehicle_pads[1])
-    let s_heli = vehicles.spawn_vehicle_on_pad(mut bf, map.layout.vehicle_pads[2])
-    let _ = s_jeep
-    let _ = s_heli
-    // Seat a gunner in the Tank and aim the turret away from the hull forward axis.
-    let _ = vehicles.enter_seat(mut bf, s_tank, 42u16, 1u64)
-    let _ = vehicles.set_turret_aim(mut bf, s_tank, 42u16, 0.85f32, 0.18f32)
-    // Spawn 12 active Box3D falling cube rubble instances with Industrial Works materials.
-    let mats: Inline[u8, 4] =[
-        conquest_map.MAT_CONCRETE,
-        conquest_map.MAT_SIGNAL_RED_STEEL,
-        conquest_map.MAT_COBALT_WALKWAY,
-        conquest_map.MAT_BRICK,
-    ]
-    for k in 0u64 .. 12u64 {
-        let fk: f32 = float.from_int(k)
-        let pos = math3d.vec3.new(60.0f32 + fk * 0.8f32, 9.5f32, 64.0f32 + (fk * 0.3f32))
-        let vel = math3d.vec3.new(0.4f32, -1.2f32, -0.3f32)
-        let _ = vehicles.spawn_rubble_cube(mut bf.rubble, mut bf.world, pos, vel, mats[k % 4u64])
+    for i in 0u64 .. 3u64 {
+        let pad = layout.vehicle_pads[i]
+        let mut v = client_core.empty_vehicle_render()
+        v.active = true
+        v.slot = int.truncate(i)
+        v.kind = int.truncate(i)
+        v.team = game_rules.TEAM_A_U8
+        v.x = pad.pos.x
+        v.y = pad.pos.y
+        v.z = pad.pos.z
+        v.rotation = vehicles.yaw_to_rotation(pad.yaw_rad)
+        v.max_hp = int.narrow(vehicles.kind_max_hp(pad.kind))
+        v.hp = v.max_hp
+        v.seats = vehicles.kind_seat_count(pad.kind)
+        iv.vehicles[i] = v
     }
-    vehicles.step_battlefield(mut bf, map.world)
-    bf
+    iv.vehicles[1].turret_yaw_rad = 0.85f32
+    iv.vehicles[1].turret_pitch_rad = 0.18f32
+    iv.vehicles[1].occupied_mask = 2u8
+    iv.vehicle_count = 3u8
+    for i in 0u64 .. 12u64 {
+        let fi: f32 = float.from_int(i)
+        iv.rubble[i] = client_core.RubbleRender(live: true, x: 60.0f32 + fi * 0.8f32, y: 9.5f32,
+            z: 64.0f32 + fi * 0.3f32, vx: 0.4f32, vy: -1.2f32, vz: -0.3f32,
+            material: conquest_map.MAT_CONCRETE, rotation: math3d.quat.from_rotation_x(fi *
+            0.25f32))
+    }
+    iv.rubble_count = 12u8
+    iv
 }
 
-fn build_hud_inputs(layout: conquest_map.ConquestMapLayout) -> (client_core.HudModel,
-    client_hud.HudExtras) {
+fn build_hud_inputs(layout: conquest_map.ConquestMapLayout) -> client_core.HudModel {
     let mut hm = client_core.new_hud_model(7u16, game_rules.TEAM_A_U8, game_rules.CLASS_ENGINEER,
         60u32, layout)
     hm.vm.mag = 27u16
@@ -122,19 +129,18 @@ fn build_hud_inputs(layout: conquest_map.ConquestMapLayout) -> (client_core.HudM
     hm.vm.match_clock_s = 312.0f32
     hm.vm.tickets_a = 884i32
     hm.vm.tickets_b = 812i32
-    let mut x = client_hud.new_hud_extras(7u16, game_rules.TEAM_A_U8, game_rules.CLASS_ENGINEER)
-    x.capture_flag = 2u8
-    x.capture_progress = 0.55f32
-    x.capture_team = game_rules.TEAM_A_U8
-    x.contested = true
-    x.scoreboard_open = true
+    hm.vm.capture_flag = 2u8
+    hm.vm.capture_progress = 0.55f32
+    hm.vm.capture_team = game_rules.TEAM_A_U8
+    hm.vm.contested = true
+    hm.vm.scoreboard_open = true
     for i in 0u64 .. 254u64 {
         let team = if (i & 1u64) == 0u64 {
             game_rules.TEAM_A_U8
         } else {
             game_rules.TEAM_B_U8
         }
-        x.roster[i] = client_hud.RosterRow(
+        hm.vm.roster[i] = client_core.RosterRow(
             player_id: int.truncate(i),
             team: team,
             class_id: int.truncate((i >> 1u64) % 4u64),
@@ -145,8 +151,8 @@ fn build_hud_inputs(layout: conquest_map.ConquestMapLayout) -> (client_core.HudM
             score: int.truncate((i * 137u64) % 4000u64),
         )
     }
-    x.roster_count = 254u16
-    (hm, x)
+    hm.vm.roster_count = 254u16
+    take hm
 }
 
 fn mat4_is_finite(m: math3d.Mat4) -> bool {
@@ -328,19 +334,15 @@ fn law_2_full_254p_scene_60_frames_zero_alloc_and_late_latch(out: Stdout) -> Res
     let map = conquest_map.generate_riverfront_map(LAW_SEED)
     let mut pool = new_chunk_page_pool(DEFAULT_PAGE_CAPACITY, MAX_CHUNKS_TRACKED)
     let _ = pool_mesh_all_world_chunks(mut pool, map.world, map.mats, true)
-    let (iv0, roster) = build_254_interp_view()
-    let mut iv = iv0
-    let mut bf = build_active_battlefield(map)
-    let (hm0, hud_x0) = build_hud_inputs(map.layout)
-    let mut hm = hm0
-    let mut hud_x = hud_x0
+    let mut iv = build_254_interp_view(map.layout)
+    let mut hm = build_hud_inputs(map.layout)
     let mut hud_r = client_hud.new_hud_renderer()
     let mut wp = client_core.new_weapon_predictor(game_rules.CLASS_ASSAULT, 60u32)
     let mut wpn_row = client_core.weapon_predictor_row(wp)
     let mut sb = new_scene_buffers()
     let mut fe = new_frame_encoder(default_resource_ids())
     // Warm up HUD renderer once outside bound (matches client_hud Law 1).
-    client_hud.render_hud_frame(mut hud_r, hm.vm, hud_x, map.layout, 1920.0f32, 1080.0f32)
+    client_hud.render_hud_frame(mut hud_r, hm.vm, map.layout, 1920.0f32, 1080.0f32)
     // Verify reverse-Z projection polarity explicitly: -z_near -> NDC z=1.0, -z_far -> NDC z=0.0.
     let proj = math3d.mat4.perspective_reversed_z_rh(90.0f32 * (math3d.PI / 180.0f32), 16.0f32 /
         9.0f32, 0.1f32, 512.0f32)
@@ -381,20 +383,17 @@ fn law_2_full_254p_scene_60_frames_zero_alloc_and_late_latch(out: Stdout) -> Res
             game_rules.STANCE_STAND, 60u32, 1.0f32 / 60.0f32)
         wpn_row = client_core.weapon_predictor_row(wp)
         client_core.hud_apply_weapon(mut hm, wpn_row)
-        hud_x.scoreboard_open = (f % 4u32) != 3u32
-        // Advance battlefield tick so Heli rotor spins and Box3D rubble falls deterministically.
-        bf.tick += 1u32
+        hm.vm.scoreboard_open = (f % 4u32) != 3u32
+        iv.vehicles[2].rotor_angle_rad = ff * (18.0f32 / 60.0f32)
         iv.entities[0].x += 0.05f32
         let enc_res = bound bytes 0 {
-            client_hud.render_hud_frame(mut hud_r, hm.vm, hud_x, map.layout, 1920.0f32, 1080.0f32)
+            client_hud.render_hud_frame(mut hud_r, hm.vm, map.layout, 1920.0f32, 1080.0f32)
             let cmd_len = encode_frame(
                 mut fe,
                 pool,
                 mut sb,
                 cam,
                 iv,
-                roster,
-                bf,
                 wpn_row,
                 map.layout,
                 hud_r.ctx.draw_list,
@@ -753,9 +752,8 @@ fn law_3_determinism_and_hgfx_abi_byte_layout_pin() -> Result[(), String] {
     let map_a = conquest_map.generate_riverfront_map(LAW_SEED)
     let mut pool_a = new_chunk_page_pool(DEFAULT_PAGE_CAPACITY, MAX_CHUNKS_TRACKED)
     let _ = pool_mesh_all_world_chunks(mut pool_a, map_a.world, map_a.mats, true)
-    let (iv_a, roster_a) = build_254_interp_view()
-    let bf_a = build_active_battlefield(map_a)
-    let (hm_a, hud_x_a) = build_hud_inputs(map_a.layout)
+    let iv_a = build_254_interp_view(map_a.layout)
+    let hm_a = build_hud_inputs(map_a.layout)
     let mut hud_ra = client_hud.new_hud_renderer()
     let wp_a = client_core.new_weapon_predictor(game_rules.CLASS_ENGINEER, 60u32)
     let wpn_a = client_core.weapon_predictor_row(wp_a)
@@ -771,8 +769,8 @@ fn law_3_determinism_and_hgfx_abi_byte_layout_pin() -> Result[(), String] {
         z_far: 512.0f32,
         cull_widen_rad: 0.08f32,
     )
-    client_hud.render_hud_frame(mut hud_ra, hm_a.vm, hud_x_a, map_a.layout, 1920.0f32, 1080.0f32)
-    let _ = encode_frame(mut fe_a, pool_a, mut sb_a, cam, iv_a, roster_a, bf_a, wpn_a, map_a.layout,
+    client_hud.render_hud_frame(mut hud_ra, hm_a.vm, map_a.layout, 1920.0f32, 1080.0f32)
+    let _ = encode_frame(mut fe_a, pool_a, mut sb_a, cam, iv_a, wpn_a, map_a.layout,
         hud_ra.ctx.draw_list, 1920u16, 1080u16)
     require(list.len(fe_a.camera_ubo_bytes) == CAMERA_UBO_BYTES,
         "CameraUbo must be exactly 64 bytes")?
@@ -789,16 +787,15 @@ fn law_3_determinism_and_hgfx_abi_byte_layout_pin() -> Result[(), String] {
     let map_b = conquest_map.generate_riverfront_map(LAW_SEED)
     let mut pool_b = new_chunk_page_pool(DEFAULT_PAGE_CAPACITY, MAX_CHUNKS_TRACKED)
     let _ = pool_mesh_all_world_chunks(mut pool_b, map_b.world, map_b.mats, true)
-    let (iv_b, roster_b) = build_254_interp_view()
-    let bf_b = build_active_battlefield(map_b)
-    let (hm_b, hud_x_b) = build_hud_inputs(map_b.layout)
+    let iv_b = build_254_interp_view(map_b.layout)
+    let hm_b = build_hud_inputs(map_b.layout)
     let mut hud_rb = client_hud.new_hud_renderer()
     let wp_b = client_core.new_weapon_predictor(game_rules.CLASS_ENGINEER, 60u32)
     let wpn_b = client_core.weapon_predictor_row(wp_b)
     let mut sb_b = new_scene_buffers()
     let mut fe_b = new_frame_encoder(default_resource_ids())
-    client_hud.render_hud_frame(mut hud_rb, hm_b.vm, hud_x_b, map_b.layout, 1920.0f32, 1080.0f32)
-    let _ = encode_frame(mut fe_b, pool_b, mut sb_b, cam, iv_b, roster_b, bf_b, wpn_b, map_b.layout,
+    client_hud.render_hud_frame(mut hud_rb, hm_b.vm, map_b.layout, 1920.0f32, 1080.0f32)
+    let _ = encode_frame(mut fe_b, pool_b, mut sb_b, cam, iv_b, wpn_b, map_b.layout,
         hud_rb.ctx.draw_list, 1920u16, 1080u16)
     let digest_b = frame_digest_sha256(fe_b, sb_b, hud_rb.ctx.draw_list)
     require(digest_a == digest_b,
