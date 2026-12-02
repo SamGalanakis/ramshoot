@@ -1,5 +1,6 @@
-// Ramshoot Wave 1 — Cross-Target Determinism Hash Gate (Fable Prototype Step 2).
-// Runs a canonical seeded 254-bot + 12-byte voxel carve + 2,500-projectile DDA + A4 Soft-Step +
+// Ramshoot — Cross-Target Determinism Hash Gate.
+// Runs a canonical seeded 254-bot `hirsel.ai/physics` scenario (swept-capsule characters, Box3D
+// crates, ballistics with voxel penetration + 64-tick PoseRing hitboxes) + 12-byte voxel carves +
 // A3 air-connectivity + P3 packet-packing scenario and produces a byte-exact SHA-256 digest
 // verified identical across repeated runs and x86-64 Linux vs ARM64 macOS CI targets.
 pub const SCENARIO_SEED: u64 = 0x52414d53484f4f54u64
@@ -17,20 +18,22 @@ pub type ScenarioReport: send {
     total_carves: u64,
     voxels_carved: u64,
     max_wire_bytes: u32,
+    alloc_failures: u32,
 }
 
 pub fn run_canonical_scenario() -> ScenarioReport {
     let mut m = sim.new_match(SCENARIO_SEED, SCENARIO_HZ)
     let mut pkt_hash = std.sha256.start()
     let mut max_wire: u32 = 0u32
+    let mut alloc_failures: u32 = 0u32
     for t in 0u32 .. SCENARIO_TICKS {
-        let _ = bound bytes 0 {
+        let tick_res = bound bytes 0 {
             sim.step_tick(mut m, true)
             // Explicit deterministic 12-byte carve with A3 air connectivity refresh every 30 ticks.
             if (t % 30u32) == 15u32 {
-                let cx: i16 = int.truncate(28i32 + (int.narrow(t) : i32) / 4i32)
-                let cmd = voxel.VoxelCarveCmd(op: voxel.CMD_SPHERE_CARVE, param: 3u8, flags: 7u16,
-                    x: cx, y: 10i16, z: 24i16, seq: m.carve_seq)
+                let cx: i16 = int.truncate(56i32 + (int.narrow(t) : i32) / 2i32)
+                let cmd = voxel.VoxelCarveCmd(op: voxel.CMD_SPHERE_CARVE, param: 6u8, flags: 7u16,
+                    x: cx, y: 20i16, z: 48i16, seq: m.carve_seq)
                 m.carve_seq = int.wrapping_add(m.carve_seq, 1u16)
                 let removed = voxel.apply_carve_cmd(mut m.world, cmd)
                 sim.refresh_carve_air_vis(mut m.world, cmd, mut m.air_scratch)
@@ -54,6 +57,9 @@ pub fn run_canonical_scenario() -> ScenarioReport {
                 }
             }
         }
+        if let Error(_) = tick_res {
+            alloc_failures += 1u32
+        }
     }
     let state_d = sim.state_hash(m)
     let pkt_d = std.sha256.finish(pkt_hash)
@@ -68,7 +74,7 @@ pub fn run_canonical_scenario() -> ScenarioReport {
     ScenarioReport(state_hex: sim.digest_to_hex(state_d), packet_hex: sim.digest_to_hex(pkt_d),
         combined_hex: sim.digest_to_hex(comb_d), total_shots: m.total_shots,
         total_hits: m.total_hits, total_carves: m.total_carves, voxels_carved: m.voxels_carved,
-        max_wire_bytes: max_wire)
+        max_wire_bytes: max_wire, alloc_failures: alloc_failures)
 }
 
 pub fn main(out: Stdout) -> Result[(), Exit] waits {
@@ -91,6 +97,8 @@ pub fn main(out: Stdout) -> Result[(), Exit] waits {
     string.push_u64(mut msg, rep.voxels_carved)
     string.push(mut msg, " max_wire_bytes=")
     string.push_u64(mut msg, int.widen(rep.max_wire_bytes))
+    string.push(mut msg, " alloc_failures=")
+    string.push_u64(mut msg, int.widen(rep.alloc_failures))
     string.push(mut msg, "\n")
     let _ = stdout.write(out, msg)
     Ok(())
