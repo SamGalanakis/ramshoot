@@ -1,29 +1,32 @@
 // Ramshoot — 6-Talker Opus 1.5.2 VoIP Pipeline wired to `client_core.VoipHookState`,
 // `hirsel.ai/opus_native`, `hirsel.ai/miniaudio`, and A8 Voxel Acoustics.
-// - 48 kHz mono, 20 ms frames (960 samples), 12 kb/s target bitrate, in-band FEC + DTX.
+// - 48 kHz mono, 20 ms frames (960 samples), DRED burst-loss recovery + LACE speech enhancement.
 // - Squad channel: clear 2D radio mix (zero spatial attenuation/occlusion).
 // - Proximity channel: 3D HRTF spatialized with exact L0/AND-mip occlusion + A8 reverb.
 pub const VOIP_SAMPLE_RATE: u64 = 48000u64
 
 pub const VOIP_FRAME_SAMPLES: u64 = 960u64
 
-pub const VOIP_TARGET_BITRATE_BPS: i32 = 12000i32
+pub const VOIP_TARGET_BITRATE_BPS: i32 = 32000i32
 
 pub const VOIP_COMPLEXITY: i32 = 8i32
 
-pub const VOIP_EXPECTED_LOSS_PCT: i32 = 10i32
+pub const VOIP_EXPECTED_LOSS_PCT: i32 = 20i32
+
+pub const VOIP_DRED_DURATION_FRAMES: i32 = 20i32
+
+pub const VOIP_DRED_MAX_RECOVER_FRAMES: u64 = 10u64
+
+pub const VOIP_DECODER_COMPLEXITY: i32 = opus_native.DECODER_COMPLEXITY_LACE
 
 pub const VOIP_MAX_TALKERS: u64 = 6u64
 
-/// 6-talker Opus 1.5.2 VoIP encoder/decoder state integrated with `client_core.VoipHookState`.
-// Hirsel gap (upstream hirsel.ai/opus_native@207d8266): `opus_native` wraps libopus 1.5.2
-// with bitrate/complexity/FEC/DTX/packet_loss_percent ctls, but does not yet expose Opus 1.5
-// DRED (`OPUS_SET_DRED_DURATION` / `opus_dred_decoder_*`) or LACE/OSCE neural enhancement ctls.
-// We configure 12 kb/s + in-band FEC + DTX + 10% expected loss today and will enable DRED/LACE
-// directly once exposed upstream.
+/// 6-talker Opus 1.5.2 VoIP encoder/decoder state (DRED + LACE=6) integrated with `client_core.VoipHookState`.
 pub type VoipPipeline {
     encoder: opus_native.Encoder,
     decoders: List[opus_native.Decoder],
+    dred_decoder: opus_native.DredDecoder,
+    dred_state: opus_native.Dred,
     slot_speaker_ids: Inline[u16, 6],
     slot_positions: Inline[math3d.Vec3, 6],
     enc_scratch: Bytes,
@@ -31,6 +34,7 @@ pub type VoipPipeline {
     pkt_scratch: Bytes,
     frames_encoded: u64,
     frames_decoded: u64,
+    dred_frames_recovered: u64,
     squad_frames_mixed: u64,
     proximity_frames_mixed: u64,
     total_encoded_bytes: u64,
@@ -41,23 +45,48 @@ pub fn create_voip_pipeline(opus_f: Foreign[opus_native.Opus]) -> Result[VoipPip
     let mut enc = opus_native.encoder(opus_f, Mono)?
     opus_native.set_bitrate(mut enc, VOIP_TARGET_BITRATE_BPS)?
     opus_native.set_complexity(mut enc, VOIP_COMPLEXITY)?
-    opus_native.set_fec(mut enc, true)?
+    opus_native.set_fec(mut enc, false)?
     opus_native.set_dtx(mut enc, true)?
     opus_native.set_packet_loss_percent(mut enc, VOIP_EXPECTED_LOSS_PCT)?
+    opus_native.set_dred_duration(mut enc, VOIP_DRED_DURATION_FRAMES)?
     let mut decoders: List[opus_native.Decoder] = list.with_capacity(VOIP_MAX_TALKERS)
     for _ in 0u64 .. VOIP_MAX_TALKERS {
-        let dec = match opus_native.decoder(opus_f, Mono) {
+        let mut dec = match opus_native.decoder(opus_f, Mono) {
             Ok(take d) => take d,
             Error(e) => {
                 opus_native.destroy_encoder(take enc)
                 return Error(e)
             },
         }
+        match opus_native.set_decoder_complexity(mut dec, VOIP_DECODER_COMPLEXITY) {
+            Ok(()) => {},
+            Error(e) => {
+                opus_native.destroy_decoder(take dec)
+                opus_native.destroy_encoder(take enc)
+                return Error(e)
+            },
+        }
         list.push(mut decoders, take dec)
+    }
+    let dred_dec = match opus_native.dred_decoder(opus_f) {
+        Ok(take dd) => take dd,
+        Error(e) => {
+            opus_native.destroy_encoder(take enc)
+            return Error(e)
+        },
+    }
+    let dred_st = match opus_native.dred(opus_f) {
+        Ok(take ds) => take ds,
+        Error(e) => {
+            opus_native.destroy_encoder(take enc)
+            return Error(e)
+        },
     }
     Ok(VoipPipeline(
         encoder: take enc,
         decoders: take decoders,
+        dred_decoder: take dred_dec,
+        dred_state: take dred_st,
         slot_speaker_ids: [game_rules.INVALID_PLAYER_ID; 6],
         slot_positions: [math3d.vec3.zero(); 6],
         enc_scratch: alloc_zero_bytes(client_core.VOIP_FRAME_MAX_BYTES),
@@ -65,6 +94,7 @@ pub fn create_voip_pipeline(opus_f: Foreign[opus_native.Opus]) -> Result[VoipPip
         pkt_scratch: list.with_capacity(client_core.VOIP_FRAME_MAX_BYTES),
         frames_encoded: 0u64,
         frames_decoded: 0u64,
+        dred_frames_recovered: 0u64,
         squad_frames_mixed: 0u64,
         proximity_frames_mixed: 0u64,
         total_encoded_bytes: 0u64,
@@ -72,9 +102,12 @@ pub fn create_voip_pipeline(opus_f: Foreign[opus_native.Opus]) -> Result[VoipPip
 }
 
 pub fn destroy_voip_pipeline(take vp: VoipPipeline) {
-    let VoipPipeline(encoder: take enc, decoders: take decs, ..) = take vp
+    let VoipPipeline(encoder: take enc, decoders: take decs, dred_decoder: take dd,
+        dred_state: take ds, ..) = take vp
     opus_native.destroy_encoder(take enc)
     let _ = take decs
+    let _ = take dd
+    let _ = take ds
 }
 
 /// Registers or updates a remote speaker's world position (in meters) for proximity 3D audio.
@@ -277,4 +310,57 @@ pub fn mix_dry_radio_into_master(mut master_stereo: Bytes, radio_accum: Bytes, f
         }
         write_f32_le(mut master_stereo, i, clamped)
     }
+}
+
+/// Parses Opus 1.5.2 Deep REDundancy (DRED) from `arrival_frame` after a `dropped_frames` burst
+/// loss and decodes the recovered 20 ms mono f32 PCM frames sequentially into `out_pcm`.
+/// Returns `(span.available, recovered_frames)`.
+pub fn voip_recover_dred_burst_f32(
+    mut vp: VoipPipeline,
+    arrival_frame: client_core.VoipFrame,
+    dropped_frames: u64,
+    mut out_pcm: Bytes,
+) -> Result[(u64, u64), opus_native.Error] {
+    let pkt_len: u64 = int.widen(arrival_frame.len)
+    if pkt_len == 0u64 || pkt_len > client_core.VOIP_FRAME_MAX_BYTES {
+        return Error(InvalidPacket)
+    }
+    let recover_n = if dropped_frames > VOIP_DRED_MAX_RECOVER_FRAMES {
+        VOIP_DRED_MAX_RECOVER_FRAMES
+    } else {
+        dropped_frames
+    }
+    if recover_n == 0u64 {
+        return Ok((0u64, 0u64))
+    }
+    list.clear(mut vp.pkt_scratch)
+    for i in 0u64 .. pkt_len {
+        let _ = list.push_within(mut vp.pkt_scratch, arrival_frame.payload[i])
+    }
+    let slot = resolve_speaker_slot(mut vp, arrival_frame.speaker_id)
+    let parse_max = (recover_n + 1u64) * VOIP_FRAME_SAMPLES
+    let span = opus_native.dred_parse(vp.dred_decoder, mut vp.dred_state, view vp.pkt_scratch,
+        parse_max)?
+    let mut recovered: u64 = 0u64
+    let frame_bytes = VOIP_FRAME_SAMPLES * 4u64
+    for fi in 0u64 .. recover_n {
+        let offset = (recover_n - fi) * VOIP_FRAME_SAMPLES
+        if span.available < offset {
+            continue
+        }
+        let samples = opus_native.decode_dred_f32(mut vp.decoders[slot], vp.dred_state, offset,
+            mut vp.dec_pcm_scratch)?
+        if samples != VOIP_FRAME_SAMPLES {
+            return Error(InternalError)
+        }
+        let dst_base = fi * frame_bytes
+        if dst_base + frame_bytes <= list.len(out_pcm) {
+            for bi in 0u64 .. frame_bytes {
+                out_pcm[dst_base + bi] = vp.dec_pcm_scratch[bi]
+            }
+        }
+        recovered += 1u64
+        vp.dred_frames_recovered += 1u64
+    }
+    Ok((span.available, recovered))
 }

@@ -1,20 +1,13 @@
 // Ramshoot — 4 KiB Voxel Chunk Page-Pool Manager, Zero-Alloc Binary Greedy Mesher Driver,
-// 3-Frame Retire Ring (`DESIGN.md §3.4`), and Industrial Works Material LUT (lane 14004b).
+// 3-Frame Retire Ring (`DESIGN.md §3.4`), and Industrial Works Material Palette LUT.
 //
-// Aligns byte-for-byte with `hirsel.ai/gfx` (`c/hgfx.h`, `shaders/common.slang`):
+// Aligns byte-for-byte with `hirsel.ai/gfx@8f09127` (`docs/layouts.md`, `shaders/common.slang`,
+// `shaders/voxel_forward.slang`) and `hirsel.ai/voxel@b2c69e9f`:
 //   - `Quad8`: 8 B (2 x u32 LE), packed 512 quads per 4 KiB GPU page (`1024` u32 words/page).
 //   - `Quad4`: 4 B (1 x u32 LE) LOD/shadow output emitted alongside `Quad8` when requested.
 //   - `BlockDesc`: 48 B per 1..64 quad block for P4 compute frustum/face culling.
+//   - `palette_buf`: 1 RGBA8 `u32` word per `material_id` at `material_id * 4` (`16` entries = 64 B).
 //   - Typed `u32` upload spans (`PageUploadSpan`) feed `hgfx_upload_u32` with zero adapter code.
-//
-// Hirsel gap (upstream `hirsel.ai/voxel` vs `hirsel.ai/gfx` `shaders/common.slang`):
-//   1. `voxel.mesh` emits `+Y/-Y` quads with `u = z` (`width` along Z) and `v = x` (`height`
-//      along X), whereas `gfx/shaders/common.slang` `unpack_quad8_corner` adds `float3(u, 1, v)`
-//      (`width` along X, `height` along Z). Lane 14004c's voxel shader must match `voxel.mesh`'s
-//      `(u=z, v=x)` convention for `dir 0/1` and scale by `conquest_map.VOXEL_SIZE_M` (0.5 m).
-//   2. `gfx/shaders/common.slang` hard-codes an 8-color `material_albedo(mat_id & 7)` instead of
-//      reading a bindless material LUT buffer; `MaterialLut.gpu_words` supplies the full 16-entry
-//      Industrial Works LUT (`32` B/entry) for lane 14004c's Industrial Works shader variant.
 pub const PAGE_BYTES: u64 = 4096u64
 
 pub const QUAD8_BYTES: u64 = 8u64
@@ -51,9 +44,9 @@ pub const MAX_BLOCKS_PER_CHUNK: u64 = 256u64
 
 pub const MATERIAL_LUT_ENTRIES: u64 = 16u64
 
-pub const MATERIAL_LUT_ENTRY_BYTES: u64 = 32u64
+pub const MATERIAL_LUT_ENTRY_BYTES: u64 = 4u64
 
-pub const MATERIAL_LUT_ENTRY_WORDS: u64 = 8u64
+pub const MATERIAL_LUT_ENTRY_WORDS: u64 = 1u64
 
 pub const INVALID_PAGE: u32 = 0xFFFFFFFFu32
 
@@ -155,7 +148,8 @@ pub type MaterialLut {
     // Baked 4-level voxel AO curve matching `common.slang` (`0.25 + 0.25 * ao_val`).
     ao_curve: Inline[f32, 4],
     cool_shadow_rgb: math3d.Vec3,
-    // Packed 16 x 8 = 128 u32 words (512 bytes) ready for `hgfx_upload_u32`.
+    // Packed 16 x 1 = 16 u32 RGBA8 words (64 bytes, `material_id * 4`) matching `gfx@8f09127`
+    // `VoxelPush.palette_buf_id` (`docs/layouts.md#voxel-push`).
     gpu_words: List[u32],
 }
 
@@ -203,14 +197,7 @@ pub fn build_industrial_works_material_lut() -> MaterialLut {
         let rgba8 = material_gfx_rgba8(mat)
         let e = make_lut_entry(rgba8, cool_shadow, material_roughness(mat))
         entries[i] = e
-        list.push(mut gpu_words, float.to_bits32(e.r))
-        list.push(mut gpu_words, float.to_bits32(e.g))
-        list.push(mut gpu_words, float.to_bits32(e.b))
-        list.push(mut gpu_words, float.to_bits32(e.a))
-        list.push(mut gpu_words, float.to_bits32(e.shadow_r))
-        list.push(mut gpu_words, float.to_bits32(e.shadow_g))
-        list.push(mut gpu_words, float.to_bits32(e.shadow_b))
-        list.push(mut gpu_words, float.to_bits32(e.roughness))
+        list.push(mut gpu_words, rgba8)
     }
     MaterialLut(
         entries: entries,

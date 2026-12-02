@@ -1,28 +1,15 @@
 // Ramshoot — Reverse-Z Late-Latched Camera UBO, Camera-Chunk Integer Subtraction,
-// `ui_im` -> `gfx` 20-Byte Vertex Repacker, and `hgfx_frame_encode` Binary Command Stream
-// Encoder & Validator (lane 14004b).
+// Direct `ui_im` 24-Byte Vertex Pass-Through, and `hgfx_frame_encode` Binary Command Stream
+// Encoder & Validator.
 //
-// Byte-for-byte aligned with `hirsel.ai/gfx`:
-//   - `c/hgfx.h`, `c/hgfx_cmd.h`, `c/hgfx_cmd.c` (all 18 opcodes, 8-byte aligned packets)
+// Byte-for-byte aligned with `hirsel.ai/gfx@8f09127` (`docs/layouts.md`):
+//   - `c/hgfx.h`, `c/hgfx_cmd.h`, `c/hgfx_cmd.c`, `cmd.hirsel` (all 18 opcodes, 8-byte aligned)
 //   - `shaders/common.slang` (`CameraUbo` 64 B, `CullUniforms` 128 B, `BlockDesc` 48 B,
-//     `DrawIndexedIndirectArgs` 20 B, `UiVertex` 20 B, `SdfDecal` 80 B)
+//     `DrawIndexedIndirectArgs` 20 B, `UiVertex` 24 B, `SdfDecal` 80 B)
 //   - `shaders/voxel_cull.slang` (`CullPush` 32 B)
-//   - `shaders/voxel_forward.slang` (`VoxelPush` 32 B)
-//   - `shaders/ui_im.slang` (`UiPush` 32 B)
-//
-// Hirsel gap (upstream `hirsel.ai/gfx` `cmd.hirsel` vs `c/hgfx_cmd.c`):
-//   `cmd.hirsel::copy_buffer` writes `src_off` at byte offset 12 with 4-byte pad at offset 36,
-//   whereas `c/hgfx_cmd.c` `HGFX_OP_COPY_BUFFER` reads `src_off` at offset 16 (4-byte pad at
-//   offset 12), `dst_off` at 24, `size` at 32. `cmd_copy_buffer` below matches `c/hgfx_cmd.c`.
-//
-// Hirsel gap (upstream `hirsel.ai/ui_im` vs `hirsel.ai/gfx` `shaders/ui_im.slang`):
-//   1. `ui_im.VERTEX_STRIDE` is 24 bytes (trailing `flags: u32`), while `gfx`'s `UiVertex` in
-//      `shaders/common.slang` / `shaders/ui_im.slang` is 20 bytes (`Load<UiVertex>(vid * 20u)`).
-//      `pack_ui_im_vertices_20b` strips the 4-byte `flags` word into a preallocated 20 B/vert
-//      staging buffer under `bound bytes 0`.
-//   2. `ui_im` defines `PIPELINE_SDF_TEXT = 1, PIPELINE_BITMAP_TEXT = 2`, while `gfx`'s
-//      `shaders/ui_im.slang` defines `mode 1 = textured/bitmap, mode 2 = SDF text`.
-//      `ui_im_mode_to_gfx_mode` remaps those two mode values cleanly.
+//   - `shaders/voxel_forward.slang` (`VoxelPush` 40 B with `palette_buf_id` + `voxel_size = 0.5 m`)
+//   - `shaders/mesh_instanced.slang` (`MeshPush` 32 B + 64 B `Instance` + `cmd.draw_mesh_instances`)
+//   - `shaders/ui_im.slang` (`UiPush` 20 B reading `ui_im.DrawList` 24 B vertices directly)
 // ---------------------------------------------------------------------------------------------
 // Exact `c/hgfx.h` & `c/hgfx_cmd.h` Constants
 // ---------------------------------------------------------------------------------------------
@@ -106,14 +93,18 @@ pub const HGFX_TEX_ID_SWAPCHAIN: u32 = 0xFFFFFFFFu32
 
 pub const HGFX_TEX_ID_NONE: u32 = 0xFFFFFFFEu32
 
-// Exact GPU struct byte sizes pinned against `hirsel.ai/gfx/shaders/common.slang`.
+// Exact GPU struct byte sizes pinned against `hirsel.ai/gfx@8f09127` (`docs/layouts.md`).
 pub const CAMERA_UBO_BYTES: u64 = 64u64
 
 pub const CULL_UBO_BYTES: u64 = 128u64
 
 pub const DRAW_INDIRECT_ARGS_BYTES: u64 = 20u64
 
-pub const UI_VERTEX_20B_BYTES: u64 = 20u64
+pub const VOXEL_PUSH_BYTES: u64 = 40u64
+
+pub const MESH_PUSH_BYTES: u64 = 32u64
+
+pub const UI_PUSH_BYTES: u64 = 20u64
 
 // Chunk edge in world meters (`32 * 0.5 m = 16.0 m`).
 pub const CHUNK_SIZE_M: f32 = 16.0f32
@@ -124,8 +115,6 @@ pub const INV_CHUNK_SIZE_M: f32 = 0.0625f32
 pub const CMD_STREAM_CAP_BYTES: u64 = 131072u64
 
 pub const BLOCK_DESC_CAP_BLOCKS: u64 = 8192u64
-
-pub const UI_VERTEX_20B_CAP_VERTS: u64 = 98304u64
 
 // Validation error codes returned by `validate_hgfx_stream`.
 pub const VALIDATE_ERR_UNALIGNED_LEN: u32 = 1u32
@@ -155,6 +144,7 @@ pub type RenderResourceIds: cross {
     camera_ubo_buf_id: u32,
     camera_ubo_offset: u32,
     quad_index_buf_id: u32,
+    mesh_vertex_buf_id: u32,
     instance_buf_id: u32,
     mesh_index_buf_id: u32,
     material_lut_buf_id: u32,
@@ -186,6 +176,7 @@ pub fn default_resource_ids() -> RenderResourceIds noalloc {
         camera_ubo_buf_id: 6u32,
         camera_ubo_offset: 0u32,
         quad_index_buf_id: 7u32,
+        mesh_vertex_buf_id: 14u32,
         instance_buf_id: 8u32,
         mesh_index_buf_id: 9u32,
         material_lut_buf_id: 10u32,
@@ -231,8 +222,7 @@ pub type FrameEncoderState {
     camera_ubo_bytes: Bytes,
     // 128-byte widened-frustum `CullUniforms` matching `shaders/common.slang`.
     cull_ubo_bytes: Bytes,
-    // Repacked 20-byte `gfx.UiVertex` staging buffer from `ui_im.DrawList`.
-    ui_vertices_20b: Bytes,
+    // Vertex count passed directly from `ui_im.DrawList` (24 B vertices, zero repack).
     ui_vertex_count: u32,
     // Integer camera chunk + world-space chunk origin for crack-free subtraction.
     cam_chunk: voxel.ChunkCoord,
@@ -260,7 +250,6 @@ pub fn new_frame_encoder(res: RenderResourceIds) -> FrameEncoderState {
         camera_ubo_f32: [0.0f32; 16],
         camera_ubo_bytes: take cam_bytes,
         cull_ubo_bytes: take cull_bytes,
-        ui_vertices_20b: list.with_capacity(UI_VERTEX_20B_CAP_VERTS * UI_VERTEX_20B_BYTES),
         ui_vertex_count: 0u32,
         cam_chunk: voxel.ChunkCoord(x: 0i32, y: 0i32, z: 0i32),
         cam_chunk_origin_m: math3d.vec3.zero(),
@@ -718,37 +707,43 @@ pub fn cmd_draw_sdf_decals(
     put_u32_le_within(mut buf, sampler_id)
 }
 
-// ---------------------------------------------------------------------------------------------
-// `ui_im` 24-Byte -> `gfx` 20-Byte Vertex Repack (`bound bytes 0`)
-// ---------------------------------------------------------------------------------------------
-pub fn ui_im_mode_to_gfx_mode(ui_mode: u32) -> u32 noalloc {
-    if ui_mode == ui_im.PIPELINE_BITMAP_TEXT {
-        1u32
-    } else if ui_mode == ui_im.PIPELINE_SDF_TEXT {
-        2u32
-    } else {
-        0u32
-    }
-}
-
-pub fn pack_ui_im_vertices_20b(dl: ui_im.DrawList, mut out: Bytes) -> u32 {
-    list.clear(mut out)
-    let nv: u64 = int.widen(dl.vertex_count)
-    let mut written: u32 = 0u32
-    for vi in 0u64 .. nv {
-        if list.len(out) + UI_VERTEX_20B_BYTES > list.capacity(out) {
-            break
-        }
-        let src_off = vi * ui_im.VERTEX_STRIDE
-        // Copy 20 bytes: pos_x, pos_y, uv_x, uv_y, color_rgba (drops trailing 4-byte flags).
-        put_u32_le_within(mut out, list.word_le(dl.vertices, src_off))
-        put_u32_le_within(mut out, list.word_le(dl.vertices, src_off + 4u64))
-        put_u32_le_within(mut out, list.word_le(dl.vertices, src_off + 8u64))
-        put_u32_le_within(mut out, list.word_le(dl.vertices, src_off + 12u64))
-        put_u32_le_within(mut out, list.word_le(dl.vertices, src_off + 16u64))
-        written += 1u32
-    }
-    written
+// Matches `hirsel.ai/gfx@8f09127` `cmd.hirsel::draw_mesh_instances` byte-for-byte:
+// `BIND_GRAPHICS`, `PUSH_CONST` (vertex stage, offset 0, 32-byte `MeshPush`),
+// `BIND_INDEX`, and `DRAW_INDEXED`.
+pub fn cmd_draw_mesh_instances(
+    mut buf: Bytes,
+    pso_id: u32,
+    vertex_buf_id: u32,
+    instance_buf_id: u32,
+    camera_ubo_buf_id: u32,
+    camera_ubo_offset: u32,
+    index_buf_id: u32,
+    index_offset: u64,
+    index_type: u32,
+    index_count: u32,
+    instance_count: u32,
+    first_instance: u32,
+    sun_x: f32,
+    sun_y: f32,
+    sun_z: f32,
+    ambient: f32,
+) noalloc {
+    cmd_bind_graphics(mut buf, pso_id)
+    put_u16_le_within(mut buf, HGFX_OP_PUSH_CONST)
+    put_u16_le_within(mut buf, 40u16)
+    put_u16_le_within(mut buf, HGFX_STAGE_VERTEX)
+    let _ = list.push_within(mut buf, 0u8)
+    let _ = list.push_within(mut buf, 32u8)
+    put_u32_le_within(mut buf, vertex_buf_id)
+    put_u32_le_within(mut buf, instance_buf_id)
+    put_u32_le_within(mut buf, camera_ubo_buf_id)
+    put_u32_le_within(mut buf, camera_ubo_offset)
+    put_f32_le_within(mut buf, sun_x)
+    put_f32_le_within(mut buf, sun_y)
+    put_f32_le_within(mut buf, sun_z)
+    put_f32_le_within(mut buf, ambient)
+    cmd_bind_index(mut buf, index_buf_id, index_offset, index_type)
+    cmd_draw_indexed(mut buf, index_count, instance_count, 0u32, 0i32, first_instance)
 }
 
 fn clamp_scissor_i32(v: f32, hi: i32) -> i32 noalloc {
@@ -816,7 +811,8 @@ pub fn encode_frame(
     let wide_deg = cam.fov_y_deg + cam.cull_widen_rad * (180.0f32 / math3d.PI) * 2.0f32
     let wide_vp = compute_reverse_z_view_proj(cam_local, cam.yaw_rad, cam.pitch_rad, wide_deg,
         cam.aspect, cam.z_near, cam.z_far)
-    // 2. Build camera-chunk-relative voxel BlockDescs, instanced meshes, SDF decals & 20 B HUD verts.
+    // 2. Build camera-chunk-relative voxel BlockDescs, 64 B instanced meshes & 80 B SDF decals.
+    //    `hud_dl.vertices` (24 B/vert) passes straight through to `gfx@8f09127` with zero repack.
     let block_count = pool_emit_block_descs_relative(pool, fe.cam_chunk, mut fe.block_desc_bytes)
     fe.block_count = block_count
     write_cull_uniforms(mut fe, wide_vp, cam_local, block_count)
@@ -826,7 +822,7 @@ pub fn encode_frame(
     let _ = scene_pack_viewmodel(mut sb, wpn, cam_local, cam.yaw_rad, cam.pitch_rad)
     let _ = scene_pack_sdf_decals(mut sb, layout, fe.cam_chunk_origin_m)
     scene_finalize_uploads(mut sb)
-    fe.ui_vertex_count = pack_ui_im_vertices_20b(hud_dl, mut fe.ui_vertices_20b)
+    fe.ui_vertex_count = hud_dl.vertex_count
     // 3. Emit exact `hgfx_frame_encode` binary command stream.
     let r = fe.res
     let rw_f: f32 = float.from_int(render_w)
@@ -893,7 +889,12 @@ pub fn encode_frame(
         0u32,
         0.0f32,
     )
-    // Pass 1: P4 Paged Single Instanced Voxel Draw (`voxel_forward.slang`, `VoxelPush` 32 B).
+    // Pass 1: P4 Paged Single Instanced Voxel Draw (`voxel_forward.slang`, `VoxelPush` 40 B:
+    // caller Industrial Works `palette_buf_id` @ 32 + `voxel_size = 0.5 m` @ 36).
+    let sun_x = 0.45f32
+    let sun_y = 0.80f32
+    let sun_z = 0.39f32
+    let ambient = 0.38f32
     if block_count > 0u32 {
         cmd_bind_graphics(mut fe.cmd_buf, r.pso_voxel_opaque)
         list.clear(mut fe.push_scratch)
@@ -901,10 +902,12 @@ pub fn encode_frame(
         put_u32_le_within(mut fe.push_scratch, r.quad_pool_buf_id)
         put_u32_le_within(mut fe.push_scratch, r.camera_ubo_buf_id)
         put_u32_le_within(mut fe.push_scratch, r.camera_ubo_offset)
-        put_f32_le_within(mut fe.push_scratch, 0.45f32)
-        put_f32_le_within(mut fe.push_scratch, 0.80f32)
-        put_f32_le_within(mut fe.push_scratch, 0.39f32)
-        put_f32_le_within(mut fe.push_scratch, 0.38f32)
+        put_f32_le_within(mut fe.push_scratch, sun_x)
+        put_f32_le_within(mut fe.push_scratch, sun_y)
+        put_f32_le_within(mut fe.push_scratch, sun_z)
+        put_f32_le_within(mut fe.push_scratch, ambient)
+        put_u32_le_within(mut fe.push_scratch, r.material_lut_buf_id)
+        put_f32_le_within(mut fe.push_scratch, conquest_map.VOXEL_SIZE_M)
         let _ = cmd_push_const(
             mut fe.cmd_buf,
             HGFX_STAGE_VERTEX | HGFX_STAGE_FRAGMENT,
@@ -914,42 +917,34 @@ pub fn encode_frame(
         cmd_bind_index(mut fe.cmd_buf, r.quad_index_buf_id, 0u64, HGFX_INDEX_U16)
         cmd_draw_indexed_indirect(mut fe.cmd_buf, r.indirect_buf_id, 0u64, 1u32, 20u32)
     }
-    // Pass 2: Instanced Soldiers (up to 254), Vehicles, Box3D Rubble (up to 64), and Viewmodel.
-    let total_inst: u32 = int.truncate(list.len(sb.instances))
-    if total_inst > 0u32 {
-        cmd_bind_graphics(mut fe.cmd_buf, r.pso_instanced_mesh)
-        list.clear(mut fe.push_scratch)
-        put_u32_le_within(mut fe.push_scratch, r.instance_buf_id)
-        put_u32_le_within(mut fe.push_scratch, r.material_lut_buf_id)
-        put_u32_le_within(mut fe.push_scratch, r.camera_ubo_buf_id)
-        put_u32_le_within(mut fe.push_scratch, r.camera_ubo_offset)
-        put_u32_le_within(mut fe.push_scratch, total_inst)
-        put_f32_le_within(mut fe.push_scratch, sb.muzzle_light.intensity)
-        put_f32_le_within(mut fe.push_scratch, sb.muzzle_light.pos_rel_m.x)
-        put_f32_le_within(mut fe.push_scratch, sb.muzzle_light.pos_rel_m.z)
-        let _ = cmd_push_const(
-            mut fe.cmd_buf,
-            HGFX_STAGE_VERTEX | HGFX_STAGE_FRAGMENT,
-            0u8,
-            fe.push_scratch,
-        )
-        cmd_bind_index(mut fe.cmd_buf, r.mesh_index_buf_id, 0u64, HGFX_INDEX_U16)
-        if sb.soldier_count > 0u32 {
-            // Faceted low-poly soldier mesh slice (96 indices / 32 tris per faceted rig).
-            cmd_draw_indexed(mut fe.cmd_buf, 96u32, sb.soldier_count, 0u32, 0i32, sb.soldier_first)
-        }
-        if sb.vehicle_count > 0u32 {
-            cmd_draw_indexed(mut fe.cmd_buf, 144u32, sb.vehicle_count, 96u32, 0i32,
-                sb.vehicle_first)
-        }
-        if sb.rubble_count > 0u32 {
-            // Box3D unit cube (36 indices / 12 tris).
-            cmd_draw_indexed(mut fe.cmd_buf, 36u32, sb.rubble_count, 240u32, 0i32, sb.rubble_first)
-        }
-        if sb.viewmodel_count > 0u32 {
-            cmd_draw_indexed(mut fe.cmd_buf, 72u32, sb.viewmodel_count, 276u32, 0i32,
-                sb.viewmodel_first)
-        }
+    // Pass 2: Instanced Soldiers (up to 254), Vehicles, Box3D Rubble (up to 64), and Viewmodel
+    // emitted via `gfx@8f09127`'s `cmd_draw_mesh_instances` (`shaders/mesh_instanced.slang`).
+    if sb.soldier_count > 0u32 {
+        // Faceted low-poly soldier mesh slice (96 u16 indices = 192 B @ offset 0).
+        cmd_draw_mesh_instances(mut fe.cmd_buf, r.pso_instanced_mesh, r.mesh_vertex_buf_id,
+            r.instance_buf_id, r.camera_ubo_buf_id, r.camera_ubo_offset, r.mesh_index_buf_id, 0u64,
+            HGFX_INDEX_U16, 96u32, sb.soldier_count, sb.soldier_first, sun_x, sun_y, sun_z, ambient)
+    }
+    if sb.vehicle_count > 0u32 {
+        // Faceted vehicle mesh slice (144 u16 indices @ byte offset 192).
+        cmd_draw_mesh_instances(mut fe.cmd_buf, r.pso_instanced_mesh, r.mesh_vertex_buf_id,
+            r.instance_buf_id, r.camera_ubo_buf_id, r.camera_ubo_offset, r.mesh_index_buf_id,
+            192u64, HGFX_INDEX_U16, 144u32, sb.vehicle_count, sb.vehicle_first, sun_x, sun_y, sun_z,
+            ambient)
+    }
+    if sb.rubble_count > 0u32 {
+        // Box3D unit cube (36 u16 indices @ byte offset 480).
+        cmd_draw_mesh_instances(mut fe.cmd_buf, r.pso_instanced_mesh, r.mesh_vertex_buf_id,
+            r.instance_buf_id, r.camera_ubo_buf_id, r.camera_ubo_offset, r.mesh_index_buf_id,
+            480u64, HGFX_INDEX_U16, 36u32, sb.rubble_count, sb.rubble_first, sun_x, sun_y, sun_z,
+            ambient)
+    }
+    if sb.viewmodel_count > 0u32 {
+        // First-person weapon viewmodel (72 u16 indices @ byte offset 552).
+        cmd_draw_mesh_instances(mut fe.cmd_buf, r.pso_instanced_mesh, r.mesh_vertex_buf_id,
+            r.instance_buf_id, r.camera_ubo_buf_id, r.camera_ubo_offset, r.mesh_index_buf_id,
+            552u64, HGFX_INDEX_U16, 72u32, sb.viewmodel_count, sb.viewmodel_first, sun_x, sun_y,
+            sun_z, ambient)
     }
     // Pass 3: Projected SDF Stencil Decals (`HGFX_OP_DRAW_SDF_DECALS`, over memoryless depth).
     if sb.decal_count > 0u32 {
@@ -1030,16 +1025,14 @@ pub fn encode_frame(
             } else {
                 r.ui_solid_tex_id
             }
-            let gfx_mode = ui_im_mode_to_gfx_mode(uc.pipeline_mode)
+            // Exact `gfx@8f09127` 20-byte `UiPush` (`docs/layouts.md#ui-vertex`):
+            // mode & SDF pixel range are read directly from `ui_im`'s 24-byte `UiVertex.flags`.
             list.clear(mut fe.push_scratch)
             put_u32_le_within(mut fe.push_scratch, r.ui_vertex_buf_id)
             put_u32_le_within(mut fe.push_scratch, tex_id)
             put_u32_le_within(mut fe.push_scratch, r.linear_sampler_id)
-            put_u32_le_within(mut fe.push_scratch, gfx_mode)
             put_f32_le_within(mut fe.push_scratch, inv_w)
             put_f32_le_within(mut fe.push_scratch, inv_h)
-            put_f32_le_within(mut fe.push_scratch, 0.5f32)
-            put_f32_le_within(mut fe.push_scratch, 0.06f32)
             let _ = cmd_push_const(
                 mut fe.cmd_buf,
                 HGFX_STAGE_VERTEX | HGFX_STAGE_FRAGMENT,
@@ -1219,7 +1212,8 @@ fn sha_u64_le(mut h: std.sha256.Sha256, v: u64) noalloc {
     }
 }
 
-pub fn frame_digest_sha256(fe: FrameEncoderState, sb: SceneBuffers) -> Inline[u8, 32] noalloc {
+pub fn frame_digest_sha256(fe: FrameEncoderState, sb: SceneBuffers, hud_dl: ui_im.DrawList) ->
+    Inline[u8, 32] noalloc {
     let mut h = std.sha256.start()
     sha_u64_le(mut h, list.len(fe.cmd_buf))
     std.sha256.add(mut h, fe.cmd_buf, 0u64, list.len(fe.cmd_buf))
@@ -1233,7 +1227,7 @@ pub fn frame_digest_sha256(fe: FrameEncoderState, sb: SceneBuffers) -> Inline[u8
     std.sha256.add(mut h, sb.instance_bytes, 0u64, list.len(sb.instance_bytes))
     sha_u64_le(mut h, list.len(sb.decal_bytes))
     std.sha256.add(mut h, sb.decal_bytes, 0u64, list.len(sb.decal_bytes))
-    sha_u64_le(mut h, list.len(fe.ui_vertices_20b))
-    std.sha256.add(mut h, fe.ui_vertices_20b, 0u64, list.len(fe.ui_vertices_20b))
+    sha_u64_le(mut h, list.len(hud_dl.vertices))
+    std.sha256.add(mut h, hud_dl.vertices, 0u64, list.len(hud_dl.vertices))
     std.sha256.finish(h)
 }

@@ -9,12 +9,10 @@
 //   3. First-person weapon viewmodel driven by `client_core` weapon predictor (recoil kick,
 //      ADS blend, reload tilt, muzzle flash pulse/light).
 //   4. Projected SDF stencil decals (16 `SWISS WORKS` / `RIVET FIELD` anchors) packed in
-//      `hirsel.ai/gfx`'s exact 80-byte `SdfDecal` struct layout (`shaders/common.slang`).
+//      `hirsel.ai/gfx@8f09127`'s exact 80-byte `SdfDecal` struct layout (`docs/layouts.md`).
+//   5. Instanced mesh records packed in `hirsel.ai/gfx@8f09127`'s exact 64-byte `Instance`
+//      layout (`docs/layouts.md#mesh`: 3x4 affine rows + RGBA8 color + 12 B pad).
 //
-// Hirsel gap (upstream `hirsel.ai/gfx`): `shaders/common.slang` ships `Quad8`, `BlockDesc`,
-//   `VisibleBlock`, `CameraUbo`, `CullUniforms`, `UiVertex`, and `SdfDecal`, but does not yet
-//   define a generic instanced-mesh GPU struct or shader. `MeshInstance` below locks a clean
-//   96-byte (6 x vec4, 16-byte aligned) ABI for lane 14004c's instanced mesh Slang shader.
 // Hirsel gap (user space, `client_core.RemoteRender`): `NetEntityState` on Ch 2 does not yet
 //   replicate `team` or `class_id`; `SoldierRosterMeta` supplies them when known and falls back
 //   deterministically to entity-id parity/class assignment.
@@ -28,9 +26,9 @@ pub const MAX_VIEWMODEL_INSTANCES: u64 = 1u64
 
 pub const MAX_SCENE_INSTANCES: u64 = 335u64
 
-pub const INSTANCE_RECORD_BYTES: u64 = 96u64
+pub const INSTANCE_RECORD_BYTES: u64 = 64u64
 
-pub const INSTANCE_RECORD_WORDS: u64 = 24u64
+pub const INSTANCE_RECORD_WORDS: u64 = 16u64
 
 pub const SDF_DECAL_BYTES: u64 = 80u64
 
@@ -146,13 +144,8 @@ pub fn pack_glyph_and_flags(backplate_num: u8, part_or_class: u8, team_stance: u
         24u32)
 }
 
-// 96-byte (24 x u32) instanced mesh GPU record (16-byte aligned).
-//   [0..64]  model: Mat4 (16 x f32, column-major)
-//   [64..68] primary_rgba: u32 (packed RGBA8, R in low byte)
-//   [68..72] accent_rgba: u32 (packed RGBA8, R in low byte)
-//   [72..76] mesh_id: u32
-//   [76..80] glyph_and_flags: u32
-//   [80..96] aux: Inline[f32, 4] (aim_pitch / ads / recoil / muzzle_flash)
+// CPU-side instanced mesh record; serialized by `append_instance_64b` into `gfx@8f09127`'s exact
+// 64-byte `Instance` layout (3x4 affine rows @ 0/16/32, RGBA8 color @ 48, 12 B pad @ 52).
 pub type MeshInstance: cross {
     model: math3d.Mat4,
     primary_rgba: u32,
@@ -830,20 +823,26 @@ fn push_vec4_words_and_bytes(mut out_bytes: Bytes, mut out_words: List[u32],
     push_word_and_bytes(mut out_bytes, mut out_words, float.to_bits32(v.w))
 }
 
-pub fn append_instance_96b(mut out_bytes: Bytes, mut out_words: List[u32],
+// Serializes `inst` into `hirsel.ai/gfx@8f09127`'s exact 64-byte `Instance` layout
+// (`docs/layouts.md#mesh` + `shaders/mesh_instanced.slang`):
+//   [0..16]  row 0 of 3x4 affine transform (`m.x.x, m.y.x, m.z.x, m.w.x`)
+//   [16..32] row 1 of 3x4 affine transform (`m.x.y, m.y.y, m.z.y, m.w.y`)
+//   [32..48] row 2 of 3x4 affine transform (`m.x.z, m.y.z, m.z.z, m.w.z`)
+//   [48..52] color: u32 (RGBA8, R in low byte)
+//   [52..64] pad: u32 x 3
+pub fn append_instance_64b(mut out_bytes: Bytes, mut out_words: List[u32],
     inst: MeshInstance) noalloc {
-    push_vec4_words_and_bytes(mut out_bytes, mut out_words, inst.model.x)
-    push_vec4_words_and_bytes(mut out_bytes, mut out_words, inst.model.y)
-    push_vec4_words_and_bytes(mut out_bytes, mut out_words, inst.model.z)
-    push_vec4_words_and_bytes(mut out_bytes, mut out_words, inst.model.w)
+    let m = inst.model
+    let row0 = math3d.vec4.new(m.x.x, m.y.x, m.z.x, m.w.x)
+    let row1 = math3d.vec4.new(m.x.y, m.y.y, m.z.y, m.w.y)
+    let row2 = math3d.vec4.new(m.x.z, m.y.z, m.z.z, m.w.z)
+    push_vec4_words_and_bytes(mut out_bytes, mut out_words, row0)
+    push_vec4_words_and_bytes(mut out_bytes, mut out_words, row1)
+    push_vec4_words_and_bytes(mut out_bytes, mut out_words, row2)
     push_word_and_bytes(mut out_bytes, mut out_words, inst.primary_rgba)
-    push_word_and_bytes(mut out_bytes, mut out_words, inst.accent_rgba)
-    push_word_and_bytes(mut out_bytes, mut out_words, inst.mesh_id)
-    push_word_and_bytes(mut out_bytes, mut out_words, inst.glyph_and_flags)
-    push_word_and_bytes(mut out_bytes, mut out_words, float.to_bits32(inst.aux0))
-    push_word_and_bytes(mut out_bytes, mut out_words, float.to_bits32(inst.aux1))
-    push_word_and_bytes(mut out_bytes, mut out_words, float.to_bits32(inst.aux2))
-    push_word_and_bytes(mut out_bytes, mut out_words, float.to_bits32(inst.aux3))
+    push_word_and_bytes(mut out_bytes, mut out_words, 0u32)
+    push_word_and_bytes(mut out_bytes, mut out_words, 0u32)
+    push_word_and_bytes(mut out_bytes, mut out_words, 0u32)
 }
 
 pub fn scene_finalize_uploads(mut sb: SceneBuffers) {
@@ -851,7 +850,7 @@ pub fn scene_finalize_uploads(mut sb: SceneBuffers) {
     list.clear(mut sb.instance_bytes)
     let ni = list.len(sb.instances)
     for i in 0u64 .. ni {
-        append_instance_96b(mut sb.instance_bytes, mut sb.instance_words, sb.instances[i])
+        append_instance_64b(mut sb.instance_bytes, mut sb.instance_words, sb.instances[i])
     }
     list.clear(mut sb.decal_bytes)
     let nd = list.len(sb.decals)

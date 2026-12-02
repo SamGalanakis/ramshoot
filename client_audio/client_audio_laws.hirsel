@@ -330,3 +330,82 @@ fn law_6_talker_opus_voip_and_miniaudio_null_pump(
     require(float.gt(last_block_rms, 0.01) && float.gt(consumed_rms, 0.01),
         "pumped 6-talker VoIP + SFX stereo PCM must have non-silent RMS energy (> 0.01)")
 }
+
+/// Law 4 (Opus 1.5.2 DRED 5-Packet Burst-Loss Recovery + LACE=6):
+/// Encodes 20 consecutive 20 ms voice frames through `VoipPipeline` (DRED duration = 200 ms,
+/// decoder complexity = `DECODER_COMPLEXITY_LACE` = 6), decodes frames 0..10 normally, drops
+/// frames 10..15 (a 5-packet / 100 ms burst drop), and recovers all 5 dropped frames from
+/// packet 15 via `DredDecoder` (`dred_parse` + `decode_dred_f32`) with non-silent PCM energy.
+@test
+fn law_dred_5_packet_burst_drop_recovery(opus_f: Foreign[opus_native.Opus]) -> Result[(), String] {
+    let Ok(take vp0) = create_voip_pipeline(opus_f) else {
+        return Error("create_voip_pipeline failed for DRED law")
+    }
+    let mut vp = take vp0
+    let mut frames: List[client_core.VoipFrame] = list.with_capacity(20u64)
+    let two_pi: f64 = 6.28318530717958647692
+    for fi in 0u64 .. 20u64 {
+        let mut pcm = alloc_zero_bytes(VOIP_FRAME_SAMPLES * 4u64)
+        for s in 0u64 .. VOIP_FRAME_SAMPLES {
+            let idx: f64 = float.from_int(fi * VOIP_FRAME_SAMPLES + s)
+            let t = idx / 48000.0
+            // Rich harmonic speech-band chord (220 Hz + 440 Hz + 660 Hz) for SILK/DRED.
+            let v = (std.float.sin(two_pi * 220.0 * t) * 0.50 + std.float.sin(two_pi * 440.0 * t) *
+                0.30 + std.float.sin(two_pi * 660.0 * t) * 0.20) * 0.55
+            write_f32_le(mut pcm, s, float.narrow(v))
+        }
+        let Ok(vf) = voip_encode_frame(mut vp, 301u16, int.truncate(fi), true, pcm) else {
+            destroy_voip_pipeline(take vp)
+            return Error("voip_encode_frame failed during DRED burst test")
+        }
+        list.push(mut frames, vf)
+    }
+    // Decode frames 0..10 normally on speaker 301's LACE=6 decoder slot.
+    let slot = resolve_speaker_slot(mut vp, 301u16)
+    let mut pkt_tmp: Bytes = list.with_capacity(client_core.VOIP_FRAME_MAX_BYTES)
+    for fi in 0u64 .. 10u64 {
+        let f = frames[fi]
+        let pkt_len: u64 = int.widen(f.len)
+        list.clear(mut pkt_tmp)
+        for bi in 0u64 .. pkt_len {
+            let _ = list.push_within(mut pkt_tmp, f.payload[bi])
+        }
+        let Ok(got) = opus_native.decode_view_f32(mut vp.decoders[slot], Some(view pkt_tmp),
+            mut vp.dec_pcm_scratch) else {
+            destroy_voip_pipeline(take vp)
+            return Error("normal decode_view_f32 failed before burst drop")
+        }
+        if got != VOIP_FRAME_SAMPLES {
+            destroy_voip_pipeline(take vp)
+            return Error("unexpected sample count before burst drop")
+        }
+    }
+    // Drop frames 10..15 (5 packets = 100 ms burst loss) and recover from packet 15 via DRED!
+    let mut recovered_pcm = alloc_zero_bytes(5u64 * VOIP_FRAME_SAMPLES * 4u64)
+    let Ok((avail_samples, recovered_count)) = voip_recover_dred_burst_f32(mut vp, frames[15], 5u64,
+        mut recovered_pcm) else {
+        destroy_voip_pipeline(take vp)
+        return Error("voip_recover_dred_burst_f32 failed on packet 15")
+    }
+    let dred_total = vp.dred_frames_recovered
+    destroy_voip_pipeline(take vp)
+    if avail_samples < 5u64 * VOIP_FRAME_SAMPLES {
+        let mut msg = string.new()
+        string.push(mut msg, "packet 15 DRED too short: avail=")
+        string.push_u64(mut msg, avail_samples)
+        string.push(mut msg, " pkt_len=")
+        string.push_u64(mut msg, int.widen(frames[15].len))
+        return Error(take msg)
+    }
+    require(recovered_count == 5u64 && dred_total == 5u64,
+        "DRED must recover all 5 dropped VoIP packets")?
+    let total_samples = 5u64 * VOIP_FRAME_SAMPLES
+    let mut energy_sq: f64 = 0.0
+    for si in 0u64 .. total_samples {
+        let s = float.widen(read_f32_le(recovered_pcm, si))
+        energy_sq += s * s
+    }
+    let rms = std.float.sqrt(energy_sq / float.from_int(total_samples))
+    require(float.gt(rms, 0.02),
+        "DRED-recovered 5-packet burst PCM must have non-silent energy (RMS > 0.02)")
+}

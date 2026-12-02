@@ -179,9 +179,12 @@ fn law_1_chunk_page_pool_and_retire_ring_swiss_works(out: Stdout) -> Result[(), 
     let mut map = conquest_map.generate_riverfront_map(LAW_SEED)
     let mut dest = conquest_map.new_destruction_state(map.world, map.mats)
     let mut pool = new_chunk_page_pool(DEFAULT_PAGE_CAPACITY, MAX_CHUNKS_TRACKED)
-    // Verify Industrial Works material LUT colors & baked voxel AO curve.
+    // Verify Industrial Works material palette LUT (1 RGBA8 word per material id @ mat_id * 4).
     require(list.len(pool.material_lut.gpu_words) == MATERIAL_LUT_ENTRIES *
-        MATERIAL_LUT_ENTRY_WORDS, "material LUT must pack 16 x 8 u32 words")?
+        MATERIAL_LUT_ENTRY_WORDS && list.len(pool.material_lut.gpu_words) == 16u64,
+        "material palette LUT must pack 16 x 1 RGBA8 u32 words matching gfx@8f09127 palette_buf")?
+    require(pool.material_lut.gpu_words[int.widen(conquest_map.MAT_CONCRETE)] ==
+        gfx_warm_concrete(), "palette_buf[MAT_CONCRETE] must equal WarmConcrete RGBA8")?
     require(pool.material_lut.entries[int.widen(conquest_map.MAT_CONCRETE)].rgba8 ==
         gfx_warm_concrete(), "MAT_CONCRETE must map to WarmConcrete #E6DDD0")?
     require(pool.material_lut.entries[int.widen(conquest_map.MAT_SIGNAL_RED_STEEL)].rgba8 ==
@@ -530,7 +533,7 @@ fn law_2_full_254p_scene_60_frames_zero_alloc_and_late_latch(out: Stdout) -> Res
     string.push_u64(mut line, list.len(sb.instances))
     string.push(mut line, " decals=")
     string.push_u64(mut line, int.widen(sb.decal_count))
-    string.push(mut line, " ui_verts20b=")
+    string.push(mut line, " ui_verts24b=")
     string.push_u64(mut line, int.widen(fe.ui_vertex_count))
     string.push(mut line, "\n")
     let _ = stdout.write(out, line)
@@ -597,11 +600,13 @@ fn law_3_determinism_and_hgfx_abi_byte_layout_pin() -> Result[(), String] {
     }
     require(float.eq(d_dec.origin_x, 1.5f32) && float.eq(d_dec.u0, 0.25f32) && float.eq(d_dec.v1,
         1.00f32) && d_dec.color_rgba == gfx_signal_red(), "SdfDecal round-trip mismatch")?
-    // 3. MeshInstance exact 96-byte (24 u32 words) ABI pin.
+    // 3. MeshInstance exact 64-byte (16 u32 words) ABI pin vs `gfx@8f09127` (`docs/layouts.md#mesh`).
     let mut inst_bytes: Bytes = list.with_capacity(INSTANCE_RECORD_BYTES)
     let mut inst_words: List[u32] = list.with_capacity(INSTANCE_RECORD_WORDS)
+    let inst_model = math3d.mat4.from_trs(math3d.vec3.new(10.0f32, 20.0f32, 30.0f32),
+        math3d.quat.identity(), math3d.vec3.new(2.0f32, 3.0f32, 4.0f32))
     let inst_in = MeshInstance(
-        model: math3d.mat4.identity(),
+        model: inst_model,
         primary_rgba: gfx_cobalt_blue(),
         accent_rgba: gfx_enamel_green(),
         mesh_id: MESH_SOLDIER_MEDIC,
@@ -611,17 +616,55 @@ fn law_3_determinism_and_hgfx_abi_byte_layout_pin() -> Result[(), String] {
         aux2: 0.75f32,
         aux3: 0.0f32,
     )
-    append_instance_96b(mut inst_bytes, mut inst_words, inst_in)
-    require(list.len(inst_bytes) == 96u64 && list.len(inst_words) == 24u64,
-        "MeshInstance must be exactly 96 bytes / 24 u32 words")?
-    let m_prim: u32 = list.word_le(inst_bytes, 64u64)
-    let m_acc: u32 = list.word_le(inst_bytes, 68u64)
-    let m_mid: u32 = list.word_le(inst_bytes, 72u64)
-    let m_gf: u32 = list.word_le(inst_bytes, 76u64)
-    require(m_prim == gfx_cobalt_blue() && m_acc == gfx_enamel_green() && m_mid ==
-        MESH_SOLDIER_MEDIC && (m_gf & 0xFFu32) == 42u32,
-        "MeshInstance field offsets (64/68/72/76) mismatch")?
-    // 4. OP_COPY_BUFFER exact `c/hgfx_cmd.c` offset pin (src_off @ 16, dst_off @ 24, size @ 32).
+    append_instance_64b(mut inst_bytes, mut inst_words, inst_in)
+    require(list.len(inst_bytes) == 64u64 && list.len(inst_words) == 16u64,
+        "MeshInstance must be exactly 64 bytes / 16 u32 words")?
+    let r0_x = float.from_bits32(list.word_le(inst_bytes, 0u64))
+    let r0_w = float.from_bits32(list.word_le(inst_bytes, 12u64))
+    let r1_y = float.from_bits32(list.word_le(inst_bytes, 20u64))
+    let r1_w = float.from_bits32(list.word_le(inst_bytes, 28u64))
+    let r2_z = float.from_bits32(list.word_le(inst_bytes, 40u64))
+    let r2_w = float.from_bits32(list.word_le(inst_bytes, 44u64))
+    let m_col: u32 = list.word_le(inst_bytes, 48u64)
+    let m_pad0: u32 = list.word_le(inst_bytes, 52u64)
+    let m_pad1: u32 = list.word_le(inst_bytes, 56u64)
+    let m_pad2: u32 = list.word_le(inst_bytes, 60u64)
+    require(float.eq(r0_x, 2.0f32) && float.eq(r0_w, 10.0f32) && float.eq(r1_y, 3.0f32) && float.eq(
+        r1_w, 20.0f32) && float.eq(r2_z, 4.0f32) && float.eq(r2_w, 30.0f32),
+        "MeshInstance 3x4 affine rows (0/16/32) mismatch")?
+    require(m_col == gfx_cobalt_blue() && m_pad0 == 0u32 && m_pad1 == 0u32 && m_pad2 == 0u32,
+        "MeshInstance color @ 48 and pad @ 52..64 mismatch")?
+    // 3b. Pin `voxel@b2c69e9f` +/-Y UV alignment: a 3x1x1 solid bar along +X must emit width=3,
+    //     height=1 on both +Y (dir 0) and -Y (dir 1), matching `gfx@8f09127` `docs/layouts.md#quad8`.
+    let mut w_uv = voxel.world_new()
+    let c0 = voxel.ChunkCoord(x: 0i32, y: 0i32, z: 0i32)
+    let _ = voxel.world_ensure_mixed_chunk(mut w_uv, c0)
+    let _ = voxel.world_set_voxel(mut w_uv, 4i32, 4i32, 4i32, conquest_map.MAT_CONCRETE)
+    let _ = voxel.world_set_voxel(mut w_uv, 5i32, 4i32, 4i32, conquest_map.MAT_CONCRETE)
+    let _ = voxel.world_set_voxel(mut w_uv, 6i32, 4i32, 4i32, conquest_map.MAT_CONCRETE)
+    let mats_uv = voxel.material_table_new(8u8, 256u16)
+    let mut scratch_uv = voxel.mesher_scratch_new()
+    let mut out_uv = voxel.mesh_output_new(64u64)
+    voxel.mesh_world_chunk(w_uv, c0, mats_uv, false, mut scratch_uv, mut out_uv)
+    let mut saw_pos_y = false
+    let mut saw_neg_y = false
+    for qi in 0u64 .. int.widen(out_uv.quad_count) {
+        let w0: u32 = list.word_le(out_uv.quad8_bytes, qi * QUAD8_BYTES)
+        let dir = (w0 >> 25u32) & 7u32
+        let qw = ((w0 >> 15u32) & 31u32) + 1u32
+        let qh = ((w0 >> 20u32) & 31u32) + 1u32
+        if dir == 0u32 {
+            require(qw == 3u32 && qh == 1u32,
+                "voxel@b2c69e9f +Y quad must run width along X (3) and height along Z (1)")?
+            saw_pos_y = true
+        } else if dir == 1u32 {
+            require(qw == 3u32 && qh == 1u32,
+                "voxel@b2c69e9f -Y quad must run width along X (3) and height along Z (1)")?
+            saw_neg_y = true
+        }
+    }
+    require(saw_pos_y && saw_neg_y, "3x1x1 voxel bar must emit both +Y and -Y greedy quads")?
+    // 4. OP_COPY_BUFFER exact `gfx@8f09127` offset pin (src_off @ 16, dst_off @ 24, size @ 32).
     let mut cp_buf: Bytes = list.with_capacity(48u64)
     cmd_copy_buffer(mut cp_buf, 7u32, 9u32, 4096u64, 8192u64, 16384u64)
     require(list.len(cp_buf) == 40u64, "OP_COPY_BUFFER must be 40 bytes")?
@@ -633,9 +676,26 @@ fn law_3_determinism_and_hgfx_abi_byte_layout_pin() -> Result[(), String] {
     let cp_sz: u64 = list.word_le(cp_buf, 32u64)
     require(cp_src == 7u32 && cp_dst == 9u32 && cp_pad == 0u32 && cp_soff == 4096u64 && cp_doff ==
         8192u64 && cp_sz == 16384u64,
-        "OP_COPY_BUFFER offsets must match c/hgfx_cmd.c (pad@12, src_off@16, dst_off@24, size@32)")?
-    // 4b. Pin OP_DRAW_SDF_DECALS (48 B), OP_DISPATCH_INDIRECT (16 B),
-    //     OP_DRAW_INDEXED_INDIRECT_COUNT (40 B), OP_COPY_TEXTURE_TO_BUFFER (32 B) & UiVertex mode remap.
+        "OP_COPY_BUFFER offsets must match gfx@8f09127 (pad@12, src_off@16, dst_off@24, size@32)")?
+    // 4b. Pin `cmd_draw_mesh_instances` (BIND_GRAPHICS 8 + PUSH_CONST 40 + BIND_INDEX 24 + DRAW_INDEXED 24 = 96 B),
+    //     OP_DRAW_SDF_DECALS (48 B), OP_DISPATCH_INDIRECT (16 B),
+    //     OP_DRAW_INDEXED_INDIRECT_COUNT (40 B), OP_COPY_TEXTURE_TO_BUFFER (32 B).
+    let mut mesh_cmd: Bytes = list.with_capacity(128u64)
+    cmd_draw_mesh_instances(mut mesh_cmd, 3u32, 14u32, 8u32, 6u32, 0u32, 9u32, 192u64,
+        HGFX_INDEX_U16, 144u32, 5u32, 254u32, 0.45f32, 0.80f32, 0.39f32, 0.38f32)
+    require(list.len(mesh_cmd) == 96u64,
+        "cmd_draw_mesh_instances must emit 96 bytes (8 + 40 + 24 + 24)")?
+    let Ok(sv_mesh) = validate_hgfx_stream(mesh_cmd) else {
+        return Error("cmd_draw_mesh_instances failed stream validation")
+    }
+    require(sv_mesh.packet_count == 4u32 && sv_mesh.push_consts == 1u32 && sv_mesh.draws_indexed ==
+        1u32, "cmd_draw_mesh_instances must emit 4 valid packets")?
+    let mp_stage: u16 = list.word_le(mesh_cmd, 12u64)
+    let mp_len = mesh_cmd[15u64]
+    let mp_vbuf: u32 = list.word_le(mesh_cmd, 16u64)
+    let mp_ibuf: u32 = list.word_le(mesh_cmd, 20u64)
+    require(mp_stage == HGFX_STAGE_VERTEX && mp_len == 32u8 && mp_vbuf == 14u32 && mp_ibuf == 8u32,
+        "MeshPush header/buffer offsets mismatch gfx@8f09127")?
     let mut extra_cmds: Bytes = list.with_capacity(256u64)
     cmd_draw_sdf_decals(mut extra_cmds, 4u32, 11u32, 3u32, 6u32, 0u32, 7u32, 0u32, 16u32, 1.0f32,
         2.0f32, 0u32)
@@ -655,9 +715,10 @@ fn law_3_determinism_and_hgfx_abi_byte_layout_pin() -> Result[(), String] {
     }
     require(sv_extra.packet_count == 4u32 && sv_extra.sdf_decals_total == 16u32,
         "extra hgfx command stream packet summary mismatch")?
-    require(ui_im_mode_to_gfx_mode(ui_im.PIPELINE_SOLID) == 0u32 && ui_im_mode_to_gfx_mode(
-        ui_im.PIPELINE_BITMAP_TEXT) == 1u32 && ui_im_mode_to_gfx_mode(ui_im.PIPELINE_SDF_TEXT) ==
-        2u32, "ui_im pipeline mode -> gfx UiPush.mode mapping mismatch")?
+    // Verify `ui_im` pipeline mode constants match `gfx@8f09127` `shaders/ui_im.slang` directly (no remap).
+    require(ui_im.PIPELINE_SOLID == 0u32 && ui_im.PIPELINE_SDF_TEXT == 1u32 &&
+        ui_im.PIPELINE_BITMAP_TEXT == 2u32 && ui_im.VERTEX_STRIDE == 24u64,
+        "ui_im 24 B vertices & pipeline modes must pass directly to gfx@8f09127")?
     // 5. Malformed command stream rejection checks (validator oracle).
     let mut bad_unaligned: Bytes = list.with_capacity(8u64)
     list.push(mut bad_unaligned, 1u8)
@@ -721,9 +782,9 @@ fn law_3_determinism_and_hgfx_abi_byte_layout_pin() -> Result[(), String] {
     let ui_cnt64: u64 = int.widen(fe_a.ui_vertex_count)
     require(list.len(fe_a.block_desc_bytes) == blk_cnt64 * BLOCK_DESC_BYTES,
         "BlockDesc buffer must be exact multiple of 48 bytes")?
-    require(list.len(fe_a.ui_vertices_20b) == ui_cnt64 * UI_VERTEX_20B_BYTES,
-        "UiVertex buffer must be exact multiple of 20 bytes")?
-    let digest_a = frame_digest_sha256(fe_a, sb_a)
+    require(list.len(hud_ra.ctx.draw_list.vertices) == ui_cnt64 * ui_im.VERTEX_STRIDE,
+        "UiVertex buffer must pass through ui_im 24-byte vertices directly")?
+    let digest_a = frame_digest_sha256(fe_a, sb_a, hud_ra.ctx.draw_list)
     // Run B from scratch on fresh instances.
     let map_b = conquest_map.generate_riverfront_map(LAW_SEED)
     let mut pool_b = new_chunk_page_pool(DEFAULT_PAGE_CAPACITY, MAX_CHUNKS_TRACKED)
@@ -739,12 +800,12 @@ fn law_3_determinism_and_hgfx_abi_byte_layout_pin() -> Result[(), String] {
     client_hud.render_hud_frame(mut hud_rb, hm_b.vm, hud_x_b, map_b.layout, 1920.0f32, 1080.0f32)
     let _ = encode_frame(mut fe_b, pool_b, mut sb_b, cam, iv_b, roster_b, bf_b, wpn_b, map_b.layout,
         hud_rb.ctx.draw_list, 1920u16, 1080u16)
-    let digest_b = frame_digest_sha256(fe_b, sb_b)
+    let digest_b = frame_digest_sha256(fe_b, sb_b, hud_rb.ctx.draw_list)
     require(digest_a == digest_b,
         "identical scene inputs must yield byte-identical SHA-256 digest")?
     // Non-triviality check: perturb yaw by 0.01 rad and confirm digest changes.
     latch_late_view(mut fe_b, 0.76f32, -0.12f32, cam.pos_m)
-    let digest_c = frame_digest_sha256(fe_b, sb_b)
+    let digest_c = frame_digest_sha256(fe_b, sb_b, hud_rb.ctx.draw_list)
     require(digest_a != digest_c, "camera perturbation must change frame SHA-256 digest")?
     Ok(())
 }
