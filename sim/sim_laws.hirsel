@@ -9,14 +9,17 @@ fn require(cond: bool, msg: String) -> Result[(), String] {
 
 @test
 fn law_carve_cmd_12_byte_roundtrip() -> Result[(), String] {
-    require(bytes[VoxelCarveCmd] == 12u64, "VoxelCarveCmd must be exactly 12 logical bytes")?
-    let cmd = VoxelCarveCmd(op: CARVE_SPHERE, param: 3u8, flags: 0x1234u16, x: -42i16, y: 17i16,
-        z: 109i16, seq: 9876u16)
-    let mut buf: Bytes = list.with_capacity(12u64)
-    encode_carve_cmd(cmd, mut buf)
-    require(list.len(buf) == 12u64, "encoded carve cmd must be 12 bytes")?
-    let Some(dec) = decode_carve_cmd(buf, 0u64) else {
-        return Error("decode_carve_cmd returned None")
+    require(bytes[voxel.VoxelCarveCmd] == 12u64,
+        "voxel.VoxelCarveCmd must be exactly 12 logical bytes")?
+    let cmd = voxel.VoxelCarveCmd(op: voxel.CMD_SPHERE_CARVE, param: 3u8, flags: 0x1234u16,
+        x: -42i16, y: 17i16, z: 109i16, seq: 9876u16)
+    let c: std.codec.Codec[voxel.VoxelCarveCmd] = std.codec.of()
+    let mut buf: Bytes = list.with_capacity(16u64)
+    let Ok(()) = std.codec.encode(c, mut buf, cmd) else {
+        return Error("std.codec.encode failed for VoxelCarveCmd")
+    }
+    let Ok(dec) = std.codec.decode(c, buf) else {
+        return Error("std.codec.decode failed for VoxelCarveCmd")
     }
     require(dec == cmd, "decode(encode(cmd)) mismatch")
 }
@@ -50,9 +53,9 @@ fn law_hot_tick_bound_bytes_zero() -> Result[(), String] {
 @test
 fn law_hierarchical_dda_matches_brute_l0() -> Result[(), String] {
     let mut w = new_arena_world()
-    // Apply a couple of deterministic carves to create partial bricks.
-    let _ = apply_carve_cmd(mut w, VoxelCarveCmd(op: CARVE_SPHERE, param: 3u8, flags: 0u16,
-        x: 64i16, y: 10i16, z: 56i16, seq: 1u16), true)
+    // Apply a deterministic carve to create partial bricks.
+    let _ = voxel.apply_carve_cmd(mut w, voxel.make_sphere_carve_cmd(64i16, 10i16, 56i16, 3u8,
+        1u16))
     let mut rng: u64 = 0x123456789abcdef0u64
     for _ in 0u32 .. 200u32 {
         let r1 = next_rng(mut rng)
@@ -69,8 +72,8 @@ fn law_hierarchical_dda_matches_brute_l0() -> Result[(), String] {
         let (sp, cp) = std.float.sin_cos_f32(pitch)
         let ray = math3d.Ray(origin: math3d.vec3.new(ox, oy, oz), dir: math3d.vec3.new(cy * cp, sp,
             sy * cp))
-        let h_fast = dda_raycast_ballistic(w, ray, 80.0f32)
-        let h_ref = dda_raycast_brute_l0(w, ray, 80.0f32)
+        let h_fast = voxel.raycast_ballistic(w, ray, 80.0f32)
+        let h_ref = voxel.dda_raycast_bruteforce_l0(w, voxel.ray_fp_from_math3d(ray, 80.0f32))
         require(h_fast.hit == h_ref.hit, "hierarchical DDA hit bool disagreed with L0 brute-force")?
         if h_fast.hit {
             require(h_fast.vx == h_ref.vx && h_fast.vy == h_ref.vy && h_fast.vz == h_ref.vz,
@@ -85,57 +88,66 @@ fn law_a1_and_mip_never_falsely_occludes() -> Result[(), String] {
     let mut w = new_arena_world()
     // Carve a narrow peephole straight through the central solid bunker (x=56..72, y=10, z=64).
     for vx in 55i32 .. 74i32 {
-        let _ = carve_voxel(mut w, vx, 10i32, 64i32)
+        let _ = voxel.world_set_voxel(mut w, vx, 10i32, 64i32, voxel.MAT_AIR)
     }
     // Line of sight straight through the 1-voxel peephole MUST NOT be occluded even though the
     // surrounding 4x4x4 bricks have OR-mip == 1! (A1 correctness fix).
-    let occluded_peephole = dda_los_occluded(w, math3d.vec3.new(50.5f32, 10.5f32, 64.5f32),
+    let los_peephole = voxel.line_of_sight(w, math3d.vec3.new(50.5f32, 10.5f32, 64.5f32),
         math3d.vec3.new(78.5f32, 10.5f32, 64.5f32))
-    require(!occluded_peephole, "A1 violation: sparse brick with peephole falsely occluded LOS")?
+    require(los_peephole, "A1 violation: sparse brick with peephole falsely occluded LOS")?
     // Sightline through intact solid concrete (y=8, z=60) MUST be occluded via AND-mip.
-    let occluded_wall = dda_los_occluded(w, math3d.vec3.new(50.5f32, 8.5f32, 60.5f32),
+    let los_wall = voxel.line_of_sight(w, math3d.vec3.new(50.5f32, 8.5f32, 60.5f32),
         math3d.vec3.new(78.5f32, 8.5f32, 60.5f32))
-    require(occluded_wall, "intact concrete wall failed to occlude LOS")
+    require(!los_wall, "intact concrete wall failed to occlude LOS")
 }
 
 @test
 fn law_a2_exact_brick_adjacency_and_split_components() -> Result[(), String] {
     // Brick A has solid voxels only at (x=0, y=0, z=0) and (x=3, y=3, z=3) -> 2 disconnected components!
     let split_word: u64 = (1u64 << 0u64) | (1u64 << 63u64)
-    let topo_a = brick_topology(split_word)
-    require(topo_a.components == 2u8, "split brick must report 2 connected components")?
+    let mut comps: Inline[u64, 32] =[0u64; 32]
+    let n_comps = voxel.extract_brick_components(split_word, mut comps)
+    require(n_comps == 2u64, "split brick must report 2 connected components")?
     // Brick B touches -Y at (x=1, z=1) while Brick C touches +Y at (x=0, z=0):
     // 6-bit face_touch_mask would falsely connect them, but A2 16-bit face_masks MUST reject!
     let top_touch: u64 = 1u64 << (3u64 << 4u64) // (y=3, x=0, z=0) -> +Y bit 0
     let bot_miss: u64 = 1u64 << ((0u64 << 4u64) | (1u64 << 2u64) | 1u64) // (y=0, x=1, z=1) -> -Y bit 5
     let bot_hit: u64 = 1u64 << 0u64 // (y=0, x=0, z=0) -> -Y bit 0
-    let t_top = brick_topology(top_touch)
-    let t_miss = brick_topology(bot_miss)
-    let t_hit = brick_topology(bot_hit)
-    require(!bricks_share_solid_face(t_top, t_miss, 0u64),
+    let f_top = voxel.brick_component_faces(top_touch)
+    let f_miss = voxel.brick_component_faces(bot_miss)
+    let f_hit = voxel.brick_component_faces(bot_hit)
+    let py: u64 = int.widen(voxel.FACE_PY)
+    let ny: u64 = int.widen(voxel.FACE_NY)
+    require((f_top[py] & f_miss[ny]) == 0u16,
         "A2 violation: disjoint voxels on shared face falsely connected")?
-    require(bricks_share_solid_face(t_top, t_hit, 0u64),
+    require((f_top[py] & f_hit[ny]) != 0u16,
         "A2 violation: aligned voxels on shared face failed to connect")
 }
 
 @test
 fn law_a3_face_pair_air_connectivity_detects_internal_wall() -> Result[(), String] {
     let mut w = new_arena_world()
+    let mut scratch = voxel.air_flood_scratch_new()
     // Build a solid vertical wall at x=16 splitting chunk (0, 1, 0) into -X and +X halves,
     // leaving both -X and +X boundary faces open to air!
-    let ci = 16u64 // cy=1, cz=0, cx=0
-    for y in 0u64 .. 32u64 {
-        let col = (y << 5u64) | 16u64
-        w.chunks[ci].occ_l0[col] = 0xffffffffu32
+    let Some(ci) = voxel.world_chunk_slot(w, voxel.ChunkCoord(x: 0i32, y: 1i32, z: 0i32)) else {
+        return Error("missing chunk (0, 1, 0)")
     }
-    recompute_chunk_mips(mut w.chunks[ci])
-    recompute_air_connectivity(mut w, ci)
-    require(!air_faces_connected(w.chunks[ci].air_conn, FACE_NEG_X, FACE_POS_X),
+    for y in 0u64 .. 32u64 {
+        let col = voxel.col_index(16u64, y)
+        w.chunks[ci].occ_l0[col] = 0xffffffffu32
+        for z in 0u64 .. 32u64 {
+            w.chunks[ci].materials[voxel.mat_index(16u64, y, z)] = MAT_CONCRETE
+        }
+    }
+    voxel.recompute_chunk_mips(mut w.chunks[ci])
+    let _ = voxel.update_chunk_air_vis(mut w.chunks[ci], mut scratch)
+    require(!voxel.air_vis_connected(w.chunks[ci].air_vis, voxel.FACE_NX, voxel.FACE_PX),
         "A3 violation: solid internal wall failed to disconnect -X and +X faces")?
     // Now punch a 1-voxel hole in the wall at (16, 48, 16) and refresh A3: -X and +X MUST connect!
-    let _ = carve_voxel(mut w, 16i32, 48i32, 16i32)
-    recompute_air_connectivity(mut w, ci)
-    require(air_faces_connected(w.chunks[ci].air_conn, FACE_NEG_X, FACE_POS_X),
+    let _ = voxel.world_set_voxel(mut w, 16i32, 48i32, 16i32, voxel.MAT_AIR)
+    let _ = voxel.update_chunk_air_vis(mut w.chunks[ci], mut scratch)
+    require(voxel.air_vis_connected(w.chunks[ci].air_vis, voxel.FACE_NX, voxel.FACE_PX),
         "A3 violation: breached wall did not reconnect -X and +X faces")
 }
 

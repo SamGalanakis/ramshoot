@@ -35,21 +35,34 @@ fn world_m_to_vox(m: f32) -> i32 {
     f32_to_i32_floor(m * INV_VOXEL_SIZE_M)
 }
 
-fn capsule_overlaps_solid(w: VoxelWorld, pos: math3d.Vec3) -> bool {
+// Hirsel gap: `hirsel.ai/voxel` has no bulk `world_box_has_solid` query, and `voxel.world_is_solid`
+// hashes `Map[ChunkCoord, u64]` on every voxel lookup (~36x per capsule overlap check). Cache the
+// last `(ChunkCoord, slot)` across the small capsule AABB and call `voxel.chunk_is_solid` directly.
+fn capsule_overlaps_solid(w: voxel.World, pos: math3d.Vec3) -> bool {
     let x0 = world_m_to_vox(pos.x - CAPSULE_RADIUS_M)
     let x1 = world_m_to_vox(pos.x + CAPSULE_RADIUS_M)
     let y0 = world_m_to_vox(pos.y + 0.02f32)
     let y1 = world_m_to_vox(pos.y + CAPSULE_HEIGHT_M)
     let z0 = world_m_to_vox(pos.z - CAPSULE_RADIUS_M)
     let z1 = world_m_to_vox(pos.z + CAPSULE_RADIUS_M)
+    let mut cached_coord = voxel.ChunkCoord(x: 0x7fffffffi32, y: 0x7fffffffi32, z: 0x7fffffffi32)
+    let mut cached_slot: Option[u64] = None
     let mut vy = y0
     while vy <= y1 {
         let mut vz = z0
         while vz <= z1 {
             let mut vx = x0
             while vx <= x1 {
-                if voxel_is_solid(w, vx, vy, vz) {
-                    return true
+                let cc = voxel.voxel_to_chunk(vx, vy, vz)
+                if cc != cached_coord {
+                    cached_coord = cc
+                    cached_slot = voxel.world_chunk_slot(w, cc)
+                }
+                if let Some(slot) = cached_slot {
+                    if voxel.chunk_is_solid(w.chunks[slot], voxel.local_mod32(vx),
+                        voxel.local_mod32(vy), voxel.local_mod32(vz)) {
+                        return true
+                    }
                 }
                 vx += 1i32
             }
@@ -61,7 +74,7 @@ fn capsule_overlaps_solid(w: VoxelWorld, pos: math3d.Vec3) -> bool {
 }
 
 // Deterministic kinematic swept-capsule step (axis-separated sweep with 0.5 m auto-step-up).
-pub fn step_infantry_capsule(w: VoxelWorld, pos: math3d.Vec3, vel: math3d.Vec3, dt: f32) ->
+pub fn step_infantry_capsule(w: voxel.World, pos: math3d.Vec3, vel: math3d.Vec3, dt: f32) ->
     CapsuleResult {
     let min_m: f32 = 1.5f32
     let max_m: f32 = 62.5f32
@@ -98,7 +111,7 @@ pub fn step_infantry_capsule(w: VoxelWorld, pos: math3d.Vec3, vel: math3d.Vec3, 
     CapsuleResult(pos: p, vel: v, grounded: grounded)
 }
 
-fn sample_support_height_m(w: VoxelWorld, pos: math3d.Vec3) -> f32 {
+fn sample_support_height_m(w: voxel.World, pos: math3d.Vec3) -> f32 {
     let vx = world_m_to_vox(pos.x)
     let vz = world_m_to_vox(pos.z)
     let start_vy = world_m_to_vox(pos.y + 1.0f32)
@@ -108,7 +121,7 @@ fn sample_support_height_m(w: VoxelWorld, pos: math3d.Vec3) -> f32 {
         start_vy
     }
     while vy >= 0i32 {
-        if voxel_is_solid(w, vx, vy, vz) {
+        if voxel.world_is_solid(w, vx, vy, vz) {
             return i32_to_f32(vy + 1i32) * VOXEL_SIZE_M
         }
         vy -= 1i32
@@ -118,7 +131,7 @@ fn sample_support_height_m(w: VoxelWorld, pos: math3d.Vec3) -> f32 {
 
 // A4 Soft Step (Box2D v3 / Erin Catto): velocity-level compliant sub-stepped Gauss-Seidel solver
 // operating on position deltas across 4 substeps using deterministic math3d.Vec3 ops. Zero allocations.
-pub fn step_soft_bodies(w: VoxelWorld, mut bodies: Columns[SoftBodyRow], dt: f32) {
+pub fn step_soft_bodies(w: voxel.World, mut bodies: Columns[SoftBodyRow], dt: f32) {
     let n = columns.len(bodies)
     let sub_dt = dt / u32_to_f32(SOFT_STEP_SUBSTEPS)
     let min_m: f32 = 2.5f32

@@ -154,7 +154,8 @@ pub type MatchState {
     tick_hz: u32,
     dt: f32,
     rng_state: u64,
-    world: VoxelWorld,
+    world: voxel.World,
+    air_scratch: voxel.AirFloodScratch,
     players: Columns[PlayerRow],
     projectiles: Columns[ProjectileRow],
     proj_cursor: u64,
@@ -165,6 +166,7 @@ pub type MatchState {
     total_shots: u64,
     total_hits: u64,
     total_carves: u64,
+    voxels_carved: u64,
     carve_seq: u16,
 }
 
@@ -271,10 +273,11 @@ pub fn new_match(seed: u64, tick_hz: u32) -> MatchState {
     columns.fill(mut viewer_slots, total_slots, ViewerSlot(accum_prio: 0u32, last_sent_tick: 0u32,
         in_duel_set: 0u8, interp_delay_ticks: 2u8))
     MatchState(tick: 0u32, tick_hz: hz, dt: dt, rng_state: rng, world: take world,
-        players: take players, projectiles: take projectiles, proj_cursor: 0u64,
-        active_proj_count: 0u32, bodies: take bodies, viewer_slots: take viewer_slots,
-        encode_scratch: new_encode_scratch(), total_shots: 0u64, total_hits: 0u64,
-        total_carves: 0u64, carve_seq: 0u16)
+        air_scratch: voxel.air_flood_scratch_new(), players: take players,
+        projectiles: take projectiles, proj_cursor: 0u64, active_proj_count: 0u32,
+        bodies: take bodies, viewer_slots: take viewer_slots, encode_scratch: new_encode_scratch(),
+        total_shots: 0u64, total_hits: 0u64, total_carves: 0u64, voxels_carved: 0u64,
+        carve_seq: 0u16)
 }
 
 fn spawn_projectile(mut m: MatchState, owner: u64, pos: math3d.Vec3, vel: math3d.Vec3,
@@ -396,14 +399,14 @@ pub fn step_tick(mut m: MatchState, bot_ai: bool) {
         if float.gt(seg_len, 1.0e-4f32) {
             let ray = math3d.Ray(origin: math3d.vec3.scale(orig, INV_VOXEL_SIZE_M),
                 dir: math3d.vec3.scale(seg, 1.0f32 / seg_len))
-            let hit = dda_raycast_ballistic(m.world, ray, seg_len * INV_VOXEL_SIZE_M)
+            let hit = voxel.raycast_ballistic(m.world, ray, seg_len * INV_VOXEL_SIZE_M)
             if hit.hit {
                 if m.projectiles.explosive[p] != 0u8 {
-                    let cmd = VoxelCarveCmd(op: CARVE_SPHERE, param: 2u8, flags: 0u16,
-                        x: int.truncate(hit.vx), y: int.truncate(hit.vy), z: int.truncate(hit.vz),
-                        seq: m.carve_seq)
+                    let cmd = voxel.make_sphere_carve_cmd(int.truncate(hit.vx), int.truncate(
+                        hit.vy), int.truncate(hit.vz), 2u8, m.carve_seq)
                     m.carve_seq = int.wrapping_add(m.carve_seq, 1u16)
-                    let _ = apply_carve_cmd(mut m.world, cmd, false)
+                    let removed = voxel.apply_carve_cmd(mut m.world, cmd)
+                    m.voxels_carved = int.wrapping_add(m.voxels_carved, int.widen(removed))
                     m.total_carves = int.wrapping_add(m.total_carves, 1u64)
                 }
                 m.projectiles.active[p] = 0u8
@@ -461,10 +464,11 @@ pub fn step_tick(mut m: MatchState, bot_ai: bool) {
         let bx = 20i32 + (int.narrow((tick_u64 * 7u64) % 24u64) : i32)
         let by = 6i32 + (int.narrow((tick_u64 * 3u64) % 14u64) : i32)
         let bz = 20i32 + (int.narrow((tick_u64 * 11u64) % 24u64) : i32)
-        let cmd = VoxelCarveCmd(op: CARVE_SPHERE, param: 2u8, flags: 1u16, x: int.truncate(bx),
-            y: int.truncate(by), z: int.truncate(bz), seq: m.carve_seq)
+        let cmd = voxel.VoxelCarveCmd(op: voxel.CMD_SPHERE_CARVE, param: 2u8, flags: 1u16,
+            x: int.truncate(bx), y: int.truncate(by), z: int.truncate(bz), seq: m.carve_seq)
         m.carve_seq = int.wrapping_add(m.carve_seq, 1u16)
-        let _ = apply_carve_cmd(mut m.world, cmd, false)
+        let removed = voxel.apply_carve_cmd(mut m.world, cmd)
+        m.voxels_carved = int.wrapping_add(m.voxels_carved, int.widen(removed))
         m.total_carves = int.wrapping_add(m.total_carves, 1u64)
     }
     step_soft_bodies(m.world, mut m.bodies, dt)
@@ -839,8 +843,7 @@ pub fn state_hash(m: MatchState) -> Inline[u8, 32] {
     hash_u64(mut h, m.total_shots)
     hash_u64(mut h, m.total_hits)
     hash_u64(mut h, m.total_carves)
-    hash_u64(mut h, m.world.carve_count)
-    hash_u64(mut h, m.world.voxels_carved)
+    hash_u64(mut h, m.voxels_carved)
     for i in 0u64 .. MAX_PLAYERS {
         hash_f32(mut h, m.players.px[i])
         hash_f32(mut h, m.players.py[i])
@@ -876,18 +879,9 @@ pub fn state_hash(m: MatchState) -> Inline[u8, 32] {
         hash_f32(mut h, m.bodies.vz[b])
         hash_f32(mut h, m.bodies.yaw[b])
     }
-    for ci in 0u64 .. WORLD_CHUNKS {
-        hash_u32(mut h, m.world.chunks[ci].chunk_rev)
-        std.sha256.add_byte(mut h, m.world.chunks[ci].occ_l2)
-        std.sha256.add_byte(mut h, m.world.chunks[ci].and_l2)
-        hash_u32(mut h, int.widen(m.world.chunks[ci].air_conn))
-        for bz in 0u64 .. 8u64 {
-            hash_u64(mut h, m.world.chunks[ci].occ_l1[bz])
-            hash_u64(mut h, m.world.chunks[ci].and_l1[bz])
-        }
-        for col in 0u64 .. CHUNK_COLS {
-            hash_u32(mut h, m.world.chunks[ci].occ_l0[col])
-        }
+    for ci in 0u64 .. voxel.world_chunk_count(m.world) {
+        hash_u32(mut h, m.world.chunks[ci].rev)
+        voxel.hash_chunk_into(mut h, m.world.chunks[ci])
     }
     std.sha256.finish(h)
 }
