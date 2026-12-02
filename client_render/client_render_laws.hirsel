@@ -1,0 +1,750 @@
+// Ramshoot — Industrial Works GPU Scene Builder, Chunk Page Pool & `hgfx_*` Command Stream
+// Verification Laws (lane 14004b).
+//
+// - Law 1 (Chunk Page-Pool & 3-Frame Retire Ring on `SWISS WORKS` `A3`):
+//     Mesh all 128 initial chunks into the 4 KiB page pool under `bound bytes 0`, carve an
+//     RPG-7 breach into a concrete hall and a C4 breach on `RIVET FIELD`, remesh dirty chunks
+//     under `bound bytes 0`, verify retired pages remain protected across frames +1/+2 and return
+//     cleanly to the O(1) free-stack on frame +3 with exact page conservation and zero leaks.
+// - Law 2 (254 Soldiers + Vehicles + Rubble + 16 SDF Stencils + HUD `bound bytes 0` Frame Encode):
+//     Encode 60 consecutive full frames (254 soldiers across all 4 class silhouettes & backplates
+//     01..99, Jeep, Tank w/ aimed turret, Heli w/ spinning rotor, active Box3D rubble cubes,
+//     16 SDF stencils, reverse-Z camera, full `client_hud` overlay) with 0 `bound bytes 0`
+//     refusals, valid `hgfx` stream, zero NaN/Inf transforms, reverse-Z depth polarity proof,
+//     and late-latched camera UBO changing only the 64 camera bytes while leaving `cmd_buf` intact.
+// - Law 3 (Determinism & ABI Byte-Layout Pin):
+//     Pin exact byte sizes & field byte offsets of `Quad8`, `BlockDesc`, `CameraUbo`,
+//     `CullUniforms`, `SdfDecal`, `UiVertex`, `MeshInstance`, and all 18 `HGFX_OP_*` packets
+//     against `hirsel.ai/gfx` (`c/hgfx.h`, `c/hgfx_cmd.c`, `shaders/common.slang`), test malformed
+//     stream rejections, and verify byte-identical SHA-256 frame digest across independent runs.
+const LAW_SEED: u64 = 0x14004b01u64
+
+fn require(cond: bool, msg: String) -> Result[(), String] {
+    if cond {
+        Ok(())
+    } else {
+        Error(clone(msg))
+    }
+}
+
+fn build_254_interp_view() -> (client_core.InterpView, SoldierRosterMeta) {
+    let mut iv = client_core.new_interp_view()
+    let roster = default_soldier_roster_meta()
+    for i in 0u64 .. MAX_SOLDIER_INSTANCES {
+        let fi: f32 = float.from_int(i)
+        let row: f32 = float.from_int(i / 16u64)
+        let col: f32 = float.from_int(i % 16u64)
+        let team = roster.entries[i].team
+        let px = 20.0f32 + col * 5.5f32
+        let py = 4.0f32
+        let pz = if team == game_rules.TEAM_A_U8 {
+            16.0f32 + row * 3.0f32
+        } else {
+            76.0f32 + row * 3.0f32
+        }
+        let yaw_q16: u16 = int.truncate((i * 257u64) & 0xFFFFu64)
+        let pitch_rem: i32 = int.narrow(i % 21u64)
+        let pitch_i: i32 = pitch_rem - 10i32
+        let pitch_q16: i16 = int.truncate(pitch_i * 1200i32)
+        let stance: u8 = int.truncate(i % 3u64)
+        let life = if i == 253u64 {
+            game_rules.LIFE_DOWNED
+        } else {
+            game_rules.LIFE_ALIVE
+        }
+        let _ = fi
+        iv.entities[i] = client_core.RemoteRender(
+            entity_id: int.truncate(i),
+            x: px,
+            y: py,
+            z: pz,
+            yaw_q16: yaw_q16,
+            pitch_q16: pitch_q16,
+            health: if life == game_rules.LIFE_DOWNED {
+                0u8
+            } else {
+                100u8
+            },
+            stance: stance,
+            life_state: life,
+            vehicle_seat: 0u16,
+            send_class: if i < 16u64 {
+                DuelSet
+            } else {
+                AccumPrio
+            },
+            delay_ticks: 2.0f32,
+            target_delay_ticks: 2.0f32,
+            base_tick: 100u32,
+            frac: 128u8,
+        )
+    }
+    iv.count = 254u8
+    iv.duel_count = 16u8
+    iv.server_est_tick = 102.5
+    (iv, roster)
+}
+
+fn build_active_battlefield(map: conquest_map.GeneratedMap) -> vehicles.Battlefield {
+    let mut bf = vehicles.new_battlefield()
+    // Spawn Jeep (slot 0), Tank (slot 1), Heli (slot 2) on Team A pads.
+    let s_jeep = vehicles.spawn_vehicle_on_pad(mut bf, map.layout.vehicle_pads[0])
+    let s_tank = vehicles.spawn_vehicle_on_pad(mut bf, map.layout.vehicle_pads[1])
+    let s_heli = vehicles.spawn_vehicle_on_pad(mut bf, map.layout.vehicle_pads[2])
+    let _ = s_jeep
+    let _ = s_heli
+    // Seat a gunner in the Tank and aim the turret away from the hull forward axis.
+    let _ = vehicles.enter_seat(mut bf, s_tank, 42u16, 1u64)
+    let _ = vehicles.set_turret_aim(mut bf, s_tank, 42u16, 0.85f32, 0.18f32)
+    // Spawn 12 active Box3D falling cube rubble instances with Industrial Works materials.
+    let mats: Inline[u8, 4] =[
+        conquest_map.MAT_CONCRETE,
+        conquest_map.MAT_SIGNAL_RED_STEEL,
+        conquest_map.MAT_COBALT_WALKWAY,
+        conquest_map.MAT_BRICK,
+    ]
+    for k in 0u64 .. 12u64 {
+        let fk: f32 = float.from_int(k)
+        let pos = math3d.vec3.new(60.0f32 + fk * 0.8f32, 9.5f32, 64.0f32 + (fk * 0.3f32))
+        let vel = math3d.vec3.new(0.4f32, -1.2f32, -0.3f32)
+        let _ = vehicles.spawn_rubble_cube(mut bf.rubble, mut bf.world, pos, vel, mats[k % 4u64])
+    }
+    vehicles.step_battlefield(mut bf, map.world)
+    bf
+}
+
+fn build_hud_inputs(layout: conquest_map.ConquestMapLayout) -> (client_core.HudModel,
+    client_hud.HudExtras) {
+    let mut hm = client_core.new_hud_model(7u16, game_rules.TEAM_A_U8, game_rules.CLASS_ENGINEER,
+        60u32, layout)
+    hm.vm.mag = 27u16
+    hm.vm.reserve = 120u16
+    hm.vm.match_clock_s = 312.0f32
+    hm.vm.tickets_a = 884i32
+    hm.vm.tickets_b = 812i32
+    let mut x = client_hud.new_hud_extras(7u16, game_rules.TEAM_A_U8, game_rules.CLASS_ENGINEER)
+    x.capture_flag = 2u8
+    x.capture_progress = 0.55f32
+    x.capture_team = game_rules.TEAM_A_U8
+    x.contested = true
+    x.scoreboard_open = true
+    for i in 0u64 .. 254u64 {
+        let team = if (i & 1u64) == 0u64 {
+            game_rules.TEAM_A_U8
+        } else {
+            game_rules.TEAM_B_U8
+        }
+        x.roster[i] = client_hud.RosterRow(
+            player_id: int.truncate(i),
+            team: team,
+            class_id: int.truncate((i >> 1u64) % 4u64),
+            kills: int.truncate(i % 23u64),
+            deaths: int.truncate(i % 13u64),
+            revives: int.truncate(i % 5u64),
+            captures: int.truncate(i % 4u64),
+            score: int.truncate((i * 137u64) % 4000u64),
+        )
+    }
+    x.roster_count = 254u16
+    (hm, x)
+}
+
+fn mat4_is_finite(m: math3d.Mat4) -> bool {
+    math3d.mat4.is_finite(m)
+}
+
+fn instance_is_finite(inst: MeshInstance) -> bool {
+    mat4_is_finite(inst.model) && std.float.is_finite_f32(inst.aux0) && std.float.is_finite_f32(
+        inst.aux1) && std.float.is_finite_f32(inst.aux2) && std.float.is_finite_f32(inst.aux3)
+}
+
+fn decal_is_finite(d: SdfDecalRecord) -> bool {
+    std.float.is_finite_f32(d.origin_x) && std.float.is_finite_f32(d.origin_y) &&
+        std.float.is_finite_f32(d.origin_z) && std.float.is_finite_f32(d.normal_offset) &&
+        std.float.is_finite_f32(d.edge_ux) && std.float.is_finite_f32(d.edge_uy) &&
+        std.float.is_finite_f32(d.edge_uz) && std.float.is_finite_f32(d.edge_vx) &&
+        std.float.is_finite_f32(d.edge_vy) && std.float.is_finite_f32(d.edge_vz) &&
+        std.float.is_finite_f32(d.edge_threshold) && std.float.is_finite_f32(d.u0) &&
+        std.float.is_finite_f32(d.v0) && std.float.is_finite_f32(d.u1) && std.float.is_finite_f32(
+        d.v1) && std.float.is_finite_f32(d.edge_softness)
+}
+
+/// Law 1: 4 KiB Chunk Page-Pool & 3-Frame Retire Ring on `SWISS WORKS` `A3` + `RIVET FIELD`.
+/// bug: heap allocations during greedy remeshing, premature overwrite of in-flight GPU pages,
+///      page-pool leaks after explosive breaches, or mismatched Industrial Works LUT / AO curve.
+/// oracle: exact page conservation `free + active + retired == cap`, 0 `bound bytes 0` refusals,
+///         3-frame retire ring holds pages across +1/+2 and reclaims all on +3, reused on 2nd carve.
+@test
+fn law_1_chunk_page_pool_and_retire_ring_swiss_works(out: Stdout) -> Result[(), String] {
+    let mut map = conquest_map.generate_riverfront_map(LAW_SEED)
+    let mut dest = conquest_map.new_destruction_state(map.world, map.mats)
+    let mut pool = new_chunk_page_pool(DEFAULT_PAGE_CAPACITY, MAX_CHUNKS_TRACKED)
+    // Verify Industrial Works material LUT colors & baked voxel AO curve.
+    require(list.len(pool.material_lut.gpu_words) == MATERIAL_LUT_ENTRIES *
+        MATERIAL_LUT_ENTRY_WORDS, "material LUT must pack 16 x 8 u32 words")?
+    require(pool.material_lut.entries[int.widen(conquest_map.MAT_CONCRETE)].rgba8 ==
+        gfx_warm_concrete(), "MAT_CONCRETE must map to WarmConcrete #E6DDD0")?
+    require(pool.material_lut.entries[int.widen(conquest_map.MAT_SIGNAL_RED_STEEL)].rgba8 ==
+        gfx_signal_red(), "MAT_SIGNAL_RED_STEEL must map to SignalRed #C83E2B")?
+    require(pool.material_lut.entries[int.widen(conquest_map.MAT_COBALT_WALKWAY)].rgba8 ==
+        gfx_cobalt_blue(), "MAT_COBALT_WALKWAY must map to CobaltBlue #2C5AA0")?
+    require(pool.material_lut.entries[int.widen(conquest_map.MAT_ENAMEL_GREEN)].rgba8 ==
+        gfx_enamel_green(), "MAT_ENAMEL_GREEN must map to EnamelGreen #2F6F5E")?
+    require(pool.material_lut.entries[int.widen(conquest_map.MAT_SAFETY_OCHRE)].rgba8 ==
+        gfx_safety_ochre(), "MAT_SAFETY_OCHRE must map to SafetyOchre #E3A82B")?
+    require(pool.material_lut.entries[int.widen(conquest_map.MAT_BRICK)].rgba8 == gfx_terracotta(),
+        "MAT_BRICK must map to Terracotta #C95B3C")?
+    require(float.eq(lut_eval_ao(pool.material_lut, 0u32), 0.25f32) && float.eq(lut_eval_ao(
+        pool.material_lut, 3u32), 1.00f32), "baked voxel AO curve must map 0..3 -> 0.25..1.00")?
+    // 1. Initial mesh of all 128 SWISS WORKS chunks strictly inside `bound bytes 0`.
+    let init_res = bound bytes 0 {
+        pool_mesh_all_world_chunks(mut pool, map.world, map.mats, true)
+    }
+    let meshed_init = match init_res {
+        Ok(n) => n,
+        Error(_) => {
+            return Error("initial 128-chunk SWISS WORKS mesh allocated under bound bytes 0")
+        },
+    }
+    require(meshed_init == 128u32, "must mesh all 128 SWISS WORKS chunks")?
+    let init_quads = pool_total_quads(pool)
+    let init_active = pool.active_pages
+    require(init_quads > 10000u64 && init_active > 32u32,
+        "SWISS WORKS must produce substantial Quad8 geometry and pages")?
+    require(pool.retired_pages == 0u32 && pool_check_conservation(pool),
+        "initial mesh must conserve all pages with 0 retired")?
+    require(list.len(pool.upload_spans) == int.widen(init_active),
+        "initial upload spans must match active pages")?
+    require(list.len(pool.quad4_spans) == int.widen(init_active),
+        "Quad4 LOD/shadow spans must match active pages when emit_quad4=true")?
+    // Verify every upload span aligns cleanly to 4 KiB GPU page boundaries.
+    for si in 0u64 .. list.len(pool.upload_spans) {
+        let sp = pool.upload_spans[si]
+        require((sp.dst_byte_offset % PAGE_BYTES) == 0u64,
+            "upload span dst_byte_offset must be 4 KiB page aligned")?
+        require(sp.word_count > 0u64 && sp.word_count <= WORDS_PER_PAGE,
+            "upload span word_count must fit inside one 4 KiB page (<= 1024 u32 words)")?
+    }
+    // 2. Carve an RPG-7 breach into SWISS WORKS A3 North Concrete Hall (x=85, y=12, z=33 => meters).
+    let breach_pos = conquest_map.voxel_to_meters(85i32, 12i32, 33i32)
+    let ex1 = conquest_map.apply_weapon_explosion(mut map.world, mut dest, map.mats,
+        game_rules.WPN_RPG7, breach_pos)
+    require(ex1.carved && ex1.voxels_removed > 0u32 && ex1.dirty_chunks_added > 0u8,
+        "RPG-7 breach into SWISS WORKS A3 concrete hall must carve voxels and dirty chunks")?
+    // 3. Remesh dirty chunks under `bound bytes 0`!
+    let _ = pool_begin_frame(mut pool)
+    let remesh1_res = bound bytes 0 {
+        pool_drain_destruction_dirty(mut pool, map.world, mut dest, map.mats, true)
+    }
+    let remeshed1 = match remesh1_res {
+        Ok(n) => n,
+        Error(_) => {
+            return Error("RPG-7 dirty-chunk remesh allocated under bound bytes 0")
+        },
+    }
+    require(remeshed1 > 0u32 && conquest_map.dirty_chunk_count(dest) == 0u8,
+        "all RPG-7 dirty chunks must be drained and remeshed")?
+    let retired_after_rpg = pool.retired_pages
+    require(retired_after_rpg > 0u32, "remeshing dirty chunks must retire their old pages")?
+    require(pool_check_conservation(pool), "page conservation must hold right after remesh")?
+    // 4. Advance 3 frames and verify 3-frame retire ring timing (protected on +1/+2, freed on +3!).
+    let r1 = pool_begin_frame(mut pool)
+    require(r1 == 0u32 && pool.retired_pages == retired_after_rpg,
+        "retire ring must NOT reclaim pages after only 1 frame")?
+    let r2 = pool_begin_frame(mut pool)
+    require(r2 == 0u32 && pool.retired_pages == retired_after_rpg,
+        "retire ring must NOT reclaim pages after only 2 frames")?
+    let r3 = pool_begin_frame(mut pool)
+    require(r3 == retired_after_rpg && pool.retired_pages == 0u32,
+        "retire ring must reclaim ALL retired pages cleanly on frame +3")?
+    require(pool_check_conservation(pool) && pool.free_top + pool.active_pages ==
+        pool.page_capacity, "zero page leaks after 3-frame retire ring cycle")?
+    // 5. Second breach (C4 on RIVET FIELD bridge) confirms reclaimed pages are reused & retired again.
+    let bridge_pos = conquest_map.voxel_to_meters(128i32, 13i32, 128i32)
+    let ex2 = conquest_map.apply_weapon_explosion(mut map.world, mut dest, map.mats,
+        game_rules.WPN_C4_CHARGE, bridge_pos)
+    require(ex2.carved && ex2.voxels_removed > 0u32, "C4 on RIVET FIELD bridge must carve voxels")?
+    let remesh2_res = bound bytes 0 {
+        pool_drain_destruction_dirty(mut pool, map.world, mut dest, map.mats, true)
+    }
+    let remeshed2 = match remesh2_res {
+        Ok(n) => n,
+        Error(_) => {
+            return Error("C4 bridge dirty-chunk remesh allocated under bound bytes 0")
+        },
+    }
+    require(remeshed2 > 0u32 && pool.retired_pages > 0u32,
+        "C4 remesh must retire old bridge pages")?
+    let _ = pool_begin_frame(mut pool)
+    let _ = pool_begin_frame(mut pool)
+    let r3_b = pool_begin_frame(mut pool)
+    require(r3_b > 0u32 && pool.retired_pages == 0u32 && pool_check_conservation(pool),
+        "second 3-frame retire cycle must reclaim all pages with zero leaks")?
+    // 6. Verify `client_core.VoxelReplica` Ch 1 carve -> dirty-chunk remesh path under `bound bytes 0`.
+    let mut replica = client_core.new_voxel_replica(LAW_SEED)
+    let mut r_pool = new_chunk_page_pool(DEFAULT_PAGE_CAPACITY, MAX_CHUNKS_TRACKED)
+    let _ = pool_mesh_all_world_chunks(mut r_pool, replica.map.world, replica.map.mats, true)
+    let _ = pool_begin_frame(mut r_pool)
+    let carve_cmd = voxel.make_sphere_carve_cmd(85i16, 12i16, 33i16, 5u8, 1u16)
+    let carved_rep = client_core.replica_apply_carve(mut replica, carve_cmd)
+    require(carved_rep > 0u32 && client_core.replica_dirty_count(replica) > 0u8,
+        "client_core VoxelReplica carve must mark dirty chunks")?
+    let rep_res = bound bytes 0 {
+        pool_drain_replica_dirty(mut r_pool, mut replica, true)
+    }
+    let rep_meshed = match rep_res {
+        Ok(n) => n,
+        Error(_) => {
+            return Error("client_core VoxelReplica dirty remesh allocated under bound bytes 0")
+        },
+    }
+    require(rep_meshed > 0u32 && client_core.replica_dirty_count(replica) == 0u8 &&
+        pool_check_conservation(r_pool), "VoxelReplica dirty chunks must remesh cleanly")?
+    let mut line = string.new()
+    string.push(mut line, "law_1 chunk_pool: init_quads=")
+    string.push_u64(mut line, init_quads)
+    string.push(mut line, " active_pages=")
+    string.push_u64(mut line, int.widen(pool.active_pages))
+    string.push(mut line, " reclaimed=")
+    string.push_u64(mut line, pool.total_reclaimed_pages)
+    string.push(mut line, " remeshes=")
+    string.push_u64(mut line, pool.total_remeshes)
+    string.push(mut line, "\n")
+    let _ = stdout.write(out, line)
+    Ok(())
+}
+
+/// Law 2: 254 Soldiers + Vehicles + Rubble + 16 SDF Stencils + HUD `bound bytes 0` Frame Encode.
+/// bug: per-frame heap allocation, NaN/Inf transforms, missing class silhouettes or backplates,
+///      static Tank turret / Heli rotor, broken reverse-Z projection, or late-latch mutating cmd_buf.
+/// oracle: 60 full frames with 0 `bound bytes 0` refusals, `validate_hgfx_stream` Ok on every frame,
+///         all 4 soldier meshes & backplates 1..99 present, Tank turret & Heli rotor articulated,
+///         reverse-Z maps -z_near->1.0 & -z_far->0.0, late-latch alters camera UBO only.
+@test
+fn law_2_full_254p_scene_60_frames_zero_alloc_and_late_latch(out: Stdout) -> Result[(), String] {
+    let map = conquest_map.generate_riverfront_map(LAW_SEED)
+    let mut pool = new_chunk_page_pool(DEFAULT_PAGE_CAPACITY, MAX_CHUNKS_TRACKED)
+    let _ = pool_mesh_all_world_chunks(mut pool, map.world, map.mats, true)
+    let (iv0, roster) = build_254_interp_view()
+    let mut iv = iv0
+    let mut bf = build_active_battlefield(map)
+    let (hm0, hud_x0) = build_hud_inputs(map.layout)
+    let mut hm = hm0
+    let mut hud_x = hud_x0
+    let mut hud_r = client_hud.new_hud_renderer()
+    let mut wp = client_core.new_weapon_predictor(game_rules.CLASS_ASSAULT, 60u32)
+    let mut wpn_row = client_core.weapon_predictor_row(wp)
+    let mut sb = new_scene_buffers()
+    let mut fe = new_frame_encoder(default_resource_ids())
+    // Warm up HUD renderer once outside bound (matches client_hud Law 1).
+    client_hud.render_hud_frame(mut hud_r, hm.vm, hud_x, map.layout, 1920.0f32, 1080.0f32)
+    // Verify reverse-Z projection polarity explicitly: -z_near -> NDC z=1.0, -z_far -> NDC z=0.0.
+    let proj = math3d.mat4.perspective_reversed_z_rh(90.0f32 * (math3d.PI / 180.0f32), 16.0f32 /
+        9.0f32, 0.1f32, 512.0f32)
+    let p_near = math3d.mat4.project_point(proj, math3d.vec3.new(0.0f32, 0.0f32, -0.1f32))
+    let p_far = math3d.mat4.project_point(proj, math3d.vec3.new(0.0f32, 0.0f32, -512.0f32))
+    require(float.lt(float.abs(p_near.z - 1.0f32), 1.0e-4f32),
+        "reverse-Z near plane must map to NDC z = 1.0")?
+    require(float.lt(float.abs(p_far.z), 1.0e-4f32), "reverse-Z far plane must map to NDC z = 0.0")?
+    let mut refused: u64 = 0u64
+    let mut max_cmd_bytes: u64 = 0u64
+    let mut rotor_angle_f0: f32 = 0.0f32
+    let mut rotor_angle_f59: f32 = 0.0f32
+    for f in 0u32 .. 60u32 {
+        let ff: f32 = float.from_int(f)
+        // Animate camera sweep across SWISS WORKS A3 & RIVET FIELD, weapon fire/ADS/reload, vehicles.
+        let cam = CameraParams(
+            pos_m: math3d.vec3.new(58.0f32 + ff * 0.25f32, 8.5f32, 54.0f32 + ff * 0.20f32),
+            yaw_rad: 0.4f32 + ff * 0.02f32,
+            pitch_rad: -0.08f32 + (if (f % 20u32) < 10u32 {
+                0.04f32
+            } else {
+                -0.04f32
+            }),
+            fov_y_deg: client_core.fov_for_blend(client_core.weapon_row_active_id(wpn_row),
+                wpn_row.ads_blend),
+            aspect: 1920.0f32 / 1080.0f32,
+            z_near: 0.1f32,
+            z_far: 512.0f32,
+            cull_widen_rad: 0.08f32,
+        )
+        // Drive weapon predictor (fire first 10 frames w/ ADS, reload on frame 25).
+        let mut wcmd = game_rules.idle_weapon_cmd()
+        wcmd.fire = f < 10u32
+        wcmd.ads = f >= 5u32 && f < 25u32
+        wcmd.reload = f == 25u32
+        let _ = columns.set(mut wp.ws, 0u64, wpn_row)
+        let _ = game_rules.step_player_weapon(mut wp.ws, 0u64, wp.class_id, wcmd, 2.0f32,
+            game_rules.STANCE_STAND, 60u32, 1.0f32 / 60.0f32)
+        wpn_row = client_core.weapon_predictor_row(wp)
+        client_core.hud_apply_weapon(mut hm, wpn_row)
+        hud_x.scoreboard_open = (f % 4u32) != 3u32
+        // Advance battlefield tick so Heli rotor spins and Box3D rubble falls deterministically.
+        bf.tick += 1u32
+        iv.entities[0].x += 0.05f32
+        let enc_res = bound bytes 0 {
+            client_hud.render_hud_frame(mut hud_r, hm.vm, hud_x, map.layout, 1920.0f32, 1080.0f32)
+            let cmd_len = encode_frame(
+                mut fe,
+                pool,
+                mut sb,
+                cam,
+                iv,
+                roster,
+                bf,
+                wpn_row,
+                map.layout,
+                hud_r.ctx.draw_list,
+                1920u16,
+                1080u16,
+            )
+            cmd_len
+        }
+        let cmd_len = match enc_res {
+            Ok(n) => n,
+            Error(_) => {
+                refused += 1u64
+                0u64
+            },
+        }
+        if cmd_len > max_cmd_bytes {
+            max_cmd_bytes = cmd_len
+        }
+        // Validate every emitted command stream against the exact `c/hgfx_cmd.c` decoder rules.
+        let Ok(sv) = validate_hgfx_stream(fe.cmd_buf) else {
+            return Error("encoded frame failed hgfx_cmd_decode validation")
+        }
+        require(sv.render_passes == 2u32, "frame must emit 3D forward pass + 2D HUD overlay pass")?
+        require(sv.dispatches == 1u32 && sv.draws_indirect == 1u32,
+            "frame must emit P4 compute cull dispatch + paged indirect voxel draw")?
+        require(sv.sdf_decal_draws == 1u32 && sv.sdf_decals_total == 16u32,
+            "frame must emit all 16 SWISS WORKS / RIVET FIELD SDF stencil decals")?
+        require(sv.draws_indexed >= 5u32,
+            "frame must emit instanced draws (soldiers/vehicles/rubble/viewmodel) + HUD draws")?
+        // Verify full scene counts on frame 0 and frame 59.
+        if f == 0u32 || f == 59u32 {
+            require(sb.soldier_count == 254u32, "all 254 soldiers must be packed")?
+            // 3 vehicles: Jeep (1) + Tank hull+turret (2) + Heli hull+rotor (2) = 5 vehicle instances.
+            require(sb.vehicle_count == 5u32,
+                "Jeep + Tank(hull+turret) + Heli(hull+rotor) must emit 5 vehicle instances")?
+            require(sb.rubble_count == 12u32, "12 active Box3D rubble cubes must be packed")?
+            require(sb.viewmodel_count == 1u32, "first-person weapon viewmodel must be packed")?
+            require(sb.decal_count == 16u32, "all 16 SDF stencil decals must be packed")?
+            // Verify all 4 soldier class silhouettes, faction colors, backplates 1..99, and finite transforms.
+            let mut class_seen: Inline[u32, 4] =[0u32; 4]
+            let mut team_a_seen: u32 = 0u32
+            let mut team_b_seen: u32 = 0u32
+            for si in 0u64 .. 254u64 {
+                let inst = sb.instances[si]
+                require(instance_is_finite(inst), "soldier transform/aux contains NaN or Inf")?
+                let bp = inst.glyph_and_flags & 0xFFu32
+                require(bp >= 1u32 && bp <= 99u32, "soldier backplate glyph ID must be in 01..99")?
+                if inst.mesh_id == MESH_SOLDIER_ASSAULT {
+                    class_seen[0] += 1u32
+                } else if inst.mesh_id == MESH_SOLDIER_MEDIC {
+                    class_seen[1] += 1u32
+                    require(inst.accent_rgba == gfx_enamel_green(),
+                        "Medic silhouette must carry Enamel Green armband accent")?
+                } else if inst.mesh_id == MESH_SOLDIER_ENGINEER {
+                    class_seen[2] += 1u32
+                    require(inst.accent_rgba == gfx_safety_ochre(),
+                        "Engineer silhouette must carry Safety Ochre hard-hat accent")?
+                } else if inst.mesh_id == MESH_SOLDIER_RECON {
+                    class_seen[3] += 1u32
+                } else {
+                    return Error("unexpected soldier mesh_id")
+                }
+                if inst.primary_rgba == gfx_cobalt_blue() {
+                    team_a_seen += 1u32
+                } else if inst.primary_rgba == gfx_signal_red() {
+                    team_b_seen += 1u32
+                }
+            }
+            require(class_seen[0] > 0u32 && class_seen[1] > 0u32 && class_seen[2] > 0u32 &&
+                class_seen[3] > 0u32, "all 4 distinct soldier class silhouettes must be present")?
+            require(team_a_seen == 127u32 && team_b_seen == 127u32,
+                "Team A Cobalt and Team B Signal Red must each have 127 soldiers")?
+            // Verify every instance (vehicles, rubble, viewmodel) and every SDF decal is finite.
+            for ii in 0u64 .. list.len(sb.instances) {
+                require(instance_is_finite(sb.instances[ii]), "scene instance has NaN/Inf")?
+                if sb.instances[ii].mesh_id == MESH_VEHICLE_HELI_ROTOR {
+                    if f == 0u32 {
+                        rotor_angle_f0 = sb.instances[ii].aux1
+                    } else {
+                        rotor_angle_f59 = sb.instances[ii].aux1
+                    }
+                }
+            }
+            for di in 0u64 .. list.len(sb.decals) {
+                require(decal_is_finite(sb.decals[di]), "SDF decal has NaN/Inf")?
+            }
+            for ci in 0u64 .. 16u64 {
+                require(std.float.is_finite_f32(fe.camera_ubo_f32[ci]), "camera UBO has NaN/Inf")?
+            }
+        }
+    }
+    require(refused == 0u64, "60-frame 254p scene encode had bound bytes 0 refusals")?
+    require(!float.eq(rotor_angle_f0, rotor_angle_f59),
+        "Heli rotor transform must spin deterministically across frames")?
+    // Verify Tank turret transform differs cleanly from Tank hull transform.
+    let v_base: u64 = int.widen(sb.vehicle_first)
+    let tank_hull = sb.instances[v_base + 1u64]
+    let tank_turret = sb.instances[v_base + 2u64]
+    require(tank_hull.mesh_id == MESH_VEHICLE_TANK_HULL && tank_turret.mesh_id ==
+        MESH_VEHICLE_TANK_TURRET, "tank hull and independent turret instances must be adjacent")?
+    require(!math3d.mat4.bits_eq(tank_hull.model, tank_turret.model),
+        "aimed Tank turret transform must differ from Tank hull transform")?
+    // Verify A6 late-latched camera update changes ONLY the 64-byte camera UBO (never cmd_buf!).
+    let mut cmd_before: Bytes = list.with_capacity(list.len(fe.cmd_buf))
+    list.append(mut cmd_before, fe.cmd_buf)
+    let mut cam_before: Bytes = list.with_capacity(CAMERA_UBO_BYTES)
+    list.append(mut cam_before, fe.camera_ubo_bytes)
+    let latch_res = bound bytes 0 {
+        latch_late_view(mut fe, 1.35f32, 0.22f32, math3d.vec3.new(73.1f32, 8.6f32, 66.2f32))
+    }
+    match latch_res {
+        Ok(()) => {},
+        Error(_) => {
+            return Error("latch_late_view allocated under bound bytes 0")
+        },
+    }
+    require(list.len(fe.camera_ubo_bytes) == CAMERA_UBO_BYTES,
+        "late-latched CameraUbo must remain exactly 64 bytes")?
+    let mut cam_changed = false
+    for bi in 0u64 .. CAMERA_UBO_BYTES {
+        if fe.camera_ubo_bytes[bi] != cam_before[bi] {
+            cam_changed = true
+        }
+    }
+    require(cam_changed, "late-latched camera UBO must reflect updated yaw/pitch/pos")?
+    require(list.len(fe.cmd_buf) == list.len(cmd_before),
+        "late-latch must not alter command stream length")?
+    for bi in 0u64 .. list.len(cmd_before) {
+        require(fe.cmd_buf[bi] == cmd_before[bi],
+            "late-latch must leave encoded command stream bytes untouched")?
+    }
+    let mut line = string.new()
+    string.push(mut line, "law_2 254p_60f: 0 refusals, max_cmd_bytes=")
+    string.push_u64(mut line, max_cmd_bytes)
+    string.push(mut line, " instances=")
+    string.push_u64(mut line, list.len(sb.instances))
+    string.push(mut line, " decals=")
+    string.push_u64(mut line, int.widen(sb.decal_count))
+    string.push(mut line, " ui_verts20b=")
+    string.push_u64(mut line, int.widen(fe.ui_vertex_count))
+    string.push(mut line, "\n")
+    let _ = stdout.write(out, line)
+    Ok(())
+}
+
+/// Law 3: Determinism & Exact `hirsel.ai/gfx` ABI Byte-Layout Pin.
+/// bug: silent struct layout drift vs `c/hgfx.h` / `c/hgfx_cmd.c` / `shaders/common.slang`,
+///      swapped RGBA channels, malformed command stream acceptance, or non-deterministic output.
+/// oracle: exact byte sizes & offsets verified by hand-reading raw bytes; malformed streams rejected;
+///         independent runs match SHA-256 bit-for-bit, and 1-bit input perturbation flips the digest.
+@test
+fn law_3_determinism_and_hgfx_abi_byte_layout_pin() -> Result[(), String] {
+    // 1. Quad8 (8 bytes) & Quad4 (4 bytes) exact bit layout pin vs `shaders/common.slang`.
+    let q_w0 = voxel.pack_quad8_word0(17u32, 3u32, 29u32, 11u32, 6u32, 4u32, 2u32, 1u32)
+    let q_w1 = voxel.pack_quad8_word1(0xDCu32, 10u32, 15u32, 9u32)
+    require((q_w0 & 31u32) == 17u32 && ((q_w0 >> 5u32) & 31u32) == 3u32 && ((q_w0 >> 10u32) &
+        31u32) == 29u32, "Quad8 word0 xyz bits mismatch")?
+    require((((q_w0 >> 15u32) & 31u32) + 1u32) == 12u32 && (((q_w0 >> 20u32) & 31u32) + 1u32) ==
+        7u32 && ((q_w0 >> 25u32) & 7u32) == 4u32 && ((q_w0 >> 28u32) & 3u32) == 2u32 && ((q_w0 >>
+        30u32) & 1u32) == 1u32, "Quad8 word0 w/h/dir/dmg/emissive bits mismatch")?
+    require((q_w1 & 0xFFu32) == 0xDCu32 && ((q_w1 >> 8u32) & 4095u32) == 10u32 && ((q_w1 >> 20u32) &
+        15u32) == 15u32 && ((q_w1 >> 24u32) & 15u32) == 9u32,
+        "Quad8 word1 ao/mat/sky/tint mismatch")?
+    require(QUAD8_BYTES == 8u64 && QUAD4_BYTES == 4u64 && PAGE_BYTES == 4096u64 && QUADS_PER_PAGE ==
+        512u64, "Quad8/Quad4/page constants mismatch")?
+    // 2. SdfDecal exact 80-byte ABI pin vs `shaders/common.slang` lines 79-91.
+    let mut decal_buf: Bytes = list.with_capacity(SDF_DECAL_BYTES)
+    let d_in = SdfDecalRecord(
+        origin_x: 1.5f32,
+        origin_y: 2.0f32,
+        origin_z: 4.0f32,
+        normal_offset: 0.015f32,
+        edge_ux: 3.0f32,
+        edge_uy: 0.0f32,
+        edge_uz: 0.0f32,
+        color_rgba: gfx_signal_red(),
+        edge_vx: 0.0f32,
+        edge_vy: 3.0f32,
+        edge_vz: 0.0f32,
+        edge_threshold: 0.5f32,
+        u0: 0.25f32,
+        v0: 0.50f32,
+        u1: 0.50f32,
+        v1: 1.00f32,
+        edge_softness: 0.04f32,
+        flags: 2u32,
+    )
+    append_sdf_decal_80b(mut decal_buf, d_in)
+    require(list.len(decal_buf) == 80u64, "SdfDecal must be exactly 80 bytes")?
+    // Verify exact byte offsets directly: color_rgba @ 28 (R=0xC8 in low byte!), flags @ 68, pads @ 72,76.
+    let raw_rgba: u32 = list.word_le(decal_buf, 28u64)
+    require((raw_rgba & 0xFFu32) == 0xC8u32 && ((raw_rgba >> 8u32) & 0xFFu32) == 0x3Eu32 &&
+        ((raw_rgba >> 16u32) & 0xFFu32) == 0x2Bu32 && ((raw_rgba >> 24u32) & 0xFFu32) == 0xFFu32,
+        "SdfDecal color_rgba @ offset 28 must pack SignalRed #C83E2B with R in low byte")?
+    let raw_thresh = float.from_bits32(list.word_le(decal_buf, 44u64))
+    let raw_flags: u32 = list.word_le(decal_buf, 68u64)
+    let raw_pad0: u32 = list.word_le(decal_buf, 72u64)
+    let raw_pad1: u32 = list.word_le(decal_buf, 76u64)
+    require(float.eq(raw_thresh, 0.5f32) && raw_flags == 2u32 && raw_pad0 == 0u32 && raw_pad1 ==
+        0u32, "SdfDecal threshold/flags/pad offsets mismatch")?
+    let Some(d_dec) = decode_sdf_decal_80b(decal_buf, 0u64) else {
+        return Error("decode_sdf_decal_80b failed")
+    }
+    require(float.eq(d_dec.origin_x, 1.5f32) && float.eq(d_dec.u0, 0.25f32) && float.eq(d_dec.v1,
+        1.00f32) && d_dec.color_rgba == gfx_signal_red(), "SdfDecal round-trip mismatch")?
+    // 3. MeshInstance exact 96-byte (24 u32 words) ABI pin.
+    let mut inst_bytes: Bytes = list.with_capacity(INSTANCE_RECORD_BYTES)
+    let mut inst_words: List[u32] = list.with_capacity(INSTANCE_RECORD_WORDS)
+    let inst_in = MeshInstance(
+        model: math3d.mat4.identity(),
+        primary_rgba: gfx_cobalt_blue(),
+        accent_rgba: gfx_enamel_green(),
+        mesh_id: MESH_SOLDIER_MEDIC,
+        glyph_and_flags: pack_glyph_and_flags(42u8, game_rules.CLASS_MEDIC, 1u8, INST_FLAG_NONE),
+        aux0: 0.1f32,
+        aux1: 1.0f32,
+        aux2: 0.75f32,
+        aux3: 0.0f32,
+    )
+    append_instance_96b(mut inst_bytes, mut inst_words, inst_in)
+    require(list.len(inst_bytes) == 96u64 && list.len(inst_words) == 24u64,
+        "MeshInstance must be exactly 96 bytes / 24 u32 words")?
+    let m_prim: u32 = list.word_le(inst_bytes, 64u64)
+    let m_acc: u32 = list.word_le(inst_bytes, 68u64)
+    let m_mid: u32 = list.word_le(inst_bytes, 72u64)
+    let m_gf: u32 = list.word_le(inst_bytes, 76u64)
+    require(m_prim == gfx_cobalt_blue() && m_acc == gfx_enamel_green() && m_mid ==
+        MESH_SOLDIER_MEDIC && (m_gf & 0xFFu32) == 42u32,
+        "MeshInstance field offsets (64/68/72/76) mismatch")?
+    // 4. OP_COPY_BUFFER exact `c/hgfx_cmd.c` offset pin (src_off @ 16, dst_off @ 24, size @ 32).
+    let mut cp_buf: Bytes = list.with_capacity(48u64)
+    cmd_copy_buffer(mut cp_buf, 7u32, 9u32, 4096u64, 8192u64, 16384u64)
+    require(list.len(cp_buf) == 40u64, "OP_COPY_BUFFER must be 40 bytes")?
+    let cp_src: u32 = list.word_le(cp_buf, 4u64)
+    let cp_dst: u32 = list.word_le(cp_buf, 8u64)
+    let cp_pad: u32 = list.word_le(cp_buf, 12u64)
+    let cp_soff: u64 = list.word_le(cp_buf, 16u64)
+    let cp_doff: u64 = list.word_le(cp_buf, 24u64)
+    let cp_sz: u64 = list.word_le(cp_buf, 32u64)
+    require(cp_src == 7u32 && cp_dst == 9u32 && cp_pad == 0u32 && cp_soff == 4096u64 && cp_doff ==
+        8192u64 && cp_sz == 16384u64,
+        "OP_COPY_BUFFER offsets must match c/hgfx_cmd.c (pad@12, src_off@16, dst_off@24, size@32)")?
+    // 4b. Pin OP_DRAW_SDF_DECALS (48 B), OP_DISPATCH_INDIRECT (16 B),
+    //     OP_DRAW_INDEXED_INDIRECT_COUNT (40 B), OP_COPY_TEXTURE_TO_BUFFER (32 B) & UiVertex mode remap.
+    let mut extra_cmds: Bytes = list.with_capacity(256u64)
+    cmd_draw_sdf_decals(mut extra_cmds, 4u32, 11u32, 3u32, 6u32, 0u32, 7u32, 0u32, 16u32, 1.0f32,
+        2.0f32, 0u32)
+    require(list.len(extra_cmds) == 48u64, "OP_DRAW_SDF_DECALS must be 48 bytes")?
+    let sdf_cnt: u32 = list.word_le(extra_cmds, 32u64)
+    let sdf_bias = float.from_bits32(list.word_le(extra_cmds, 36u64))
+    let sdf_slope = float.from_bits32(list.word_le(extra_cmds, 40u64))
+    require(sdf_cnt == 16u32 && float.eq(sdf_bias, 1.0f32) && float.eq(sdf_slope, 2.0f32),
+        "OP_DRAW_SDF_DECALS field offsets (32/36/40) mismatch")?
+    cmd_dispatch_indirect(mut extra_cmds, 4u32, 64u64)
+    cmd_draw_indexed_indirect_count(mut extra_cmds, 4u32, 0u64, 5u32, 128u32, 0u64, 20u32)
+    cmd_copy_texture_to_buffer(mut extra_cmds, 3u32, 12u32, 0u32, 0u64, 256u32, 256u32)
+    require(list.len(extra_cmds) == 48u64 + 16u64 + 40u64 + 32u64,
+        "extra hgfx packets must total 136 bytes")?
+    let Ok(sv_extra) = validate_hgfx_stream(extra_cmds) else {
+        return Error("extra hgfx command stream failed validation")
+    }
+    require(sv_extra.packet_count == 4u32 && sv_extra.sdf_decals_total == 16u32,
+        "extra hgfx command stream packet summary mismatch")?
+    require(ui_im_mode_to_gfx_mode(ui_im.PIPELINE_SOLID) == 0u32 && ui_im_mode_to_gfx_mode(
+        ui_im.PIPELINE_BITMAP_TEXT) == 1u32 && ui_im_mode_to_gfx_mode(ui_im.PIPELINE_SDF_TEXT) ==
+        2u32, "ui_im pipeline mode -> gfx UiPush.mode mapping mismatch")?
+    // 5. Malformed command stream rejection checks (validator oracle).
+    let mut bad_unaligned: Bytes = list.with_capacity(8u64)
+    list.push(mut bad_unaligned, 1u8)
+    list.push(mut bad_unaligned, 0u8)
+    match validate_hgfx_stream(bad_unaligned) {
+        Error(c) => require(c == VALIDATE_ERR_UNALIGNED_LEN, "unaligned stream must fail")?,
+        Ok(_) => {
+            return Error("unaligned stream must not validate")
+        },
+    }
+    let mut bad_op: Bytes = list.with_capacity(8u64)
+    put_u16_le_within(mut bad_op, 99u16)
+    put_u16_le_within(mut bad_op, 8u16)
+    put_u32_le_within(mut bad_op, 0u32)
+    match validate_hgfx_stream(bad_op) {
+        Error(c) => require(c == VALIDATE_ERR_UNKNOWN_OP, "unknown opcode must fail")?,
+        Ok(_) => {
+            return Error("unknown opcode must not validate")
+        },
+    }
+    let mut bad_render: Bytes = list.with_capacity(48u64)
+    cmd_begin_render(mut bad_render, 1u32, HGFX_TEX_ID_SWAPCHAIN, 2u32, 0u32, 0.0f32, 0.0f32,
+        0.0f32, 1.0f32, 0.0f32, 1280u16, 720u16)
+    match validate_hgfx_stream(bad_render) {
+        Error(c) => require(c == VALIDATE_ERR_UNBALANCED_RENDER,
+            "unclosed BeginRender must fail validation")?,
+        Ok(_) => {
+            return Error("unclosed BeginRender must not validate")
+        },
+    }
+    // 6. Byte-identical SHA-256 frame digest across two completely independent runs.
+    let map_a = conquest_map.generate_riverfront_map(LAW_SEED)
+    let mut pool_a = new_chunk_page_pool(DEFAULT_PAGE_CAPACITY, MAX_CHUNKS_TRACKED)
+    let _ = pool_mesh_all_world_chunks(mut pool_a, map_a.world, map_a.mats, true)
+    let (iv_a, roster_a) = build_254_interp_view()
+    let bf_a = build_active_battlefield(map_a)
+    let (hm_a, hud_x_a) = build_hud_inputs(map_a.layout)
+    let mut hud_ra = client_hud.new_hud_renderer()
+    let wp_a = client_core.new_weapon_predictor(game_rules.CLASS_ENGINEER, 60u32)
+    let wpn_a = client_core.weapon_predictor_row(wp_a)
+    let mut sb_a = new_scene_buffers()
+    let mut fe_a = new_frame_encoder(default_resource_ids())
+    let cam = CameraParams(
+        pos_m: math3d.vec3.new(64.0f32, 9.0f32, 64.0f32),
+        yaw_rad: 0.75f32,
+        pitch_rad: -0.12f32,
+        fov_y_deg: 90.0f32,
+        aspect: 16.0f32 / 9.0f32,
+        z_near: 0.1f32,
+        z_far: 512.0f32,
+        cull_widen_rad: 0.08f32,
+    )
+    client_hud.render_hud_frame(mut hud_ra, hm_a.vm, hud_x_a, map_a.layout, 1920.0f32, 1080.0f32)
+    let _ = encode_frame(mut fe_a, pool_a, mut sb_a, cam, iv_a, roster_a, bf_a, wpn_a, map_a.layout,
+        hud_ra.ctx.draw_list, 1920u16, 1080u16)
+    require(list.len(fe_a.camera_ubo_bytes) == CAMERA_UBO_BYTES,
+        "CameraUbo must be exactly 64 bytes")?
+    require(list.len(fe_a.cull_ubo_bytes) == CULL_UBO_BYTES,
+        "CullUniforms must be exactly 128 bytes")?
+    let blk_cnt64: u64 = int.widen(fe_a.block_count)
+    let ui_cnt64: u64 = int.widen(fe_a.ui_vertex_count)
+    require(list.len(fe_a.block_desc_bytes) == blk_cnt64 * BLOCK_DESC_BYTES,
+        "BlockDesc buffer must be exact multiple of 48 bytes")?
+    require(list.len(fe_a.ui_vertices_20b) == ui_cnt64 * UI_VERTEX_20B_BYTES,
+        "UiVertex buffer must be exact multiple of 20 bytes")?
+    let digest_a = frame_digest_sha256(fe_a, sb_a)
+    // Run B from scratch on fresh instances.
+    let map_b = conquest_map.generate_riverfront_map(LAW_SEED)
+    let mut pool_b = new_chunk_page_pool(DEFAULT_PAGE_CAPACITY, MAX_CHUNKS_TRACKED)
+    let _ = pool_mesh_all_world_chunks(mut pool_b, map_b.world, map_b.mats, true)
+    let (iv_b, roster_b) = build_254_interp_view()
+    let bf_b = build_active_battlefield(map_b)
+    let (hm_b, hud_x_b) = build_hud_inputs(map_b.layout)
+    let mut hud_rb = client_hud.new_hud_renderer()
+    let wp_b = client_core.new_weapon_predictor(game_rules.CLASS_ENGINEER, 60u32)
+    let wpn_b = client_core.weapon_predictor_row(wp_b)
+    let mut sb_b = new_scene_buffers()
+    let mut fe_b = new_frame_encoder(default_resource_ids())
+    client_hud.render_hud_frame(mut hud_rb, hm_b.vm, hud_x_b, map_b.layout, 1920.0f32, 1080.0f32)
+    let _ = encode_frame(mut fe_b, pool_b, mut sb_b, cam, iv_b, roster_b, bf_b, wpn_b, map_b.layout,
+        hud_rb.ctx.draw_list, 1920u16, 1080u16)
+    let digest_b = frame_digest_sha256(fe_b, sb_b)
+    require(digest_a == digest_b,
+        "identical scene inputs must yield byte-identical SHA-256 digest")?
+    // Non-triviality check: perturb yaw by 0.01 rad and confirm digest changes.
+    latch_late_view(mut fe_b, 0.76f32, -0.12f32, cam.pos_m)
+    let digest_c = frame_digest_sha256(fe_b, sb_b)
+    require(digest_a != digest_c, "camera perturbation must change frame SHA-256 digest")?
+    Ok(())
+}

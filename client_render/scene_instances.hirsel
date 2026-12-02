@@ -1,0 +1,861 @@
+// Ramshoot — Industrial Works Instanced Meshes & Projected SDF Stencil Decal Pass (lane 14004b).
+//
+// Builds zero-allocation GPU instance & decal buffers per frame:
+//   1. Up to 254 faceted low-poly soldiers (Cobalt vs Signal Red faction blocking, numbered
+//      backplate glyph ID 01..99, 4 distinct class silhouette mesh IDs: Assault, Medic,
+//      Engineer, Recon; stance height & aim yaw/pitch transforms).
+//   2. Vehicles (Jeep, Tank hull + independent turret transform, Heli hull + spinning rotor
+//      transform) + up to 64 Box3D falling cube-rubble instances with Industrial Works colors.
+//   3. First-person weapon viewmodel driven by `client_core` weapon predictor (recoil kick,
+//      ADS blend, reload tilt, muzzle flash pulse/light).
+//   4. Projected SDF stencil decals (16 `SWISS WORKS` / `RIVET FIELD` anchors) packed in
+//      `hirsel.ai/gfx`'s exact 80-byte `SdfDecal` struct layout (`shaders/common.slang`).
+//
+// Hirsel gap (upstream `hirsel.ai/gfx`): `shaders/common.slang` ships `Quad8`, `BlockDesc`,
+//   `VisibleBlock`, `CameraUbo`, `CullUniforms`, `UiVertex`, and `SdfDecal`, but does not yet
+//   define a generic instanced-mesh GPU struct or shader. `MeshInstance` below locks a clean
+//   96-byte (6 x vec4, 16-byte aligned) ABI for lane 14004c's instanced mesh Slang shader.
+// Hirsel gap (user space, `client_core.RemoteRender`): `NetEntityState` on Ch 2 does not yet
+//   replicate `team` or `class_id`; `SoldierRosterMeta` supplies them when known and falls back
+//   deterministically to entity-id parity/class assignment.
+pub const MAX_SOLDIER_INSTANCES: u64 = 254u64
+
+pub const MAX_VEHICLE_INSTANCES: u64 = 16u64
+
+pub const MAX_RUBBLE_INSTANCES: u64 = 64u64
+
+pub const MAX_VIEWMODEL_INSTANCES: u64 = 1u64
+
+pub const MAX_SCENE_INSTANCES: u64 = 335u64
+
+pub const INSTANCE_RECORD_BYTES: u64 = 96u64
+
+pub const INSTANCE_RECORD_WORDS: u64 = 24u64
+
+pub const SDF_DECAL_BYTES: u64 = 80u64
+
+pub const SDF_DECAL_WORDS: u64 = 20u64
+
+pub const MAX_SDF_DECALS: u64 = 16u64
+
+// Distinct faceted low-poly silhouette mesh IDs consumed by the instanced-mesh pass.
+pub const MESH_SOLDIER_ASSAULT: u32 = 1u32
+
+pub const MESH_SOLDIER_MEDIC: u32 = 2u32
+
+pub const MESH_SOLDIER_ENGINEER: u32 = 3u32
+
+pub const MESH_SOLDIER_RECON: u32 = 4u32
+
+pub const MESH_VEHICLE_JEEP_HULL: u32 = 10u32
+
+pub const MESH_VEHICLE_TANK_HULL: u32 = 11u32
+
+pub const MESH_VEHICLE_TANK_TURRET: u32 = 12u32
+
+pub const MESH_VEHICLE_HELI_HULL: u32 = 13u32
+
+pub const MESH_VEHICLE_HELI_ROTOR: u32 = 14u32
+
+pub const MESH_RUBBLE_CUBE: u32 = 20u32
+
+pub const MESH_VIEWMODEL_BASE: u32 = 30u32
+
+pub const INST_FLAG_NONE: u32 = 0u32
+
+pub const INST_FLAG_WRECKED: u32 = 1u32
+
+pub const INST_FLAG_MUZZLE_FLASH: u32 = 2u32
+
+pub const INST_FLAG_VIEWMODEL: u32 = 4u32
+
+pub const INST_FLAG_DOWNED: u32 = 8u32
+
+// Per-entity team/class/backplate metadata complementing `client_core.RemoteRender`.
+pub type SoldierMeta: cross {
+    team: u8,
+    class_id: u8,
+    backplate_num: u8,
+}
+
+pub type SoldierRosterMeta: cross {
+    entries: Inline[SoldierMeta, 254],
+}
+
+pub fn backplate_number_for_entity(entity_id: u16) -> u8 noalloc {
+    let n: u16 = (entity_id % 99u16) + 1u16
+    int.truncate(n)
+}
+
+pub fn default_soldier_roster_meta() -> SoldierRosterMeta noalloc {
+    let mut entries: Inline[SoldierMeta, 254] =[SoldierMeta(team: game_rules.TEAM_A_U8,
+        class_id: game_rules.CLASS_ASSAULT, backplate_num: 1u8); 254]
+    for i in 0u64 .. MAX_SOLDIER_INSTANCES {
+        let team = if (i & 1u64) == 0u64 {
+            game_rules.TEAM_A_U8
+        } else {
+            game_rules.TEAM_B_U8
+        }
+        let class_id: u8 = int.truncate((i >> 1u64) % 4u64)
+        let bp = backplate_number_for_entity(int.truncate(i))
+        entries[i] = SoldierMeta(team: team, class_id: class_id, backplate_num: bp)
+    }
+    SoldierRosterMeta(entries: entries)
+}
+
+pub fn soldier_mesh_for_class(class_id: u8) -> u32 noalloc {
+    if class_id == game_rules.CLASS_MEDIC {
+        MESH_SOLDIER_MEDIC
+    } else if class_id == game_rules.CLASS_ENGINEER {
+        MESH_SOLDIER_ENGINEER
+    } else if class_id == game_rules.CLASS_RECON {
+        MESH_SOLDIER_RECON
+    } else {
+        MESH_SOLDIER_ASSAULT
+    }
+}
+
+pub fn soldier_primary_rgba8(team: u8) -> u32 noalloc {
+    if team == game_rules.TEAM_A_U8 {
+        gfx_cobalt_blue()
+    } else if team == game_rules.TEAM_B_U8 {
+        gfx_signal_red()
+    } else {
+        gfx_warm_concrete()
+    }
+}
+
+pub fn soldier_accent_rgba8(class_id: u8) -> u32 noalloc {
+    if class_id == game_rules.CLASS_MEDIC {
+        gfx_enamel_green()
+    } else if class_id == game_rules.CLASS_ENGINEER {
+        gfx_safety_ochre()
+    } else if class_id == game_rules.CLASS_RECON {
+        gfx_warm_concrete()
+    } else {
+        gfx_terracotta()
+    }
+}
+
+pub fn pack_glyph_and_flags(backplate_num: u8, part_or_class: u8, team_stance: u8, flags: u32) ->
+    u32 noalloc {
+    let b: u32 = int.widen(backplate_num)
+    let c: u32 = int.widen(part_or_class)
+    let t: u32 = int.widen(team_stance)
+    (b & 0xFFu32) | ((c & 0xFFu32) << 8u32) | ((t & 0xFFu32) << 16u32) | ((flags & 0xFFu32) <<
+        24u32)
+}
+
+// 96-byte (24 x u32) instanced mesh GPU record (16-byte aligned).
+//   [0..64]  model: Mat4 (16 x f32, column-major)
+//   [64..68] primary_rgba: u32 (packed RGBA8, R in low byte)
+//   [68..72] accent_rgba: u32 (packed RGBA8, R in low byte)
+//   [72..76] mesh_id: u32
+//   [76..80] glyph_and_flags: u32
+//   [80..96] aux: Inline[f32, 4] (aim_pitch / ads / recoil / muzzle_flash)
+pub type MeshInstance: cross {
+    model: math3d.Mat4,
+    primary_rgba: u32,
+    accent_rgba: u32,
+    mesh_id: u32,
+    glyph_and_flags: u32,
+    aux0: f32,
+    aux1: f32,
+    aux2: f32,
+    aux3: f32,
+}
+
+pub type MuzzleFlashLight: cross {
+    active: bool,
+    pos_rel_m: math3d.Vec3,
+    intensity: f32,
+    color_rgba8: u32,
+}
+
+// Exact 80-byte `hirsel.ai/gfx` `SdfDecal` layout (`shaders/common.slang` + `voxel.hirsel`).
+pub type SdfDecalRecord: cross {
+    origin_x: f32,
+    origin_y: f32,
+    origin_z: f32,
+    normal_offset: f32,
+    edge_ux: f32,
+    edge_uy: f32,
+    edge_uz: f32,
+    color_rgba: u32,
+    edge_vx: f32,
+    edge_vy: f32,
+    edge_vz: f32,
+    edge_threshold: f32,
+    u0: f32,
+    v0: f32,
+    u1: f32,
+    v1: f32,
+    edge_softness: f32,
+    flags: u32,
+}
+
+pub type SceneBuffers {
+    instances: List[MeshInstance],
+    instance_words: List[u32],
+    instance_bytes: Bytes,
+    soldier_first: u32,
+    soldier_count: u32,
+    vehicle_first: u32,
+    vehicle_count: u32,
+    rubble_first: u32,
+    rubble_count: u32,
+    viewmodel_first: u32,
+    viewmodel_count: u32,
+    decals: List[SdfDecalRecord],
+    decal_bytes: Bytes,
+    decal_count: u32,
+    muzzle_light: MuzzleFlashLight,
+}
+
+pub fn empty_muzzle_light() -> MuzzleFlashLight noalloc {
+    MuzzleFlashLight(
+        active: false,
+        pos_rel_m: math3d.vec3.zero(),
+        intensity: 0.0f32,
+        color_rgba8: gfx_safety_ochre(),
+    )
+}
+
+pub fn new_scene_buffers() -> SceneBuffers {
+    SceneBuffers(
+        instances: list.with_capacity(MAX_SCENE_INSTANCES),
+        instance_words: list.with_capacity(MAX_SCENE_INSTANCES * INSTANCE_RECORD_WORDS),
+        instance_bytes: list.with_capacity(MAX_SCENE_INSTANCES * INSTANCE_RECORD_BYTES),
+        soldier_first: 0u32,
+        soldier_count: 0u32,
+        vehicle_first: 0u32,
+        vehicle_count: 0u32,
+        rubble_first: 0u32,
+        rubble_count: 0u32,
+        viewmodel_first: 0u32,
+        viewmodel_count: 0u32,
+        decals: list.with_capacity(MAX_SDF_DECALS),
+        decal_bytes: list.with_capacity(MAX_SDF_DECALS * SDF_DECAL_BYTES),
+        decal_count: 0u32,
+        muzzle_light: empty_muzzle_light(),
+    )
+}
+
+pub fn scene_begin_frame(mut sb: SceneBuffers) {
+    list.clear(mut sb.instances)
+    list.clear(mut sb.instance_words)
+    list.clear(mut sb.instance_bytes)
+    sb.soldier_first = 0u32
+    sb.soldier_count = 0u32
+    sb.vehicle_first = 0u32
+    sb.vehicle_count = 0u32
+    sb.rubble_first = 0u32
+    sb.rubble_count = 0u32
+    sb.viewmodel_first = 0u32
+    sb.viewmodel_count = 0u32
+    list.clear(mut sb.decals)
+    list.clear(mut sb.decal_bytes)
+    sb.decal_count = 0u32
+    sb.muzzle_light = empty_muzzle_light()
+}
+
+fn yaw_q16_to_rad(yaw_q16: u16) -> f32 noalloc {
+    let f: f32 = float.from_int(yaw_q16)
+    f * (math3d.TAU / 65536.0f32)
+}
+
+fn pitch_q16_to_rad(pitch_q16: i16) -> f32 noalloc {
+    let f: f32 = float.from_int(pitch_q16)
+    f * (math3d.FRAC_PI_2 / 32767.0f32)
+}
+
+fn push_instance_checked(mut sb: SceneBuffers, inst: MeshInstance) -> bool noalloc {
+    if list.len(sb.instances) >= list.capacity(sb.instances) {
+        return false
+    }
+    let _ = list.push_within(mut sb.instances, inst)
+    true
+}
+
+// ---------------------------------------------------------------------------------------------
+// 1. Faceted Low-Poly Soldiers (up to 254 instances)
+// ---------------------------------------------------------------------------------------------
+pub fn scene_pack_soldiers(
+    mut sb: SceneBuffers,
+    iv: client_core.InterpView,
+    roster: SoldierRosterMeta,
+    cam_chunk_origin_m: math3d.Vec3,
+) -> u32 {
+    sb.soldier_first = int.truncate(list.len(sb.instances))
+    let mut added: u32 = 0u32
+    let n: u64 = int.widen(iv.count)
+    let limit = if n > MAX_SOLDIER_INSTANCES {
+        MAX_SOLDIER_INSTANCES
+    } else {
+        n
+    }
+    for i in 0u64 .. limit {
+        let e = iv.entities[i]
+        if e.life_state == game_rules.LIFE_DEAD {
+            continue
+        }
+        let eid64: u64 = int.widen(e.entity_id)
+        let meta = if eid64 < MAX_SOLDIER_INSTANCES {
+            roster.entries[eid64]
+        } else {
+            SoldierMeta(
+                team: game_rules.TEAM_A_U8,
+                class_id: game_rules.CLASS_ASSAULT,
+                backplate_num: backplate_number_for_entity(e.entity_id),
+            )
+        }
+        let bp = if meta.backplate_num >= 1u8 && meta.backplate_num <= 99u8 {
+            meta.backplate_num
+        } else {
+            backplate_number_for_entity(e.entity_id)
+        }
+        let yaw_rad = yaw_q16_to_rad(e.yaw_q16)
+        let pitch_rad = pitch_q16_to_rad(e.pitch_q16)
+        let height_scale = if e.life_state == game_rules.LIFE_DOWNED {
+            0.35f32
+        } else if e.stance == game_rules.STANCE_PRONE {
+            0.38f32
+        } else if e.stance == game_rules.STANCE_CROUCH {
+            0.72f32
+        } else {
+            1.0f32
+        }
+        let rel_pos = math3d.vec3.sub(math3d.vec3.new(e.x, e.y, e.z), cam_chunk_origin_m)
+        let rot = math3d.quat.from_rotation_y(yaw_rad)
+        let scale = math3d.vec3.new(0.65f32, 1.80f32 * height_scale, 0.45f32)
+        let model = math3d.mat4.from_trs(rel_pos, rot, scale)
+        let team_stance: u8 = (meta.team & 3u8) | ((e.stance & 3u8) << 2u8) | ((e.life_state &
+            3u8) << 4u8)
+        let flags = if e.life_state == game_rules.LIFE_DOWNED {
+            INST_FLAG_DOWNED
+        } else {
+            INST_FLAG_NONE
+        }
+        let health_f: f32 = float.from_int(e.health)
+        let inst = MeshInstance(
+            model: model,
+            primary_rgba: soldier_primary_rgba8(meta.team),
+            accent_rgba: soldier_accent_rgba8(meta.class_id),
+            mesh_id: soldier_mesh_for_class(meta.class_id),
+            glyph_and_flags: pack_glyph_and_flags(bp, meta.class_id, team_stance, flags),
+            aux0: pitch_rad,
+            aux1: height_scale,
+            aux2: health_f / 100.0f32,
+            aux3: 0.0f32,
+        )
+        if push_instance_checked(mut sb, inst) {
+            added += 1u32
+        }
+    }
+    sb.soldier_count = added
+    added
+}
+
+// ---------------------------------------------------------------------------------------------
+// 2. Vehicles (Jeep, Tank + Turret, Heli + Spinning Rotor) & Box3D Cube Rubble (up to 64)
+// ---------------------------------------------------------------------------------------------
+// Builds an orthonormal column-major TRS matrix from chassis `up`, `fwd`, `pos`, and `scale`.
+fn basis_trs_mat4(pos: math3d.Vec3, up_in: math3d.Vec3, fwd_in: math3d.Vec3, scale: math3d.Vec3) ->
+    math3d.Mat4 {
+    let up = match math3d.vec3.try_normalize(up_in) {
+        Some(v) => v,
+        None => math3d.vec3.unit_y(),
+    }
+    let fwd = match math3d.vec3.try_normalize(fwd_in) {
+        Some(v) => v,
+        None => math3d.vec3.unit_z(),
+    }
+    let right = match math3d.vec3.try_normalize(math3d.vec3.cross(up, fwd)) {
+        Some(v) => v,
+        None => math3d.vec3.unit_x(),
+    }
+    let ortho_up = math3d.vec3.cross(fwd, right)
+    math3d.mat4.from_cols(
+        math3d.vec4.new(right.x * scale.x, right.y * scale.x, right.z * scale.x, 0.0f32),
+        math3d.vec4.new(ortho_up.x * scale.y, ortho_up.y * scale.y, ortho_up.z * scale.y, 0.0f32),
+        math3d.vec4.new(fwd.x * scale.z, fwd.y * scale.z, fwd.z * scale.z, 0.0f32),
+        math3d.vec4.new(pos.x, pos.y, pos.z, 1.0f32),
+    )
+}
+
+fn basis_rigid_mat4(pos: math3d.Vec3, up_in: math3d.Vec3, fwd_in: math3d.Vec3) -> math3d.Mat4 {
+    basis_trs_mat4(pos, up_in, fwd_in, math3d.vec3.one())
+}
+
+pub fn scene_pack_vehicles_and_rubble(
+    mut sb: SceneBuffers,
+    bf: vehicles.Battlefield,
+    cam_chunk_origin_m: math3d.Vec3,
+) -> (u32, u32) {
+    // --- Vehicles ---
+    sb.vehicle_first = int.truncate(list.len(sb.instances))
+    let mut veh_added: u32 = 0u32
+    let mut si: u32 = 0u32
+    while si < bf.slot_count {
+        let s = bf.slots[si]
+        if s.active {
+            let pos_m = vehicles.vehicle_position_m(bf, si)
+            let rel_pos = math3d.vec3.sub(pos_m, cam_chunk_origin_m)
+            let up = vehicles.vehicle_up(bf, si)
+            let fwd = vehicles.vehicle_forward(bf, si)
+            let h = vehicles.kind_half_extents_m(s.kind)
+            let hull_scale = math3d.vec3.scale(h, 2.0f32)
+            let hull_rigid = basis_rigid_mat4(rel_pos, up, fwd)
+            let hull_model = basis_trs_mat4(rel_pos, up, fwd, hull_scale)
+            let primary = if s.destroyed {
+                gfx_ink_slate()
+            } else {
+                soldier_primary_rgba8(s.team)
+            }
+            let accent = if s.destroyed {
+                gfx_terracotta()
+            } else {
+                gfx_safety_ochre()
+            }
+            let flags = if s.destroyed {
+                INST_FLAG_WRECKED
+            } else {
+                INST_FLAG_NONE
+            }
+            let hp_frac: f32 = if s.max_hp > 0i32 {
+                let hf: f32 = float.from_int(s.hp)
+                let mf: f32 = float.from_int(s.max_hp)
+                hf / mf
+            } else {
+                0.0f32
+            }
+            let hull_mesh = match s.kind {
+                Jeep => MESH_VEHICLE_JEEP_HULL,
+                Tank => MESH_VEHICLE_TANK_HULL,
+                Heli => MESH_VEHICLE_HELI_HULL,
+            }
+            let part_id: u8 = match s.kind {
+                Jeep => 0u8,
+                Tank => 1u8,
+                Heli => 2u8,
+            }
+            let hull_inst = MeshInstance(
+                model: hull_model,
+                primary_rgba: primary,
+                accent_rgba: accent,
+                mesh_id: hull_mesh,
+                glyph_and_flags: pack_glyph_and_flags(int.truncate(si + 1u32), part_id, s.team,
+                    flags),
+                aux0: s.turret_pitch,
+                aux1: s.turret_yaw,
+                aux2: hp_frac,
+                aux3: 0.0f32,
+            )
+            if push_instance_checked(mut sb, hull_inst) {
+                veh_added += 1u32
+            }
+            // Independent articulated sub-parts: Tank turret & Heli spinning main rotor.
+            match s.kind {
+                Tank => {
+                    let pivot_local = math3d.vec3.new(0.0f32, h.y + 0.6f32, 0.0f32)
+                    let q_yaw = math3d.quat.from_rotation_y(s.turret_yaw)
+                    let q_pitch = math3d.quat.from_rotation_x(-s.turret_pitch)
+                    let q_turret = math3d.quat.mul(q_yaw, q_pitch)
+                    let turret_local = math3d.mat4.from_trs(pivot_local, q_turret, math3d.vec3.new(
+                        2.0f32, 0.9f32, 4.5f32))
+                    let turret_model = math3d.mat4.mul(hull_rigid, turret_local)
+                    let turret_inst = MeshInstance(
+                        model: turret_model,
+                        primary_rgba: primary,
+                        accent_rgba: gfx_warm_concrete(),
+                        mesh_id: MESH_VEHICLE_TANK_TURRET,
+                        glyph_and_flags: pack_glyph_and_flags(int.truncate(si + 1u32), 11u8, s.team,
+                            flags),
+                        aux0: s.turret_pitch,
+                        aux1: s.turret_yaw,
+                        aux2: hp_frac,
+                        aux3: 0.0f32,
+                    )
+                    if push_instance_checked(mut sb, turret_inst) {
+                        veh_added += 1u32
+                    }
+                },
+                Heli => {
+                    // Spinning main rotor: 18 rad/s (~172 RPM) while operational, stopped if wrecked.
+                    let tick_f: f32 = float.from_int(bf.tick)
+                    let rotor_angle = if s.destroyed {
+                        0.0f32
+                    } else {
+                        tick_f * (18.0f32 / 60.0f32)
+                    }
+                    let mast_local = math3d.vec3.new(0.0f32, h.y + 0.55f32, 0.0f32)
+                    let q_rotor = math3d.quat.from_rotation_y(rotor_angle)
+                    let rotor_local = math3d.mat4.from_trs(mast_local, q_rotor, math3d.vec3.new(
+                        8.0f32, 0.12f32, 0.45f32))
+                    let rotor_model = math3d.mat4.mul(hull_rigid, rotor_local)
+                    let rotor_inst = MeshInstance(
+                        model: rotor_model,
+                        primary_rgba: gfx_ink_slate(),
+                        accent_rgba: gfx_safety_ochre(),
+                        mesh_id: MESH_VEHICLE_HELI_ROTOR,
+                        glyph_and_flags: pack_glyph_and_flags(int.truncate(si + 1u32), 12u8, s.team,
+                            flags),
+                        aux0: 0.0f32,
+                        aux1: rotor_angle,
+                        aux2: hp_frac,
+                        aux3: 0.0f32,
+                    )
+                    if push_instance_checked(mut sb, rotor_inst) {
+                        veh_added += 1u32
+                    }
+                },
+                Jeep => {},
+            }
+        }
+        si += 1u32
+    }
+    sb.vehicle_count = veh_added
+    // --- Box3D Cube Rubble (up to 64 active cubes) ---
+    sb.rubble_first = int.truncate(list.len(sb.instances))
+    let mut rub_added: u32 = 0u32
+    let cube_scale = math3d.vec3.splat(vehicles.RUBBLE_CUBE_M)
+    let tick_f: f32 = float.from_int(bf.tick)
+    let mut ri: u32 = 0u32
+    while ri < vehicles.MAX_RUBBLE_CUBES {
+        if bf.rubble.live[ri] {
+            let pos_m = vehicles.rubble_position_m(bf, ri)
+            let vel_mps = vehicles.rubble_velocity_mps(bf, ri)
+            let rel_pos = math3d.vec3.sub(pos_m, cam_chunk_origin_m)
+            let mat = bf.rubble.material[ri]
+            // Deterministic visual tumble phase driven by ring index & velocity magnitude.
+            let fi: f32 = float.from_int(ri & 7u32)
+            let speed = math3d.vec3.length(vel_mps)
+            let spin_phase = (0.25f32 * fi + 0.08f32 * tick_f) * (if float.gt(speed, 0.05f32) {
+                1.0f32
+            } else {
+                0.2f32
+            })
+            let qx = math3d.quat.from_rotation_x(spin_phase)
+            let qz = math3d.quat.from_rotation_z(spin_phase * 0.7f32)
+            let model = math3d.mat4.from_trs(rel_pos, math3d.quat.mul(qx, qz), cube_scale)
+            let rub_rgba = material_gfx_rgba8(mat)
+            let inst = MeshInstance(
+                model: model,
+                primary_rgba: rub_rgba,
+                accent_rgba: gfx_ink_slate(),
+                mesh_id: MESH_RUBBLE_CUBE,
+                glyph_and_flags: pack_glyph_and_flags(0u8, mat, 0u8, INST_FLAG_NONE),
+                aux0: speed,
+                aux1: 0.0f32,
+                aux2: 0.0f32,
+                aux3: 0.0f32,
+            )
+            if push_instance_checked(mut sb, inst) {
+                rub_added += 1u32
+            }
+        }
+        ri += 1u32
+    }
+    sb.rubble_count = rub_added
+    (veh_added, rub_added)
+}
+
+// ---------------------------------------------------------------------------------------------
+// 3. First-Person Weapon Viewmodel (`client_core` weapon predictor)
+// ---------------------------------------------------------------------------------------------
+pub fn scene_pack_viewmodel(
+    mut sb: SceneBuffers,
+    wpn: game_rules.WeaponStateRow,
+    cam_pos_rel_m: math3d.Vec3,
+    cam_yaw_rad: f32,
+    cam_pitch_rad: f32,
+) -> u32 {
+    sb.viewmodel_first = int.truncate(list.len(sb.instances))
+    let wid = client_core.weapon_row_active_id(wpn)
+    let ads = std.float.clamp_f32(wpn.ads_blend, 0.0f32, 1.0f32)
+    // Hip -> ADS view-space offset (right-handed camera: -Z is forward, +X is right, +Y is up).
+    let hip_off = math3d.vec3.new(0.22f32, -0.20f32, -0.45f32)
+    let ads_off = math3d.vec3.new(0.0f32, -0.14f32, -0.34f32)
+    let base_off = math3d.vec3.lerp(hip_off, ads_off, ads)
+    // Recoil kick (pushback along +Z and pitch-up rotation).
+    let recoil_kick_z = std.float.clamp_f32(wpn.recoil_pitch * 0.015f32, 0.0f32, 0.12f32)
+    let recoil_pitch_rad = wpn.recoil_pitch * (math3d.PI / 180.0f32)
+    let recoil_yaw_rad = wpn.recoil_yaw * (math3d.PI / 180.0f32)
+    // Reload tilt (dips muzzle and rolls weapon inward while `reload_ticks_remaining > 0`).
+    let reload_active = wpn.reload_ticks_remaining > 0u16
+    let reload_tilt_rad = if reload_active {
+        0.55f32
+    } else {
+        0.0f32
+    }
+    let reload_drop_y = if reload_active {
+        -0.12f32
+    } else {
+        0.0f32
+    }
+    // Muzzle flash pulse during the first 2 ticks after firing.
+    let spec = game_rules.weapon_spec(wid)
+    let fire_interval = game_rules.weapon_fire_interval_ticks(wid, 60u32)
+    let flash_intensity = if wpn.fire_cooldown_ticks > 0u16 && fire_interval >= 2u16 &&
+        wpn.fire_cooldown_ticks + 2u16 >= fire_interval {
+        1.0f32
+    } else if wpn.fire_cooldown_ticks > 0u16 && fire_interval >= 3u16 && wpn.fire_cooldown_ticks +
+        3u16 >= fire_interval {
+        0.5f32
+    } else {
+        0.0f32
+    }
+    let cam_q = math3d.quat.mul(math3d.quat.from_rotation_y(cam_yaw_rad),
+        math3d.quat.from_rotation_x(cam_pitch_rad))
+    let wpn_local_off = math3d.vec3.new(base_off.x, base_off.y + reload_drop_y, base_off.z +
+        recoil_kick_z)
+    let wpn_pos = math3d.vec3.add(cam_pos_rel_m, math3d.quat.rotate_vec3(cam_q, wpn_local_off))
+    let wpn_local_q = math3d.quat.mul(
+        math3d.quat.from_rotation_y(recoil_yaw_rad),
+        math3d.quat.mul(math3d.quat.from_rotation_x(recoil_pitch_rad - reload_tilt_rad * 0.5f32),
+            math3d.quat.from_rotation_z(reload_tilt_rad)),
+    )
+    let wpn_rot = math3d.quat.mul(cam_q, wpn_local_q)
+    let wpn_scale = if wid == game_rules.WPN_RPG7 {
+        math3d.vec3.new(0.14f32, 0.14f32, 0.95f32)
+    } else if wid == game_rules.WPN_SNIPER_RIFLE || wid == game_rules.WPN_LMG {
+        math3d.vec3.new(0.10f32, 0.14f32, 0.85f32)
+    } else if wid == game_rules.WPN_SIDEARM {
+        math3d.vec3.new(0.06f32, 0.10f32, 0.28f32)
+    } else {
+        math3d.vec3.new(0.08f32, 0.13f32, 0.65f32)
+    }
+    let model = math3d.mat4.from_trs(wpn_pos, wpn_rot, wpn_scale)
+    let flags = INST_FLAG_VIEWMODEL | (if float.gt(flash_intensity, 0.0f32) {
+        INST_FLAG_MUZZLE_FLASH
+    } else {
+        0u32
+    })
+    let accent = if wid == game_rules.WPN_RPG7 || wid == game_rules.WPN_C4_CHARGE {
+        gfx_terracotta()
+    } else {
+        gfx_safety_ochre()
+    }
+    let inst = MeshInstance(
+        model: model,
+        primary_rgba: gfx_ink_slate(),
+        accent_rgba: accent,
+        mesh_id: MESH_VIEWMODEL_BASE + int.widen(wid),
+        glyph_and_flags: pack_glyph_and_flags(0u8, wid, wpn.active_slot, flags),
+        aux0: recoil_pitch_rad,
+        aux1: ads,
+        aux2: reload_tilt_rad,
+        aux3: flash_intensity,
+    )
+    // World-relative muzzle flash point light positioned at the barrel tip.
+    let muzzle_off = math3d.vec3.new(0.0f32, 0.03f32, -wpn_scale.z * 0.6f32)
+    let muzzle_pos = math3d.vec3.add(wpn_pos, math3d.quat.rotate_vec3(wpn_rot, muzzle_off))
+    sb.muzzle_light = MuzzleFlashLight(
+        active: float.gt(flash_intensity, 0.0f32),
+        pos_rel_m: muzzle_pos,
+        intensity: flash_intensity * (if float.gt(spec.base_damage, 100.0f32) {
+            2.0f32
+        } else {
+            1.0f32
+        }),
+        color_rgba8: gfx_safety_ochre(),
+    )
+    if push_instance_checked(mut sb, inst) {
+        sb.viewmodel_count = 1u32
+        1u32
+    } else {
+        sb.viewmodel_count = 0u32
+        0u32
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// 4. Projected SDF Stencil Decals (`hirsel.ai/gfx` EXACT 80-byte `SdfDecal` layout)
+// ---------------------------------------------------------------------------------------------
+fn stencil_code_id(code: conquest_map.StencilCode) -> u32 noalloc {
+    match code {
+        StencilA3 => 0u32,
+        StencilB2 => 1u32,
+        StencilR17 => 2u32,
+        StencilS6 => 3u32,
+        StencilChevron => 4u32,
+        StencilHazardBand => 5u32,
+    }
+}
+
+// 4 x 2 caller-supplied Industrial Works SDF atlas UV tiles (`[u0, v0, u1, v1]` in `[0, 1]`).
+fn stencil_atlas_uv(code_id: u32) -> (f32, f32, f32, f32) noalloc {
+    let col: f32 = float.from_int(code_id & 3u32)
+    let row: f32 = float.from_int((code_id >> 2u32) & 1u32)
+    let u0 = col * 0.25f32
+    let v0 = row * 0.50f32
+    (u0, v0, u0 + 0.25f32, v0 + 0.50f32)
+}
+
+pub fn scene_pack_sdf_decals(
+    mut sb: SceneBuffers,
+    layout: conquest_map.ConquestMapLayout,
+    cam_chunk_origin_m: math3d.Vec3,
+) -> u32 {
+    list.clear(mut sb.decals)
+    let n: u64 = int.widen(layout.stencil_count)
+    let limit = if n > MAX_SDF_DECALS {
+        MAX_SDF_DECALS
+    } else {
+        n
+    }
+    let mut added: u32 = 0u32
+    for i in 0u64 .. limit {
+        let a = layout.stencils[i]
+        let nrm = match math3d.vec3.try_normalize(a.normal) {
+            Some(v) => v,
+            None => math3d.vec3.unit_z(),
+        }
+        // Build right-handed tangent frame (edge_u, edge_v) so `normalize(cross(edge_u, edge_v)) == nrm`,
+        // matching `hirsel.ai/gfx/shaders/sdf_decal.slang` line 47.
+        let ref_up = if float.gt(float.abs(nrm.y), 0.99f32) {
+            math3d.vec3.unit_x()
+        } else {
+            math3d.vec3.unit_y()
+        }
+        let u_dir = match math3d.vec3.try_normalize(math3d.vec3.cross(ref_up, nrm)) {
+            Some(v) => v,
+            None => math3d.vec3.unit_x(),
+        }
+        let v_dir = math3d.vec3.cross(nrm, u_dir)
+        let sc = if float.gt(a.scale_m, 0.05f32) {
+            a.scale_m
+        } else {
+            1.0f32
+        }
+        let edge_u = math3d.vec3.scale(u_dir, sc)
+        let edge_v = math3d.vec3.scale(v_dir, sc)
+        let center_rel = math3d.vec3.sub(a.pos, cam_chunk_origin_m)
+        let half_u = math3d.vec3.scale(edge_u, 0.5f32)
+        let half_v = math3d.vec3.scale(edge_v, 0.5f32)
+        let origin = math3d.vec3.sub(math3d.vec3.sub(center_rel, half_u), half_v)
+        let cid = stencil_code_id(a.code)
+        let (u0, v0, u1, v1) = stencil_atlas_uv(cid)
+        // Convert `conquest_map` 0xRRGGBBAA -> `gfx` RGBA8 (R in low byte).
+        let color_rgba = rrggbbaa_to_gfx_rgba8(conquest_map.industrial_works_rgba(a.color_id))
+        let rec = SdfDecalRecord(
+            origin_x: origin.x,
+            origin_y: origin.y,
+            origin_z: origin.z,
+            normal_offset: 0.015f32,
+            edge_ux: edge_u.x,
+            edge_uy: edge_u.y,
+            edge_uz: edge_u.z,
+            color_rgba: color_rgba,
+            edge_vx: edge_v.x,
+            edge_vy: edge_v.y,
+            edge_vz: edge_v.z,
+            edge_threshold: 0.5f32,
+            u0: u0,
+            v0: v0,
+            u1: u1,
+            v1: v1,
+            edge_softness: 0.04f32,
+            flags: cid,
+        )
+        let _ = list.push_within(mut sb.decals, rec)
+        added += 1u32
+    }
+    sb.decal_count = added
+    added
+}
+
+// ---------------------------------------------------------------------------------------------
+// Exact Byte-Packed GPU Upload Serialization (`bound bytes 0`)
+// ---------------------------------------------------------------------------------------------
+pub fn append_sdf_decal_80b(mut out: Bytes, d: SdfDecalRecord) noalloc {
+    put_f32_le_within(mut out, d.origin_x)
+    put_f32_le_within(mut out, d.origin_y)
+    put_f32_le_within(mut out, d.origin_z)
+    put_f32_le_within(mut out, d.normal_offset)
+    put_f32_le_within(mut out, d.edge_ux)
+    put_f32_le_within(mut out, d.edge_uy)
+    put_f32_le_within(mut out, d.edge_uz)
+    put_u32_le_within(mut out, d.color_rgba)
+    put_f32_le_within(mut out, d.edge_vx)
+    put_f32_le_within(mut out, d.edge_vy)
+    put_f32_le_within(mut out, d.edge_vz)
+    put_f32_le_within(mut out, d.edge_threshold)
+    put_f32_le_within(mut out, d.u0)
+    put_f32_le_within(mut out, d.v0)
+    put_f32_le_within(mut out, d.u1)
+    put_f32_le_within(mut out, d.v1)
+    put_f32_le_within(mut out, d.edge_softness)
+    put_u32_le_within(mut out, d.flags)
+    put_u32_le_within(mut out, 0u32)
+    put_u32_le_within(mut out, 0u32)
+}
+
+pub fn decode_sdf_decal_80b(raw: Bytes, off: u64) -> Option[SdfDecalRecord] noalloc {
+    if off + SDF_DECAL_BYTES > list.len(raw) {
+        return None
+    }
+    Some(SdfDecalRecord(
+        origin_x: float.from_bits32(list.word_le(raw, off)),
+        origin_y: float.from_bits32(list.word_le(raw, off + 4u64)),
+        origin_z: float.from_bits32(list.word_le(raw, off + 8u64)),
+        normal_offset: float.from_bits32(list.word_le(raw, off + 12u64)),
+        edge_ux: float.from_bits32(list.word_le(raw, off + 16u64)),
+        edge_uy: float.from_bits32(list.word_le(raw, off + 20u64)),
+        edge_uz: float.from_bits32(list.word_le(raw, off + 24u64)),
+        color_rgba: list.word_le(raw, off + 28u64),
+        edge_vx: float.from_bits32(list.word_le(raw, off + 32u64)),
+        edge_vy: float.from_bits32(list.word_le(raw, off + 36u64)),
+        edge_vz: float.from_bits32(list.word_le(raw, off + 40u64)),
+        edge_threshold: float.from_bits32(list.word_le(raw, off + 44u64)),
+        u0: float.from_bits32(list.word_le(raw, off + 48u64)),
+        v0: float.from_bits32(list.word_le(raw, off + 52u64)),
+        u1: float.from_bits32(list.word_le(raw, off + 56u64)),
+        v1: float.from_bits32(list.word_le(raw, off + 60u64)),
+        edge_softness: float.from_bits32(list.word_le(raw, off + 64u64)),
+        flags: list.word_le(raw, off + 68u64),
+    ))
+}
+
+fn push_word_and_bytes(mut out_bytes: Bytes, mut out_words: List[u32], w: u32) noalloc {
+    let _ = list.push_within(mut out_words, w)
+    put_u32_le_within(mut out_bytes, w)
+}
+
+fn push_vec4_words_and_bytes(mut out_bytes: Bytes, mut out_words: List[u32],
+    v: math3d.Vec4) noalloc {
+    push_word_and_bytes(mut out_bytes, mut out_words, float.to_bits32(v.x))
+    push_word_and_bytes(mut out_bytes, mut out_words, float.to_bits32(v.y))
+    push_word_and_bytes(mut out_bytes, mut out_words, float.to_bits32(v.z))
+    push_word_and_bytes(mut out_bytes, mut out_words, float.to_bits32(v.w))
+}
+
+pub fn append_instance_96b(mut out_bytes: Bytes, mut out_words: List[u32],
+    inst: MeshInstance) noalloc {
+    push_vec4_words_and_bytes(mut out_bytes, mut out_words, inst.model.x)
+    push_vec4_words_and_bytes(mut out_bytes, mut out_words, inst.model.y)
+    push_vec4_words_and_bytes(mut out_bytes, mut out_words, inst.model.z)
+    push_vec4_words_and_bytes(mut out_bytes, mut out_words, inst.model.w)
+    push_word_and_bytes(mut out_bytes, mut out_words, inst.primary_rgba)
+    push_word_and_bytes(mut out_bytes, mut out_words, inst.accent_rgba)
+    push_word_and_bytes(mut out_bytes, mut out_words, inst.mesh_id)
+    push_word_and_bytes(mut out_bytes, mut out_words, inst.glyph_and_flags)
+    push_word_and_bytes(mut out_bytes, mut out_words, float.to_bits32(inst.aux0))
+    push_word_and_bytes(mut out_bytes, mut out_words, float.to_bits32(inst.aux1))
+    push_word_and_bytes(mut out_bytes, mut out_words, float.to_bits32(inst.aux2))
+    push_word_and_bytes(mut out_bytes, mut out_words, float.to_bits32(inst.aux3))
+}
+
+pub fn scene_finalize_uploads(mut sb: SceneBuffers) {
+    list.clear(mut sb.instance_words)
+    list.clear(mut sb.instance_bytes)
+    let ni = list.len(sb.instances)
+    for i in 0u64 .. ni {
+        append_instance_96b(mut sb.instance_bytes, mut sb.instance_words, sb.instances[i])
+    }
+    list.clear(mut sb.decal_bytes)
+    let nd = list.len(sb.decals)
+    for i in 0u64 .. nd {
+        append_sdf_decal_80b(mut sb.decal_bytes, sb.decals[i])
+    }
+}

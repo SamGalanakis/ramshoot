@@ -1,0 +1,758 @@
+// Ramshoot — 4 KiB Voxel Chunk Page-Pool Manager, Zero-Alloc Binary Greedy Mesher Driver,
+// 3-Frame Retire Ring (`DESIGN.md §3.4`), and Industrial Works Material LUT (lane 14004b).
+//
+// Aligns byte-for-byte with `hirsel.ai/gfx` (`c/hgfx.h`, `shaders/common.slang`):
+//   - `Quad8`: 8 B (2 x u32 LE), packed 512 quads per 4 KiB GPU page (`1024` u32 words/page).
+//   - `Quad4`: 4 B (1 x u32 LE) LOD/shadow output emitted alongside `Quad8` when requested.
+//   - `BlockDesc`: 48 B per 1..64 quad block for P4 compute frustum/face culling.
+//   - Typed `u32` upload spans (`PageUploadSpan`) feed `hgfx_upload_u32` with zero adapter code.
+//
+// Hirsel gap (upstream `hirsel.ai/voxel` vs `hirsel.ai/gfx` `shaders/common.slang`):
+//   1. `voxel.mesh` emits `+Y/-Y` quads with `u = z` (`width` along Z) and `v = x` (`height`
+//      along X), whereas `gfx/shaders/common.slang` `unpack_quad8_corner` adds `float3(u, 1, v)`
+//      (`width` along X, `height` along Z). Lane 14004c's voxel shader must match `voxel.mesh`'s
+//      `(u=z, v=x)` convention for `dir 0/1` and scale by `conquest_map.VOXEL_SIZE_M` (0.5 m).
+//   2. `gfx/shaders/common.slang` hard-codes an 8-color `material_albedo(mat_id & 7)` instead of
+//      reading a bindless material LUT buffer; `MaterialLut.gpu_words` supplies the full 16-entry
+//      Industrial Works LUT (`32` B/entry) for lane 14004c's Industrial Works shader variant.
+pub const PAGE_BYTES: u64 = 4096u64
+
+pub const QUAD8_BYTES: u64 = 8u64
+
+pub const QUAD4_BYTES: u64 = 4u64
+
+pub const QUADS_PER_PAGE: u64 = 512u64
+
+pub const WORDS_PER_PAGE: u64 = 1024u64
+
+pub const BLOCK_MAX_QUADS: u32 = 64u32
+
+pub const BLOCK_DESC_BYTES: u64 = 48u64
+
+pub const VISIBLE_BLOCK_BYTES: u64 = 32u64
+
+pub const RETIRE_RING_FRAMES: u64 = 3u64
+
+// Default page pool size (2,048 pages = 8 MiB GPU quad pool = 1,048,576 Quad8s; scales up to
+// DESIGN.md's 65,536-page / 256 MiB ceiling via `new_chunk_page_pool`).
+pub const DEFAULT_PAGE_CAPACITY: u32 = 2048u32
+
+pub const MAX_SPEC_PAGES: u32 = 65536u32
+
+pub const MAX_CHUNKS_TRACKED: u64 = 128u64
+
+pub const MAX_PAGES_PER_CHUNK: u64 = 32u64
+
+pub const MAX_QUADS_PER_CHUNK: u64 = 16384u64
+
+pub const MAX_UPLOAD_SPANS_PER_FRAME: u64 = 512u64
+
+pub const MAX_BLOCKS_PER_CHUNK: u64 = 256u64
+
+pub const MATERIAL_LUT_ENTRIES: u64 = 16u64
+
+pub const MATERIAL_LUT_ENTRY_BYTES: u64 = 32u64
+
+pub const MATERIAL_LUT_ENTRY_WORDS: u64 = 8u64
+
+pub const INVALID_PAGE: u32 = 0xFFFFFFFFu32
+
+// ---------------------------------------------------------------------------------------------
+// Industrial Works Material LUT (DESIGN.md §1.1)
+// ---------------------------------------------------------------------------------------------
+// Converts `conquest_map` big-endian `0xRRGGBBAA` palette constants into `hirsel.ai/gfx` /
+// `ui_im` packed RGBA8 (`r` in low byte, `a` in high byte).
+pub fn rrggbbaa_to_gfx_rgba8(c: u32) -> u32 noalloc {
+    let r = (c >> 24u32) & 0xFFu32
+    let g = (c >> 16u32) & 0xFFu32
+    let b = (c >> 8u32) & 0xFFu32
+    let a = c & 0xFFu32
+    r | (g << 8u32) | (b << 16u32) | (a << 24u32)
+}
+
+pub fn pack_gfx_rgba8(r: u8, g: u8, b: u8, a: u8) -> u32 noalloc {
+    let ru: u32 = int.widen(r)
+    let gu: u32 = int.widen(g)
+    let bu: u32 = int.widen(b)
+    let au: u32 = int.widen(a)
+    ru | (gu << 8u32) | (bu << 16u32) | (au << 24u32)
+}
+
+// Industrial Works canonical RGBA8 palette (R in low byte, matching `gfx` shaders & `ui_im`).
+pub fn gfx_warm_concrete() -> u32 noalloc {
+    rrggbbaa_to_gfx_rgba8(conquest_map.PALETTE_WARM_CONCRETE)
+}
+
+pub fn gfx_signal_red() -> u32 noalloc {
+    rrggbbaa_to_gfx_rgba8(conquest_map.PALETTE_SIGNAL_RED)
+}
+
+pub fn gfx_cobalt_blue() -> u32 noalloc {
+    rrggbbaa_to_gfx_rgba8(conquest_map.PALETTE_COBALT_BLUE)
+}
+
+pub fn gfx_enamel_green() -> u32 noalloc {
+    rrggbbaa_to_gfx_rgba8(conquest_map.PALETTE_ENAMEL_GREEN)
+}
+
+pub fn gfx_safety_ochre() -> u32 noalloc {
+    rrggbbaa_to_gfx_rgba8(conquest_map.PALETTE_SAFETY_OCHRE)
+}
+
+pub fn gfx_terracotta() -> u32 noalloc {
+    rrggbbaa_to_gfx_rgba8(conquest_map.PALETTE_TERRACOTTA)
+}
+
+pub fn gfx_ink_slate() -> u32 noalloc {
+    pack_gfx_rgba8(28u8, 31u8, 36u8, 255u8)
+}
+
+pub fn material_gfx_rgba8(mat: u8) -> u32 noalloc {
+    if mat == conquest_map.MAT_GROUND {
+        pack_gfx_rgba8(184u8, 175u8, 160u8, 255u8)
+    } else if mat == conquest_map.MAT_CONCRETE {
+        gfx_warm_concrete()
+    } else if mat == conquest_map.MAT_BRICK {
+        gfx_terracotta()
+    } else if mat == conquest_map.MAT_WOOD {
+        pack_gfx_rgba8(176u8, 136u8, 92u8, 255u8)
+    } else if mat == conquest_map.MAT_STEEL {
+        pack_gfx_rgba8(92u8, 102u8, 114u8, 255u8)
+    } else if mat == conquest_map.MAT_GLASS {
+        pack_gfx_rgba8(152u8, 188u8, 208u8, 180u8)
+    } else if mat == conquest_map.MAT_SANDBAG {
+        pack_gfx_rgba8(198u8, 180u8, 144u8, 255u8)
+    } else if mat == conquest_map.MAT_ASPHALT {
+        pack_gfx_rgba8(64u8, 68u8, 76u8, 255u8)
+    } else if mat == conquest_map.MAT_COBALT_WALKWAY {
+        gfx_cobalt_blue()
+    } else if mat == conquest_map.MAT_SIGNAL_RED_STEEL {
+        gfx_signal_red()
+    } else if mat == conquest_map.MAT_ENAMEL_GREEN {
+        gfx_enamel_green()
+    } else if mat == conquest_map.MAT_SAFETY_OCHRE {
+        gfx_safety_ochre()
+    } else {
+        gfx_warm_concrete()
+    }
+}
+
+// 32-byte GPU material entry: linear RGBA f32x4 + cool shadow tint RGB + roughness.
+pub type MaterialLutEntry: cross {
+    rgba8: u32,
+    r: f32,
+    g: f32,
+    b: f32,
+    a: f32,
+    shadow_r: f32,
+    shadow_g: f32,
+    shadow_b: f32,
+    roughness: f32,
+}
+
+pub type MaterialLut {
+    entries: Inline[MaterialLutEntry, 16],
+    // Baked 4-level voxel AO curve matching `common.slang` (`0.25 + 0.25 * ao_val`).
+    ao_curve: Inline[f32, 4],
+    cool_shadow_rgb: math3d.Vec3,
+    // Packed 16 x 8 = 128 u32 words (512 bytes) ready for `hgfx_upload_u32`.
+    gpu_words: List[u32],
+}
+
+fn srgb_u8_to_f32(v: u32) -> f32 noalloc {
+    let f: f32 = float.from_int(v & 0xFFu32)
+    f / 255.0f32
+}
+
+fn make_lut_entry(rgba8: u32, shadow_rgb: math3d.Vec3, roughness: f32) -> MaterialLutEntry noalloc {
+    MaterialLutEntry(
+        rgba8: rgba8,
+        r: srgb_u8_to_f32(rgba8),
+        g: srgb_u8_to_f32(rgba8 >> 8u32),
+        b: srgb_u8_to_f32(rgba8 >> 16u32),
+        a: srgb_u8_to_f32(rgba8 >> 24u32),
+        shadow_r: shadow_rgb.x,
+        shadow_g: shadow_rgb.y,
+        shadow_b: shadow_rgb.z,
+        roughness: roughness,
+    )
+}
+
+fn material_roughness(mat: u8) -> f32 noalloc {
+    if mat == conquest_map.MAT_GLASS {
+        0.15f32
+    } else if mat == conquest_map.MAT_STEEL || mat == conquest_map.MAT_SIGNAL_RED_STEEL || mat ==
+        conquest_map.MAT_COBALT_WALKWAY {
+        0.42f32
+    } else if mat == conquest_map.MAT_ENAMEL_GREEN || mat == conquest_map.MAT_SAFETY_OCHRE {
+        0.35f32
+    } else {
+        0.85f32
+    }
+}
+
+pub fn build_industrial_works_material_lut() -> MaterialLut {
+    // Cool Nordic daylight shadow tint contrasting sunlit WarmConcrete.
+    let cool_shadow = math3d.vec3.new(0.68f32, 0.75f32, 0.88f32)
+    let mut entries: Inline[MaterialLutEntry, 16] =[make_lut_entry(gfx_warm_concrete(), cool_shadow,
+        0.85f32); 16]
+    let mut gpu_words: List[u32] = list.with_capacity(MATERIAL_LUT_ENTRIES *
+        MATERIAL_LUT_ENTRY_WORDS)
+    for i in 0u64 .. MATERIAL_LUT_ENTRIES {
+        let mat: u8 = int.truncate(i)
+        let rgba8 = material_gfx_rgba8(mat)
+        let e = make_lut_entry(rgba8, cool_shadow, material_roughness(mat))
+        entries[i] = e
+        list.push(mut gpu_words, float.to_bits32(e.r))
+        list.push(mut gpu_words, float.to_bits32(e.g))
+        list.push(mut gpu_words, float.to_bits32(e.b))
+        list.push(mut gpu_words, float.to_bits32(e.a))
+        list.push(mut gpu_words, float.to_bits32(e.shadow_r))
+        list.push(mut gpu_words, float.to_bits32(e.shadow_g))
+        list.push(mut gpu_words, float.to_bits32(e.shadow_b))
+        list.push(mut gpu_words, float.to_bits32(e.roughness))
+    }
+    MaterialLut(
+        entries: entries,
+        ao_curve: [0.25f32, 0.50f32, 0.75f32, 1.00f32],
+        cool_shadow_rgb: cool_shadow,
+        gpu_words: take gpu_words,
+    )
+}
+
+// Evaluates the baked 2-bit AO level (`0..3`) through the LUT curve.
+pub fn lut_eval_ao(lut: MaterialLut, ao_2b: u32) -> f32 noalloc {
+    let idx: u64 = int.widen(ao_2b & 3u32)
+    lut.ao_curve[idx]
+}
+
+// ---------------------------------------------------------------------------------------------
+// 4 KiB GPU Page Pool + O(1) Free-Stack + 3-Frame Retire Ring
+// ---------------------------------------------------------------------------------------------
+// Exact `hgfx_upload_u32` transfer descriptor for one 4 KiB GPU page (or Quad4 LOD page).
+pub type PageUploadSpan: cross {
+    page_id: u32,
+    dst_byte_offset: u64,
+    src_word_offset: u64,
+    word_count: u64,
+    quad_count: u32,
+    is_quad4: bool,
+}
+
+// Per-chunk resident GPU page allocation & P4 block metadata (zero heap allocation on remesh).
+pub type ChunkPoolSlot: cross {
+    occupied: bool,
+    coord: voxel.ChunkCoord,
+    quad_count: u32,
+    quad4_count: u32,
+    page_count: u32,
+    pages: Inline[u32, 32],
+    face_begin: Inline[u32, 6],
+    face_count: Inline[u32, 6],
+    face_aabb_min: Inline[u8, 18],
+    face_aabb_max: Inline[u8, 18],
+    remesh_rev: u32,
+}
+
+pub type ChunkPagePool {
+    page_capacity: u32,
+    max_chunks: u64,
+    // O(1) free-stack of available 4 KiB page IDs (`0 .. free_top`).
+    free_stack: List[u32],
+    free_top: u32,
+    // 3-frame retire ring: 3 flat buckets of capacity `page_capacity` each.
+    retire_buckets: List[u32],
+    retire_counts: Inline[u32, 3],
+    frame_index: u64,
+    // Conservation counters: `free_top + active_pages + retired_pages == page_capacity`.
+    active_pages: u32,
+    retired_pages: u32,
+    total_allocated_pages: u64,
+    total_retired_pages: u64,
+    total_reclaimed_pages: u64,
+    total_remeshes: u64,
+    out_of_pages_count: u64,
+    // Resident chunk metadata table (linearly indexed by world chunk slot 0..127).
+    chunks: List[ChunkPoolSlot],
+    // Reusable zero-alloc binary greedy mesher scratch + output buffers.
+    mesher_scratch: voxel.MesherScratch,
+    mesh_out: voxel.MeshOutput,
+    // Per-frame staged `u32` Quad8 / Quad4 words + upload spans for `hgfx_upload_u32`.
+    upload_words: List[u32],
+    quad4_words: List[u32],
+    upload_spans: List[PageUploadSpan],
+    quad4_spans: List[PageUploadSpan],
+    // Industrial Works material LUT.
+    material_lut: MaterialLut,
+}
+
+fn empty_chunk_pool_slot() -> ChunkPoolSlot noalloc {
+    ChunkPoolSlot(
+        occupied: false,
+        coord: voxel.ChunkCoord(x: 0i32, y: 0i32, z: 0i32),
+        quad_count: 0u32,
+        quad4_count: 0u32,
+        page_count: 0u32,
+        pages: [INVALID_PAGE; 32],
+        face_begin: [0u32; 6],
+        face_count: [0u32; 6],
+        face_aabb_min: [32u8; 18],
+        face_aabb_max: [0u8; 18],
+        remesh_rev: 0u32,
+    )
+}
+
+fn empty_upload_span() -> PageUploadSpan noalloc {
+    PageUploadSpan(
+        page_id: INVALID_PAGE,
+        dst_byte_offset: 0u64,
+        src_word_offset: 0u64,
+        word_count: 0u64,
+        quad_count: 0u32,
+        is_quad4: false,
+    )
+}
+
+pub fn new_chunk_page_pool(page_capacity: u32, max_chunks: u64) -> ChunkPagePool {
+    let cap: u32 = if page_capacity == 0u32 {
+        DEFAULT_PAGE_CAPACITY
+    } else if page_capacity > MAX_SPEC_PAGES {
+        MAX_SPEC_PAGES
+    } else {
+        page_capacity
+    }
+    let cap64: u64 = int.widen(cap)
+    let chunks_cap: u64 = if max_chunks == 0u64 {
+        MAX_CHUNKS_TRACKED
+    } else {
+        max_chunks
+    }
+    // Pre-populate free-stack in reverse order so pops yield 0, 1, 2, ... deterministically.
+    let mut free_stack: List[u32] = list.with_capacity(cap64)
+    for i in 0u64 .. cap64 {
+        let pid: u32 = int.truncate(cap64 - 1u64 - i)
+        list.push(mut free_stack, pid)
+    }
+    let mut retire_buckets: List[u32] = list.with_capacity(cap64 * RETIRE_RING_FRAMES)
+    list.fill(mut retire_buckets, cap64 * RETIRE_RING_FRAMES, INVALID_PAGE)
+    let mut chunks: List[ChunkPoolSlot] = list.with_capacity(chunks_cap)
+    list.fill(mut chunks, chunks_cap, empty_chunk_pool_slot())
+    // Preallocate staging words for up to `MAX_UPLOAD_SPANS_PER_FRAME` pages per frame.
+    let upload_words_cap = MAX_UPLOAD_SPANS_PER_FRAME * WORDS_PER_PAGE
+    let quad4_words_cap = MAX_UPLOAD_SPANS_PER_FRAME * QUADS_PER_PAGE
+    ChunkPagePool(
+        page_capacity: cap,
+        max_chunks: chunks_cap,
+        free_stack: take free_stack,
+        free_top: cap,
+        retire_buckets: take retire_buckets,
+        retire_counts: [0u32; 3],
+        frame_index: 0u64,
+        active_pages: 0u32,
+        retired_pages: 0u32,
+        total_allocated_pages: 0u64,
+        total_retired_pages: 0u64,
+        total_reclaimed_pages: 0u64,
+        total_remeshes: 0u64,
+        out_of_pages_count: 0u64,
+        chunks: take chunks,
+        mesher_scratch: voxel.mesher_scratch_new(),
+        mesh_out: voxel.mesh_output_new(MAX_QUADS_PER_CHUNK),
+        upload_words: list.with_capacity(upload_words_cap),
+        quad4_words: list.with_capacity(quad4_words_cap),
+        upload_spans: list.with_capacity(MAX_UPLOAD_SPANS_PER_FRAME),
+        quad4_spans: list.with_capacity(MAX_UPLOAD_SPANS_PER_FRAME),
+        material_lut: build_industrial_works_material_lut(),
+    )
+}
+
+// O(1) page pop from the free-stack (zero allocation).
+fn pop_free_page(mut pool: ChunkPagePool) -> Option[u32] noalloc {
+    if pool.free_top == 0u32 {
+        pool.out_of_pages_count += 1u64
+        return None
+    }
+    pool.free_top -= 1u32
+    let idx: u64 = int.widen(pool.free_top)
+    let pid = pool.free_stack[idx]
+    pool.active_pages += 1u32
+    pool.total_allocated_pages += 1u64
+    Some(pid)
+}
+
+// O(1) push of an active page into the current frame's retire-ring bucket (reclaimed 3 frames
+// later so in-flight GPU command buffers never read overwritten page memory).
+fn retire_active_page(mut pool: ChunkPagePool, page_id: u32) noalloc {
+    let slot = pool.frame_index % RETIRE_RING_FRAMES
+    let cnt = pool.retire_counts[slot]
+    let cap64: u64 = int.widen(pool.page_capacity)
+    let cnt64: u64 = int.widen(cnt)
+    if cnt64 < cap64 {
+        let base = slot * cap64
+        pool.retire_buckets[base + cnt64] = page_id
+        pool.retire_counts[slot] = cnt + 1u32
+        pool.active_pages -= 1u32
+        pool.retired_pages += 1u32
+        pool.total_retired_pages += 1u64
+    }
+}
+
+// Clears per-frame upload staging buffers without advancing the retire ring.
+pub fn pool_clear_frame_uploads(mut pool: ChunkPagePool) {
+    list.clear(mut pool.upload_words)
+    list.clear(mut pool.quad4_words)
+    list.clear(mut pool.upload_spans)
+    list.clear(mut pool.quad4_spans)
+}
+
+// Advances the chunk page pool to the next GPU frame, clearing per-frame upload staging and
+// returning every page retired 3 frames ago to the O(1) free-stack. Runs under `bound bytes 0`.
+pub fn pool_begin_frame(mut pool: ChunkPagePool) -> u32 {
+    pool_clear_frame_uploads(mut pool)
+    pool.frame_index += 1u64
+    let slot = pool.frame_index % RETIRE_RING_FRAMES
+    let count = pool.retire_counts[slot]
+    if count == 0u32 {
+        return 0u32
+    }
+    let cap64: u64 = int.widen(pool.page_capacity)
+    let base = slot * cap64
+    let count64: u64 = int.widen(count)
+    for i in 0u64 .. count64 {
+        let pid = pool.retire_buckets[base + i]
+        let dst: u64 = int.widen(pool.free_top)
+        pool.free_stack[dst] = pid
+        pool.free_top += 1u32
+        pool.retire_buckets[base + i] = INVALID_PAGE
+    }
+    pool.retire_counts[slot] = 0u32
+    pool.retired_pages -= count
+    pool.total_reclaimed_pages += count64
+    count
+}
+
+// Deterministic chunk slot lookup matching `conquest_map`'s 8 x 2 x 8 chunk grid (or fallback
+// to `voxel.world_chunk_slot`).
+fn pool_slot_index(w: voxel.World, coord: voxel.ChunkCoord, max_chunks: u64) -> Option[u64] {
+    if let Some(ws) = voxel.world_chunk_slot(w, coord) {
+        if ws < max_chunks {
+            return Some(ws)
+        }
+    }
+    None
+}
+
+// Meshes `coord` with `hirsel.ai/voxel`'s binary greedy mesher (`Quad8` + optional `Quad4`)
+// strictly inside `bound bytes 0`, retires any prior pages into the 3-frame retire ring,
+// allocates fresh 4 KiB pages from the O(1) free-stack, and appends `hgfx_upload_u32` spans.
+pub fn pool_mesh_chunk(
+    mut pool: ChunkPagePool,
+    w: voxel.World,
+    coord: voxel.ChunkCoord,
+    mats: voxel.MaterialTable,
+    emit_quad4: bool,
+) -> bool {
+    let Some(slot_idx) = pool_slot_index(w, coord, pool.max_chunks) else {
+        return false
+    }
+    // 1. Run binary greedy mesher strictly inside preallocated scratch & output (`bound bytes 0`).
+    voxel.mesh_world_chunk(w, coord, mats, emit_quad4, mut pool.mesher_scratch, mut pool.mesh_out)
+    pool.total_remeshes += 1u64
+    // 2. Retire old pages owned by this chunk into the current frame's retire bucket.
+    let old_page_count: u64 = int.widen(pool.chunks[slot_idx].page_count)
+    for pi in 0u64 .. old_page_count {
+        let old_pid = pool.chunks[slot_idx].pages[pi]
+        if old_pid != INVALID_PAGE {
+            retire_active_page(mut pool, old_pid)
+            pool.chunks[slot_idx].pages[pi] = INVALID_PAGE
+        }
+    }
+    pool.chunks[slot_idx].page_count = 0u32
+    pool.chunks[slot_idx].quad_count = 0u32
+    pool.chunks[slot_idx].quad4_count = 0u32
+    pool.chunks[slot_idx].occupied = true
+    pool.chunks[slot_idx].coord = coord
+    pool.chunks[slot_idx].face_begin = pool.mesh_out.face_begin
+    pool.chunks[slot_idx].face_count = pool.mesh_out.face_count
+    pool.chunks[slot_idx].face_aabb_min = pool.mesh_out.face_aabb_min
+    pool.chunks[slot_idx].face_aabb_max = pool.mesh_out.face_aabb_max
+    pool.chunks[slot_idx].remesh_rev += 1u32
+    let total_quads = pool.mesh_out.quad_count
+    if total_quads == 0u32 {
+        return true
+    }
+    let total_quads64: u64 = int.widen(total_quads)
+    let pages_needed64 = (total_quads64 + QUADS_PER_PAGE - 1u64) / QUADS_PER_PAGE
+    if pages_needed64 > MAX_PAGES_PER_CHUNK {
+        return false
+    }
+    let pages_needed: u32 = int.truncate(pages_needed64)
+    if pool.free_top < pages_needed {
+        pool.out_of_pages_count += 1u64
+        return false
+    }
+    // 3. Allocate pages and stage little-endian u32 words + `hgfx_upload_u32` spans.
+    let mut q_cursor: u64 = 0u64
+    let mut allocated: u32 = 0u32
+    for pi in 0u64 .. pages_needed64 {
+        let Some(pid) = pop_free_page(mut pool) else {
+            break
+        }
+        pool.chunks[slot_idx].pages[pi] = pid
+        allocated += 1u32
+        let rem = total_quads64 - q_cursor
+        let chunk_q = if rem > QUADS_PER_PAGE {
+            QUADS_PER_PAGE
+        } else {
+            rem
+        }
+        let word_start = list.len(pool.upload_words)
+        let word_count = chunk_q * 2u64
+        if word_start + word_count <= list.capacity(pool.upload_words) {
+            for qi in 0u64 .. chunk_q {
+                let byte_off = (q_cursor + qi) * QUAD8_BYTES
+                let w0: u32 = list.word_le(pool.mesh_out.quad8_bytes, byte_off)
+                let w1: u32 = list.word_le(pool.mesh_out.quad8_bytes, byte_off + 4u64)
+                let _ = list.push_within(mut pool.upload_words, w0)
+                let _ = list.push_within(mut pool.upload_words, w1)
+            }
+            let pid64: u64 = int.widen(pid)
+            let _ = list.push_within(
+                mut pool.upload_spans,
+                PageUploadSpan(
+                    page_id: pid,
+                    dst_byte_offset: pid64 * PAGE_BYTES,
+                    src_word_offset: word_start,
+                    word_count: word_count,
+                    quad_count: int.truncate(chunk_q),
+                    is_quad4: false,
+                ),
+            )
+        }
+        if emit_quad4 && list.len(pool.mesh_out.quad4_bytes) >= (q_cursor + chunk_q) * QUAD4_BYTES {
+            let q4_start = list.len(pool.quad4_words)
+            if q4_start + chunk_q <= list.capacity(pool.quad4_words) {
+                for qi in 0u64 .. chunk_q {
+                    let byte_off = (q_cursor + qi) * QUAD4_BYTES
+                    let q4: u32 = list.word_le(pool.mesh_out.quad4_bytes, byte_off)
+                    let _ = list.push_within(mut pool.quad4_words, q4)
+                }
+                let pid64: u64 = int.widen(pid)
+                let _ = list.push_within(
+                    mut pool.quad4_spans,
+                    PageUploadSpan(
+                        page_id: pid,
+                        dst_byte_offset: pid64 * (PAGE_BYTES / 2u64),
+                        src_word_offset: q4_start,
+                        word_count: chunk_q,
+                        quad_count: int.truncate(chunk_q),
+                        is_quad4: true,
+                    ),
+                )
+            }
+        }
+        q_cursor += chunk_q
+    }
+    pool.chunks[slot_idx].page_count = allocated
+    pool.chunks[slot_idx].quad_count = total_quads
+    pool.chunks[slot_idx].quad4_count = if emit_quad4 {
+        total_quads
+    } else {
+        0u32
+    }
+    true
+}
+
+// Meshes every chunk currently present in `w` into the 4 KiB page pool.
+pub fn pool_mesh_all_world_chunks(
+    mut pool: ChunkPagePool,
+    w: voxel.World,
+    mats: voxel.MaterialTable,
+    emit_quad4: bool,
+) -> u32 {
+    let n = voxel.world_chunk_count(w)
+    let mut meshed: u32 = 0u32
+    for i in 0u64 .. n {
+        let coord = w.coords[i]
+        if pool_mesh_chunk(mut pool, w, coord, mats, emit_quad4) {
+            meshed += 1u32
+        }
+    }
+    meshed
+}
+
+// Drains dirty chunk coordinates from `conquest_map.DestructionState` and remeshes them into the
+// 4 KiB page pool strictly under `bound bytes 0`.
+pub fn pool_drain_destruction_dirty(
+    mut pool: ChunkPagePool,
+    w: voxel.World,
+    mut d: conquest_map.DestructionState,
+    mats: voxel.MaterialTable,
+    emit_quad4: bool,
+) -> u32 {
+    let mut remeshed: u32 = 0u32
+    while true {
+        let Some(coord) = conquest_map.pop_dirty_chunk(mut d) else {
+            break
+        }
+        if pool_mesh_chunk(mut pool, w, coord, mats, emit_quad4) {
+            remeshed += 1u32
+        }
+    }
+    remeshed
+}
+
+// Drains dirty chunk coordinates from `client_core.VoxelReplica` and remeshes them into the
+// 4 KiB page pool strictly under `bound bytes 0`.
+pub fn pool_drain_replica_dirty(
+    mut pool: ChunkPagePool,
+    mut replica: client_core.VoxelReplica,
+    emit_quad4: bool,
+) -> u32 {
+    let mut remeshed: u32 = 0u32
+    while true {
+        let Some(coord) = client_core.replica_pop_dirty_chunk(mut replica) else {
+            break
+        }
+        if pool_mesh_chunk(mut pool, replica.map.world, coord, replica.map.mats, emit_quad4) {
+            remeshed += 1u32
+        }
+    }
+    remeshed
+}
+
+// ---------------------------------------------------------------------------------------------
+// P4 48-Byte `BlockDesc` Emission with Camera-Chunk Integer Subtraction (`common.slang`)
+// ---------------------------------------------------------------------------------------------
+// Exact `shaders/common.slang` `BlockDesc` (48 bytes):
+//   [0..12]  aabb_min: float3 (camera-chunk-relative meters)
+//   [12..16] quad_offset: u32 (global Quad8 index in GPU page pool = page_id * 512 + in_page_off)
+//   [16..28] aabb_max: float3 (camera-chunk-relative meters)
+//   [28..32] quad_count_and_dir: u32 ([0..7] count 1..64, [8..10] face_dir 0..5, 6=mixed)
+//   [32..44] chunk_origin: int3 (integer-subtracted `(chunk - cam_chunk) * 32` in voxel units!)
+//   [44..48] flags: u32
+fn put_u32_le_within(mut out: Bytes, v: u32) noalloc {
+    let _ = list.push_within(mut out, int.truncate(v & 0xFFu32))
+    let _ = list.push_within(mut out, int.truncate((v >> 8u32) & 0xFFu32))
+    let _ = list.push_within(mut out, int.truncate((v >> 16u32) & 0xFFu32))
+    let _ = list.push_within(mut out, int.truncate((v >> 24u32) & 0xFFu32))
+}
+
+fn put_i32_le_within(mut out: Bytes, v: i32) noalloc {
+    let u: u32 = int.truncate(v)
+    put_u32_le_within(mut out, u)
+}
+
+fn put_f32_le_within(mut out: Bytes, v: f32) noalloc {
+    put_u32_le_within(mut out, float.to_bits32(v))
+}
+
+pub fn pool_emit_block_descs_relative(
+    pool: ChunkPagePool,
+    cam_chunk: voxel.ChunkCoord,
+    mut out_bytes: Bytes,
+) -> u32 {
+    list.clear(mut out_bytes)
+    let mut blocks: u32 = 0u32
+    let n_chunks = list.len(pool.chunks)
+    let vox_m = conquest_map.VOXEL_SIZE_M
+    for ci in 0u64 .. n_chunks {
+        let slot = pool.chunks[ci]
+        if !slot.occupied || slot.quad_count == 0u32 || slot.page_count == 0u32 {
+            continue
+        }
+        // DESIGN.md §3.4: camera-chunk integer subtraction eliminates floating-point crack epsilons.
+        let rel_vx = (slot.coord.x - cam_chunk.x) * 32i32
+        let rel_vy = (slot.coord.y - cam_chunk.y) * 32i32
+        let rel_vz = (slot.coord.z - cam_chunk.z) * 32i32
+        let rel_vx_f: f32 = float.from_int(rel_vx)
+        let rel_vy_f: f32 = float.from_int(rel_vy)
+        let rel_vz_f: f32 = float.from_int(rel_vz)
+        let rel_ox_m: f32 = rel_vx_f * vox_m
+        let rel_oy_m: f32 = rel_vy_f * vox_m
+        let rel_oz_m: f32 = rel_vz_f * vox_m
+        // Emit 1..64 quad blocks per face bucket so GPU backface culling in `cs_voxel_cull` works
+        // per face direction while honoring 4 KiB page boundaries.
+        for dir in 0u64 .. 6u64 {
+            let f_count = slot.face_count[dir]
+            if f_count == 0u32 {
+                continue
+            }
+            let f_begin = slot.face_begin[dir]
+            let ab = dir * 3u64
+            let min_lx: f32 = float.from_int(slot.face_aabb_min[ab])
+            let min_ly: f32 = float.from_int(slot.face_aabb_min[ab + 1u64])
+            let min_lz: f32 = float.from_int(slot.face_aabb_min[ab + 2u64])
+            let max_lx: f32 = float.from_int(slot.face_aabb_max[ab])
+            let max_ly: f32 = float.from_int(slot.face_aabb_max[ab + 1u64])
+            let max_lz: f32 = float.from_int(slot.face_aabb_max[ab + 2u64])
+            let bmin_x = rel_ox_m + min_lx * vox_m
+            let bmin_y = rel_oy_m + min_ly * vox_m
+            let bmin_z = rel_oz_m + min_lz * vox_m
+            let bmax_x = rel_ox_m + max_lx * vox_m
+            let bmax_y = rel_oy_m + max_ly * vox_m
+            let bmax_z = rel_oz_m + max_lz * vox_m
+            let dir_u32: u32 = int.truncate(dir)
+            let mut local_off: u32 = 0u32
+            while local_off < f_count {
+                if list.len(out_bytes) + BLOCK_DESC_BYTES > list.capacity(out_bytes) {
+                    return blocks
+                }
+                let chunk_q_idx = f_begin + local_off
+                let page_slot: u64 = int.widen(chunk_q_idx / 512u32)
+                if page_slot >= int.widen(slot.page_count) {
+                    break
+                }
+                let in_page_q = chunk_q_idx % 512u32
+                let page_rem = 512u32 - in_page_q
+                let face_rem = f_count - local_off
+                let mut take_q = if face_rem < BLOCK_MAX_QUADS {
+                    face_rem
+                } else {
+                    BLOCK_MAX_QUADS
+                }
+                if take_q > page_rem {
+                    take_q = page_rem
+                }
+                let pid = slot.pages[page_slot]
+                let global_quad_off = pid * 512u32 + in_page_q
+                let count_and_dir = (take_q & 255u32) | ((dir_u32 & 7u32) << 8u32)
+                put_f32_le_within(mut out_bytes, bmin_x)
+                put_f32_le_within(mut out_bytes, bmin_y)
+                put_f32_le_within(mut out_bytes, bmin_z)
+                put_u32_le_within(mut out_bytes, global_quad_off)
+                put_f32_le_within(mut out_bytes, bmax_x)
+                put_f32_le_within(mut out_bytes, bmax_y)
+                put_f32_le_within(mut out_bytes, bmax_z)
+                put_u32_le_within(mut out_bytes, count_and_dir)
+                put_i32_le_within(mut out_bytes, rel_vx)
+                put_i32_le_within(mut out_bytes, rel_vy)
+                put_i32_le_within(mut out_bytes, rel_vz)
+                put_u32_le_within(mut out_bytes, slot.remesh_rev)
+                blocks += 1u32
+                local_off += take_q
+            }
+        }
+    }
+    blocks
+}
+
+// ---------------------------------------------------------------------------------------------
+// Inspection Helpers
+// ---------------------------------------------------------------------------------------------
+pub fn pool_total_quads(pool: ChunkPagePool) -> u64 noalloc {
+    let mut sum: u64 = 0u64
+    let n = list.len(pool.chunks)
+    for i in 0u64 .. n {
+        if pool.chunks[i].occupied {
+            sum += int.widen(pool.chunks[i].quad_count)
+        }
+    }
+    sum
+}
+
+pub fn pool_check_conservation(pool: ChunkPagePool) -> bool noalloc {
+    let retired_sum = pool.retire_counts[0] + pool.retire_counts[1] + pool.retire_counts[2]
+    retired_sum == pool.retired_pages && pool.free_top + pool.active_pages + pool.retired_pages ==
+        pool.page_capacity
+}

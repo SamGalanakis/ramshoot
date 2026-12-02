@@ -1,0 +1,1239 @@
+// Ramshoot — Reverse-Z Late-Latched Camera UBO, Camera-Chunk Integer Subtraction,
+// `ui_im` -> `gfx` 20-Byte Vertex Repacker, and `hgfx_frame_encode` Binary Command Stream
+// Encoder & Validator (lane 14004b).
+//
+// Byte-for-byte aligned with `hirsel.ai/gfx`:
+//   - `c/hgfx.h`, `c/hgfx_cmd.h`, `c/hgfx_cmd.c` (all 18 opcodes, 8-byte aligned packets)
+//   - `shaders/common.slang` (`CameraUbo` 64 B, `CullUniforms` 128 B, `BlockDesc` 48 B,
+//     `DrawIndexedIndirectArgs` 20 B, `UiVertex` 20 B, `SdfDecal` 80 B)
+//   - `shaders/voxel_cull.slang` (`CullPush` 32 B)
+//   - `shaders/voxel_forward.slang` (`VoxelPush` 32 B)
+//   - `shaders/ui_im.slang` (`UiPush` 32 B)
+//
+// Hirsel gap (upstream `hirsel.ai/gfx` `cmd.hirsel` vs `c/hgfx_cmd.c`):
+//   `cmd.hirsel::copy_buffer` writes `src_off` at byte offset 12 with 4-byte pad at offset 36,
+//   whereas `c/hgfx_cmd.c` `HGFX_OP_COPY_BUFFER` reads `src_off` at offset 16 (4-byte pad at
+//   offset 12), `dst_off` at 24, `size` at 32. `cmd_copy_buffer` below matches `c/hgfx_cmd.c`.
+//
+// Hirsel gap (upstream `hirsel.ai/ui_im` vs `hirsel.ai/gfx` `shaders/ui_im.slang`):
+//   1. `ui_im.VERTEX_STRIDE` is 24 bytes (trailing `flags: u32`), while `gfx`'s `UiVertex` in
+//      `shaders/common.slang` / `shaders/ui_im.slang` is 20 bytes (`Load<UiVertex>(vid * 20u)`).
+//      `pack_ui_im_vertices_20b` strips the 4-byte `flags` word into a preallocated 20 B/vert
+//      staging buffer under `bound bytes 0`.
+//   2. `ui_im` defines `PIPELINE_SDF_TEXT = 1, PIPELINE_BITMAP_TEXT = 2`, while `gfx`'s
+//      `shaders/ui_im.slang` defines `mode 1 = textured/bitmap, mode 2 = SDF text`.
+//      `ui_im_mode_to_gfx_mode` remaps those two mode values cleanly.
+// ---------------------------------------------------------------------------------------------
+// Exact `c/hgfx.h` & `c/hgfx_cmd.h` Constants
+// ---------------------------------------------------------------------------------------------
+pub const HGFX_OP_BARRIER: u16 = 1u16
+
+pub const HGFX_OP_COPY_BUFFER: u16 = 2u16
+
+pub const HGFX_OP_FILL_ZERO: u16 = 3u16
+
+pub const HGFX_OP_BIND_COMPUTE: u16 = 4u16
+
+pub const HGFX_OP_PUSH_CONST: u16 = 5u16
+
+pub const HGFX_OP_DISPATCH: u16 = 6u16
+
+pub const HGFX_OP_DISPATCH_INDIRECT: u16 = 7u16
+
+pub const HGFX_OP_BEGIN_RENDER: u16 = 8u16
+
+pub const HGFX_OP_SET_DYNAMIC_STATE: u16 = 9u16
+
+pub const HGFX_OP_BIND_GRAPHICS: u16 = 10u16
+
+pub const HGFX_OP_BIND_INDEX: u16 = 11u16
+
+pub const HGFX_OP_DRAW_INDEXED: u16 = 12u16
+
+pub const HGFX_OP_DRAW_INDEXED_INDIRECT: u16 = 13u16
+
+pub const HGFX_OP_DRAW_INDEXED_INDIRECT_COUNT: u16 = 14u16
+
+pub const HGFX_OP_END_RENDER: u16 = 15u16
+
+pub const HGFX_OP_TIMESTAMP: u16 = 16u16
+
+pub const HGFX_OP_COPY_TEXTURE_TO_BUFFER: u16 = 17u16
+
+pub const HGFX_OP_DRAW_SDF_DECALS: u16 = 18u16
+
+pub const HGFX_BARRIER_COMPUTE_TO_DRAW: u32 = 1u32
+
+pub const HGFX_BARRIER_TRANSFER_TO_SHADER: u32 = 2u32
+
+pub const HGFX_BARRIER_RENDER_TO_TRANSFER: u32 = 4u32
+
+pub const HGFX_BARRIER_COMPUTE_TO_COMPUTE: u32 = 8u32
+
+pub const HGFX_BARRIER_RENDER_TO_SAMPLED: u32 = 16u32
+
+pub const HGFX_LOAD_DONT_CARE: u32 = 0u32
+
+pub const HGFX_LOAD_LOAD: u32 = 1u32
+
+pub const HGFX_LOAD_CLEAR: u32 = 2u32
+
+pub const HGFX_STORE_DONT_CARE: u32 = 0u32
+
+pub const HGFX_STORE_STORE: u32 = 1u32
+
+pub const HGFX_STORE_RESOLVE: u32 = 2u32
+
+pub const HGFX_DYN_VIEWPORT: u32 = 1u32
+
+pub const HGFX_DYN_SCISSOR: u32 = 2u32
+
+pub const HGFX_DYN_CULL_MODE: u32 = 4u32
+
+pub const HGFX_DYN_DEPTH_BIAS: u32 = 8u32
+
+pub const HGFX_STAGE_COMPUTE: u16 = 1u16
+
+pub const HGFX_STAGE_VERTEX: u16 = 2u16
+
+pub const HGFX_STAGE_FRAGMENT: u16 = 4u16
+
+pub const HGFX_INDEX_U16: u32 = 0u32
+
+pub const HGFX_INDEX_U32: u32 = 1u32
+
+pub const HGFX_TEX_ID_SWAPCHAIN: u32 = 0xFFFFFFFFu32
+
+pub const HGFX_TEX_ID_NONE: u32 = 0xFFFFFFFEu32
+
+// Exact GPU struct byte sizes pinned against `hirsel.ai/gfx/shaders/common.slang`.
+pub const CAMERA_UBO_BYTES: u64 = 64u64
+
+pub const CULL_UBO_BYTES: u64 = 128u64
+
+pub const DRAW_INDIRECT_ARGS_BYTES: u64 = 20u64
+
+pub const UI_VERTEX_20B_BYTES: u64 = 20u64
+
+// Chunk edge in world meters (`32 * 0.5 m = 16.0 m`).
+pub const CHUNK_SIZE_M: f32 = 16.0f32
+
+pub const INV_CHUNK_SIZE_M: f32 = 0.0625f32
+
+// Preallocated encoder buffer capacities (sized for worst-case 254p + open scoreboard).
+pub const CMD_STREAM_CAP_BYTES: u64 = 131072u64
+
+pub const BLOCK_DESC_CAP_BLOCKS: u64 = 8192u64
+
+pub const UI_VERTEX_20B_CAP_VERTS: u64 = 98304u64
+
+// Validation error codes returned by `validate_hgfx_stream`.
+pub const VALIDATE_ERR_UNALIGNED_LEN: u32 = 1u32
+
+pub const VALIDATE_ERR_TRUNCATED_HDR: u32 = 2u32
+
+pub const VALIDATE_ERR_BAD_PKT_SIZE: u32 = 3u32
+
+pub const VALIDATE_ERR_UNKNOWN_OP: u32 = 4u32
+
+pub const VALIDATE_ERR_PUSH_CONST_RANGE: u32 = 5u32
+
+pub const VALIDATE_ERR_BAD_INDEX_TYPE: u32 = 6u32
+
+pub const VALIDATE_ERR_UNBALANCED_RENDER: u32 = 7u32
+
+// ---------------------------------------------------------------------------------------------
+// Bindless GPU Resource IDs & Camera Parameters
+// ---------------------------------------------------------------------------------------------
+pub type RenderResourceIds: cross {
+    // Buffers
+    quad_pool_buf_id: u32,
+    blocks_buf_id: u32,
+    visible_buf_id: u32,
+    indirect_buf_id: u32,
+    cull_ubo_buf_id: u32,
+    camera_ubo_buf_id: u32,
+    camera_ubo_offset: u32,
+    quad_index_buf_id: u32,
+    instance_buf_id: u32,
+    mesh_index_buf_id: u32,
+    material_lut_buf_id: u32,
+    decal_buf_id: u32,
+    ui_vertex_buf_id: u32,
+    ui_index_buf_id: u32,
+    // Textures & Samplers
+    msaa_color_tex_id: u32,
+    msaa_depth_tex_id: u32,
+    sdf_decal_atlas_tex_id: u32,
+    ui_font_tex_id: u32,
+    ui_solid_tex_id: u32,
+    linear_sampler_id: u32,
+    // Pipelines (PSOs)
+    pso_voxel_cull: u32,
+    pso_voxel_opaque: u32,
+    pso_instanced_mesh: u32,
+    pso_sdf_decal: u32,
+    pso_ui_im: u32,
+}
+
+pub fn default_resource_ids() -> RenderResourceIds noalloc {
+    RenderResourceIds(
+        quad_pool_buf_id: 1u32,
+        blocks_buf_id: 2u32,
+        visible_buf_id: 3u32,
+        indirect_buf_id: 4u32,
+        cull_ubo_buf_id: 5u32,
+        camera_ubo_buf_id: 6u32,
+        camera_ubo_offset: 0u32,
+        quad_index_buf_id: 7u32,
+        instance_buf_id: 8u32,
+        mesh_index_buf_id: 9u32,
+        material_lut_buf_id: 10u32,
+        decal_buf_id: 11u32,
+        ui_vertex_buf_id: 12u32,
+        ui_index_buf_id: 13u32,
+        msaa_color_tex_id: 1u32,
+        msaa_depth_tex_id: 2u32,
+        sdf_decal_atlas_tex_id: 3u32,
+        ui_font_tex_id: 4u32,
+        ui_solid_tex_id: 5u32,
+        linear_sampler_id: 0u32,
+        pso_voxel_cull: 1u32,
+        pso_voxel_opaque: 2u32,
+        pso_instanced_mesh: 3u32,
+        pso_sdf_decal: 4u32,
+        pso_ui_im: 5u32,
+    )
+}
+
+pub type CameraParams: cross {
+    pos_m: math3d.Vec3,
+    yaw_rad: f32,
+    pitch_rad: f32,
+    fov_y_deg: f32,
+    aspect: f32,
+    z_near: f32,
+    z_far: f32,
+    // Extra angular margin (radians) for A6 widened-frustum compute culling.
+    cull_widen_rad: f32,
+}
+
+pub type FrameEncoderState {
+    res: RenderResourceIds,
+    // Binary `hgfx_frame_encode` command stream (8-byte aligned packets).
+    cmd_buf: Bytes,
+    // Camera-chunk-relative 48-byte `BlockDesc` array for `cs_voxel_cull`.
+    block_desc_bytes: Bytes,
+    block_count: u32,
+    // Late-latched 64-byte `CameraUbo` (`Inline[f32, 16]` for `hgfx_frame_latch_and_submit`
+    // plus identical 64-byte LE `Bytes` mirror).
+    camera_ubo_f32: Inline[f32, 16],
+    camera_ubo_bytes: Bytes,
+    // 128-byte widened-frustum `CullUniforms` matching `shaders/common.slang`.
+    cull_ubo_bytes: Bytes,
+    // Repacked 20-byte `gfx.UiVertex` staging buffer from `ui_im.DrawList`.
+    ui_vertices_20b: Bytes,
+    ui_vertex_count: u32,
+    // Integer camera chunk + world-space chunk origin for crack-free subtraction.
+    cam_chunk: voxel.ChunkCoord,
+    cam_chunk_origin_m: math3d.Vec3,
+    last_fov_y_deg: f32,
+    last_aspect: f32,
+    last_z_near: f32,
+    last_z_far: f32,
+    // Scratch buffer for building <= 128 B push-constant payloads under `bound bytes 0`.
+    push_scratch: Bytes,
+    frames_encoded: u64,
+    late_latches: u64,
+}
+
+pub fn new_frame_encoder(res: RenderResourceIds) -> FrameEncoderState {
+    let mut cam_bytes: Bytes = list.with_capacity(CAMERA_UBO_BYTES)
+    list.fill(mut cam_bytes, CAMERA_UBO_BYTES, 0u8)
+    let mut cull_bytes: Bytes = list.with_capacity(CULL_UBO_BYTES)
+    list.fill(mut cull_bytes, CULL_UBO_BYTES, 0u8)
+    FrameEncoderState(
+        res: res,
+        cmd_buf: list.with_capacity(CMD_STREAM_CAP_BYTES),
+        block_desc_bytes: list.with_capacity(BLOCK_DESC_CAP_BLOCKS * BLOCK_DESC_BYTES),
+        block_count: 0u32,
+        camera_ubo_f32: [0.0f32; 16],
+        camera_ubo_bytes: take cam_bytes,
+        cull_ubo_bytes: take cull_bytes,
+        ui_vertices_20b: list.with_capacity(UI_VERTEX_20B_CAP_VERTS * UI_VERTEX_20B_BYTES),
+        ui_vertex_count: 0u32,
+        cam_chunk: voxel.ChunkCoord(x: 0i32, y: 0i32, z: 0i32),
+        cam_chunk_origin_m: math3d.vec3.zero(),
+        last_fov_y_deg: 90.0f32,
+        last_aspect: 16.0f32 / 9.0f32,
+        last_z_near: 0.1f32,
+        last_z_far: 512.0f32,
+        push_scratch: list.with_capacity(128u64),
+        frames_encoded: 0u64,
+        late_latches: 0u64,
+    )
+}
+
+// ---------------------------------------------------------------------------------------------
+// Camera-Chunk Integer Subtraction & Reverse-Z View-Projection (`DESIGN.md §3.4`)
+// ---------------------------------------------------------------------------------------------
+fn floor_div_chunk_m(coord_m: f32) -> i32 noalloc {
+    let r: Result[i32, FloatError] = float.to_int(float.floor(coord_m * INV_CHUNK_SIZE_M))
+    match r {
+        Ok(v) => v,
+        Error(_) => 0i32,
+    }
+}
+
+pub fn camera_chunk_for_pos(pos_m: math3d.Vec3) -> voxel.ChunkCoord noalloc {
+    voxel.ChunkCoord(
+        x: floor_div_chunk_m(pos_m.x),
+        y: floor_div_chunk_m(pos_m.y),
+        z: floor_div_chunk_m(pos_m.z),
+    )
+}
+
+pub fn chunk_origin_meters(cc: voxel.ChunkCoord) -> math3d.Vec3 noalloc {
+    let cx: f32 = float.from_int(cc.x)
+    let cy: f32 = float.from_int(cc.y)
+    let cz: f32 = float.from_int(cc.z)
+    math3d.vec3.new(cx * CHUNK_SIZE_M, cy * CHUNK_SIZE_M, cz * CHUNK_SIZE_M)
+}
+
+// Builds right-handed reverse-Z (`D32_SFLOAT`, `GREATER_EQUAL`: near -> 1.0, far -> 0.0)
+// view-projection matrix around camera-chunk-local position `cam_local_m`.
+pub fn compute_reverse_z_view_proj(
+    cam_local_m: math3d.Vec3,
+    yaw_rad: f32,
+    pitch_rad: f32,
+    fov_y_deg: f32,
+    aspect: f32,
+    z_near: f32,
+    z_far: f32,
+) -> math3d.Mat4 {
+    let clamped_pitch = std.float.clamp_f32(pitch_rad, -1.55f32, 1.55f32)
+    let (sy, cy) = std.float.sin_cos_f32(yaw_rad)
+    let (sp, cp) = std.float.sin_cos_f32(clamped_pitch)
+    // Match `conquest_map` heading `(cos yaw, 0, sin yaw)` elevated by pitch.
+    let fwd = math3d.vec3.new(cy * cp, sp, sy * cp)
+    let target = math3d.vec3.add(cam_local_m, fwd)
+    let view_mat = math3d.mat4.look_at_rh(cam_local_m, target, math3d.vec3.unit_y())
+    let safe_fov = std.float.clamp_f32(fov_y_deg, 15.0f32, 130.0f32)
+    let safe_aspect = if float.gt(aspect, 0.1f32) {
+        aspect
+    } else {
+        1.0f32
+    }
+    let safe_near = if float.gt(z_near, 0.01f32) {
+        z_near
+    } else {
+        0.1f32
+    }
+    let safe_far = if float.gt(z_far, safe_near + 1.0f32) {
+        z_far
+    } else {
+        safe_near + 512.0f32
+    }
+    let proj = math3d.mat4.perspective_reversed_z_rh(safe_fov * (math3d.PI / 180.0f32), safe_aspect,
+        safe_near, safe_far)
+    math3d.mat4.mul(proj, view_mat)
+}
+
+fn write_camera_ubo_mat4(mut fe: FrameEncoderState, vp: math3d.Mat4) {
+    fe.camera_ubo_f32[0] = vp.x.x
+    fe.camera_ubo_f32[1] = vp.x.y
+    fe.camera_ubo_f32[2] = vp.x.z
+    fe.camera_ubo_f32[3] = vp.x.w
+    fe.camera_ubo_f32[4] = vp.y.x
+    fe.camera_ubo_f32[5] = vp.y.y
+    fe.camera_ubo_f32[6] = vp.y.z
+    fe.camera_ubo_f32[7] = vp.y.w
+    fe.camera_ubo_f32[8] = vp.z.x
+    fe.camera_ubo_f32[9] = vp.z.y
+    fe.camera_ubo_f32[10] = vp.z.z
+    fe.camera_ubo_f32[11] = vp.z.w
+    fe.camera_ubo_f32[12] = vp.w.x
+    fe.camera_ubo_f32[13] = vp.w.y
+    fe.camera_ubo_f32[14] = vp.w.z
+    fe.camera_ubo_f32[15] = vp.w.w
+    list.clear(mut fe.camera_ubo_bytes)
+    for i in 0u64 .. 16u64 {
+        put_f32_le_within(mut fe.camera_ubo_bytes, fe.camera_ubo_f32[i])
+    }
+}
+
+// A6 Late-Latched Camera Update: overwrites ONLY the 64-byte view UBO (`camera_ubo_f32` and
+// `camera_ubo_bytes`) relative to the frame's fixed `cam_chunk_origin_m`, ready to pass straight
+// into `hgfx_frame_latch_and_submit` without re-encoding a single command byte! (`bound bytes 0`).
+pub fn latch_late_view(mut fe: FrameEncoderState, yaw_rad: f32, pitch_rad: f32,
+    pos_m: math3d.Vec3) {
+    let cam_local = math3d.vec3.sub(pos_m, fe.cam_chunk_origin_m)
+    let vp = compute_reverse_z_view_proj(cam_local, yaw_rad, pitch_rad, fe.last_fov_y_deg,
+        fe.last_aspect, fe.last_z_near, fe.last_z_far)
+    write_camera_ubo_mat4(mut fe, vp)
+    fe.late_latches += 1u64
+}
+
+fn normalize_plane(a: f32, b: f32, c: f32, d: f32) -> math3d.Vec4 noalloc {
+    let len = float.sqrt(a * a + b * b + c * c)
+    if float.gt(len, 1.0e-7f32) {
+        let inv = 1.0f32 / len
+        math3d.vec4.new(a * inv, b * inv, c * inv, d * inv)
+    } else {
+        math3d.vec4.new(0.0f32, 1.0f32, 0.0f32, 0.0f32)
+    }
+}
+
+// Writes the 128-byte widened-frustum `CullUniforms` matching `shaders/common.slang` lines 53-60.
+fn write_cull_uniforms(mut fe: FrameEncoderState, wide_vp: math3d.Mat4, cam_local: math3d.Vec3,
+    block_count: u32) {
+    // Gribb-Hartmann inward planes for reverse-Z [0, 1] clip depth (`-w<=x<=w, -w<=y<=w, 0<=z<=w`).
+    let p_left = normalize_plane(wide_vp.x.w + wide_vp.x.x, wide_vp.y.w + wide_vp.y.x, wide_vp.z.w +
+        wide_vp.z.x, wide_vp.w.w + wide_vp.w.x)
+    let p_right = normalize_plane(wide_vp.x.w - wide_vp.x.x, wide_vp.y.w - wide_vp.y.x,
+        wide_vp.z.w - wide_vp.z.x, wide_vp.w.w - wide_vp.w.x)
+    let p_bottom = normalize_plane(wide_vp.x.w + wide_vp.x.y, wide_vp.y.w + wide_vp.y.y,
+        wide_vp.z.w + wide_vp.z.y, wide_vp.w.w + wide_vp.w.y)
+    let p_top = normalize_plane(wide_vp.x.w - wide_vp.x.y, wide_vp.y.w - wide_vp.y.y, wide_vp.z.w -
+        wide_vp.z.y, wide_vp.w.w - wide_vp.w.y)
+    let p_near = normalize_plane(wide_vp.x.w - wide_vp.x.z, wide_vp.y.w - wide_vp.y.z, wide_vp.z.w -
+        wide_vp.z.z, wide_vp.w.w - wide_vp.w.z)
+    let p_far = normalize_plane(wide_vp.x.z, wide_vp.y.z, wide_vp.z.z, wide_vp.w.z)
+    let planes: Inline[math3d.Vec4, 6] =[p_left, p_right, p_bottom, p_top, p_near, p_far]
+    list.clear(mut fe.cull_ubo_bytes)
+    for i in 0u64 .. 6u64 {
+        let p = planes[i]
+        put_f32_le_within(mut fe.cull_ubo_bytes, p.x)
+        put_f32_le_within(mut fe.cull_ubo_bytes, p.y)
+        put_f32_le_within(mut fe.cull_ubo_bytes, p.z)
+        put_f32_le_within(mut fe.cull_ubo_bytes, p.w)
+    }
+    put_f32_le_within(mut fe.cull_ubo_bytes, cam_local.x)
+    put_f32_le_within(mut fe.cull_ubo_bytes, cam_local.y)
+    put_f32_le_within(mut fe.cull_ubo_bytes, cam_local.z)
+    put_f32_le_within(mut fe.cull_ubo_bytes, 1.0f32)
+    put_u32_le_within(mut fe.cull_ubo_bytes, block_count)
+    put_u32_le_within(mut fe.cull_ubo_bytes, 0u32)
+    put_u32_le_within(mut fe.cull_ubo_bytes, 0u32)
+    put_u32_le_within(mut fe.cull_ubo_bytes, 0u32)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Low-Level `hgfx_cmd_*` Binary Packet Emitters (Exact `c/hgfx_cmd.c` Layout, `noalloc`)
+// ---------------------------------------------------------------------------------------------
+pub fn pack_render_flags(
+    color_load: u32,
+    color_store: u32,
+    depth_load: u32,
+    depth_store: u32,
+    sample_count: u32,
+) -> u32 noalloc {
+    (color_load & 3u32) | ((color_store & 3u32) << 2u32) | ((depth_load & 3u32) << 4u32) |
+        ((depth_store & 3u32) << 6u32) | ((sample_count & 15u32) << 8u32)
+}
+
+fn put_u16_le_within(mut out: Bytes, v: u16) noalloc {
+    let _ = list.push_within(mut out, int.truncate(v & 0xFFu16))
+    let _ = list.push_within(mut out, int.truncate((v >> 8u16) & 0xFFu16))
+}
+
+fn put_u64_le_within(mut out: Bytes, v: u64) noalloc {
+    put_u32_le_within(mut out, int.truncate(v & 0xFFFFFFFFu64))
+    put_u32_le_within(mut out, int.truncate(v >> 32u64))
+}
+
+pub fn cmd_barrier(
+    mut buf: Bytes,
+    flags: u32,
+    src_stage: u32,
+    dst_stage: u32,
+    src_access: u32,
+    dst_access: u32,
+) noalloc {
+    put_u16_le_within(mut buf, HGFX_OP_BARRIER)
+    put_u16_le_within(mut buf, 24u16)
+    put_u32_le_within(mut buf, flags)
+    put_u32_le_within(mut buf, src_stage)
+    put_u32_le_within(mut buf, dst_stage)
+    put_u32_le_within(mut buf, src_access)
+    put_u32_le_within(mut buf, dst_access)
+}
+
+// Matches `c/hgfx_cmd.c` lines 76-83 (pad at offset 12 so `src_off` is 8-byte aligned at 16).
+pub fn cmd_copy_buffer(
+    mut buf: Bytes,
+    src_buf: u32,
+    dst_buf: u32,
+    src_off: u64,
+    dst_off: u64,
+    size: u64,
+) noalloc {
+    put_u16_le_within(mut buf, HGFX_OP_COPY_BUFFER)
+    put_u16_le_within(mut buf, 40u16)
+    put_u32_le_within(mut buf, src_buf)
+    put_u32_le_within(mut buf, dst_buf)
+    put_u32_le_within(mut buf, 0u32)
+    put_u64_le_within(mut buf, src_off)
+    put_u64_le_within(mut buf, dst_off)
+    put_u64_le_within(mut buf, size)
+}
+
+pub fn cmd_fill_zero(mut buf: Bytes, dst_buf: u32, dst_off: u64, size: u64) noalloc {
+    put_u16_le_within(mut buf, HGFX_OP_FILL_ZERO)
+    put_u16_le_within(mut buf, 24u16)
+    put_u32_le_within(mut buf, dst_buf)
+    put_u64_le_within(mut buf, dst_off)
+    put_u64_le_within(mut buf, size)
+}
+
+pub fn cmd_bind_compute(mut buf: Bytes, pso_id: u32) noalloc {
+    put_u16_le_within(mut buf, HGFX_OP_BIND_COMPUTE)
+    put_u16_le_within(mut buf, 8u16)
+    put_u32_le_within(mut buf, pso_id)
+}
+
+pub fn cmd_push_const(mut buf: Bytes, stage_mask: u16, offset: u8, data: Bytes) -> bool noalloc {
+    let dlen = list.len(data)
+    let off64: u64 = int.widen(offset)
+    if dlen > 128u64 || off64 + dlen > 128u64 {
+        return false
+    }
+    let pkt_size: u64 = (8u64 + dlen + 7u64) & 0xFFFFFFFFFFFFFFF8u64
+    if list.len(buf) + pkt_size > list.capacity(buf) {
+        return false
+    }
+    put_u16_le_within(mut buf, HGFX_OP_PUSH_CONST)
+    put_u16_le_within(mut buf, int.truncate(pkt_size))
+    put_u16_le_within(mut buf, stage_mask)
+    let _ = list.push_within(mut buf, offset)
+    let _ = list.push_within(mut buf, int.truncate(dlen))
+    for i in 0u64 .. dlen {
+        let _ = list.push_within(mut buf, data[i])
+    }
+    let pad = pkt_size - (8u64 + dlen)
+    for _ in 0u64 .. pad {
+        let _ = list.push_within(mut buf, 0u8)
+    }
+    true
+}
+
+pub fn cmd_dispatch(mut buf: Bytes, gx: u32, gy: u32, gz: u32) noalloc {
+    put_u16_le_within(mut buf, HGFX_OP_DISPATCH)
+    put_u16_le_within(mut buf, 16u16)
+    put_u32_le_within(mut buf, gx)
+    put_u32_le_within(mut buf, gy)
+    put_u32_le_within(mut buf, gz)
+}
+
+pub fn cmd_dispatch_indirect(mut buf: Bytes, buf_id: u32, offset: u64) noalloc {
+    put_u16_le_within(mut buf, HGFX_OP_DISPATCH_INDIRECT)
+    put_u16_le_within(mut buf, 16u16)
+    put_u32_le_within(mut buf, buf_id)
+    put_u64_le_within(mut buf, offset)
+}
+
+pub fn cmd_begin_render(
+    mut buf: Bytes,
+    color_tex: u32,
+    resolve_tex: u32,
+    depth_tex: u32,
+    load_store_flags: u32,
+    clear_r: f32,
+    clear_g: f32,
+    clear_b: f32,
+    clear_a: f32,
+    clear_depth: f32,
+    render_w: u16,
+    render_h: u16,
+) noalloc {
+    put_u16_le_within(mut buf, HGFX_OP_BEGIN_RENDER)
+    put_u16_le_within(mut buf, 48u16)
+    put_u32_le_within(mut buf, color_tex)
+    put_u32_le_within(mut buf, resolve_tex)
+    put_u32_le_within(mut buf, depth_tex)
+    put_u32_le_within(mut buf, load_store_flags)
+    put_f32_le_within(mut buf, clear_r)
+    put_f32_le_within(mut buf, clear_g)
+    put_f32_le_within(mut buf, clear_b)
+    put_f32_le_within(mut buf, clear_a)
+    put_f32_le_within(mut buf, clear_depth)
+    put_u16_le_within(mut buf, render_w)
+    put_u16_le_within(mut buf, render_h)
+    put_u32_le_within(mut buf, 0u32)
+}
+
+pub fn cmd_set_dynamic_state(
+    mut buf: Bytes,
+    state_mask: u32,
+    vp_x: f32,
+    vp_y: f32,
+    vp_w: f32,
+    vp_h: f32,
+    sc_x: i32,
+    sc_y: i32,
+    sc_w: u32,
+    sc_h: u32,
+    cull_front_flags: u32,
+    depth_bias_const: f32,
+) noalloc {
+    put_u16_le_within(mut buf, HGFX_OP_SET_DYNAMIC_STATE)
+    put_u16_le_within(mut buf, 48u16)
+    put_u32_le_within(mut buf, state_mask)
+    put_f32_le_within(mut buf, vp_x)
+    put_f32_le_within(mut buf, vp_y)
+    put_f32_le_within(mut buf, vp_w)
+    put_f32_le_within(mut buf, vp_h)
+    put_i32_le_within(mut buf, sc_x)
+    put_i32_le_within(mut buf, sc_y)
+    put_u32_le_within(mut buf, sc_w)
+    put_u32_le_within(mut buf, sc_h)
+    put_u32_le_within(mut buf, cull_front_flags)
+    put_f32_le_within(mut buf, depth_bias_const)
+}
+
+pub fn cmd_bind_graphics(mut buf: Bytes, pso_id: u32) noalloc {
+    put_u16_le_within(mut buf, HGFX_OP_BIND_GRAPHICS)
+    put_u16_le_within(mut buf, 8u16)
+    put_u32_le_within(mut buf, pso_id)
+}
+
+pub fn cmd_bind_index(mut buf: Bytes, buf_id: u32, offset: u64, index_type: u32) noalloc {
+    put_u16_le_within(mut buf, HGFX_OP_BIND_INDEX)
+    put_u16_le_within(mut buf, 24u16)
+    put_u32_le_within(mut buf, buf_id)
+    put_u64_le_within(mut buf, offset)
+    put_u32_le_within(mut buf, index_type)
+    put_u32_le_within(mut buf, 0u32)
+}
+
+pub fn cmd_draw_indexed(
+    mut buf: Bytes,
+    index_count: u32,
+    instance_count: u32,
+    first_index: u32,
+    vertex_offset: i32,
+    first_instance: u32,
+) noalloc {
+    put_u16_le_within(mut buf, HGFX_OP_DRAW_INDEXED)
+    put_u16_le_within(mut buf, 24u16)
+    put_u32_le_within(mut buf, index_count)
+    put_u32_le_within(mut buf, instance_count)
+    put_u32_le_within(mut buf, first_index)
+    put_i32_le_within(mut buf, vertex_offset)
+    put_u32_le_within(mut buf, first_instance)
+}
+
+pub fn cmd_draw_indexed_indirect(
+    mut buf: Bytes,
+    buf_id: u32,
+    offset: u64,
+    draw_count: u32,
+    stride: u32,
+) noalloc {
+    put_u16_le_within(mut buf, HGFX_OP_DRAW_INDEXED_INDIRECT)
+    put_u16_le_within(mut buf, 24u16)
+    put_u32_le_within(mut buf, buf_id)
+    put_u64_le_within(mut buf, offset)
+    put_u32_le_within(mut buf, draw_count)
+    put_u32_le_within(mut buf, stride)
+}
+
+pub fn cmd_draw_indexed_indirect_count(
+    mut buf: Bytes,
+    draw_buf: u32,
+    draw_off: u64,
+    count_buf: u32,
+    max_draws: u32,
+    count_off: u64,
+    stride: u32,
+) noalloc {
+    put_u16_le_within(mut buf, HGFX_OP_DRAW_INDEXED_INDIRECT_COUNT)
+    put_u16_le_within(mut buf, 40u16)
+    put_u32_le_within(mut buf, draw_buf)
+    put_u64_le_within(mut buf, draw_off)
+    put_u32_le_within(mut buf, count_buf)
+    put_u32_le_within(mut buf, max_draws)
+    put_u64_le_within(mut buf, count_off)
+    put_u32_le_within(mut buf, stride)
+    put_u32_le_within(mut buf, 0u32)
+}
+
+pub fn cmd_end_render(mut buf: Bytes) noalloc {
+    put_u16_le_within(mut buf, HGFX_OP_END_RENDER)
+    put_u16_le_within(mut buf, 8u16)
+    put_u32_le_within(mut buf, 0u32)
+}
+
+pub fn cmd_timestamp(mut buf: Bytes, query_slot: u32) noalloc {
+    put_u16_le_within(mut buf, HGFX_OP_TIMESTAMP)
+    put_u16_le_within(mut buf, 8u16)
+    put_u32_le_within(mut buf, query_slot)
+}
+
+pub fn cmd_copy_texture_to_buffer(
+    mut buf: Bytes,
+    src_tex: u32,
+    dst_buf: u32,
+    mip_layer: u32,
+    dst_off: u64,
+    width: u32,
+    height: u32,
+) noalloc {
+    put_u16_le_within(mut buf, HGFX_OP_COPY_TEXTURE_TO_BUFFER)
+    put_u16_le_within(mut buf, 32u16)
+    put_u32_le_within(mut buf, src_tex)
+    put_u32_le_within(mut buf, dst_buf)
+    put_u32_le_within(mut buf, mip_layer)
+    put_u64_le_within(mut buf, dst_off)
+    put_u32_le_within(mut buf, width)
+    put_u32_le_within(mut buf, height)
+}
+
+pub fn cmd_draw_sdf_decals(
+    mut buf: Bytes,
+    pso_id: u32,
+    decal_buf_id: u32,
+    atlas_tex_id: u32,
+    camera_ubo_id: u32,
+    camera_ubo_off: u32,
+    index_buf_id: u32,
+    first_decal: u32,
+    decal_count: u32,
+    depth_bias_const: f32,
+    depth_bias_slope: f32,
+    sampler_id: u32,
+) noalloc {
+    put_u16_le_within(mut buf, HGFX_OP_DRAW_SDF_DECALS)
+    put_u16_le_within(mut buf, 48u16)
+    put_u32_le_within(mut buf, pso_id)
+    put_u32_le_within(mut buf, decal_buf_id)
+    put_u32_le_within(mut buf, atlas_tex_id)
+    put_u32_le_within(mut buf, camera_ubo_id)
+    put_u32_le_within(mut buf, camera_ubo_off)
+    put_u32_le_within(mut buf, index_buf_id)
+    put_u32_le_within(mut buf, first_decal)
+    put_u32_le_within(mut buf, decal_count)
+    put_f32_le_within(mut buf, depth_bias_const)
+    put_f32_le_within(mut buf, depth_bias_slope)
+    put_u32_le_within(mut buf, sampler_id)
+}
+
+// ---------------------------------------------------------------------------------------------
+// `ui_im` 24-Byte -> `gfx` 20-Byte Vertex Repack (`bound bytes 0`)
+// ---------------------------------------------------------------------------------------------
+pub fn ui_im_mode_to_gfx_mode(ui_mode: u32) -> u32 noalloc {
+    if ui_mode == ui_im.PIPELINE_BITMAP_TEXT {
+        1u32
+    } else if ui_mode == ui_im.PIPELINE_SDF_TEXT {
+        2u32
+    } else {
+        0u32
+    }
+}
+
+pub fn pack_ui_im_vertices_20b(dl: ui_im.DrawList, mut out: Bytes) -> u32 {
+    list.clear(mut out)
+    let nv: u64 = int.widen(dl.vertex_count)
+    let mut written: u32 = 0u32
+    for vi in 0u64 .. nv {
+        if list.len(out) + UI_VERTEX_20B_BYTES > list.capacity(out) {
+            break
+        }
+        let src_off = vi * ui_im.VERTEX_STRIDE
+        // Copy 20 bytes: pos_x, pos_y, uv_x, uv_y, color_rgba (drops trailing 4-byte flags).
+        put_u32_le_within(mut out, list.word_le(dl.vertices, src_off))
+        put_u32_le_within(mut out, list.word_le(dl.vertices, src_off + 4u64))
+        put_u32_le_within(mut out, list.word_le(dl.vertices, src_off + 8u64))
+        put_u32_le_within(mut out, list.word_le(dl.vertices, src_off + 12u64))
+        put_u32_le_within(mut out, list.word_le(dl.vertices, src_off + 16u64))
+        written += 1u32
+    }
+    written
+}
+
+fn clamp_scissor_i32(v: f32, hi: i32) -> i32 noalloc {
+    let r: Result[i32, FloatError] = float.to_int(float.floor(v))
+    let iv = match r {
+        Ok(x) => x,
+        Error(_) => 0i32,
+    }
+    if iv < 0i32 {
+        0i32
+    } else if iv > hi {
+        hi
+    } else {
+        iv
+    }
+}
+
+fn clamp_scissor_u32(v: f32, hi: u32) -> u32 noalloc {
+    let r: Result[i32, FloatError] = float.to_int(float.round(v))
+    let iv = match r {
+        Ok(x) => x,
+        Error(_) => 0i32,
+    }
+    if iv <= 0i32 {
+        0u32
+    } else {
+        let u: u32 = int.narrow(iv)
+        if u > hi {
+            hi
+        } else {
+            u
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Complete Frame Encoder (`bound bytes 0`, Zero Heap Allocations per Frame)
+// ---------------------------------------------------------------------------------------------
+pub fn encode_frame(
+    mut fe: FrameEncoderState,
+    pool: ChunkPagePool,
+    mut sb: SceneBuffers,
+    cam: CameraParams,
+    iv: client_core.InterpView,
+    roster: SoldierRosterMeta,
+    bf: vehicles.Battlefield,
+    wpn: game_rules.WeaponStateRow,
+    layout: conquest_map.ConquestMapLayout,
+    hud_dl: ui_im.DrawList,
+    render_w: u16,
+    render_h: u16,
+) -> u64 {
+    list.clear(mut fe.cmd_buf)
+    // 1. Camera-chunk integer subtraction + reverse-Z view-projection + widened cull frustum.
+    fe.cam_chunk = camera_chunk_for_pos(cam.pos_m)
+    fe.cam_chunk_origin_m = chunk_origin_meters(fe.cam_chunk)
+    fe.last_fov_y_deg = cam.fov_y_deg
+    fe.last_aspect = cam.aspect
+    fe.last_z_near = cam.z_near
+    fe.last_z_far = cam.z_far
+    let cam_local = math3d.vec3.sub(cam.pos_m, fe.cam_chunk_origin_m)
+    let vp = compute_reverse_z_view_proj(cam_local, cam.yaw_rad, cam.pitch_rad, cam.fov_y_deg,
+        cam.aspect, cam.z_near, cam.z_far)
+    write_camera_ubo_mat4(mut fe, vp)
+    let wide_deg = cam.fov_y_deg + cam.cull_widen_rad * (180.0f32 / math3d.PI) * 2.0f32
+    let wide_vp = compute_reverse_z_view_proj(cam_local, cam.yaw_rad, cam.pitch_rad, wide_deg,
+        cam.aspect, cam.z_near, cam.z_far)
+    // 2. Build camera-chunk-relative voxel BlockDescs, instanced meshes, SDF decals & 20 B HUD verts.
+    let block_count = pool_emit_block_descs_relative(pool, fe.cam_chunk, mut fe.block_desc_bytes)
+    fe.block_count = block_count
+    write_cull_uniforms(mut fe, wide_vp, cam_local, block_count)
+    scene_begin_frame(mut sb)
+    let _ = scene_pack_soldiers(mut sb, iv, roster, fe.cam_chunk_origin_m)
+    let _ = scene_pack_vehicles_and_rubble(mut sb, bf, fe.cam_chunk_origin_m)
+    let _ = scene_pack_viewmodel(mut sb, wpn, cam_local, cam.yaw_rad, cam.pitch_rad)
+    let _ = scene_pack_sdf_decals(mut sb, layout, fe.cam_chunk_origin_m)
+    scene_finalize_uploads(mut sb)
+    fe.ui_vertex_count = pack_ui_im_vertices_20b(hud_dl, mut fe.ui_vertices_20b)
+    // 3. Emit exact `hgfx_frame_encode` binary command stream.
+    let r = fe.res
+    let rw_f: f32 = float.from_int(render_w)
+    let rh_f: f32 = float.from_int(render_h)
+    let rw_u32: u32 = int.widen(render_w)
+    let rh_u32: u32 = int.widen(render_h)
+    let rw_i32: i32 = int.widen(render_w)
+    let rh_i32: i32 = int.widen(render_h)
+    cmd_timestamp(mut fe.cmd_buf, 0u32)
+    cmd_barrier(mut fe.cmd_buf, HGFX_BARRIER_TRANSFER_TO_SHADER, 0u32, 0u32, 0u32, 0u32)
+    // 3a. P4 Compute Frustum/Face Cull Pass (`cs_voxel_cull`).
+    if block_count > 0u32 {
+        cmd_fill_zero(mut fe.cmd_buf, r.indirect_buf_id, 0u64, DRAW_INDIRECT_ARGS_BYTES)
+        cmd_barrier(mut fe.cmd_buf, HGFX_BARRIER_TRANSFER_TO_SHADER, 0u32, 0u32, 0u32, 0u32)
+        cmd_bind_compute(mut fe.cmd_buf, r.pso_voxel_cull)
+        list.clear(mut fe.push_scratch)
+        put_u32_le_within(mut fe.push_scratch, r.blocks_buf_id)
+        put_u32_le_within(mut fe.push_scratch, r.cull_ubo_buf_id)
+        put_u32_le_within(mut fe.push_scratch, r.visible_buf_id)
+        put_u32_le_within(mut fe.push_scratch, r.indirect_buf_id)
+        put_u32_le_within(mut fe.push_scratch, block_count)
+        put_u32_le_within(mut fe.push_scratch, 0u32)
+        put_u32_le_within(mut fe.push_scratch, 0u32)
+        put_u32_le_within(mut fe.push_scratch, 0u32)
+        let _ = cmd_push_const(mut fe.cmd_buf, HGFX_STAGE_COMPUTE, 0u8, fe.push_scratch)
+        let groups_x = (block_count + 63u32) / 64u32
+        cmd_dispatch(mut fe.cmd_buf, groups_x, 1u32, 1u32)
+        cmd_barrier(mut fe.cmd_buf, HGFX_BARRIER_COMPUTE_TO_DRAW, 0u32, 0u32, 0u32, 0u32)
+    }
+    // 3b. Main 3D Forward Render Pass (A5: 4x MSAA memoryless color + reverse-Z D32 depth clear 0.0).
+    let flags_3d = pack_render_flags(
+        HGFX_LOAD_CLEAR,
+        HGFX_STORE_RESOLVE,
+        HGFX_LOAD_CLEAR,
+        HGFX_STORE_DONT_CARE,
+        4u32,
+    )
+    // Industrial Works sunlit Nordic sky clear (`#D8E4EE`), reverse-Z far clear `0.0`.
+    cmd_begin_render(
+        mut fe.cmd_buf,
+        r.msaa_color_tex_id,
+        HGFX_TEX_ID_SWAPCHAIN,
+        r.msaa_depth_tex_id,
+        flags_3d,
+        0.847f32,
+        0.894f32,
+        0.933f32,
+        1.0f32,
+        0.0f32,
+        render_w,
+        render_h,
+    )
+    cmd_set_dynamic_state(
+        mut fe.cmd_buf,
+        HGFX_DYN_VIEWPORT | HGFX_DYN_SCISSOR,
+        0.0f32,
+        0.0f32,
+        rw_f,
+        rh_f,
+        0i32,
+        0i32,
+        rw_u32,
+        rh_u32,
+        0u32,
+        0.0f32,
+    )
+    // Pass 1: P4 Paged Single Instanced Voxel Draw (`voxel_forward.slang`, `VoxelPush` 32 B).
+    if block_count > 0u32 {
+        cmd_bind_graphics(mut fe.cmd_buf, r.pso_voxel_opaque)
+        list.clear(mut fe.push_scratch)
+        put_u32_le_within(mut fe.push_scratch, r.visible_buf_id)
+        put_u32_le_within(mut fe.push_scratch, r.quad_pool_buf_id)
+        put_u32_le_within(mut fe.push_scratch, r.camera_ubo_buf_id)
+        put_u32_le_within(mut fe.push_scratch, r.camera_ubo_offset)
+        put_f32_le_within(mut fe.push_scratch, 0.45f32)
+        put_f32_le_within(mut fe.push_scratch, 0.80f32)
+        put_f32_le_within(mut fe.push_scratch, 0.39f32)
+        put_f32_le_within(mut fe.push_scratch, 0.38f32)
+        let _ = cmd_push_const(
+            mut fe.cmd_buf,
+            HGFX_STAGE_VERTEX | HGFX_STAGE_FRAGMENT,
+            0u8,
+            fe.push_scratch,
+        )
+        cmd_bind_index(mut fe.cmd_buf, r.quad_index_buf_id, 0u64, HGFX_INDEX_U16)
+        cmd_draw_indexed_indirect(mut fe.cmd_buf, r.indirect_buf_id, 0u64, 1u32, 20u32)
+    }
+    // Pass 2: Instanced Soldiers (up to 254), Vehicles, Box3D Rubble (up to 64), and Viewmodel.
+    let total_inst: u32 = int.truncate(list.len(sb.instances))
+    if total_inst > 0u32 {
+        cmd_bind_graphics(mut fe.cmd_buf, r.pso_instanced_mesh)
+        list.clear(mut fe.push_scratch)
+        put_u32_le_within(mut fe.push_scratch, r.instance_buf_id)
+        put_u32_le_within(mut fe.push_scratch, r.material_lut_buf_id)
+        put_u32_le_within(mut fe.push_scratch, r.camera_ubo_buf_id)
+        put_u32_le_within(mut fe.push_scratch, r.camera_ubo_offset)
+        put_u32_le_within(mut fe.push_scratch, total_inst)
+        put_f32_le_within(mut fe.push_scratch, sb.muzzle_light.intensity)
+        put_f32_le_within(mut fe.push_scratch, sb.muzzle_light.pos_rel_m.x)
+        put_f32_le_within(mut fe.push_scratch, sb.muzzle_light.pos_rel_m.z)
+        let _ = cmd_push_const(
+            mut fe.cmd_buf,
+            HGFX_STAGE_VERTEX | HGFX_STAGE_FRAGMENT,
+            0u8,
+            fe.push_scratch,
+        )
+        cmd_bind_index(mut fe.cmd_buf, r.mesh_index_buf_id, 0u64, HGFX_INDEX_U16)
+        if sb.soldier_count > 0u32 {
+            // Faceted low-poly soldier mesh slice (96 indices / 32 tris per faceted rig).
+            cmd_draw_indexed(mut fe.cmd_buf, 96u32, sb.soldier_count, 0u32, 0i32, sb.soldier_first)
+        }
+        if sb.vehicle_count > 0u32 {
+            cmd_draw_indexed(mut fe.cmd_buf, 144u32, sb.vehicle_count, 96u32, 0i32,
+                sb.vehicle_first)
+        }
+        if sb.rubble_count > 0u32 {
+            // Box3D unit cube (36 indices / 12 tris).
+            cmd_draw_indexed(mut fe.cmd_buf, 36u32, sb.rubble_count, 240u32, 0i32, sb.rubble_first)
+        }
+        if sb.viewmodel_count > 0u32 {
+            cmd_draw_indexed(mut fe.cmd_buf, 72u32, sb.viewmodel_count, 276u32, 0i32,
+                sb.viewmodel_first)
+        }
+    }
+    // Pass 3: Projected SDF Stencil Decals (`HGFX_OP_DRAW_SDF_DECALS`, over memoryless depth).
+    if sb.decal_count > 0u32 {
+        cmd_draw_sdf_decals(
+            mut fe.cmd_buf,
+            r.pso_sdf_decal,
+            r.decal_buf_id,
+            r.sdf_decal_atlas_tex_id,
+            r.camera_ubo_buf_id,
+            r.camera_ubo_offset,
+            r.quad_index_buf_id,
+            0u32,
+            sb.decal_count,
+            1.0f32,
+            2.0f32,
+            r.linear_sampler_id,
+        )
+    }
+    cmd_end_render(mut fe.cmd_buf)
+    // 3c. 2D `client_hud` `ui_im` Overlay Pass (`shaders/ui_im.slang`, `UiPush` 32 B).
+    if hud_dl.command_count > 0u32 && fe.ui_vertex_count > 0u32 {
+        let flags_ui = pack_render_flags(
+            HGFX_LOAD_LOAD,
+            HGFX_STORE_STORE,
+            HGFX_LOAD_DONT_CARE,
+            HGFX_STORE_DONT_CARE,
+            1u32,
+        )
+        cmd_begin_render(
+            mut fe.cmd_buf,
+            HGFX_TEX_ID_SWAPCHAIN,
+            HGFX_TEX_ID_NONE,
+            HGFX_TEX_ID_NONE,
+            flags_ui,
+            0.0f32,
+            0.0f32,
+            0.0f32,
+            0.0f32,
+            0.0f32,
+            render_w,
+            render_h,
+        )
+        cmd_bind_graphics(mut fe.cmd_buf, r.pso_ui_im)
+        cmd_bind_index(mut fe.cmd_buf, r.ui_index_buf_id, 0u64, HGFX_INDEX_U32)
+        let inv_w = if float.gt(rw_f, 0.0f32) {
+            1.0f32 / rw_f
+        } else {
+            0.0f32
+        }
+        let inv_h = if float.gt(rh_f, 0.0f32) {
+            1.0f32 / rh_f
+        } else {
+            0.0f32
+        }
+        let n_ui_cmds: u64 = int.widen(hud_dl.command_count)
+        for ci in 0u64 .. n_ui_cmds {
+            let uc = ui_im.draw.read_command(hud_dl, ci)
+            let sc_x = clamp_scissor_i32(uc.clip.x, rw_i32)
+            let sc_y = clamp_scissor_i32(uc.clip.y, rh_i32)
+            let sc_w = clamp_scissor_u32(uc.clip.w, rw_u32)
+            let sc_h = clamp_scissor_u32(uc.clip.h, rh_u32)
+            cmd_set_dynamic_state(
+                mut fe.cmd_buf,
+                HGFX_DYN_VIEWPORT | HGFX_DYN_SCISSOR,
+                0.0f32,
+                0.0f32,
+                rw_f,
+                rh_f,
+                sc_x,
+                sc_y,
+                sc_w,
+                sc_h,
+                0u32,
+                0.0f32,
+            )
+            let tex_id = if uc.texture_id == ui_im.TEXTURE_BITMAP_FONT {
+                r.ui_font_tex_id
+            } else {
+                r.ui_solid_tex_id
+            }
+            let gfx_mode = ui_im_mode_to_gfx_mode(uc.pipeline_mode)
+            list.clear(mut fe.push_scratch)
+            put_u32_le_within(mut fe.push_scratch, r.ui_vertex_buf_id)
+            put_u32_le_within(mut fe.push_scratch, tex_id)
+            put_u32_le_within(mut fe.push_scratch, r.linear_sampler_id)
+            put_u32_le_within(mut fe.push_scratch, gfx_mode)
+            put_f32_le_within(mut fe.push_scratch, inv_w)
+            put_f32_le_within(mut fe.push_scratch, inv_h)
+            put_f32_le_within(mut fe.push_scratch, 0.5f32)
+            put_f32_le_within(mut fe.push_scratch, 0.06f32)
+            let _ = cmd_push_const(
+                mut fe.cmd_buf,
+                HGFX_STAGE_VERTEX | HGFX_STAGE_FRAGMENT,
+                0u8,
+                fe.push_scratch,
+            )
+            cmd_draw_indexed(mut fe.cmd_buf, uc.index_count, 1u32, uc.first_index, 0i32, 0u32)
+        }
+        cmd_end_render(mut fe.cmd_buf)
+    }
+    cmd_timestamp(mut fe.cmd_buf, 1u32)
+    fe.frames_encoded += 1u64
+    list.len(fe.cmd_buf)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Zero-Alloc Binary Command Stream Validator (Exact Mirror of `c/hgfx_cmd.c::hgfx_cmd_decode`)
+// ---------------------------------------------------------------------------------------------
+pub type StreamValidation: cross {
+    packet_count: u32,
+    render_passes: u32,
+    dispatches: u32,
+    draws_indexed: u32,
+    draws_indirect: u32,
+    sdf_decal_draws: u32,
+    sdf_decals_total: u32,
+    barriers: u32,
+    push_consts: u32,
+    total_bytes: u64,
+}
+
+pub fn validate_hgfx_stream(stream: Bytes) -> Result[StreamValidation, u32] noalloc {
+    let total = list.len(stream)
+    if (total & 7u64) != 0u64 {
+        return Error(VALIDATE_ERR_UNALIGNED_LEN)
+    }
+    let mut pos: u64 = 0u64
+    let mut packets: u32 = 0u32
+    let mut render_passes: u32 = 0u32
+    let mut in_render = false
+    let mut dispatches: u32 = 0u32
+    let mut draws_indexed: u32 = 0u32
+    let mut draws_indirect: u32 = 0u32
+    let mut sdf_decal_draws: u32 = 0u32
+    let mut sdf_decals_total: u32 = 0u32
+    let mut barriers: u32 = 0u32
+    let mut push_consts: u32 = 0u32
+    while pos < total {
+        if total - pos < 8u64 {
+            return Error(VALIDATE_ERR_TRUNCATED_HDR)
+        }
+        let op: u16 = list.word_le(stream, pos)
+        let sz16: u16 = list.word_le(stream, pos + 2u64)
+        let sz: u64 = int.widen(sz16)
+        if sz < 8u64 || (sz & 7u64) != 0u64 || sz > total - pos {
+            return Error(VALIDATE_ERR_BAD_PKT_SIZE)
+        }
+        if op == HGFX_OP_BARRIER {
+            if sz != 24u64 {
+                return Error(VALIDATE_ERR_BAD_PKT_SIZE)
+            }
+            barriers += 1u32
+        } else if op == HGFX_OP_COPY_BUFFER {
+            if sz != 40u64 {
+                return Error(VALIDATE_ERR_BAD_PKT_SIZE)
+            }
+        } else if op == HGFX_OP_FILL_ZERO {
+            if sz != 24u64 {
+                return Error(VALIDATE_ERR_BAD_PKT_SIZE)
+            }
+        } else if op == HGFX_OP_BIND_COMPUTE || op == HGFX_OP_BIND_GRAPHICS {
+            if sz != 8u64 {
+                return Error(VALIDATE_ERR_BAD_PKT_SIZE)
+            }
+        } else if op == HGFX_OP_PUSH_CONST {
+            let p_off: u64 = int.widen(stream[pos + 6u64])
+            let p_len: u64 = int.widen(stream[pos + 7u64])
+            let expected: u64 = (8u64 + p_len + 7u64) & 0xFFFFFFFFFFFFFFF8u64
+            if p_len > 128u64 || p_off + p_len > 128u64 || sz != expected {
+                return Error(VALIDATE_ERR_PUSH_CONST_RANGE)
+            }
+            push_consts += 1u32
+        } else if op == HGFX_OP_DISPATCH || op == HGFX_OP_DISPATCH_INDIRECT {
+            if sz != 16u64 {
+                return Error(VALIDATE_ERR_BAD_PKT_SIZE)
+            }
+            dispatches += 1u32
+        } else if op == HGFX_OP_BEGIN_RENDER {
+            if sz != 48u64 {
+                return Error(VALIDATE_ERR_BAD_PKT_SIZE)
+            }
+            if in_render {
+                return Error(VALIDATE_ERR_UNBALANCED_RENDER)
+            }
+            in_render = true
+            render_passes += 1u32
+        } else if op == HGFX_OP_SET_DYNAMIC_STATE {
+            if sz != 48u64 {
+                return Error(VALIDATE_ERR_BAD_PKT_SIZE)
+            }
+        } else if op == HGFX_OP_BIND_INDEX {
+            if sz != 24u64 {
+                return Error(VALIDATE_ERR_BAD_PKT_SIZE)
+            }
+            let itype: u32 = list.word_le(stream, pos + 16u64)
+            if itype > HGFX_INDEX_U32 {
+                return Error(VALIDATE_ERR_BAD_INDEX_TYPE)
+            }
+        } else if op == HGFX_OP_DRAW_INDEXED {
+            if sz != 24u64 {
+                return Error(VALIDATE_ERR_BAD_PKT_SIZE)
+            }
+            draws_indexed += 1u32
+        } else if op == HGFX_OP_DRAW_INDEXED_INDIRECT {
+            if sz != 24u64 {
+                return Error(VALIDATE_ERR_BAD_PKT_SIZE)
+            }
+            draws_indirect += 1u32
+        } else if op == HGFX_OP_DRAW_INDEXED_INDIRECT_COUNT {
+            if sz != 40u64 {
+                return Error(VALIDATE_ERR_BAD_PKT_SIZE)
+            }
+            draws_indirect += 1u32
+        } else if op == HGFX_OP_END_RENDER {
+            if sz != 8u64 {
+                return Error(VALIDATE_ERR_BAD_PKT_SIZE)
+            }
+            if !in_render {
+                return Error(VALIDATE_ERR_UNBALANCED_RENDER)
+            }
+            in_render = false
+        } else if op == HGFX_OP_TIMESTAMP {
+            if sz != 8u64 {
+                return Error(VALIDATE_ERR_BAD_PKT_SIZE)
+            }
+        } else if op == HGFX_OP_COPY_TEXTURE_TO_BUFFER {
+            if sz != 32u64 {
+                return Error(VALIDATE_ERR_BAD_PKT_SIZE)
+            }
+        } else if op == HGFX_OP_DRAW_SDF_DECALS {
+            if sz != 48u64 {
+                return Error(VALIDATE_ERR_BAD_PKT_SIZE)
+            }
+            sdf_decal_draws += 1u32
+            let dcnt: u32 = list.word_le(stream, pos + 32u64)
+            sdf_decals_total += dcnt
+        } else {
+            return Error(VALIDATE_ERR_UNKNOWN_OP)
+        }
+        packets += 1u32
+        pos += sz
+    }
+    if in_render {
+        return Error(VALIDATE_ERR_UNBALANCED_RENDER)
+    }
+    Ok(StreamValidation(
+        packet_count: packets,
+        render_passes: render_passes,
+        dispatches: dispatches,
+        draws_indexed: draws_indexed,
+        draws_indirect: draws_indirect,
+        sdf_decal_draws: sdf_decal_draws,
+        sdf_decals_total: sdf_decals_total,
+        barriers: barriers,
+        push_consts: push_consts,
+        total_bytes: total,
+    ))
+}
+
+// ---------------------------------------------------------------------------------------------
+// Canonical SHA-256 Frame Digest (Cross-ISA Deterministic Verification)
+// ---------------------------------------------------------------------------------------------
+fn sha_u64_le(mut h: std.sha256.Sha256, v: u64) noalloc {
+    for i in 0u64 .. 8u64 {
+        let b: u8 = int.truncate((v >> (i * 8u64)) & 0xFFu64)
+        std.sha256.add_byte(mut h, b)
+    }
+}
+
+pub fn frame_digest_sha256(fe: FrameEncoderState, sb: SceneBuffers) -> Inline[u8, 32] noalloc {
+    let mut h = std.sha256.start()
+    sha_u64_le(mut h, list.len(fe.cmd_buf))
+    std.sha256.add(mut h, fe.cmd_buf, 0u64, list.len(fe.cmd_buf))
+    sha_u64_le(mut h, list.len(fe.camera_ubo_bytes))
+    std.sha256.add(mut h, fe.camera_ubo_bytes, 0u64, list.len(fe.camera_ubo_bytes))
+    sha_u64_le(mut h, list.len(fe.cull_ubo_bytes))
+    std.sha256.add(mut h, fe.cull_ubo_bytes, 0u64, list.len(fe.cull_ubo_bytes))
+    sha_u64_le(mut h, list.len(fe.block_desc_bytes))
+    std.sha256.add(mut h, fe.block_desc_bytes, 0u64, list.len(fe.block_desc_bytes))
+    sha_u64_le(mut h, list.len(sb.instance_bytes))
+    std.sha256.add(mut h, sb.instance_bytes, 0u64, list.len(sb.instance_bytes))
+    sha_u64_le(mut h, list.len(sb.decal_bytes))
+    std.sha256.add(mut h, sb.decal_bytes, 0u64, list.len(sb.decal_bytes))
+    sha_u64_le(mut h, list.len(fe.ui_vertices_20b))
+    std.sha256.add(mut h, fe.ui_vertices_20b, 0u64, list.len(fe.ui_vertices_20b))
+    std.sha256.finish(h)
+}
