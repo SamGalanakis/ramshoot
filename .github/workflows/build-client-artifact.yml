@@ -1,0 +1,157 @@
+name: Build Ramshoot playtest artifact
+
+on:
+  workflow_dispatch:
+    inputs:
+      server_endpoint:
+        description: Server hostname or IP and UDP port
+        type: string
+        default: ramshoot.hirsel.ai:27015
+      hirsel_version:
+        description: Hirsel release tag or latest
+        type: string
+        default: latest
+      include_server:
+        description: Bundle the dedicated server
+        type: boolean
+        default: true
+      build_macos:
+        description: Also build for Apple Silicon (requires embedded Metal shaders)
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: ${{ fromJSON(inputs.build_macos && '["ubuntu-latest", "macos-26"]' || '["ubuntu-latest"]') }}
+    runs-on: ${{ matrix.os }}
+    env:
+      BUNDLE_NAME: ${{ matrix.os == 'ubuntu-latest' && 'ramshoot-linux-x86_64' || 'ramshoot-macos-arm64' }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+
+      - name: Install Linux build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libvulkan-dev libwayland-dev libxkbcommon-dev libpipewire-0.3-dev
+
+      - name: Check macOS build prerequisites
+        if: runner.os == 'macOS'
+        run: |
+          test "$(uname -m)" = arm64
+          if ! sed -n '/^fn metal_library(/,/^}/p' client_app/assets.hirsel | grep -F 'Some(' >/dev/null; then
+            echo '::error::The macOS client requires a precompiled Metal library embedded in client_app/assets.hirsel.'
+            exit 1
+          fi
+
+      - name: Install Hirsel
+        env:
+          HIRSEL_VERSION: ${{ inputs.hirsel_version }}
+        run: |
+          if [[ "$HIRSEL_VERSION" == latest ]]; then
+            unset HIRSEL_VERSION
+          fi
+          curl --proto '=https' --tlsv1.2 -fsSL https://hirsel.ai/install.sh -o "$RUNNER_TEMP/install-hirsel.sh"
+          HIRSEL_INSTALL_DIR="$RUNNER_TEMP/hirsel" sh "$RUNNER_TEMP/install-hirsel.sh" --no-modify-path
+          printf '%s\n' "$RUNNER_TEMP/hirsel/bin" >> "$GITHUB_PATH"
+
+      - name: Build client
+        run: |
+          mkdir -p dist
+          hirsel build client_app --release --locked -o dist/ramshoot-client
+
+      - name: Check Linux client linkage
+        if: runner.os == 'Linux'
+        run: |
+          libraries=$(ldd dist/ramshoot-client)
+          printf '%s\n' "$libraries"
+          if grep -qiE 'libSDL3|=> not found' <<< "$libraries"; then
+            echo '::error::The Linux client links SDL3 or has an unresolved library.'
+            exit 1
+          fi
+
+      - name: Build dedicated server
+        if: inputs.include_server
+        run: hirsel build server_app --release --locked -o dist/ramshoot-server
+
+      - name: Package playtest bundle
+        env:
+          SERVER_ENDPOINT: ${{ inputs.server_endpoint }}
+          INCLUDE_SERVER: ${{ inputs.include_server }}
+        run: |
+          endpoint_pattern='^([a-zA-Z0-9][a-zA-Z0-9.-]*|\[[0-9a-fA-F:.]+\]):[0-9]{1,5}$'
+          if [[ ! "$SERVER_ENDPOINT" =~ $endpoint_pattern ]] ||
+            (( 10#${SERVER_ENDPOINT##*:} < 1 || 10#${SERVER_ENDPOINT##*:} > 65535 )); then
+            echo '::error::Use HOST:PORT or [IPv6]:PORT with a port from 1 to 65535.'
+            exit 1
+          fi
+
+          cd dist
+          files=(ramshoot-client play-ramshoot.sh RUN.txt)
+          printf '%s\n' '#!/bin/sh' "endpoint='$SERVER_ENDPOINT'" > play-ramshoot.sh
+          cat >> play-ramshoot.sh <<'SH'
+          set -eu
+          cd "$(dirname "$0")"
+
+          # The client accepts numeric addresses. Resolve hostnames at launch.
+          host=${endpoint%:*}
+          case "$host" in
+            \[*\]) ;;
+            *[!0-9.]*)
+              case "$(uname -s)" in
+                Linux) addresses=$(getent ahosts "$host" | awk '{ print $1 }') ;;
+                Darwin) addresses=$(dscacheutil -q host -a name "$host" | awk '/^ip(v6)?_address:/ { print $2 }') ;;
+              esac
+              address=$(printf '%s\n' "$addresses" | awk '
+                /^[0-9.]+$/ { print; ipv4 = 1; exit }
+                NR == 1 && /:/ { ipv6 = $0 }
+                END { if (!ipv4 && ipv6) print "[" ipv6 "]" }
+              ')
+              if [ -z "$address" ]; then
+                printf 'Could not resolve %s\n' "$host" >&2
+                exit 1
+              fi
+              endpoint="$address:${endpoint##*:}"
+              ;;
+          esac
+          exec ./ramshoot-client --connect "$endpoint" "$@"
+          SH
+          chmod +x play-ramshoot.sh
+
+          cat > RUN.txt <<EOF
+          Run ./play-ramshoot.sh to join $SERVER_ENDPOINT.
+          Run ./ramshoot-client --solo to play locally with bots.
+          Verify the bundle with shasum -a 256 -c SHA256SUMS.txt.
+          EOF
+          if [[ "$RUNNER_OS" == Linux ]]; then
+            printf '\nLinux needs a Wayland session, a Vulkan 1.3 driver, libxkbcommon and PipeWire.\n' >> RUN.txt
+          fi
+          if [[ "$INCLUDE_SERVER" == true ]]; then
+            files+=(ramshoot-server)
+            printf '\nRun ./ramshoot-server to host a match on 127.0.0.1:27015.\n' >> RUN.txt
+            printf 'Join it with ./ramshoot-client --connect 127.0.0.1:27015.\n' >> RUN.txt
+          fi
+
+          shasum -a 256 "${files[@]}" > SHA256SUMS.txt
+          tar -czf "$BUNDLE_NAME.tar.gz" "${files[@]}" SHA256SUMS.txt
+
+      - name: Upload playtest bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.BUNDLE_NAME }}
+          path: dist/${{ env.BUNDLE_NAME }}.tar.gz
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14
