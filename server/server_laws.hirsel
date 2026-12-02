@@ -523,7 +523,7 @@ fn write_soak_percentiles(out: Stdout, stage: String, take times: List[u64]) wai
 fn law_3_254_bot_loopback_udp_soak(clk: Clock, network: Net, tasks: Tasks, out: Stdout) -> Result[
     (), String] waits {
     let bot_count = SERVER_MAX_PLAYERS
-    let soak_ticks: u32 = 12u32
+    let soak_ticks: u32 = 120u32
     let now_ms: u64 = 30000u64
     let match_id: u64 = 14003u64
     let mut cfg = default_test_server_cfg(match_id, 0x14001a03u64, true)
@@ -671,5 +671,187 @@ fn law_3_254_bot_loopback_udp_soak(clk: Clock, network: Net, tasks: Tasks, out: 
     write_soak_percentiles(out, "total", take total)
     let _ = take bots
     close_match_server(take srv)
+    Ok(())
+}
+
+@test
+fn law_objective_bot_ai_battle(clk: Clock, network: Net, tasks: Tasks) -> Result[(), String] waits {
+    let mut cfg = default_test_server_cfg(14005u64, 0x14001a03u64, false)
+    cfg.tick_hz = 120u32
+    cfg.shards = 8u64
+    let mut srv = result.unwrap(new_match_server(network, clk, tasks, cfg))
+    let checked = exercise_bot_battle(mut srv, clk)
+    close_match_server(take srv)
+    checked
+}
+
+fn exercise_bot_battle(mut srv: MatchServer, clk: Clock) -> Result[(), String] waits {
+    let _ = result.unwrap(fill_bots(mut srv, 64u16))
+    let mut start = [math3d.vec3.zero(); 254]
+    for pid in 190u64 .. SERVER_MAX_PLAYERS {
+        start[pid] = bot_position(srv, pid)
+    }
+    let heli = vehicles.vehicle_position_m(srv.battlefield, 2u32)
+    let jeep = vehicles.vehicle_position_m(srv.battlefield, 0u32)
+    let mut foot_moved = 0u64
+    let mut bridge_contested = false
+    for _ in 0u32 .. 120u32 {
+        let rep = server_step_and_send_tick(mut srv, clk)
+        require(rep.bound_zero_ok, "bot battle tick refused its zero-byte allocation bound")?
+        require(rep.snapshots_built == 0u32, "server tried to send snapshots to internal bots")?
+        let bridge = srv.rules.conquest.points[2]
+        bridge_contested = bridge_contested || (bridge.team_a_count > 0u16 && bridge.team_b_count >
+            0u16)
+    }
+    for pid in 190u64 .. 246u64 {
+        if float.gt(horizontal_distance_sq(bot_position(srv, pid), start[pid]), 4.0f32) {
+            foot_moved += 1u64
+        }
+    }
+    require(foot_moved >= 24u64, "fewer than 24 infantry advanced two meters")?
+    require(srv.rules.total_shots_fired > 16u64, "infantry did not engage enemies")?
+    require(float.gt(srv.rules.conquest.points[0].progress, 0.0f32) && float.lt(
+        srv.rules.conquest.points[4].progress, 0.0f32),
+        "both teams must advance capture progress in their opening sectors")?
+    require(bridge_contested, "both teams must reach the Rivet Field capture radius")?
+    require(srv.stats.tank_shells_fired >= 2u64 && srv.destruction.total_carved_voxels > 20u64 &&
+        srv.stats.rubble_cubes_spawned >= 3u64,
+        "bot Tank HE did not carve masonry and spawn rubble")?
+    require(float.gt(vehicles.vehicle_position_m(srv.battlefield, 2u32).y, heli.y + 3.0f32),
+        "crewed Heli did not lift off")?
+    require(float.gt(
+        horizontal_distance_sq(vehicles.vehicle_position_m(srv.battlefield, 0u32), jeep), 4.0f32),
+        "crewed Jeep did not drive toward the bridge")?
+    let bridge = srv.map.layout.flags[2].pos
+    let mut crossed = false
+    let mut heli_orbit = false
+    for _ in 120u32 .. 1800u32 {
+        require(server_step_and_send_tick(mut srv, clk).bound_zero_ok,
+            "sustained bot battle refused its zero-byte allocation bound")?
+        let jl = vehicles.vehicle_position_m(srv.battlefield, 0u32)
+        crossed = crossed || (float.gt(jl.z, 71.0f32) && float.lt(float.abs(jl.x - bridge.x),
+            6.0f32))
+        let hl = vehicles.vehicle_position_m(srv.battlefield, 2u32)
+        let hv = vehicles.vehicle_velocity_mps(srv.battlefield, 2u32)
+        let r2 = horizontal_distance_sq(hl, bridge)
+        let tangent = (hl.x - bridge.x) * hv.z - (hl.z - bridge.z) * hv.x
+        heli_orbit = heli_orbit || (float.gt(hl.y, 13.0f32) && float.gt(r2, 256.0f32) && float.lt(
+            r2, 1024.0f32) && float.gt(tangent, 80.0f32))
+        if crossed && heli_orbit {
+            break
+        }
+    }
+    require(crossed, "north Jeep did not cross the Rivet Field road bridge")?
+    require(heli_orbit, "north Heli did not fly the canal orbit")?
+    require(srv.stats.bound_zero_refusals == 0u64, "bot battle recorded a bound refusal")?
+    Ok(())
+}
+
+@test
+fn law_late_join_carve_sync(clk: Clock, network: Net, tasks: Tasks) -> Result[(), String] waits {
+    let match_id = 14006u64
+    let seed = 0x14001a03u64
+    let now_ms = 30000u64
+    let mut cfg = default_test_server_cfg(match_id, seed, false)
+    cfg.tick_hz = 120u32
+    cfg.shards = 2u64
+    let mut srv = result.unwrap(new_match_server(network, clk, tasks, cfg))
+    let checked = exercise_late_join(mut srv, network, clk, match_id, seed, now_ms)
+    close_match_server(take srv)
+    checked
+}
+
+fn exercise_late_join(mut srv: MatchServer, network: Net, clk: Clock, match_id: u64, seed: u64,
+    now_ms: u64) -> Result[(), String] waits {
+    let _ = result.unwrap(fill_bots(mut srv, 8u16))
+    for _ in 0u32 .. 24u32 {
+        let rep = server_step_and_send_tick(mut srv, clk)
+        require(rep.bound_zero_ok,
+            "opening Tank engagement refused its zero-byte allocation bound")?
+    }
+    // Retire the crews so the observer can catch up while the existing collapse settles.
+    let _ = result.unwrap(fill_bots(mut srv, 2u16))
+    let historical = list.len(srv.carve_journal)
+    require(srv.stats.tank_shells_fired > 0u64 && historical > CH1_CARVES_PER_BLOCK,
+        "Tank HE must leave more than one historical Ch 1 block before the client connects")?
+    let key = fleet_control.directory_signing_key()
+    let ticket = fleet_control.sign_join_ticket(key, match_id, 1u64, "late-human", now_ms,
+        fleet_control.DIRECTORY_TICKET_TTL_MS)
+    let mut observer = handshake_one_client(network, clk, mut srv, take ticket, 0x14005a01u64,
+        game_rules.TEAM_A_U8, game_rules.CLASS_RECON, now_ms)?
+    require(match_status(srv).humans == 1u16 && match_status(srv).bots == 2u16,
+        "late authenticated client did not enter the running match")?
+    let mut replica = conquest_map.generate_riverfront_map(seed)
+    let mut tx_meta: List[UdpTx] = list.with_capacity(1u64)
+    let mut rx_buf: Bytes = list.with_capacity(16u64 * 1536u64)
+    let mut rx_pkts: List[UdpPacket] = list.with_capacity(16u64)
+    let mut open_plain: Bytes = list.with_capacity(SERVER_MAX_DATAGRAM_BYTES)
+    let empty_extra: Bytes = list.new()
+    let mut applied = 0u64
+    let mut expected_block = 1u16
+    let mut removed = 0u64
+    let player: u64 = int.widen(observer.net_cli.client_id)
+    for elapsed in 0u32 .. 320u32 {
+        let tick = srv.server_tick + 1u32
+        let sent = soak_send_input(mut observer, srv.bound_addr, host.mono_ns(clk),
+            netcode.types.empty_input_cmd(tick), mut tx_meta)?
+        require(sent == 1u64 && server_poll_udp(mut srv, clk, now_ms, 50000000u64, 4u64) == 1u64,
+            "late client input did not arrive")?
+        let rep = server_step_and_send_tick(mut srv, clk)
+        require(rep.bound_zero_ok && rep.snapshots_built == 1u32,
+            "late client did not get its bounded snapshot")?
+        let pkt = recv_one_udp(mut observer.sock, clk, 100000000u64, mut rx_buf, mut rx_pkts)?
+        // Discard the first snapshot before opening it, so its Ch 1 block needs retransmission.
+        if elapsed == 0u32 {
+            continue
+        }
+        let previous = observer.net_cli.ch1_completed
+        let _ = soak_decode_snapshot(mut observer, pkt, host.mono_ns(clk), tick, mut open_plain,
+            empty_extra)?
+        if observer.net_cli.ch1_completed > previous {
+            let re = observer.net_cli.reassembler
+            require(re.active_block_id == expected_block,
+                "historical carve block arrived out of order")?
+            let total: u64 = int.widen(re.total_bytes)
+            let count = total / VOXEL_CARVE_WIRE_BYTES
+            require(count > 0u64 && count <= CH1_CARVES_PER_BLOCK && total %
+                VOXEL_CARVE_WIRE_BYTES == 0u64, "invalid carve block length")?
+            for i in 0u64 .. count {
+                let Some(cmd) = decode_voxel_carve_cmd(re.buf, re.total_bytes, i *
+                    VOXEL_CARVE_WIRE_BYTES) else {
+                    return Error("late client could not decode a Ch 1 carve")
+                }
+                require(encode_voxel_carve_cmd(cmd) == encode_voxel_carve_cmd(
+                    srv.carve_journal[applied]),
+                    "late client received a different carve from the authoritative journal")?
+                removed += int.widen(voxel.apply_carve_cmd(mut replica.world, cmd))
+                applied += 1u64
+            }
+            expected_block += 1u16
+        }
+        if applied >= historical && srv.carve_cursors[player].applied == list.len(
+            srv.carve_journal) {
+            break
+        }
+    }
+    require(applied == list.len(srv.carve_journal) && applied >= historical &&
+        srv.carve_cursors[player].applied == applied && removed > 20u64,
+        "late client did not receive and acknowledge the full carve history")?
+    for i in 0u64 .. voxel.world_chunk_count(replica.world) {
+        let client = replica.world.chunks[i]
+        let authoritative = srv.map.world.chunks[i]
+        require(client.occ_l0 == authoritative.occ_l0 && client.homogeneous_mat ==
+            authoritative.homogeneous_mat && client.materials == authoritative.materials,
+            "replayed late client voxel occupancy or materials differ from the live server")?
+    }
+    let _ = result.unwrap(fill_bots(mut srv, 253u16))
+    require(match_status(srv).humans == 1u16 && match_status(srv).bots == 253u16,
+        "bot population did not leave the authenticated client's slot intact")?
+    let rep = server_step_and_send_tick(mut srv, clk)
+    require(rep.active_players == 254u16 && rep.snapshots_built == 1u32 && rep.bound_zero_ok &&
+        srv.stats.bound_zero_refusals == 0u64, "full match tick did not retain the late client")?
+    let pkt = recv_one_udp(mut observer.sock, clk, 100000000u64, mut rx_buf, mut rx_pkts)?
+    let _ = soak_decode_snapshot(mut observer, pkt, host.mono_ns(clk), rep.server_tick,
+        mut open_plain, empty_extra)?
     Ok(())
 }

@@ -79,45 +79,43 @@ The release benchmark exited successfully. The eight-shard run measured 4.519 ms
 
 ## 5. Dedicated-socket loopback soak
 
-The release law opened 254 authenticated UDP client sockets and exercised 12 ticks at 120 Hz
-with eight persistent server shards. All 3,048 inputs arrived and all 3,048 snapshots decoded
-on their destination sockets. Peak datagram size was 1,200 B. There were zero drops and
-zero `bound bytes 0` refusals.
+The release law ran 120 ticks at 120 Hz with 254 authenticated UDP client sockets and eight
+persistent server shards. All 30,480 inputs arrived and all 30,480 snapshots decoded on their
+destination sockets. The largest datagram was 1,200 B. The run recorded zero drops and zero
+`bound bytes 0` refusals.
 
-Measured on the Ryzen 9 5950X with Hirsel `d3704d29`, LLVM `--release`, and shielded CPUs
-`16-23,28` with a 2 GiB memory cap. The gate measures server wall time from input ingestion
-through the final UDP send. It requires p99 strictly below 8.33 ms.
+Measured on the Ryzen 9 5950X with Hirsel `03a1faa1`, LLVM `--release`, and shielded CPUs
+`16-23,28` with a 2 GiB memory cap. The total measures server wall time from input ingestion
+through the final UDP send.
 
 | Stage | p50 (ms) | p95 (ms) | p99 (ms) | Max (ms) |
 |---|---:|---:|---:|---:|
-| Authenticated UDP ingress | 0.368 | 0.490 | 0.490 | 0.490 |
-| Movement prep, step and merge | 1.532 | 1.964 | 1.964 | 1.964 |
-| Gameplay and snapshot preparation | 0.352 | 0.382 | 0.382 | 0.382 |
-| Snapshot encoding, AEAD and handoffs | 2.935 | 3.435 | 3.435 | 3.435 |
-| UDP sends | 1.301 | 1.334 | 1.334 | 1.334 |
-| **Total** | **6.465** | **7.460** | **7.460** | **7.460** |
+| Authenticated UDP ingress | 0.447 | 0.710 | 0.774 | 0.786 |
+| Movement prep, step and merge | 1.402 | 1.694 | 1.775 | 1.797 |
+| Gameplay and snapshot preparation | 0.174 | 0.206 | 0.219 | 0.223 |
+| Snapshot phase excluding the longest shard send | 3.381 | 3.568 | 3.626 | 3.785 |
+| Longest shard UDP send | 0.181 | 0.201 | 0.260 | 0.295 |
+| **Total** | **5.616** | **6.078** | **6.237** | **6.525** |
 
-The slowest movement shard per tick took 1.401 ms at p50 and 1.712 ms at max. The slowest
-snapshot shard took 3.286 ms at p50 and 3.496 ms at max. The lead sends finished batches while
-other shards still encode. The snapshot row excludes time the lead spends in UDP sends.
-Nearest-rank p95 and p99 both select the slowest of the 12 ticks.
+Each shard sends through a member of the same bound UDP endpoint and returns viewer bookkeeping.
+The shared snapshot frame stages Ch 1 payloads for clients with unacknowledged carves. The slowest
+movement shard per tick took 1.277 ms at p50 and 1.702 ms at max. The slowest snapshot encoder
+took 3.227 ms at p50 and 3.493 ms at max.
 
-Build the benchmark and run both release gates on the shielded cores.
+The prior 12-tick run on Hirsel `d3704d29` measured 6.465 ms p50 and 7.460 ms max. The parent
+server, measured at 120 ticks on the same `03a1faa1` toolchain and shielded cores, measured
+6.439 / 7.362 / 7.801 ms p50/p99/max. This run passed the 8.33 ms p99 gate and improved on both
+historical thresholds. The 5.5 ms p50 and 6.5 ms max targets remain open.
 
 ```sh
-HIRSEL=/workspace/code/ramshoot-toolchain/d3704d29/hirsel
-export TMPDIR=/dev/shm/hirsel-14000g HIRSEL_JOBS=2 HIRSEL_MEMORY_LIMIT=2G
+HIRSEL=/workspace/code/ramshoot-toolchain/03a1faa1/hirsel
+export TMPDIR=/dev/shm/hirsel-14005a HIRSEL_JOBS=2 HIRSEL_MEMORY_LIMIT=2G
 mkdir -p "$TMPDIR"
 timing=/workspace/code/hirsellang/core/tools/timing_shield.py
-"$HIRSEL" build bench_254 --release --locked -o ./bench_254_bin
-python3 "$timing" run --also 4-7,12,20-23,28 -- \
-  python3 "$timing" scope 2147483648 -- taskset -c 16-23,28 \
-  /usr/bin/time -f 'max_rss_kib=%M' ./bench_254_bin
 python3 "$timing" run --also 4-7,12,20-23,28 -- \
   python3 "$timing" scope 2147483648 -- taskset -c 16-23,28 \
   python3 server/check_live_soak.py --hirsel "$HIRSEL"
 ```
 
-The check runs `hirsel test server --release --rerun --exact
-ramshoot.ai/server@0/server/law_3_254_bot_loopback_udp_soak` and enforces the timing threshold
-on the executed law's output.
+The check runs the exact `law_3_254_bot_loopback_udp_soak` selector with `--release --locked
+--rerun` and reads the executed law's counters and timings.

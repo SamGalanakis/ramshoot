@@ -1,0 +1,48 @@
+@test
+fn law_server_app_options() -> Result[(), String] {
+    let Ok(defaults) = parse_options([]) else {
+        return Error("server app law assertion failed")
+    }
+    let Ok(opts) = parse_options(["--bind", "[::1]:0", "--tick-hz", "60", "--bots", "253",
+        "--shards", "1", "--max-ticks", "30", "--seed", "18446744073709551615", "--match-id", "42",
+        "--no-fow"]) else {
+        return Error("server app law assertion failed")
+    }
+    assert(defaults.bind_addr == Addr(ip: net.LOCALHOST_V4, port: 27015u16) && defaults.tick_hz ==
+        120u32 && defaults.bots == 64u16 && defaults.shards == 8u64 && defaults.max_ticks == 0u64 &&
+        defaults.enable_fow && opts.bind_addr == Addr(ip: result.unwrap(std.net.parse_ip("::1")),
+        port: 0u16) && opts.tick_hz == 60u32 && opts.bots == 253u16 && opts.shards == 1u64 &&
+        opts.max_ticks == 30u64 && opts.seed == 18446744073709551615u64 && opts.match_id == 42u64 &&
+        !opts.enable_fow)
+    Ok(())
+}
+
+@test
+fn law_server_app_rejects_malformed_options() -> Result[(), String] {
+    for argv in [["--bind", "127.0.0.1:65536"], ["--bind", "localhost:0"], ["--tick-hz", "119"], [
+        "--bots", "254"], ["--shards", "0"], ["--shards", "9"], ["--seed", "18446744073709551616"],
+        ["--match-id", "-1"], ["--invalid", "0"]] {
+        if let Ok(_) = parse_options([clone(argv[0]), clone(argv[1])]) {
+            return Error("server app law assertion failed")
+        }
+    }
+    if let Ok(_) = parse_options(["--max-ticks"]) {
+        return Error("server app law assertion failed")
+    }
+    Ok(())
+}
+
+@test
+fn law_server_app_finite_run(network: Net, clk: Clock, rnd: Random, tasks: Tasks, out: Stdout) ->
+    Result[(), String] waits {
+    let opts = result.unwrap(parse_options(["--bind", "127.0.0.1:0", "--bots", "16", "--shards",
+        "2", "--max-ticks", "4", "--no-fow"]))
+    let start = host.mono_ns(clk)
+    let Ok(status) = run_server(opts, network, clk, rnd, tasks, out) else {
+        return Error("server app law assertion failed")
+    }
+    assert(status.tick == 4u32 && status.humans == 0u16 && status.bots == 16u16 && status.carves >
+        0u64 && host.mono_ns(clk) - start >= 33333333u64 && tick_deadline(0u64, 120u64, 120u64) ==
+        1000000000u64 && tick_deadline(0u64, 61u64, 60u64) == 1016666666u64)
+    Ok(())
+}

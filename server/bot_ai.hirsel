@@ -1,0 +1,504 @@
+const BOT_THINK_HZ: u32 = 12u32
+
+type BotCrew: cross {
+    vehicle: u32,
+    seat: u64,
+}
+
+type MatchBot: cross {
+    home_flag: u8,
+    crew: Option[BotCrew],
+    command: netcode.types.InputCmd,
+    jeep_waypoint: u8,
+}
+
+fn idle_bot_input(tick: u32, yaw: u16) -> netcode.types.InputCmd noalloc {
+    netcode.types.InputCmd(tick: tick, yaw_q16: yaw, pitch_q16: 0i16, move_x: 0i8, move_y: 0i8,
+        buttons: 0u16, weapon_slot: game_rules.SLOT_PRIMARY, subtick_fire: 0u8)
+}
+
+fn bot_crew(rank: u64) -> Option[BotCrew] noalloc {
+    if rank >= 8u64 {
+        return None
+    }
+    let base: u32 = if rank % 2u64 == 0u64 {
+        0u32
+    } else {
+        3u32
+    }
+    let role = rank / 2u64
+    let offset: u32 = if role == 3u64 {
+        2u32
+    } else if role > 0u64 {
+        1u32
+    } else {
+        0u32
+    }
+    Some(BotCrew(vehicle: base + offset, seat: if role == 2u64 {
+        1u64
+    } else {
+        0u64
+    }))
+}
+
+fn bot_home_flag(rank: u64, team_a: bool) -> u8 noalloc {
+    match (rank / 8u64) % 4u64 {
+        1u64 => 2u8,
+        2u64 => 1u8,
+        3u64 => if team_a {
+            3u8
+        } else {
+            2u8
+        },
+        _ => if team_a {
+            0u8
+        } else {
+            4u8
+        },
+    }
+}
+
+// Deploy the opening wave just outside each squad's flag radius. Search the approach
+// for a clear standing position, including the raised deck on the bridge.
+fn bot_deploy(map: conquest_map.GeneratedMap, rank: u64, team_a: bool, flag: u8) -> Option[
+    math3d.Vec3] {
+    let point = map.layout.flags[flag]
+    let lane: f32 = float.from_int((rank / 2u64) % 4u64)
+    let side = if team_a {
+        -1.0f32
+    } else {
+        1.0f32
+    }
+    let spacing = (lane - 1.5f32) * 1.2f32
+    for row in 0u64 .. 4u64 {
+        let back: f32 = float.from_int(row)
+        let z = point.pos.z + side * (point.radius_m + 0.8f32 + back)
+        let x = point.pos.x + spacing
+        for height in 0u64 .. 7u64 {
+            let rise: f32 = float.from_int(height)
+            let pos = math3d.vec3.new(x, 4.0f32 + 0.5f32 * rise, z)
+            if conquest_map.position_has_solid_ground_and_headroom(map.world, pos, 4i32) {
+                return Some(pos)
+            }
+        }
+    }
+    None
+}
+
+fn bot_position(srv: MatchServer, pid: u64) -> math3d.Vec3 noalloc {
+    math3d.vec3.new(srv.rules.combatants.px[pid], srv.rules.combatants.py[pid],
+        srv.rules.combatants.pz[pid])
+}
+
+fn horizontal_distance_sq(a: math3d.Vec3, b: math3d.Vec3) -> f32 noalloc {
+    let dx = a.x - b.x
+    let dz = a.z - b.z
+    dx * dx + dz * dz
+}
+
+fn bot_objective(srv: MatchServer, bot: MatchBot, team: u8, pos: math3d.Vec3) ->
+    math3d.Vec3 noalloc {
+    let mut best = pos
+    let mut best_cost = 1000000.0f32
+    let n: u64 = int.widen(srv.rules.conquest.point_count)
+    for i in 0u64 .. n {
+        let point = srv.rules.conquest.points[i]
+        if point.active == 0u8 {
+            continue
+        }
+        let target = math3d.vec3.new(point.px, point.py, point.pz)
+        // Favor the squad's original objective until it is secured. A contested friendly
+        // point still needs reinforcements.
+        let owned = match point.owner {
+            TeamA => team == game_rules.TEAM_A_U8,
+            TeamB => team == game_rules.TEAM_B_U8,
+            TeamNone => false,
+        }
+        let secured = owned && !point.contested
+        let mut cost = float.sqrt(horizontal_distance_sq(pos, target))
+        if secured {
+            cost += 160.0f32
+        }
+        if i == int.widen(bot.home_flag) {
+            cost -= 12.0f32
+        }
+        if float.lt(cost, best_cost) {
+            best = target
+            best_cost = cost
+        }
+    }
+    best
+}
+
+fn road_bridge_center(layout: conquest_map.ConquestMapLayout) -> f32 noalloc {
+    let sum: f32 = float.from_int(layout.road_bridge_x0 + layout.road_bridge_x1)
+    sum * 0.5f32 * conquest_map.VOXEL_SIZE_M
+}
+
+fn bot_ground_route(srv: MatchServer, pos: math3d.Vec3, target: math3d.Vec3) ->
+    math3d.Vec3 noalloc {
+    let x = road_bridge_center(srv.map.layout)
+    let bridge_z = srv.map.layout.flags[2].pos.z
+    let north_ramp = 44.0f32
+    let south_ramp = 84.0f32
+    let north_bank = (float.from_int(conquest_map.RIVER_Z_MIN) : f32) * conquest_map.VOXEL_SIZE_M
+    let south_bank = (float.from_int(conquest_map.RIVER_Z_MAX) : f32) * conquest_map.VOXEL_SIZE_M
+    let north = float.lt(pos.z, bridge_z)
+    let target_north = float.lt(target.z, north_bank)
+    let target_south = float.ge(target.z, south_bank)
+    let on_ramp = float.lt(float.abs(pos.x - x), 6.0f32) && float.gt(pos.y, 4.5f32)
+    let same_bank = (float.lt(pos.z, north_bank) && target_north) || (float.ge(pos.z, south_bank) &&
+        target_south)
+    if same_bank && (!on_ramp || float.lt(pos.z, north_ramp) || float.gt(pos.z, south_ramp)) {
+        return target
+    }
+    let entry = if north {
+        north_ramp
+    } else {
+        south_ramp
+    }
+    if float.gt(float.abs(pos.x - x), 2.0f32) {
+        let bank_z = if north {
+            physics.math.min_f32(pos.z, entry)
+        } else {
+            physics.math.max_f32(pos.z, entry)
+        }
+        return math3d.vec3.new(x, pos.y, bank_z)
+    }
+    let z = if target_north {
+        north_ramp - 1.0f32
+    } else if target_south {
+        south_ramp + 1.0f32
+    } else {
+        target.z
+    }
+    math3d.vec3.new(x, target.y, z)
+}
+
+fn bot_aim(mut cmd: netcode.types.InputCmd, dir: math3d.Vec3) noalloc {
+    let flat = float.sqrt(dir.x * dir.x + dir.z * dir.z)
+    if float.gt(flat, 0.001f32) {
+        cmd.yaw_q16 = rad_to_u16_angle(physics.math.b3_atan2(dir.z, dir.x))
+    }
+    let pitch = physics.math.b3_atan2(dir.y, flat) * (32768.0f32 / math3d.FRAC_PI_2)
+    if let Ok(q) = (float.to_int(float.round(clamp_f32(pitch, -32767.0f32, 32767.0f32))) : Result[
+        i16, FloatError]) {
+        cmd.pitch_q16 = q
+    }
+}
+
+fn bot_axis(value: f32) -> i8 noalloc {
+    match (float.to_int(float.round(clamp_f32(value, -1.0f32, 1.0f32) * 127.0f32)) : Result[i8,
+        FloatError]) {
+        Ok(v) => v,
+        Error(_) => 0i8,
+    }
+}
+
+fn bot_probe(world: voxel.World, from: math3d.Vec3, dir: math3d.Vec3, max: f32) ->
+    physics.shape.StaticRayHit noalloc {
+    physics.voxel_collide.raycast_voxels(world, conquest_map.VOXEL_SIZE_M,
+        math3d.Ray(origin: from, dir: dir), max)
+}
+
+fn bot_steer(world: voxel.World, pos: math3d.Vec3, goal: math3d.Vec3, left_first: bool) -> (
+    math3d.Vec3, bool) noalloc {
+    let dx = goal.x - pos.x
+    let dz = goal.z - pos.z
+    let distance = float.sqrt(dx * dx + dz * dz)
+    if float.lt(distance, 1.1f32) {
+        return (math3d.vec3.zero(), false)
+    }
+    let x = dx / distance
+    let z = dz / distance
+    let sign = if left_first {
+        1.0f32
+    } else {
+        -1.0f32
+    }
+    let angles: Inline[f32, 7] = [0.0f32, 0.55f32, -0.55f32, 1.1f32, -1.1f32, 1.6f32, -1.6f32]
+    let chest = math3d.vec3.new(pos.x, pos.y + 1.35f32, pos.z)
+    let shins = math3d.vec3.new(pos.x, pos.y + 0.30f32, pos.z)
+    let ahead = physics.math.min_f32(distance, 1.3f32)
+    for i in 0u64 .. 7u64 {
+        let cos = physics.math.b3_cos(angles[i])
+        let sin = physics.math.b3_sin(angles[i] * sign)
+        let dir = math3d.vec3.new(x * cos - z * sin, 0.0f32, x * sin + z * cos)
+        if bot_probe(world, chest, dir, ahead).hit {
+            continue
+        }
+        let landing = math3d.vec3.new(pos.x + dir.x * ahead, pos.y + 1.0f32, pos.z + dir.z * ahead)
+        if !bot_probe(world, landing, math3d.vec3.new(0.0f32, -1.0f32, 0.0f32), 2.1f32).hit {
+            continue
+        }
+        return (dir, bot_probe(world, shins, dir, ahead).hit)
+    }
+    (math3d.vec3.zero(), false)
+}
+
+fn bot_visible_enemy(srv: MatchServer, pid: u64, eye: math3d.Vec3, team: u8) -> Option[
+    math3d.Vec3] {
+    let weapon = game_rules.weapon_spec(game_rules.active_weapon_id(srv.rules.weapons, pid))
+    let range = physics.math.min_f32(weapon.falloff_end_m, MAX_RAYCAST_DIST_M)
+    let mut nearest = range * range
+    let mut enemy: Option[math3d.Vec3] = None
+    for other in 0u64 .. SERVER_MAX_PLAYERS {
+        if srv.rules.combatants.team[other] == team || srv.rules.combatants.life_state[other] !=
+            game_rules.LIFE_ALIVE {
+            continue
+        }
+        let target = bot_position(srv, other)
+        let dir = math3d.vec3.new(target.x - eye.x, target.y + 1.15f32 - eye.y, target.z - eye.z)
+        let d2 = dir.x * dir.x + dir.y * dir.y + dir.z * dir.z
+        if float.lt(d2, nearest) && !bot_probe(srv.map.world, eye, dir, float.sqrt(d2)).hit {
+            nearest = d2
+            enemy = Some(dir)
+        }
+    }
+    enemy
+}
+
+fn bot_infantry(srv: MatchServer, pid: u64, bot: MatchBot, goal: math3d.Vec3) ->
+    netcode.types.InputCmd {
+    let team = srv.rules.combatants.team[pid]
+    let pos = bot_position(srv, pid)
+    let (walk, jump) = bot_steer(srv.map.world, pos, goal, bot.home_flag % 2u8 == 0u8)
+    let mut cmd = idle_bot_input(srv.server_tick, bot.command.yaw_q16)
+    bot_aim(mut cmd, walk)
+    cmd.buttons = netcode.types.BTN_SPRINT
+    if jump {
+        cmd.buttons = cmd.buttons | netcode.types.BTN_JUMP
+    }
+    let eye = math3d.vec3.new(pos.x, pos.y + PLAYER_EYE_HEIGHT_M, pos.z)
+    if let Some(enemy) = bot_visible_enemy(srv, pid, eye, team) {
+        bot_aim(mut cmd, enemy)
+        cmd.buttons = (cmd.buttons & ~netcode.types.BTN_SPRINT) | netcode.types.BTN_ADS |
+            netcode.types.BTN_FIRE
+        cmd.subtick_fire = 128u8
+    }
+    if game_rules.active_weapon_mag(srv.rules.weapons, pid) == 0u16 {
+        cmd.buttons = cmd.buttons | netcode.types.BTN_RELOAD
+        if game_rules.active_weapon_reserve(srv.rules.weapons, pid) == 0u16 {
+            cmd.weapon_slot = game_rules.SLOT_SECONDARY
+        }
+    } else {
+        cmd.weapon_slot = srv.rules.weapons.active_slot[pid]
+    }
+    let (ax, _, az) = yaw_pitch_to_look(cmd.yaw_q16, 0i16)
+    cmd.move_x = bot_axis(walk.x * az - walk.z * ax)
+    cmd.move_y = bot_axis(walk.x * ax + walk.z * az)
+    cmd
+}
+
+fn bot_tank_gunner(srv: MatchServer, slot: u32, mut cmd: netcode.types.InputCmd) noalloc {
+    let hull = vehicles.vehicle_transform_phys(srv.battlefield, slot)
+    let pivot = physics.math.tf_point(hull,
+        math3d.vec3.new(0.0f32, vehicles.kind_half_extents_m(Tank).y + 0.6f32, 0.0f32))
+    let north = srv.battlefield.slots[slot].team == game_rules.TEAM_A_U8
+    let wall_z = if north {
+        17.0f32
+    } else {
+        111.0f32
+    }
+    // Alternate SWISS WORKS wing faces with the road bridge's concrete approaches.
+    // Probe for solid masonry so later volleys can open a fresh breach.
+    let volley = (srv.battlefield.tick / (int.widen(vehicles.TANK_HE_RELOAD_TICKS) : u32)) % 6u32
+    let wall_x: Inline[f32, 6] = [51.0f32, 75.0f32, 49.0f32, 77.0f32, 46.0f32, 80.0f32]
+    for i in 0u32 .. 7u32 {
+        let x = if i == 6u32 {
+            if north {
+                69.5f32
+            } else {
+                58.5f32
+            }
+        } else {
+            wall_x[(volley + i) % 6u32]
+        }
+        let z = if i == 6u32 {
+            if north {
+                57.0f32
+            } else {
+                70.0f32
+            }
+        } else {
+            wall_z
+        }
+        let y = if i == 6u32 {
+            11.5f32
+        } else {
+            6.25f32
+        }
+        let dir = math3d.vec3.new(x - pivot.x, y - pivot.y, z - pivot.z)
+        let unit = physics.math.v3_normalize(dir)
+        let muzzle = physics.math.v3_mul_add(pivot, 4.5f32, unit)
+        let hit = bot_probe(srv.map.world, muzzle, unit, MAX_RAYCAST_DIST_M)
+        if hit.hit && (hit.material_id == conquest_map.MAT_CONCRETE || hit.material_id ==
+            conquest_map.MAT_BRICK || hit.material_id == conquest_map.MAT_SIGNAL_RED_STEEL) {
+            bot_aim(mut cmd, dir)
+            cmd.buttons = netcode.types.BTN_FIRE
+            cmd.subtick_fire = 128u8
+            return
+        }
+    }
+}
+
+fn bot_drive(srv: MatchServer, slot: u32, mut bot: MatchBot,
+    mut cmd: netcode.types.InputCmd) noalloc {
+    let pos = vehicles.vehicle_position_m(srv.battlefield, slot)
+    let vel = vehicles.vehicle_velocity_mps(srv.battlefield, slot)
+    let fwd = vehicles.vehicle_forward(srv.battlefield, slot)
+    let north = srv.battlefield.slots[slot].team == game_rules.TEAM_A_U8
+    let goal = srv.map.layout.flags[2].pos
+    match srv.battlefield.slots[slot].kind {
+        Tank => {
+            // Keep the gun on its own bank, clear of the Jeep lane.
+            if srv.battlefield.tick >= 240u32 {
+                let x = goal.x + (if north {
+                    3.5f32
+                } else {
+                    -3.5f32
+                })
+                let z = if north {
+                    35.0f32
+                } else {
+                    93.0f32
+                }
+                bot_ground_vehicle(pos, fwd, math3d.vec3.new(x, pos.y, z), vel, 0.55f32, mut cmd)
+            }
+        },
+        Jeep => {
+            let lane_x = goal.x + (if north {
+                -1.6f32
+            } else {
+                1.6f32
+            })
+            let mut waypoint: u64 = int.widen(bot.jeep_waypoint)
+            let mut target = jeep_waypoint(lane_x, waypoint, north)
+            while waypoint < 4u64 && float.lt(horizontal_distance_sq(pos, target), 16.0f32) {
+                waypoint += 1u64
+                target = jeep_waypoint(lane_x, waypoint, north)
+            }
+            bot.jeep_waypoint = int.narrow(waypoint)
+            bot_ground_vehicle(pos, fwd, target, vel, 1.0f32, mut cmd)
+        },
+        Heli => {
+            let orbit_x = pos.x - goal.x
+            let orbit_z = pos.z - goal.z
+            let radius = physics.math.max_f32(1.0f32, float.sqrt(orbit_x * orbit_x + orbit_z *
+                orbit_z))
+            let radial = clamp_f32((radius - 22.0f32) * 0.5f32, -7.0f32, 10.0f32)
+            let turn = if north {
+                1.0f32
+            } else {
+                -1.0f32
+            }
+            let vx = (-orbit_x * radial - orbit_z * 6.0f32 * turn) / radius
+            let vz = (-orbit_z * radial + orbit_x * 6.0f32 * turn) / radius
+            let turn_x = vx - vel.x
+            let turn_z = vz - vel.z
+            let altitude = pos.y + vel.y * 1.0f32
+            if float.lt(altitude, 20.0f32) {
+                cmd.buttons = netcode.types.BTN_JUMP
+            } else if float.gt(altitude, 23.0f32) {
+                cmd.buttons = netcode.types.BTN_CROUCH
+            }
+            if float.gt(pos.y, 13.0f32) {
+                cmd.move_y = bot_axis((turn_x * fwd.x + turn_z * fwd.z) * 0.08f32)
+                cmd.move_x = bot_axis((turn_z * fwd.x - turn_x * fwd.z) * 0.08f32)
+            }
+        },
+    }
+}
+
+fn jeep_waypoint(lane_x: f32, index: u64, north: bool) -> math3d.Vec3 noalloc {
+    let north_route: Inline[f32, 5] = [10.0f32, 15.0f32, 39.0f32, 64.0f32, 90.0f32]
+    let x = if index == 0u64 {
+        54.0f32
+    } else {
+        lane_x
+    }
+    let z = if north {
+        north_route[index]
+    } else {
+        128.0f32 - north_route[index]
+    }
+    math3d.vec3.new(x, 4.0f32, z)
+}
+
+fn bot_ground_vehicle(pos: math3d.Vec3, fwd: math3d.Vec3, target: math3d.Vec3, vel: math3d.Vec3,
+    throttle: f32, mut cmd: netcode.types.InputCmd) noalloc {
+    let dx = target.x - pos.x
+    let dz = target.z - pos.z
+    if float.lt(dx * dx + dz * dz, 6.25f32) {
+        cmd.move_y = -127i8
+        return
+    }
+    let heading = physics.math.b3_atan2(fwd.z * dx - fwd.x * dz, fwd.x * dx + fwd.z * dz)
+    let speed = float.sqrt(vel.x * vel.x + vel.z * vel.z)
+    let max_steer = if float.lt(speed, 4.0f32) {
+        1.0f32
+    } else {
+        0.45f32
+    }
+    let steer = clamp_f32(heading * 2.0f32, -max_steer, max_steer)
+    let desired = if float.gt(float.abs(steer), 0.25f32) {
+        3.0f32
+    } else {
+        7.0f32
+    }
+    cmd.move_x = bot_axis(steer)
+    cmd.move_y = if float.lt(speed, desired) {
+        bot_axis(throttle)
+    } else {
+        0i8
+    }
+}
+
+fn step_bot(mut srv: MatchServer, pid: u64, mut bot: MatchBot) -> netcode.types.InputCmd {
+    let tick = srv.server_tick
+    let period = order.max(1u32, srv.tick_hz / BOT_THINK_HZ)
+    let id: u16 = int.truncate(pid)
+    if srv.rules.combatants.life_state[pid] == game_rules.LIFE_DEAD &&
+        srv.rules.combatants.respawn_cooldown_ticks[pid] == 0u16 {
+        let _ = vehicles.exit_seat(mut srv.battlefield, id)
+        let _ = game_rules.spawn_player(mut srv.rules, pid, SpawnTeamHQ)
+        bot.command = idle_bot_input(tick, srv.peer_yaw[pid])
+        bot.jeep_waypoint = 0u8
+    }
+    if srv.rules.combatants.life_state[pid] != game_rules.LIFE_ALIVE {
+        return idle_bot_input(tick, srv.peer_yaw[pid])
+    }
+    let (slot, seat) = vehicles.find_player_seat(srv.battlefield, id)
+    if slot != vehicles.NO_SLOT {
+        let mut cmd = idle_bot_input(tick, srv.peer_yaw[pid])
+        if seat == 0u64 {
+            bot_drive(srv, slot, mut bot, mut cmd)
+        } else if seat == 1u64 && srv.battlefield.slots[slot].cannon_cooldown <= 1u16 {
+            bot_tank_gunner(srv, slot, mut cmd)
+        }
+        return cmd
+    }
+    if tick == 1u32 || (tick % period) == ((int.widen(id) : u32) % period) {
+        let pos = bot_position(srv, pid)
+        let team = srv.rules.combatants.team[pid]
+        let mut goal = bot_ground_route(srv, pos, bot_objective(srv, bot, team, pos))
+        if let Some(crew) = bot.crew {
+            let car = srv.battlefield.slots[crew.vehicle]
+            if !car.destroyed && car.seats[crew.seat] == vehicles.NO_OCCUPANT {
+                let board = vehicles.vehicle_position_m(srv.battlefield, crew.vehicle)
+                let offset = physics.math.v3_sub(board, pos)
+                if float.lt(physics.math.v3_len_sq(offset), VEHICLE_ENTER_RADIUS_M *
+                    VEHICLE_ENTER_RADIUS_M) {
+                    if vehicles.enter_seat(mut srv.battlefield, crew.vehicle, id, crew.seat) ==
+                        Seated {
+                        return idle_bot_input(tick, srv.peer_yaw[pid])
+                    }
+                }
+                goal = bot_ground_route(srv, pos, board)
+            }
+        }
+        bot.command = bot_infantry(srv, pid, bot, goal)
+    }
+    bot.command.tick = tick
+    bot.command
+}
