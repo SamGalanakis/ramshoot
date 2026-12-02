@@ -126,7 +126,6 @@ pub type ShardPhysicsWorker {
     first: u32,
     end: u32,
     world: voxel.World,
-    voxel_space: physics.voxel_collide.VoxelSpace,
     phys: physics.World,
     char_inputs: List[physics.character.CharacterInput],
     shard_out: List[physics.character.Character],
@@ -148,7 +147,6 @@ pub type MatchState {
     dt: f32,
     rng_state: u64,
     world: voxel.World,
-    voxel_space: physics.voxel_collide.VoxelSpace,
     air_scratch: voxel.AirFloodScratch,
     players: Columns[PlayerRow],
     phys: physics.World,
@@ -410,7 +408,6 @@ pub fn new_match(seed: u64, tick_hz: u32) -> MatchState {
     let world = new_arena_world()
     let mut phys = physics.new_world(arena_physics_config(MAX_PLAYERS, MAX_PROJECTILES))
     phys.projectiles.materials = arena_ballistic_materials()
-    let voxel_space = physics.index_voxels(phys, world)
     let mut players: Columns[PlayerRow] = columns.with_capacity(MAX_PLAYERS)
     let mut char_inputs: List[physics.character.CharacterInput] = list.with_capacity(MAX_PLAYERS)
     for i in 0u64 .. MAX_PLAYERS {
@@ -468,9 +465,8 @@ pub fn new_match(seed: u64, tick_hz: u32) -> MatchState {
     let pending_carves: List[voxel.VoxelCarveCmd] = list.with_capacity(MAX_PENDING_CARVES)
     let last_tick_carves: List[voxel.VoxelCarveCmd] = list.with_capacity(MAX_PENDING_CARVES + 1u64)
     MatchState(tick: 0u32, tick_hz: hz, tick_dt_ns: tick_dt_ns, dt: dt, rng_state: rng,
-        world: take world, voxel_space: take voxel_space,
-        air_scratch: voxel.air_flood_scratch_new(), players: take players, phys: take phys,
-        char_inputs: take char_inputs, veh_inputs: take veh_inputs,
+        world: take world, air_scratch: voxel.air_flood_scratch_new(), players: take players,
+        phys: take phys, char_inputs: take char_inputs, veh_inputs: take veh_inputs,
         shard_merge_buf: take shard_merge_buf, shot_prev_pos: take shot_prev_pos,
         shot_was_active: take shot_was_active, shot_hit_enemy: take shot_hit_enemy,
         pose_ring: new_player_pose_ring(MAX_PLAYERS),
@@ -491,7 +487,6 @@ pub fn new_shard_physics_worker(seed: u64, first: u64, end: u64) -> ShardPhysics
     }
     let world = new_arena_world()
     let mut phys = physics.new_world(arena_physics_config(MAX_PLAYERS, 0u64))
-    let voxel_space = physics.index_voxels(phys, world)
     let mut char_inputs: List[physics.character.CharacterInput] = list.with_capacity(MAX_PLAYERS)
     for i in 0u64 .. MAX_PLAYERS {
         let team: u8 = int.truncate(i & 1u64)
@@ -518,8 +513,7 @@ pub fn new_shard_physics_worker(seed: u64, first: u64, end: u64) -> ShardPhysics
     let mut shard_out: List[physics.character.Character] = list.with_capacity(span)
     list.fill(mut shard_out, span, physics.character.CHARACTER_DEFAULT)
     ShardPhysicsWorker(first: int.narrow(first), end: int.narrow(end), world: take world,
-        voxel_space: take voxel_space, phys: take phys, char_inputs: take char_inputs,
-        shard_out: take shard_out)
+        phys: take phys, char_inputs: take char_inputs, shard_out: take shard_out)
 }
 
 // Stage 1 of a tick: advance bot AI/respawns, spawn projectiles into `m.phys.projectiles`,
@@ -663,8 +657,8 @@ pub fn run_char_shard_step(mut w: ShardPhysicsWorker, frame: CharTickFrame, mut 
         physics.character.set_character(mut w.phys.characters, int.narrow(i), unpack_char_state(
             frame.chars[i]))
     }
-    physics.step_character_shard(w.phys, w.world, w.voxel_space, w.char_inputs, w.first, w.end,
-        frame.dt, mut w.shard_out)
+    physics.step_character_shard(w.phys, w.world, w.char_inputs, w.first, w.end, frame.dt,
+        mut w.shard_out)
     let span = end64 - first64
     for k in 0u64 .. span {
         out_sync[k] = pack_char_state(w.shard_out[k])
@@ -684,7 +678,7 @@ pub fn merge_char_shard_states(mut m: MatchState, first: u64, end: u64, states: 
 // Run stages 2..6 of `hirsel.ai/physics` after all character shards are merged, then resolve
 // poses, enemy hitbox hits, `ProjectileHit` explosive voxel carves, and periodic blasts. Zero-alloc.
 pub fn step_tick_after_characters(mut m: MatchState) {
-    physics.step_world_after_characters(mut m.phys, m.world, m.voxel_space, m.veh_inputs, m.dt)
+    physics.step_world_after_characters(mut m.phys, m.world, m.veh_inputs, m.dt)
     step_tick_finish(mut m)
 }
 
@@ -782,8 +776,7 @@ pub fn step_tick_finish(mut m: MatchState) {
 // Strictly zero-allocation (`bound bytes 0`).
 pub fn step_tick(mut m: MatchState, bot_ai: bool) {
     step_tick_prepare(mut m, bot_ai)
-    physics.step_world_with_voxels(mut m.phys, m.world, m.voxel_space, m.char_inputs, m.veh_inputs,
-        m.dt)
+    physics.step_world_with_voxels(mut m.phys, m.world, m.char_inputs, m.veh_inputs, m.dt)
     step_tick_finish(mut m)
 }
 
@@ -795,7 +788,7 @@ pub fn rewind_shot(m: MatchState, shooter: u64, rewind_tick: u32, origin: math3d
     let max_rw = max_rewind_ticks(m.tick_hz)
     let gravity = m.phys.config.solver.gravity
     let ignore: u32 = int.narrow(shooter)
-    physics.voxel_collide.with_static_world(m.world, m.voxel_space, fn(
+    physics.voxel_collide.with_static_world(m.world, m.phys.config.voxel_size_m, fn(
         static_world: physics.shape.StaticWorld) -> physics.ballistics.RewindQueryResult noalloc {
         physics.ballistics.rewind_ballistic_query(m.pose_ring, static_world,
             m.phys.projectiles.materials, m.tick, rewind_tick, max_rw, origin, vel, RIFLE_DRAG_K,

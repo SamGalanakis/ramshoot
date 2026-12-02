@@ -84,10 +84,9 @@ fn law_1_reconcile_snap_and_replay_matches_oracle() -> Result[(), String] {
     place_predictor(mut client, 26.0f32, 4.0f32, 51.0f32)
     place_predictor(mut server_side, 26.0f32, 4.0f32, 51.0f32)
     for t in 1u32 ..= local {
-        let _ = predictor_step(mut client, replica.map.world, replica.voxel_space, walk_cmd(t))
+        let _ = predictor_step(mut client, replica.map.world, walk_cmd(t))
         if t <= ack {
-            let _ = predictor_step(mut server_side, replica.map.world, replica.voxel_space,
-                walk_cmd(t))
+            let _ = predictor_step(mut server_side, replica.map.world, walk_cmd(t))
             if t == 8u32 {
                 let mut shoved = server_side.current
                 shoved.capsule.position.x += 0.5f32
@@ -104,10 +103,9 @@ fn law_1_reconcile_snap_and_replay_matches_oracle() -> Result[(), String] {
     oracle.current = apply_authoritative(client_ack_frame, own)
     oracle.seeded = true
     for t in (ack + 1u32) ..= local {
-        let _ = predictor_step(mut oracle, replica.map.world, replica.voxel_space, walk_cmd(t))
+        let _ = predictor_step(mut oracle, replica.map.world, walk_cmd(t))
     }
-    let Ok(outcome) = reconcile_bounded(mut client, replica.map.world, replica.voxel_space, own,
-        local) else {
+    let Ok(outcome) = reconcile_bounded(mut client, replica.map.world, own, local) else {
         return Error("reconcile refused under bound bytes 0")
     }
     let replayed = match outcome {
@@ -132,14 +130,14 @@ fn law_1_reconcile_snap_and_replay_matches_oracle() -> Result[(), String] {
     let mut agree = new_movement_predictor(60u32, game_rules.CLASS_ASSAULT)
     place_predictor(mut agree, 26.0f32, 4.0f32, 51.0f32)
     for t in 1u32 ..= local {
-        let _ = predictor_step(mut agree, replica.map.world, replica.voxel_space, walk_cmd(t))
+        let _ = predictor_step(mut agree, replica.map.world, walk_cmd(t))
     }
     let Some(agree_ack) = history_get(agree.history, ack) else {
         return Error("agree history lost the ack frame")
     }
     let before = agree.current
-    let Ok(o2) = reconcile_bounded(mut agree, replica.map.world, replica.voxel_space,
-        own_from_frame(agree_ack, ack), local) else {
+    let Ok(o2) = reconcile_bounded(mut agree, replica.map.world, own_from_frame(agree_ack, ack),
+        local) else {
         return Error("in-sync reconcile refused under bound bytes 0")
     }
     let in_sync = match o2 {
@@ -155,10 +153,10 @@ fn law_1_reconcile_snap_and_replay_matches_oracle() -> Result[(), String] {
     let mut stale = new_movement_predictor(60u32, game_rules.CLASS_ASSAULT)
     place_predictor(mut stale, 26.0f32, 4.0f32, 51.0f32)
     for t in 1u32 ..= 140u32 {
-        let _ = predictor_step(mut stale, replica.map.world, replica.voxel_space, walk_cmd(t))
+        let _ = predictor_step(mut stale, replica.map.world, walk_cmd(t))
     }
-    let Ok(o3) = reconcile_bounded(mut stale, replica.map.world, replica.voxel_space,
-        own_from_frame(server_side.current, 5u32), 140u32) else {
+    let Ok(o3) = reconcile_bounded(mut stale, replica.map.world, own_from_frame(server_side.current,
+        5u32), 140u32) else {
         return Error("stale reconcile refused under bound bytes 0")
     }
     let reset = match o3 {
@@ -481,8 +479,8 @@ fn law_4_live_udp_client_sessions_against_match_server(clk: Clock, network: Net,
         let _ = server.server_poll_udp(mut srv, clk, now_ms, 5000000u64, 4u64)
         let rep = server.server_step_and_send_tick(mut srv, clk)
         require(rep.bound_zero_ok, "Law 4 server hot tick tripped bound bytes 0")?
-        let _ = session_poll(mut s0, clk, 50000000u64)?
-        let _ = session_poll(mut s1, clk, 50000000u64)?
+        let _ = session_poll(mut s0, clk, 0u64)?
+        let _ = session_poll(mut s1, clk, 0u64)?
         session_render(mut s0, clk)
         session_render(mut s1, clk)
         if s0.hud.vm.hit_marker.active || s0.hud.vm.killfeed_count > 0u8 {
@@ -739,7 +737,27 @@ fn law_5_udp_capsule_tank_collapse_squad_voice_and_conquest(clk: Clock, network:
         }
         let _ = session_send_input(mut a, clk, ac)?
         let _ = session_send_input(mut b, clk, bc)?
-        let _ = server.server_poll_udp(mut srv, clk, now_ms, 5000000u64, 4u64)
+        let expected = if t == 4u32 || t == 7u32 {
+            3u64
+        } else {
+            2u64
+        }
+        let until = host.mono_ns(clk) + 5000000u64
+        let mut server_datagrams = 0u64
+        // A nonblocking drain can stop at the poller turn budget with inputs still queued.
+        // Step only once the known input and voice datagrams have crossed the socket.
+        while server_datagrams < expected {
+            let remaining = int.saturating_sub(until, host.mono_ns(clk))
+            if remaining == 0u64 {
+                break
+            }
+            let n = server.server_poll_udp(mut srv, clk, now_ms, remaining, 4u64)
+            if n == 0u64 {
+                break
+            }
+            server_datagrams += n
+        }
+        require(server_datagrams == expected, "gameplay tick missed a UDP input or voice datagram")?
         let rep = server.server_step_and_send_tick(mut srv, clk)
         require(rep.bound_zero_ok && rep.max_datagram_bytes <= server.SERVER_MAX_DATAGRAM_BYTES,
             "gameplay tick must respect zero allocations and MTU")?

@@ -20,7 +20,6 @@ pub const MAX_REPLAY_TICKS: u32 = 127u32
 // ---------------------------------------------------------------------------------------------
 pub type VoxelReplica {
     map: conquest_map.GeneratedMap,
-    voxel_space: physics.voxel_collide.VoxelSpace,
     dirty: conquest_map.DestructionState,
     applied_carves: u64,
     carved_voxels: u64,
@@ -29,11 +28,9 @@ pub type VoxelReplica {
 
 pub fn new_voxel_replica(seed: u64) -> VoxelReplica {
     let map = conquest_map.generate_riverfront_map(seed)
-    let voxel_space = physics.voxel_collide.voxel_space(map.world, conquest_map.VOXEL_SIZE_M)
     let dirty = conquest_map.new_destruction_state(map.world, map.mats)
     VoxelReplica(
         map: take map,
-        voxel_space: take voxel_space,
         dirty: take dirty,
         applied_carves: 0u64,
         carved_voxels: 0u64,
@@ -251,14 +248,14 @@ pub fn new_movement_predictor(tick_hz: u32, class_id: u8) -> MovementPredictor {
 
 // Deterministic one-tick simulation of the local player from `prev` under `cmd`.
 fn simulate_frame(prev: PredictedFrame, cmd: netcode.types.InputCmd, world: voxel.World,
-    space: physics.voxel_collide.VoxelSpace, mut wp: WeaponPredictor,
-    bodies: physics.body.BodyStore, gravity: physics.math.Vec3, dt: f32) -> PredictedFrame {
+    mut wp: WeaponPredictor, bodies: physics.body.BodyStore, gravity: physics.math.Vec3, dt: f32) ->
+    PredictedFrame {
     let mut next = prev
     next.tick = cmd.tick
     next.cmd = cmd
     if prev.vehicle_id == 0u16 && prev.life_state == game_rules.LIFE_ALIVE {
         next.capsule = server.step_player_capsule(prev.capsule, server.character_input_from_cmd(
-            cmd), world, space, bodies, gravity, dt)
+            cmd), world, bodies, gravity, dt)
         let vel = next.capsule.velocity
         let move_speed = float.sqrt(vel.x * vel.x + vel.z * vel.z)
         next.weapon = weapon_predictor_step(mut wp, prev.weapon, cmd, move_speed,
@@ -268,10 +265,9 @@ fn simulate_frame(prev: PredictedFrame, cmd: netcode.types.InputCmd, world: voxe
 }
 
 // Predicts the local tick `cmd.tick` (already assigned by `NetClient`) and records it.
-pub fn predictor_step(mut p: MovementPredictor, world: voxel.World,
-    space: physics.voxel_collide.VoxelSpace, cmd: netcode.types.InputCmd) -> PredictedFrame {
-    let next = simulate_frame(p.current, cmd, world, space, mut p.weapon, p.bodies, p.gravity,
-        p.dt_s)
+pub fn predictor_step(mut p: MovementPredictor, world: voxel.World, cmd: netcode.types.InputCmd) ->
+    PredictedFrame {
+    let next = simulate_frame(p.current, cmd, world, mut p.weapon, p.bodies, p.gravity, p.dt_s)
     history_record(mut p.history, next)
     p.current = next
     next
@@ -344,7 +340,7 @@ pub fn predictor_seed(mut p: MovementPredictor, own: netcode.types.OwnPlayerStat
 }
 
 fn predictor_seed_with_replay(mut p: MovementPredictor, world: voxel.World,
-    space: physics.voxel_collide.VoxelSpace, own: netcode.types.OwnPlayerState, local_tick: u32) {
+    own: netcode.types.OwnPlayerState, local_tick: u32) {
     let ack = own.ack_input_tick
     if ack > 0u32 && local_tick >= ack && (local_tick - ack) <= MAX_REPLAY_TICKS {
         if let Some(ack_rec) = history_get(p.history, ack) {
@@ -357,8 +353,8 @@ fn predictor_seed_with_replay(mut p: MovementPredictor, world: voxel.World,
                 let Some(rec) = history_get(p.history, t) else {
                     break
                 }
-                let next = simulate_frame(prev, rec.cmd, world, space, mut p.weapon, p.bodies,
-                    p.gravity, p.dt_s)
+                let next = simulate_frame(prev, rec.cmd, world, mut p.weapon, p.bodies, p.gravity,
+                    p.dt_s)
                 history_record(mut p.history, next)
                 prev = next
                 t += 1u32
@@ -375,11 +371,10 @@ fn predictor_seed_with_replay(mut p: MovementPredictor, world: voxel.World,
 // or seat mismatch) snaps the ack frame and replays every recorded input ack+1 ..= `local_tick`.
 // Allocation-free; the session runs it inside `bound bytes 0`.
 pub fn reconcile_with_snapshot(mut p: MovementPredictor, world: voxel.World,
-    space: physics.voxel_collide.VoxelSpace, own: netcode.types.OwnPlayerState, local_tick: u32) ->
-    ReconcileOutcome {
+    own: netcode.types.OwnPlayerState, local_tick: u32) -> ReconcileOutcome {
     p.stats.checks += 1u64
     if !p.seeded {
-        predictor_seed_with_replay(mut p, world, space, own, local_tick)
+        predictor_seed_with_replay(mut p, world, own, local_tick)
         return Seeded
     }
     let ack = own.ack_input_tick
@@ -431,8 +426,8 @@ pub fn reconcile_with_snapshot(mut p: MovementPredictor, world: voxel.World,
             let Some(rec) = history_get(p.history, t) else {
                 break
             }
-            let next = simulate_frame(prev, rec.cmd, world, space, mut p.weapon, p.bodies,
-                p.gravity, p.dt_s)
+            let next = simulate_frame(prev, rec.cmd, world, mut p.weapon, p.bodies, p.gravity,
+                p.dt_s)
             history_record(mut p.history, next)
             prev = next
             replayed += 1u32
@@ -450,10 +445,9 @@ pub fn reconcile_with_snapshot(mut p: MovementPredictor, world: voxel.World,
 
 // `reconcile_with_snapshot` wrapped in `bound bytes 0`; a refusal is counted and reported.
 pub fn reconcile_bounded(mut p: MovementPredictor, world: voxel.World,
-    space: physics.voxel_collide.VoxelSpace, own: netcode.types.OwnPlayerState, local_tick: u32) ->
-    Result[ReconcileOutcome, ()] {
+    own: netcode.types.OwnPlayerState, local_tick: u32) -> Result[ReconcileOutcome, ()] {
     let res = bound bytes 0 {
-        reconcile_with_snapshot(mut p, world, space, own, local_tick)
+        reconcile_with_snapshot(mut p, world, own, local_tick)
     }
     match res {
         Ok(o) => Ok(o),

@@ -1,6 +1,6 @@
 // Ramshoot Authoritative UDP Match Server (`SWISS WORKS` `A3` + `RIVET FIELD`).
 // Integrates:
-// - Real `host.udp_bind` / `host.udp_recv` / `host.udp_send` sockets
+// - Real UDP sockets with batched receive and send
 // - `fleet_control.verify_join_ticket` offline HMAC-SHA256 admission (zero slot alloc on reject)
 // - `hirsel.ai/netcode` SipHash-2-4 stateless cookies, 256-slot replay rings, AEAD `packet.Sealer`/
 //   `Opener`, P3 16-enemy duel-set & priority accumulator, P1 Fog-of-War visibility hook,
@@ -14,6 +14,8 @@
 pub const SERVER_UDP_SLOTS: u32 = 256u32
 
 pub const SERVER_UDP_SLOT_BYTES: u32 = 1536u32
+
+const SERVER_UDP_KERNEL_BUFFER_BYTES: u32 = 2_097_152u32
 
 pub const MAX_RAYCAST_DIST_M: f32 = 72.0f32
 
@@ -237,10 +239,8 @@ pub fn new_match_server(
     }
     let hz64: u64 = int.widen(hz)
     let dt_ns = 1000000000u64 / hz64
-    // Hirsel gap (Runtime 9107): `UdpOptions` currently sets userspace recv batch slots/slot_bytes
-    // only; once Runtime 9107 exposes `SO_RCVBUF`/`SO_SNDBUF` sizing and DSCP marking (EF/CS4),
-    // configure >= 4 MiB kernel socket buffers here for 254-player burst headroom.
-    let opts = UdpOptions(slots: SERVER_UDP_SLOTS, slot_bytes: SERVER_UDP_SLOT_BYTES)
+    let opts = UdpOptions(slots: SERVER_UDP_SLOTS, slot_bytes: SERVER_UDP_SLOT_BYTES,
+        recv_bytes: SERVER_UDP_KERNEL_BUFFER_BYTES, send_bytes: SERVER_UDP_KERNEL_BUFFER_BYTES)
     let (take sock, bound_addr) = host.udp_bind(network, cfg.bind_addr, opts)?
     let net_cfg = ramshoot_net_config(hz)
     let full_slice = netcode.types.ViewerSlice(start: 0u64, end: SERVER_MAX_PLAYERS)
@@ -263,7 +263,7 @@ pub fn new_match_server(
         rules.combatants.squad_id[i] = game_rules.UNASSIGNED_SQUAD
     }
     // Initialize Box3D battlefield with all 6 `SWISS WORKS` (`A3`) + `RIVET FIELD` vehicle pads!
-    let mut battlefield = vehicles.new_battlefield(map.world)
+    let mut battlefield = vehicles.new_battlefield()
     for pi in 0u64 .. conquest_map.VEHICLE_PAD_COUNT {
         let _ = vehicles.spawn_vehicle_on_pad(mut battlefield, map.layout.vehicle_pads[pi])
     }
@@ -441,7 +441,8 @@ fn send_control_datagram(mut srv: MatchServer, to: Addr) -> bool waits {
         return false
     }
     list.clear(mut srv.ctrl_tx_meta)
-    let _ = list.push_within(mut srv.ctrl_tx_meta, UdpTx(to: to, at: 0u64, len: n, ecn: 0u8))
+    let _ = list.push_within(mut srv.ctrl_tx_meta, UdpTx(to: to, at: 0u64, len: n, ecn: 0u8,
+        dscp: DSCP_REALTIME))
     match host.udp_send(mut srv.sock, srv.ctrl_tx_buf, srv.ctrl_tx_meta, Never) {
         Ok(sent) => sent == 1u64,
         Error(_) => false,
@@ -737,7 +738,8 @@ fn relay_voip_packet(mut srv: MatchServer, speaker_slot: u64) waits {
         }
         let _ = list.push_within(
             mut srv.voip_tx_meta,
-            UdpTx(to: srv.net_srv.peers[dst].peer_addr, at: at, len: wlen, ecn: 0u8),
+            UdpTx(to: srv.net_srv.peers[dst].peer_addr, at: at, len: wlen, ecn: 0u8,
+                dscp: DSCP_REALTIME),
         )
     }
     let total_tx = list.len(srv.voip_tx_meta)
@@ -829,11 +831,8 @@ fn handle_sealed_client_packet(mut srv: MatchServer, peer: Addr, now_ns: u64) wa
     }
 }
 
-// Drains inbound UDP datagrams from the bound socket up to `wait_until` and dispatches handshake,
-// ticket admission, AEAD-authenticated inputs, and encrypted opaque VoIP packets.
-// Hirsel gap (Runtime 9107): `host.udp_recv` lacks a non-blocking `host.udp_try_recv` variant,
-// so draining an already-queued kernel socket requires passing an already-expired `At(clk, now_ns)`
-// deadline and catching `Error(TimedOut)`.
+// Optionally waits for the first UDP batch, then drains queued handshake, input, and VoIP packets.
+// The poller turn's receive budget can leave queued packets for a later poll.
 pub fn server_poll_udp(
     mut srv: MatchServer,
     clk: Clock,
@@ -843,22 +842,16 @@ pub fn server_poll_udp(
 ) -> u64 waits {
     let mut total_pkts: u64 = 0u64
     for batch in 0u64 .. max_batches {
-        let now_ns = host.mono_ns(clk)
-        let deadline_ns = if batch == 0u64 {
-            now_ns + wait_ns
-        } else {
-            now_ns
-        }
         list.clear(mut srv.rx_buf)
         list.clear(mut srv.rx_pkts)
-        let got = match host.udp_recv(
-            mut srv.sock,
-            mut srv.rx_buf,
-            mut srv.rx_pkts,
-            At(clk, deadline_ns),
-        ) {
-            Ok(n) => n,
-            Error(_) => break,
+        let received = if batch == 0u64 && wait_ns > 0u64 {
+            host.udp_recv(mut srv.sock, mut srv.rx_buf, mut srv.rx_pkts, At(clk, host.mono_ns(clk) +
+                wait_ns))
+        } else {
+            host.udp_try_recv(mut srv.sock, mut srv.rx_buf, mut srv.rx_pkts)
+        }
+        let Ok(got) = received else {
+            break
         }
         if got == 0u64 {
             break
@@ -1353,7 +1346,6 @@ fn inner_hot_tick(mut srv: MatchServer, sim_now_ns: u64) -> HotTickReport {
                 srv.peer_chars[pid],
                 ch_in,
                 srv.map.world,
-                srv.battlefield.voxel_space,
                 srv.char_bodies,
                 gravity,
                 dt,
@@ -1479,8 +1471,7 @@ fn inner_hot_tick(mut srv: MatchServer, sim_now_ns: u64) -> HotTickReport {
                     if res.explosion.carved {
                         record_carve(mut srv, res.explosion.cmd)
                         // Spawn 3 live Box3D rubble cubes right at the breach point!
-                        let rmat = vehicles.sample_rubble_material(srv.map.world,
-                            srv.battlefield.voxel_space, res.impact_m)
+                        let rmat = vehicles.sample_rubble_material(srv.map.world, res.impact_m)
                         let spawn_base = math3d.vec3.new(res.impact_m.x, res.impact_m.y + 0.6f32,
                             res.impact_m.z)
                         for rc in 0u32 .. 3u32 {
@@ -1542,8 +1533,8 @@ fn inner_hot_tick(mut srv: MatchServer, sim_now_ns: u64) -> HotTickReport {
             }
             let ray = math3d.Ray(origin: math3d.vec3.new(ox, oy, oz), dir: math3d.vec3.new(dx, dy,
                 dz))
-            let hit = physics.voxel_collide.raycast_voxels(srv.map.world,
-                srv.battlefield.voxel_space, ray, max_r)
+            let hit = physics.voxel_collide.raycast_voxels(srv.map.world, conquest_map.VOXEL_SIZE_M,
+                ray, max_r)
             if hit.hit {
                 let center = conquest_map.voxel_to_meters(hit.vx, hit.vy, hit.vz)
                 let hit_pos = math3d.vec3.add(center, math3d.vec3.splat(0.25f32))
@@ -1607,7 +1598,6 @@ fn inner_hot_tick(mut srv: MatchServer, sim_now_ns: u64) -> HotTickReport {
                 mut srv.battlefield.rubble,
                 mut srv.battlefield.world,
                 srv.map.world,
-                srv.battlefield.voxel_space,
                 mut srv.destruction,
             )
             srv.stats.rubble_cubes_spawned += int.widen(spawned)
@@ -2054,7 +2044,8 @@ fn inner_hot_tick(mut srv: MatchServer, sim_now_ns: u64) -> HotTickReport {
         }
         let _ = list.push_within(
             mut srv.tx_batch_meta,
-            UdpTx(to: srv.net_srv.peers[pid].peer_addr, at: at, len: wlen, ecn: 0u8),
+            UdpTx(to: srv.net_srv.peers[pid].peer_addr, at: at, len: wlen, ecn: 0u8,
+                dscp: DSCP_SNAPSHOT),
         )
         snapshots_built += 1u32
         if wlen > max_dgram {
@@ -2075,8 +2066,7 @@ fn inner_hot_tick(mut srv: MatchServer, sim_now_ns: u64) -> HotTickReport {
 
 // Runs one authoritative server tick: enforces `bound bytes 0` over the entire inner simulation +
 // snapshot-encode + AEAD-seal hot path, then flushes batched UDP datagrams over `host.udp_send`.
-// Hirsel gap (Runtime 9106): fixed-rate server tick pacing between calls uses `host.sleep_until`;
-// sub-ms sleep precision from Runtime 9106 will tighten 120 Hz (8.33 ms) jitter on live hosts.
+// The caller sets the tick cadence with `host.sleep_until`.
 pub fn server_step_and_send_tick(mut srv: MatchServer, clk: Clock) -> HotTickReport waits {
     let real_now = host.mono_ns(clk)
     let tick_u64: u64 = int.widen(srv.net_srv.server_tick)

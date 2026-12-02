@@ -8,6 +8,8 @@ pub const CLIENT_UDP_SLOTS: u32 = 16u32
 
 pub const CLIENT_UDP_SLOT_BYTES: u32 = 1536u32
 
+const CLIENT_UDP_KERNEL_BUFFER_BYTES: u32 = 32_768u32
+
 pub type ConnState = AwaitChallenge | AwaitConnect | Connected | Rejected(u8)
 
 pub type PendingConnection {
@@ -82,10 +84,22 @@ fn empty_snapshot_header() -> netcode.types.SnapshotHeader noalloc {
 fn send_datagram(mut sock: UdpSocket, to: Addr, data: Bytes, mut meta: List[UdpTx]) -> Result[(),
     String] waits {
     list.clear(mut meta)
-    let _ = list.push_within(mut meta, UdpTx(to: to, at: 0u64, len: list.len(data), ecn: 0u8))
+    let _ = list.push_within(mut meta, UdpTx(to: to, at: 0u64, len: list.len(data), ecn: 0u8,
+        dscp: server.DSCP_REALTIME))
     match host.udp_send(mut sock, data, meta, Never) {
         Ok(_) => Ok(()),
         Error(_) => Error("client udp_send failed"),
+    }
+}
+
+fn receive_datagrams(mut sock: UdpSocket, mut buf: Bytes, mut pkts: List[UdpPacket], clk: Clock,
+    wait_ns: u64) -> Result[u64, NetError] waits {
+    list.clear(mut buf)
+    list.clear(mut pkts)
+    if wait_ns > 0u64 {
+        host.udp_recv(mut sock, mut buf, mut pkts, At(clk, host.mono_ns(clk) + wait_ns))
+    } else {
+        host.udp_try_recv(mut sock, mut buf, mut pkts)
     }
 }
 
@@ -100,7 +114,8 @@ fn copy_packet(src: Bytes, at: u64, len: u64, mut out: Bytes) {
 pub fn begin_connection(network: Net, server_addr: Addr, take ticket: fleet_control.JoinTicket,
     client_nonce: u64, desired_team: u8, desired_class: u8) -> Result[PendingConnection,
     String] waits {
-    let opts = UdpOptions(slots: CLIENT_UDP_SLOTS, slot_bytes: CLIENT_UDP_SLOT_BYTES)
+    let opts = UdpOptions(slots: CLIENT_UDP_SLOTS, slot_bytes: CLIENT_UDP_SLOT_BYTES,
+        recv_bytes: CLIENT_UDP_KERNEL_BUFFER_BYTES, send_bytes: CLIENT_UDP_KERNEL_BUFFER_BYTES)
     let Ok(take sock_r) = host.udp_open(network, false, opts) else {
         return Error("client udp_open failed")
     }
@@ -139,11 +154,8 @@ pub fn begin_connection(network: Net, server_addr: Addr, take ticket: fleet_cont
 // Advances the handshake with whatever arrives before `timeout_ns`. Returns the new state.
 pub fn pending_poll(mut pc: PendingConnection, clk: Clock, timeout_ns: u64) -> Result[ConnState,
     String] waits {
-    list.clear(mut pc.rx_buf)
-    list.clear(mut pc.rx_pkts)
-    let deadline = host.mono_ns(clk) + timeout_ns
-    let Ok(got) = host.udp_recv(mut pc.sock, mut pc.rx_buf, mut pc.rx_pkts, At(clk,
-        deadline)) else {
+    let Ok(got) = receive_datagrams(mut pc.sock, mut pc.rx_buf, mut pc.rx_pkts, clk,
+        timeout_ns) else {
         return Ok(pc.state)
     }
     for pi in 0u64 .. got {
@@ -312,7 +324,7 @@ fn step_session_input(mut net: netcode.transport.NetClient, mut predictor: Movem
     let Ok((seq, _)) = netcode.transport.client_step_and_build_input(mut net, now_ns, raw_cmd, off,
         frac, scoped fn(merged: netcode.types.InputCmd) {
         cmd = merged
-        frame = predictor_step(mut predictor, replica.map.world, replica.voxel_space, merged)
+        frame = predictor_step(mut predictor, replica.map.world, merged)
     }) else {
         return Error("client_step_and_build_input failed")
     }
@@ -390,8 +402,7 @@ fn handle_snapshot(mut s: ClientSession, pkt_seq: u32, now_ns: u64) -> Result[()
         s.next_carve_block = int.wrapping_add(s.next_carve_block, 1u16)
     }
     // Own-player reconciliation (allocation-free, strictly under `bound bytes 0`).
-    let rec = reconcile_bounded(mut s.predictor, s.replica.map.world, s.replica.voxel_space,
-        auth_own, s.net.client_tick)
+    let rec = reconcile_bounded(mut s.predictor, s.replica.map.world, auth_own, s.net.client_tick)
     match rec {
         Ok(_) => {},
         Error(()) => {
@@ -418,10 +429,7 @@ fn handle_snapshot(mut s: ClientSession, pkt_seq: u32, now_ns: u64) -> Result[()
 // Drains inbound UDP datagrams (Ch 2 snapshots + relayed encrypted `PKT_VOIP` payloads).
 pub fn session_poll(mut s: ClientSession, clk: Clock, timeout_ns: u64) -> Result[u64,
     String] waits {
-    list.clear(mut s.rx_buf)
-    list.clear(mut s.rx_pkts)
-    let deadline = host.mono_ns(clk) + timeout_ns
-    let Ok(got) = host.udp_recv(mut s.sock, mut s.rx_buf, mut s.rx_pkts, At(clk, deadline)) else {
+    let Ok(got) = receive_datagrams(mut s.sock, mut s.rx_buf, mut s.rx_pkts, clk, timeout_ns) else {
         return Ok(0u64)
     }
     let mut handled: u64 = 0u64

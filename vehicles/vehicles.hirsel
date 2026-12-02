@@ -3,7 +3,7 @@
 // + `RIVET FIELD`), with seat management, HP/armor/destruction, and `game_rules` combat events.
 //
 // Physics runs natively in map meters (`WorldConfig.voxel_size_m = conquest_map.VOXEL_SIZE_M` = 0.5 m)
-// directly over the map's own `voxel.World` via `physics.index_voxels` (no scaling, no copy).
+// directly over the map's own `voxel.World`.
 pub const GRAVITY_MPS2: f32 = 9.81
 
 pub const TICK_HZ: u32 = 60u32
@@ -38,11 +38,23 @@ pub const TANK_HE_DIRECT_DAMAGE: i32 = 450i32
 
 pub const VEHICLE_EXPLOSION_PLAYER_DISTANCE_M: f32 = 1.0
 
-pub type SeatRole: codec + key + cross = Driver | Gunner | Passenger | CannonGunner | CoaxGunner
-    | Pilot | DoorGunner
+pub type SeatRole: codec + key + cross =
+    Driver
+    | Gunner
+    | Passenger
+    | CannonGunner
+    | CoaxGunner
+    | Pilot
+    | DoorGunner
 
-pub type SeatResult: key + cross = Seated | SeatOccupied | AlreadySeated | NotSeated | InvalidSeat
-    | VehicleWrecked | NoSuchVehicle
+pub type SeatResult: key + cross =
+    Seated
+    | SeatOccupied
+    | AlreadySeated
+    | NotSeated
+    | InvalidSeat
+    | VehicleWrecked
+    | NoSuchVehicle
 
 pub type VehicleSlot {
     active: bool,
@@ -67,7 +79,6 @@ pub type VehicleSlot {
 
 pub type Battlefield {
     world: physics.World,
-    voxel_space: physics.voxel_collide.VoxelSpace,
     slots: Inline[VehicleSlot, 8],
     slot_count: u32,
     veh_inputs: List[physics.vehicle.VehicleInput],
@@ -275,11 +286,9 @@ pub fn physics_world_config() -> physics.WorldConfig noalloc {
     cfg
 }
 
-// Allocates the whole battlefield up front (physics world, O(1) voxel space index, vehicle slots,
-// input lists, rubble ring bodies). Every later operation runs without allocation.
-pub fn new_battlefield(grid: voxel.World) -> Battlefield {
+// Allocates the physics world, vehicle slots, input lists, and rubble ring bodies up front.
+pub fn new_battlefield() -> Battlefield {
     let mut world = physics.new_world(physics_world_config())
-    let voxel_space = physics.index_voxels(world, grid)
     configure_ballistic_materials(mut world.projectiles.materials)
     let mut veh_inputs: List[physics.vehicle.VehicleInput] = list.with_capacity(8u64)
     list.fill(mut veh_inputs, 8u64, physics.vehicle.VEHICLE_INPUT_ZERO)
@@ -287,7 +296,6 @@ pub fn new_battlefield(grid: voxel.World) -> Battlefield {
     let rubble = new_rubble_ring(mut world)
     Battlefield(
         world: take world,
-        voxel_space: take voxel_space,
         slots: [empty_slot(); 8],
         slot_count: 0u32,
         veh_inputs: take veh_inputs,
@@ -542,8 +550,8 @@ pub fn fire_tank_cannon(
             TICK_DT)
         let seg = physics.math.v3_sub(np, pos)
         let seg_len = physics.math.v3_len(seg)
-        let hit = physics.voxel_collide.raycast_voxels(grid, bf.voxel_space, math3d.Ray(origin: pos,
-            dir: seg), seg_len)
+        let hit = physics.voxel_collide.raycast_voxels(grid, conquest_map.VOXEL_SIZE_M, math3d.Ray(
+            origin: pos, dir: seg), seg_len)
         let voxel_t: f32 = if hit.hit {
             hit.fraction
         } else {
@@ -637,8 +645,7 @@ pub fn damage_vehicle(
 // One fixed 60 Hz tick: vehicle controllers + Box3D Soft Step against the map voxels (including
 // live rubble cubes), turret reload, rubble ring aging. Allocation-free.
 pub fn step_battlefield(mut bf: Battlefield, grid: voxel.World) {
-    physics.step_world_with_voxels(mut bf.world, grid, bf.voxel_space, bf.char_inputs,
-        bf.veh_inputs, TICK_DT)
+    physics.step_world_with_voxels(mut bf.world, grid, bf.char_inputs, bf.veh_inputs, TICK_DT)
     let mut si: u32 = 0u32
     while si < bf.slot_count {
         if bf.slots[si].cannon_cooldown > 0u16 {
