@@ -1,51 +1,30 @@
 // Ramshoot — Pure-Hirsel 254-Player Deterministic Simulation Kernel over `hirsel.ai/voxel`,
-// `hirsel.ai/math3d`, and `hirsel.ai/netcode` (P3 16-Enemy Duel Set + Priority Accumulator +
+// `hirsel.ai/math3d`, `hirsel.ai/physics`, and `hirsel.ai/netcode` (P3 16-Enemy Duel Set + Priority Accumulator +
 // Per-Entity Baseline Wire Codec <= 1,200 B MTU), and Canonical SHA-256 State Hash.
 // Zero allocations on the hot tick (`bound bytes 0`).
 pub const MAX_PLAYERS: u64 = 254u64
 
 pub const MAX_PROJECTILES: u64 = 2500u64
 
-pub const MAX_BODIES: u64 = 16u64
+// Pending explosive-impact carves per tick (applied after the ballistic pass releases the grid).
+pub const MAX_PENDING_CARVES: u64 = 256u64
 
 pub const DUEL_SET_SIZE: u64 = 16u64
 
 pub const MTU_BYTES: u64 = 1200u64
 
-// Columns[PlayerRow] — SoA 254-player simulation state.
+// Columns[PlayerRow] — SoA 254-player gameplay state. Kinematics (position, velocity, stance,
+// ground state) live in `physics.World.characters` (`hirsel.ai/physics` swept-capsule controller).
 pub type PlayerRow: cross {
-    px: f32,
-    py: f32,
-    pz: f32,
-    vx: f32,
-    vy: f32,
-    vz: f32,
     yaw: f32,
     pitch: f32,
     health: u16,
     team: u8,
-    stance: u8,
-    grounded: u8,
     fire_cd: u8,
     alive: u8,
     respawn_ticks: u16,
     shots_fired: u32,
     hits_landed: u32,
-}
-
-// Columns[ProjectileRow] — SoA up to 2,500 concurrent ballistic projectiles.
-pub type ProjectileRow: cross {
-    px: f32,
-    py: f32,
-    pz: f32,
-    vx: f32,
-    vy: f32,
-    vz: f32,
-    owner_id: u16,
-    owner_team: u8,
-    ttl_ticks: u8,
-    active: u8,
-    explosive: u8,
 }
 
 // Cross-unit immutable read snapshot for sharded `hirsel.ai/netcode` packet encoding
@@ -76,10 +55,14 @@ pub type MatchState {
     world: voxel.World,
     air_scratch: voxel.AirFloodScratch,
     players: Columns[PlayerRow],
-    projectiles: Columns[ProjectileRow],
-    proj_cursor: u64,
-    active_proj_count: u32,
-    bodies: Columns[SoftBodyRow],
+    phys: physics.World,
+    char_inputs: List[physics.character.CharacterInput],
+    veh_inputs: List[physics.vehicle.VehicleInput],
+    shots: physics.ballistics.ProjectilePool,
+    pose_rings: List[physics.ballistics.PoseRing],
+    pose_scratch: physics.ballistics.PoseFrame,
+    hit_heads: List[u16],
+    hit_next: List[u16],
     net: netcode.transport.NetServer,
     kinematics: List[netcode.priority.EntityKinematics],
     own_states: List[netcode.types.OwnPlayerState],
@@ -89,6 +72,7 @@ pub type MatchState {
     total_carves: u64,
     voxels_carved: u64,
     carve_seq: u16,
+    pending_carves: List[voxel.VoxelCarveCmd],
 }
 
 // Hirsel gap: `hirsel.ai/netcode` bundles effectful `transport.udp_send_one` (`Net`) and
@@ -154,19 +138,22 @@ fn rad_to_pitch_q16(rad: f32) -> i16 {
     }
 }
 
-fn player_kinematics(players: Columns[PlayerRow], i: u64) -> netcode.priority.EntityKinematics {
+fn player_kinematics(players: Columns[PlayerRow], chars: Columns[physics.character.Character],
+    i: u64) -> netcode.priority.EntityKinematics {
     let (sy, cy) = std.float.sin_cos_f32(players.yaw[i])
-    netcode.priority.EntityKinematics(pos_x: players.px[i], pos_y: players.py[i],
-        pos_z: players.pz[i], vel_x: players.vx[i], vel_y: players.vy[i], vel_z: players.vz[i],
-        look_x: cy, look_y: 0.0f32, look_z: sy, team: players.team[i], squad: int.truncate((i >>
-        2u64) & 7u64), vehicle_id: 0u16, active: true, fired_or_damaged: players.fire_cd[i] == 4u8,
-        vehicle_changed: false)
+    let p = chars.position[i]
+    let v = chars.velocity[i]
+    netcode.priority.EntityKinematics(pos_x: p.x, pos_y: p.y, pos_z: p.z, vel_x: v.x, vel_y: v.y,
+        vel_z: v.z, look_x: sy, look_y: 0.0f32, look_z: cy, team: players.team[i],
+        squad: int.truncate((i >> 2u64) & 7u64), vehicle_id: 0u16, active: true,
+        fired_or_damaged: players.fire_cd[i] == 4u8, vehicle_changed: false)
 }
 
-fn player_entity_state(players: Columns[PlayerRow], i: u64) -> netcode.types.NetEntityState {
+fn player_entity_state(players: Columns[PlayerRow], chars: Columns[physics.character.Character],
+    i: u64) -> netcode.types.NetEntityState {
     let yaw_q16 = netcode.predict.rad_to_yaw_q16(players.yaw[i])
     let pitch_q16 = rad_to_pitch_q16(players.pitch[i])
-    let stance_u16: u16 = int.widen(players.stance[i])
+    let stance_u16: u16 = int.widen(stance_code(chars.stance[i]))
     let stance_bits: u16 = stance_u16 << 8u16
     let alive_bit: u16 = if players.alive[i] != 0u8 {
         0x8000u16
@@ -174,24 +161,26 @@ fn player_entity_state(players: Columns[PlayerRow], i: u64) -> netcode.types.Net
         0u16
     }
     let hp_bits: u16 = players.health[i] & 0x00ffu16
-    netcode.types.NetEntityState(pos_x_mm: f32_to_i32_mm(players.px[i]), pos_y_mm: f32_to_i32_mm(
-        players.py[i]), pos_z_mm: f32_to_i32_mm(players.pz[i]), vel_x_cms: f32_to_i16_cms(
-        players.vx[i]), vel_y_cms: f32_to_i16_cms(players.vy[i]), vel_z_cms: f32_to_i16_cms(
-        players.vz[i]), yaw_pitch: netcode.types.pack_yaw_pitch(yaw_q16, pitch_q16),
-        anim_stance_health: alive_bit | stance_bits | hp_bits, vehicle_seat: 0u16,
+    let p = chars.position[i]
+    let v = chars.velocity[i]
+    netcode.types.NetEntityState(pos_x_mm: f32_to_i32_mm(p.x), pos_y_mm: f32_to_i32_mm(p.y),
+        pos_z_mm: f32_to_i32_mm(p.z), vel_x_cms: f32_to_i16_cms(v.x), vel_y_cms: f32_to_i16_cms(
+        v.y), vel_z_cms: f32_to_i16_cms(v.z), yaw_pitch: netcode.types.pack_yaw_pitch(yaw_q16,
+        pitch_q16), anim_stance_health: alive_bit | stance_bits | hp_bits, vehicle_seat: 0u16,
         event_seq_type: 0u16)
 }
 
-fn player_own_state(players: Columns[PlayerRow], tick: u32, i: u64) ->
-    netcode.types.OwnPlayerState {
-    netcode.types.OwnPlayerState(ack_input_tick: tick, pos_x_mm: f32_to_i32_mm(players.px[i]),
-        pos_y_mm: f32_to_i32_mm(players.py[i]), pos_z_mm: f32_to_i32_mm(players.pz[i]),
-        vel_x_cms: f32_to_i16_cms(players.vx[i]), vel_y_cms: f32_to_i16_cms(players.vy[i]),
-        vel_z_cms: f32_to_i16_cms(players.vz[i]), stance_flags: int.widen(players.stance[i]),
-        vehicle_id: 0u16, seat_idx: 0u8, health: int.truncate(players.health[i] & 0x00ffu16),
-        ammo: 30u16, fire_cooldown_ticks: players.fire_cd[i], teleport_seq: 0u8, veh_pos_x_mm: 0i32,
-        veh_pos_y_mm: 0i32, veh_pos_z_mm: 0i32, veh_vel_x_cms: 0i16, veh_vel_y_cms: 0i16,
-        veh_vel_z_cms: 0i16, veh_yaw_q16: 0u16)
+fn player_own_state(players: Columns[PlayerRow], chars: Columns[physics.character.Character],
+    tick: u32, i: u64) -> netcode.types.OwnPlayerState {
+    let p = chars.position[i]
+    let v = chars.velocity[i]
+    netcode.types.OwnPlayerState(ack_input_tick: tick, pos_x_mm: f32_to_i32_mm(p.x),
+        pos_y_mm: f32_to_i32_mm(p.y), pos_z_mm: f32_to_i32_mm(p.z), vel_x_cms: f32_to_i16_cms(v.x),
+        vel_y_cms: f32_to_i16_cms(v.y), vel_z_cms: f32_to_i16_cms(v.z), stance_flags: int.widen(
+        stance_code(chars.stance[i])), vehicle_id: 0u16, seat_idx: 0u8, health: int.truncate(
+        players.health[i] & 0x00ffu16), ammo: 30u16, fire_cooldown_ticks: players.fire_cd[i],
+        teleport_seq: 0u8, veh_pos_x_mm: 0i32, veh_pos_y_mm: 0i32, veh_pos_z_mm: 0i32,
+        veh_vel_x_cms: 0i16, veh_vel_y_cms: 0i16, veh_vel_z_cms: 0i16, veh_yaw_q16: 0u16)
 }
 
 pub fn new_match(seed: u64, tick_hz: u32) -> MatchState {
@@ -209,7 +198,9 @@ pub fn new_match(seed: u64, tick_hz: u32) -> MatchState {
         seed
     }
     let world = new_arena_world()
+    let mut phys = physics.new_world(arena_physics_config(MAX_PLAYERS))
     let mut players: Columns[PlayerRow] = columns.with_capacity(MAX_PLAYERS)
+    let mut char_inputs: List[physics.character.CharacterInput] = list.with_capacity(MAX_PLAYERS)
     for i in 0u64 .. MAX_PLAYERS {
         let team: u8 = int.truncate(i & 1u64)
         let r1 = next_rng(mut rng)
@@ -221,31 +212,27 @@ pub fn new_match(seed: u64, tick_hz: u32) -> MatchState {
             38.0f32 + rng_unit_f32(r1) * 20.0f32
         }
         let pz = 6.0f32 + rng_unit_f32(r2) * 52.0f32
+        // `hirsel.ai/physics` yaw convention: forward = (sin yaw, 0, cos yaw).
         let yaw = if team == 0u8 {
-            (rng_unit_f32(r3) - 0.5f32) * 1.2f32
+            math3d.PI * 0.5f32 + (rng_unit_f32(r3) - 0.5f32) * 1.2f32
         } else {
-            math3d.PI + (rng_unit_f32(r3) - 0.5f32) * 1.2f32
+            -math3d.PI * 0.5f32 + (rng_unit_f32(r3) - 0.5f32) * 1.2f32
         }
-        columns.push(mut players, PlayerRow(px: px, py: 2.5f32, pz: pz, vx: 0.0f32, vy: 0.0f32,
-            vz: 0.0f32, yaw: yaw, pitch: 0.0f32, health: 100u16, team: team, stance: 0u8,
-            grounded: 1u8, fire_cd: int.truncate(i % 12u64), alive: 1u8, respawn_ticks: 0u16,
-            shots_fired: 0u32, hits_landed: 0u32))
+        let cid = physics.add_character(mut phys, math3d.vec3.new(px, 2.05f32, pz))
+        phys.characters.yaw[cid] = yaw
+        columns.push(mut players, PlayerRow(yaw: yaw, pitch: 0.0f32, health: 100u16, team: team,
+            fire_cd: int.truncate(i % 12u64), alive: 1u8, respawn_ticks: 0u16, shots_fired: 0u32,
+            hits_landed: 0u32))
+        list.push(mut char_inputs, physics.character.CHARACTER_INPUT_ZERO)
     }
-    let mut projectiles: Columns[ProjectileRow] = columns.with_capacity(MAX_PROJECTILES)
-    columns.fill(mut projectiles, MAX_PROJECTILES, ProjectileRow(px: 0.0f32, py: 0.0f32, pz: 0.0f32,
-        vx: 0.0f32, vy: 0.0f32, vz: 0.0f32, owner_id: 0u16, owner_team: 0u8, ttl_ticks: 0u8,
-        active: 0u8, explosive: 0u8))
-    let mut bodies: Columns[SoftBodyRow] = columns.with_capacity(MAX_BODIES)
-    for b in 0u64 .. MAX_BODIES {
-        let rb = next_rng(mut rng)
-        let bx = 8.0f32 + u64_to_f32(b % 4u64) * 14.0f32
-        let bz = 10.0f32 + u64_to_f32(b / 4u64) * 13.0f32
-        let bvx = (rng_unit_f32(rb) - 0.5f32) * 8.0f32
-        let bvz = (rng_unit_f32(next_rng(mut rng)) - 0.5f32) * 8.0f32
-        columns.push(mut bodies, SoftBodyRow(px: bx, py: 4.5f32, pz: bz, vx: bvx, vy: 0.0f32,
-            vz: bvz, yaw: 0.0f32, ang_vel_y: 0.2f32, half_extent: 1.2f32, inv_mass: 0.001f32,
-            stiffness_hz: 15.0f32, damping_ratio: 0.85f32, active: 1u8))
-    }
+    spawn_crates(mut phys, next_rng(mut rng))
+    let mut shots = physics.ballistics.new_projectile_pool(int.narrow(MAX_PROJECTILES))
+    shots.materials = arena_ballistic_materials()
+    let veh_inputs: List[physics.vehicle.VehicleInput] = list.with_capacity(0u64)
+    let mut hit_heads: List[u16] = list.with_capacity(HIT_GRID_CELLS)
+    list.fill(mut hit_heads, HIT_GRID_CELLS, HIT_NONE)
+    let mut hit_next: List[u16] = list.with_capacity(MAX_PLAYERS)
+    list.fill(mut hit_next, MAX_PLAYERS, HIT_NONE)
     let cfg = default_net_config(hz)
     let mut net_srv = netcode.transport.new_net_server(cfg, 0x52414d53u64, 0x484f4f54u64)
     for i in 0u64 .. MAX_PLAYERS {
@@ -258,36 +245,111 @@ pub fn new_match(seed: u64, tick_hz: u32) -> MatchState {
     let mut own_states: List[netcode.types.OwnPlayerState] = list.with_capacity(MAX_PLAYERS)
     list.fill(mut own_states, MAX_PLAYERS, netcode.types.empty_own_player_state())
     let vis_empty: List[u64] = list.with_capacity(0u64)
+    let pending_carves: List[voxel.VoxelCarveCmd] = list.with_capacity(MAX_PENDING_CARVES)
     MatchState(tick: 0u32, tick_hz: hz, tick_dt_ns: tick_dt_ns, dt: dt, rng_state: rng,
         world: take world, air_scratch: voxel.air_flood_scratch_new(), players: take players,
-        projectiles: take projectiles, proj_cursor: 0u64, active_proj_count: 0u32,
-        bodies: take bodies, net: take net_srv, kinematics: take kinematics,
+        phys: take phys, char_inputs: take char_inputs, veh_inputs: take veh_inputs,
+        shots: take shots, pose_rings: new_pose_rings(),
+        pose_scratch: physics.ballistics.empty_pose_frame(), hit_heads: take hit_heads,
+        hit_next: take hit_next, net: take net_srv, kinematics: take kinematics,
         own_states: take own_states, vis_empty: take vis_empty, total_shots: 0u64, total_hits: 0u64,
-        total_carves: 0u64, voxels_carved: 0u64, carve_seq: 0u16)
+        total_carves: 0u64, voxels_carved: 0u64, carve_seq: 0u16,
+        pending_carves: take pending_carves)
 }
 
-fn spawn_projectile(mut m: MatchState, owner: u64, pos: math3d.Vec3, vel: math3d.Vec3,
-    explosive: u8) {
-    let slot = m.proj_cursor % MAX_PROJECTILES
-    m.proj_cursor = int.wrapping_add(m.proj_cursor, 1u64)
-    if m.projectiles.active[slot] == 0u8 {
-        m.active_proj_count += 1u32
+pub type ShotPassStats {
+    hits: u64,
+}
+
+// Advance every live shot one fixed tick through `hirsel.ai/physics` ballistics (gravity + drag,
+// voxel DDA penetration/ricochet) and resolve enemy hits against this tick's `PoseRing` hitboxes.
+// Explosive voxel impacts are queued into `pending` (applied once the grid borrow ends).
+// Hirsel gap: `physics.ballistics.step_projectiles` returns only an event count (no per-shot
+// `BallisticEvent`s, owners, or hitbox tests), so the per-shot loop is rebuilt here from
+// `integrate_ballistic_step` + `trace_ballistic_segment` + `ray_vs_capsule`.
+fn step_shots(world: voxel.World, mut shots: physics.ballistics.ProjectilePool,
+    mut players: Columns[PlayerRow], mut chars: Columns[physics.character.Character], rings: List[
+    physics.ballistics.PoseRing], heads: List[u16], next: List[u16], mut pending: List[
+    voxel.VoxelCarveCmd], gravity: math3d.Vec3, tick: u32, dt: f32) -> ShotPassStats {
+    // Hirsel gap: `hirsel.ai/physics` builds its voxel `shape.StaticWorld` privately inside
+    // `step_world_internal` and exports no constructor (a `scoped` value cannot be returned), so
+    // every caller re-spells the four `voxel_collide` closures.
+    let static_world = physics.shape.StaticWorld(
+        is_solid: fn(vx: i32, vy: i32, vz: i32) -> bool noalloc {
+            physics.voxel_collide.voxel_is_solid(world, vx, vy, vz)
+        },
+        material_at: fn(vx: i32, vy: i32, vz: i32) -> u8 noalloc {
+            physics.voxel_collide.voxel_material(world, vx, vy, vz)
+        },
+        raycast: fn(r: math3d.Ray, max_dist: f32) -> physics.shape.StaticRayHit noalloc {
+            physics.voxel_collide.raycast_voxels(world, r, max_dist)
+        },
+        collide_shape: fn(k: physics.shape.ShapeKind, xf: physics.math.Transform, c: math3d.Vec3,
+            mut out: physics.shape.StaticContactBatch) noalloc {
+            physics.voxel_collide.collide_shape_into_batch(world, k, xf, c, mut out)
+        },
+    )
+    let mut hits: u64 = 0u64
+    let cap: u64 = int.widen(shots.capacity)
+    for i in 0u64 .. cap {
+        if (shots.items.flags[i] & physics.ballistics.PROJ_FLAG_ACTIVE) == 0u8 {
+            continue
+        }
+        let pos = shots.items.pos[i]
+        let vel = shots.items.vel[i]
+        let age = shots.items.age_ticks[i] + 1u16
+        let (next_pos, next_vel) = physics.ballistics.integrate_ballistic_step(pos, vel, gravity,
+            shots.items.drag_k[i], dt)
+        let seg = physics.ballistics.trace_ballistic_segment(pos, next_pos, next_vel,
+            shots.items.energy_j[i], shots.items.bounces_left[i], static_world, shots.materials)
+        let owner: u64 = int.widen(shots.items.owner_id[i])
+        let hit = first_enemy_hit(rings, heads, next, players, tick, owner, pos, seg.final_pos)
+        let end = seg.final_pos
+        let out_of_arena = float.lt(end.x, 0.0f32) || float.lt(end.y, 0.0f32) || float.lt(end.z,
+            0.0f32) || float.ge(end.x, 64.0f32) || float.ge(end.y, 32.0f32) || float.ge(end.z,
+            64.0f32)
+        if hit.hit {
+            let e = hit.entity
+            hits += 1u64
+            players.hits_landed[owner] = int.wrapping_add(players.hits_landed[owner], 1u32)
+            if players.health[e] <= 25u16 {
+                players.health[e] = 0u16
+                players.alive[e] = 0u8
+                players.respawn_ticks[e] = 30u16
+                chars.active[e] = false
+            } else {
+                players.health[e] = players.health[e] - 25u16
+            }
+        } else if seg.stopped && shots.items.caliber_id[i] == CALIBER_EXPLOSIVE {
+            for k in 0u32 .. seg.event_count {
+                let ev = seg.events[k]
+                let is_impact = match ev.kind {
+                    ImpactVoxel => true,
+                    _ => false,
+                }
+                if is_impact && list.len(pending) < MAX_PENDING_CARVES {
+                    list.push(mut pending, voxel.make_sphere_carve_cmd(int.truncate(ev.vx),
+                        int.truncate(ev.vy), int.truncate(ev.vz), EXPLOSIVE_CARVE_RADIUS_VOX, 0u16))
+                }
+            }
+        }
+        if hit.hit || seg.stopped || out_of_arena || age >= shots.items.max_age_ticks[i] {
+            shots.items.flags[i] = 0u8
+            shots.active_count = shots.active_count - 1u32
+            continue
+        }
+        shots.items.pos[i] = end
+        shots.items.vel[i] = seg.final_vel
+        shots.items.energy_j[i] = seg.final_energy_j
+        shots.items.bounces_left[i] = seg.bounces_left
+        shots.items.age_ticks[i] = age
     }
-    m.projectiles.px[slot] = pos.x
-    m.projectiles.py[slot] = pos.y
-    m.projectiles.pz[slot] = pos.z
-    m.projectiles.vx[slot] = vel.x
-    m.projectiles.vy[slot] = vel.y
-    m.projectiles.vz[slot] = vel.z
-    m.projectiles.owner_id[slot] = int.narrow(owner)
-    m.projectiles.owner_team[slot] = m.players.team[owner]
-    m.projectiles.ttl_ticks[slot] = 90u8
-    m.projectiles.active[slot] = 1u8
-    m.projectiles.explosive[slot] = explosive
+    ShotPassStats(hits: hits)
 }
 
-// One deterministic simulation tick for all 254 players, up to 2,500 DDA projectiles, 12-byte
-// deterministic voxel carves, and A4 Soft Step bodies. Strictly zero-allocation (`bound bytes 0`).
+// One deterministic simulation tick for all 254 players (`hirsel.ai/physics` swept-capsule
+// characters + Box3D crates), up to 2,500 ballistic shots, 64-tick `PoseRing` recording, and
+// 12-byte deterministic voxel carves. Strictly zero-allocation (`bound bytes 0`).
 pub fn step_tick(mut m: MatchState, bot_ai: bool) {
     m.tick = int.wrapping_add(m.tick, 1u32)
     let dt = m.dt
@@ -295,6 +357,7 @@ pub fn step_tick(mut m: MatchState, bot_ai: bool) {
     let arena_center_xz = math3d.vec2.splat(32.0f32)
     for i in 0u64 .. MAX_PLAYERS {
         if m.players.alive[i] == 0u8 {
+            m.char_inputs[i] = physics.character.CHARACTER_INPUT_ZERO
             if m.players.respawn_ticks[i] > 0u16 {
                 m.players.respawn_ticks[i] = m.players.respawn_ticks[i] - 1u16
             } else {
@@ -303,16 +366,15 @@ pub fn step_tick(mut m: MatchState, bot_ai: bool) {
                 let team = m.players.team[i]
                 let rx = rng_unit_f32(next_rng(mut m.rng_state))
                 let rz = rng_unit_f32(next_rng(mut m.rng_state))
-                m.players.px[i] = if team == 0u8 {
+                let px = if team == 0u8 {
                     8.0f32 + rx * 14.0f32
                 } else {
                     42.0f32 + rx * 14.0f32
                 }
-                m.players.py[i] = 2.5f32
-                m.players.pz[i] = 8.0f32 + rz * 48.0f32
-                m.players.vx[i] = 0.0f32
-                m.players.vy[i] = 0.0f32
-                m.players.vz[i] = 0.0f32
+                m.phys.characters.position[i] = math3d.vec3.new(px, 2.05f32, 8.0f32 + rz * 48.0f32)
+                m.phys.characters.velocity[i] = physics.math.VEC3_ZERO
+                m.phys.characters.ground_state[i] = InAir
+                m.phys.characters.active[i] = true
             }
             continue
         }
@@ -320,144 +382,113 @@ pub fn step_tick(mut m: MatchState, bot_ai: bool) {
             let steer_r = next_rng(mut m.rng_state)
             let delta_yaw = (rng_unit_f32(steer_r) - 0.5f32) * 0.14f32
             let mut yaw = m.players.yaw[i] + delta_yaw
-            let to_center = math3d.vec2.sub(arena_center_xz, math3d.vec2.new(m.players.px[i],
-                m.players.pz[i]))
+            let feet = m.phys.characters.position[i]
+            let to_center = math3d.vec2.sub(arena_center_xz, math3d.vec2.new(feet.x, feet.z))
             if float.gt(math3d.vec2.length_squared(to_center), 576.0f32) {
-                yaw = std.float.atan2_f32(to_center.y, to_center.x)
+                yaw = std.float.atan2_f32(to_center.x, to_center.y)
             }
             m.players.yaw[i] = yaw
-            let (sy, cy) = std.float.sin_cos_f32(yaw)
-            let speed: f32 = 5.4f32
-            let move_xz = math3d.vec2.scale(math3d.vec2.new(cy, sy), speed)
-            m.players.vx[i] = move_xz.x
-            m.players.vz[i] = move_xz.y
+            m.char_inputs[i] = physics.character.CharacterInput(move_x: 0i8, move_y: 127i8,
+                yaw: yaw, jump: false, sprint: false, desired_stance: Stand)
             if m.players.fire_cd[i] > 0u8 {
                 m.players.fire_cd[i] = m.players.fire_cd[i] - 1u8
             } else {
+                let (sy, cy) = std.float.sin_cos_f32(yaw)
                 let muzzle_speed: f32 = 85.0f32
-                let eye_pos = math3d.vec3.new(m.players.px[i], m.players.py[i] + 1.55f32,
-                    m.players.pz[i])
                 let pitch = (rng_unit_f32(next_rng(mut m.rng_state)) - 0.5f32) * 0.12f32
                 m.players.pitch[i] = pitch
                 let (sp, cp) = std.float.sin_cos_f32(pitch)
-                let explosive: u8 = if ((tick_u64 + i) & 63u64) == 0u64 {
-                    1u8
+                let caliber = if ((tick_u64 + i) & 63u64) == 0u64 {
+                    CALIBER_EXPLOSIVE
                 } else {
-                    0u8
+                    CALIBER_RIFLE
                 }
-                let muzzle_pos = math3d.vec3.add(eye_pos, math3d.vec3.new(cy * 0.6f32, 0.0f32, sy *
-                    0.6f32))
-                let aim_dir = math3d.vec3.new(cy * cp, sp, sy * cp)
-                spawn_projectile(mut m, i, muzzle_pos, math3d.vec3.scale(aim_dir, muzzle_speed),
-                    explosive)
+                let muzzle_pos = math3d.vec3.new(feet.x + sy * 0.6f32, feet.y + 1.55f32, feet.z +
+                    cy * 0.6f32)
+                let aim_dir = math3d.vec3.new(sy * cp, sp, cy * cp)
+                let _ = physics.ballistics.spawn_projectile(mut m.shots,
+                    physics.ballistics.Projectile(pos: muzzle_pos, vel: math3d.vec3.scale(aim_dir,
+                    muzzle_speed), drag_k: RIFLE_DRAG_K, caliber_id: caliber, owner_id: int.narrow(
+                    i), energy_j: RIFLE_ENERGY_J, age_ticks: 0u16,
+                    max_age_ticks: SHOT_MAX_AGE_TICKS, bounces_left: 1u8, flags: 0u8))
                 m.players.fire_cd[i] = 4u8
                 m.players.shots_fired[i] = int.wrapping_add(m.players.shots_fired[i], 1u32)
                 m.total_shots = int.wrapping_add(m.total_shots, 1u64)
             }
         }
-        let res = step_infantry_capsule(m.world, math3d.vec3.new(m.players.px[i], m.players.py[i],
-            m.players.pz[i]), math3d.vec3.new(m.players.vx[i], m.players.vy[i], m.players.vz[i]),
-            dt)
-        m.players.px[i] = res.pos.x
-        m.players.py[i] = res.pos.y
-        m.players.pz[i] = res.pos.z
-        m.players.vx[i] = res.vel.x
-        m.players.vy[i] = res.vel.y
-        m.players.vz[i] = res.vel.z
-        m.players.grounded[i] = res.grounded
     }
-    let mut active_now: u32 = 0u32
-    for p in 0u64 .. MAX_PROJECTILES {
-        if m.projectiles.active[p] == 0u8 {
-            continue
-        }
-        if m.projectiles.ttl_ticks[p] == 0u8 {
-            m.projectiles.active[p] = 0u8
-            continue
-        }
-        m.projectiles.ttl_ticks[p] = m.projectiles.ttl_ticks[p] - 1u8
-        let orig = math3d.vec3.new(m.projectiles.px[p], m.projectiles.py[p], m.projectiles.pz[p])
-        let vy = m.projectiles.vy[p] - 9.81f32 * dt
-        m.projectiles.vy[p] = vy
-        let vel = math3d.vec3.new(m.projectiles.vx[p], vy, m.projectiles.vz[p])
-        let seg = math3d.vec3.scale(vel, dt)
-        let seg_len = math3d.vec3.length(seg)
-        if float.gt(seg_len, 1.0e-4f32) {
-            let ray = math3d.Ray(origin: math3d.vec3.scale(orig, INV_VOXEL_SIZE_M),
-                dir: math3d.vec3.scale(seg, 1.0f32 / seg_len))
-            let hit = voxel.raycast_ballistic(m.world, ray, seg_len * INV_VOXEL_SIZE_M)
-            if hit.hit {
-                if m.projectiles.explosive[p] != 0u8 {
-                    let cmd = voxel.make_sphere_carve_cmd(int.truncate(hit.vx), int.truncate(
-                        hit.vy), int.truncate(hit.vz), 2u8, m.carve_seq)
-                    m.carve_seq = int.wrapping_add(m.carve_seq, 1u16)
-                    let removed = voxel.apply_carve_cmd(mut m.world, cmd)
-                    m.voxels_carved = int.wrapping_add(m.voxels_carved, int.widen(removed))
-                    m.total_carves = int.wrapping_add(m.total_carves, 1u64)
-                }
-                m.projectiles.active[p] = 0u8
-                continue
-            }
-        }
-        let next_pos = math3d.vec3.add(orig, seg)
-        if float.lt(next_pos.x, 0.0f32) || float.lt(next_pos.y, 0.0f32) || float.lt(next_pos.z,
-            0.0f32) || float.ge(next_pos.x, 64.0f32) || float.ge(next_pos.y, 32.0f32) || float.ge(
-            next_pos.z, 64.0f32) {
-            m.projectiles.active[p] = 0u8
-            continue
-        }
-        let owner_team = m.projectiles.owner_team[p]
-        let owner_id: u64 = int.widen(m.projectiles.owner_id[p])
-        let mut hit_player = false
-        let start_e: u64 = (p * 7u64) % MAX_PLAYERS
-        let next_xz = math3d.vec2.new(next_pos.x, next_pos.z)
-        for k in 0u64 .. 8u64 {
-            let e = (start_e + k) % MAX_PLAYERS
-            if m.players.alive[e] != 0u8 && m.players.team[e] != owner_team {
-                let d2_xz = math3d.vec2.distance_squared(math3d.vec2.new(m.players.px[e],
-                    m.players.pz[e]), next_xz)
-                let ey = next_pos.y - m.players.py[e]
-                if float.le(d2_xz, 0.25f32) && float.ge(ey, 0.0f32) && float.le(ey,
-                    CAPSULE_HEIGHT_M) {
-                    hit_player = true
-                    m.total_hits = int.wrapping_add(m.total_hits, 1u64)
-                    if owner_id < MAX_PLAYERS {
-                        m.players.hits_landed[owner_id] = int.wrapping_add(
-                            m.players.hits_landed[owner_id], 1u32)
-                    }
-                    if m.players.health[e] <= 25u16 {
-                        m.players.health[e] = 0u16
-                        m.players.alive[e] = 0u8
-                        m.players.respawn_ticks[e] = 30u16
-                    } else {
-                        m.players.health[e] = m.players.health[e] - 25u16
-                    }
-                    break
-                }
-            }
-        }
-        if hit_player {
-            m.projectiles.active[p] = 0u8
-            continue
-        }
-        m.projectiles.px[p] = next_pos.x
-        m.projectiles.py[p] = next_pos.y
-        m.projectiles.pz[p] = next_pos.z
-        active_now += 1u32
+    // Hirsel gap: `hirsel.ai/physics` steps every kinematic character serially inside
+    // `step_world_with_voxels` (no sharded/parallel character stage), and each grounded character
+    // costs ~120 us per release tick (`collide_shape_with_voxels` runs a GJK `collide_shapes` per
+    // exposed 0.25 m voxel in the capsule AABB on every sweep iteration; `find_chunk_index` is a
+    // linear scan over `grid.coords` instead of `voxel.world_chunk_slot`). 254 characters cost
+    // ~30 ms per tick versus ~13 us with characters inactive, so the 120 Hz budget is unmet.
+    physics.step_world_with_voxels(mut m.phys, m.world, m.char_inputs, m.veh_inputs, dt)
+    record_player_poses(mut m.pose_rings, mut m.pose_scratch, m.phys.characters, m.players,
+        MAX_PLAYERS, m.tick)
+    rebuild_hit_grid(mut m.hit_heads, mut m.hit_next, m.phys.characters, m.players, MAX_PLAYERS)
+    let pass = step_shots(m.world, mut m.shots, mut m.players, mut m.phys.characters, m.pose_rings,
+        m.hit_heads, m.hit_next, mut m.pending_carves, m.phys.config.solver.gravity, m.tick, dt)
+    m.total_hits = int.wrapping_add(m.total_hits, pass.hits)
+    for k in 0u64 .. list.len(m.pending_carves) {
+        let mut cmd = m.pending_carves[k]
+        cmd.seq = m.carve_seq
+        m.carve_seq = int.wrapping_add(m.carve_seq, 1u16)
+        let removed = voxel.apply_carve_cmd(mut m.world, cmd)
+        m.voxels_carved = int.wrapping_add(m.voxels_carved, int.widen(removed))
+        m.total_carves = int.wrapping_add(m.total_carves, 1u64)
     }
-    m.active_proj_count = active_now
+    list.clear(mut m.pending_carves)
     if (m.tick % 10u32) == 0u32 {
-        let bx = 20i32 + (int.narrow((tick_u64 * 7u64) % 24u64) : i32)
-        let by = 6i32 + (int.narrow((tick_u64 * 3u64) % 14u64) : i32)
-        let bz = 20i32 + (int.narrow((tick_u64 * 11u64) % 24u64) : i32)
-        let cmd = voxel.VoxelCarveCmd(op: voxel.CMD_SPHERE_CARVE, param: 2u8, flags: 1u16,
+        let bx = 40i32 + (int.narrow((tick_u64 * 7u64) % 48u64) : i32)
+        let by = 12i32 + (int.narrow((tick_u64 * 3u64) % 28u64) : i32)
+        let bz = 40i32 + (int.narrow((tick_u64 * 11u64) % 48u64) : i32)
+        let cmd = voxel.VoxelCarveCmd(op: voxel.CMD_SPHERE_CARVE, param: 4u8, flags: 1u16,
             x: int.truncate(bx), y: int.truncate(by), z: int.truncate(bz), seq: m.carve_seq)
         m.carve_seq = int.wrapping_add(m.carve_seq, 1u16)
         let removed = voxel.apply_carve_cmd(mut m.world, cmd)
         m.voxels_carved = int.wrapping_add(m.voxels_carved, int.widen(removed))
         m.total_carves = int.wrapping_add(m.total_carves, 1u64)
     }
-    step_soft_bodies(m.world, mut m.bodies, dt)
+}
+
+// Lag-compensated shot: re-simulate a rifle round fired at `rewind_tick` through every recorded
+// `PoseRing` frame up to the current tick (`physics.ballistics.rewind_ballistic_query`), within
+// the netcode 180 ms rewind window. Returns the earliest entity hit across all 4 rings.
+pub fn rewind_shot(m: MatchState, shooter: u64, rewind_tick: u32, origin: math3d.Vec3,
+    vel: math3d.Vec3) -> physics.ballistics.RewindQueryResult {
+    let static_world = physics.shape.StaticWorld(
+        is_solid: fn(vx: i32, vy: i32, vz: i32) -> bool noalloc {
+            physics.voxel_collide.voxel_is_solid(m.world, vx, vy, vz)
+        },
+        material_at: fn(vx: i32, vy: i32, vz: i32) -> u8 noalloc {
+            physics.voxel_collide.voxel_material(m.world, vx, vy, vz)
+        },
+        raycast: fn(r: math3d.Ray, max_dist: f32) -> physics.shape.StaticRayHit noalloc {
+            physics.voxel_collide.raycast_voxels(m.world, r, max_dist)
+        },
+        collide_shape: fn(k: physics.shape.ShapeKind, xf: physics.math.Transform, c: math3d.Vec3,
+            mut out: physics.shape.StaticContactBatch) noalloc {
+            physics.voxel_collide.collide_shape_into_batch(m.world, k, xf, c, mut out)
+        },
+    )
+    let max_rw = max_rewind_ticks(m.tick_hz)
+    let gravity = m.phys.config.solver.gravity
+    let ignore: u32 = int.narrow(shooter)
+    let mut best = physics.ballistics.rewind_ballistic_query(m.pose_rings[0], static_world,
+        m.shots.materials, m.tick, rewind_tick, max_rw, origin, vel, RIFLE_DRAG_K, RIFLE_ENERGY_J,
+        1u8, ignore, gravity, m.dt)
+    for r in 1u64 .. POSE_RING_COUNT {
+        let q = physics.ballistics.rewind_ballistic_query(m.pose_rings[r], static_world,
+            m.shots.materials, m.tick, rewind_tick, max_rw, origin, vel, RIFLE_DRAG_K,
+            RIFLE_ENERGY_J, 1u8, ignore, gravity, m.dt)
+        if q.hit_entity && (!best.hit_entity || q.hit_tick < best.hit_tick || (q.hit_tick ==
+            best.hit_tick && float.lt(math3d.vec3.distance_squared(origin, q.hit_point),
+            math3d.vec3.distance_squared(origin, best.hit_point)))) {
+            best = q
+        }
+    }
+    best
 }
 
 // Populate `m.net.world_ring`, `m.kinematics`, and `m.own_states` for `m.tick` with zero heap
@@ -467,10 +498,10 @@ pub fn sync_net_world(mut m: MatchState) {
     m.net.server_tick = tick
     netcode.baseline.begin_world_tick(mut m.net.world_ring, tick)
     for i in 0u64 .. MAX_PLAYERS {
-        m.kinematics[i] = player_kinematics(m.players, i)
-        m.own_states[i] = player_own_state(m.players, tick, i)
+        m.kinematics[i] = player_kinematics(m.players, m.phys.characters, i)
+        m.own_states[i] = player_own_state(m.players, m.phys.characters, tick, i)
         netcode.baseline.set_world_entity(mut m.net.world_ring, tick, int.truncate(i),
-            player_entity_state(m.players, i))
+            player_entity_state(m.players, m.phys.characters, i))
     }
 }
 
@@ -482,9 +513,9 @@ pub fn capture_snapshot_frame(m: MatchState) -> SnapshotFrame {
     let mut states: List[netcode.types.NetEntityState] = list.with_capacity(MAX_PLAYERS)
     let mut own_states: List[netcode.types.OwnPlayerState] = list.with_capacity(MAX_PLAYERS)
     for i in 0u64 .. MAX_PLAYERS {
-        list.push(mut kinematics, player_kinematics(m.players, i))
-        list.push(mut states, player_entity_state(m.players, i))
-        list.push(mut own_states, player_own_state(m.players, tick, i))
+        list.push(mut kinematics, player_kinematics(m.players, m.phys.characters, i))
+        list.push(mut states, player_entity_state(m.players, m.phys.characters, i))
+        list.push(mut own_states, player_own_state(m.players, m.phys.characters, tick, i))
     }
     SnapshotFrame(tick: tick, now_ns: now_ns, kinematics: take kinematics, states: take states,
         own_states: take own_states)
@@ -596,12 +627,6 @@ pub fn state_hash(m: MatchState) -> Inline[u8, 32] {
     hash_u64(mut h, m.total_carves)
     hash_u64(mut h, m.voxels_carved)
     for i in 0u64 .. MAX_PLAYERS {
-        hash_f32(mut h, m.players.px[i])
-        hash_f32(mut h, m.players.py[i])
-        hash_f32(mut h, m.players.pz[i])
-        hash_f32(mut h, m.players.vx[i])
-        hash_f32(mut h, m.players.vy[i])
-        hash_f32(mut h, m.players.vz[i])
         hash_f32(mut h, m.players.yaw[i])
         hash_f32(mut h, m.players.pitch[i])
         hash_u32(mut h, int.widen(m.players.health[i]))
@@ -609,26 +634,26 @@ pub fn state_hash(m: MatchState) -> Inline[u8, 32] {
         hash_u32(mut h, m.players.shots_fired[i])
         hash_u32(mut h, m.players.hits_landed[i])
     }
-    for p in 0u64 .. MAX_PROJECTILES {
-        if m.projectiles.active[p] != 0u8 {
-            hash_u32(mut h, int.narrow(p))
-            hash_f32(mut h, m.projectiles.px[p])
-            hash_f32(mut h, m.projectiles.py[p])
-            hash_f32(mut h, m.projectiles.pz[p])
-            hash_f32(mut h, m.projectiles.vx[p])
-            hash_f32(mut h, m.projectiles.vy[p])
-            hash_f32(mut h, m.projectiles.vz[p])
-            std.sha256.add_byte(mut h, m.projectiles.ttl_ticks[p])
-        }
+    // Characters, Box3D crates (transform, velocities, sleep flags) via the library's state hash.
+    let phys_d = physics.hash_world_sha256(m.phys)
+    for i in 0u64 .. 32u64 {
+        std.sha256.add_byte(mut h, phys_d[i])
     }
-    for b in 0u64 .. columns.len(m.bodies) {
-        hash_f32(mut h, m.bodies.px[b])
-        hash_f32(mut h, m.bodies.py[b])
-        hash_f32(mut h, m.bodies.pz[b])
-        hash_f32(mut h, m.bodies.vx[b])
-        hash_f32(mut h, m.bodies.vy[b])
-        hash_f32(mut h, m.bodies.vz[b])
-        hash_f32(mut h, m.bodies.yaw[b])
+    let cap: u64 = int.widen(m.shots.capacity)
+    for p in 0u64 .. cap {
+        if (m.shots.items.flags[p] & physics.ballistics.PROJ_FLAG_ACTIVE) != 0u8 {
+            hash_u32(mut h, int.narrow(p))
+            let sp = m.shots.items.pos[p]
+            let sv = m.shots.items.vel[p]
+            hash_f32(mut h, sp.x)
+            hash_f32(mut h, sp.y)
+            hash_f32(mut h, sp.z)
+            hash_f32(mut h, sv.x)
+            hash_f32(mut h, sv.y)
+            hash_f32(mut h, sv.z)
+            hash_f32(mut h, m.shots.items.energy_j[p])
+            hash_u32(mut h, int.widen(m.shots.items.age_ticks[p]))
+        }
     }
     for ci in 0u64 .. voxel.world_chunk_count(m.world) {
         hash_u32(mut h, m.world.chunks[ci].rev)

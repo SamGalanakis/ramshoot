@@ -83,11 +83,10 @@ ramshoot/
   - Two-phase budgeted invalidation + re-anchoring wavefront runs under Hirsel `bound steps` / `bound bytes 0` (`≤ 1.5 ms` p99/tick under 10 simultaneous collapses) and emits fixed **12-byte** `VoxelCarveCmd` / `DebrisSpawnCmd` wire commands.
 
 ### 3.2 Physics & Ballistics (`sim`)
-- **Infantry:** Kinematic swept-capsule controller against the `32³` voxel occupancy grid (fixed step `1/60` s or `1/120` s; sub-tick fire timestamp `subtick_fire: u8` stamps shots only, never variable-dt movement).
-- **Ballistics:** Hierarchical Amanatides-Woo DDA (`L2 → L1 OR-mip → L0`) handling up to `2,500` concurrent active projectiles in `Columns[ProjectileRow]`, plus hybrid lag-compensated spawn catchup (capped at `180 ms` rewind) before inserting surviving long-range rounds into live flight.
-- **Vehicles & Detached Structural Islands (`A4` Soft Step):**
-  - Pure-Hirsel 4-substep velocity-level compliant Gauss–Seidel solver operating on **position deltas** (preserves precision across 1–2 km maps, stable friction, zero XPBD energy gain, bit-exact cross-ISA via Hirsel `SEM-2` floats).
-  - Cosmetic small debris is client-only and unsynchronized.
+All rigid-body, character and ballistic physics comes from upstream `hirsel.ai/physics@1`; `sim/physics.hirsel` is only the Ramshoot integration layer.
+- **Infantry:** `physics.character` kinematic swept-capsule characters stepped by `physics.step_world_with_voxels` against the arena `voxel.World` at the physics-fixed 0.25 m voxel edge (fixed step `1/60` s or `1/120` s; sub-tick fire timestamp `subtick_fire: u8` stamps shots only, never variable-dt movement).
+- **Ballistics:** `physics.ballistics.ProjectilePool` with `integrate_ballistic_step` + `trace_ballistic_segment` (voxel DDA, material penetration and ricochet), enemy hitbox tests against the tick's `PoseRing` frame, and lag compensation through `rewind_ballistic_query` over 64-tick `PoseRing`s (capped at `180 ms` rewind).
+- **Rigid bodies (vehicles, crates, detached structural islands):** Box3D Soft Step solver in `physics.World` (`physics.create_body`). Cosmetic small debris is client-only and unsynchronized.
 
 ### 3.3 Netcode, `P3` Duel Set, `A7` Bitpack & `P1` Fog-of-War (`sim`, `netcode`)
 - **Transport Envelope (`≤ 1,200 B` Hard MTU):**

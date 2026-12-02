@@ -1,237 +1,223 @@
-// Ramshoot Wave 1 — Kinematic Swept-Capsule Infantry + A4 Deterministic Soft Step Solver
-// (4 substeps, velocity-level compliant Gauss-Seidel on position deltas — NO XPBD).
-pub const CAPSULE_RADIUS_M: f32 = 0.35f32
+// Ramshoot simulation physics over `hirsel.ai/physics`: Box3D Soft Step rigid bodies and kinematic
+// swept-capsule infantry (`physics.World` stepped against the arena `voxel.World`), fixed-step
+// ballistics with voxel DDA penetration/ricochet, and 64-tick `PoseRing` hitbox recording for
+// lag-compensated rewind queries. Zero allocations on the hot tick (`bound bytes 0`).
+// `hirsel.ai/physics` `PoseFrame` holds 64 hitboxes, so 254 players span 4 rings (player `i` lives
+// in ring `i / 64`, slot `i % 64`).
+pub const POSE_RING_COUNT: u64 = 4u64
 
-pub const CAPSULE_HEIGHT_M: f32 = 1.75f32
+pub const POSES_PER_RING: u64 = 64u64
 
-pub const GRAVITY_M_S2: f32 = 20.0f32
+pub const MAX_CRATES: u64 = 16u64
 
-pub const SOFT_STEP_SUBSTEPS: u32 = 4u32
+pub const CRATE_HALF_EXTENT_M: f32 = 0.6f32
 
-// Vehicle / detached-island rigid body simulated by A4 Soft Step (stored in Columns[SoftBodyRow]).
-pub type SoftBodyRow: cross {
-    px: f32,
-    py: f32,
-    pz: f32,
-    vx: f32,
-    vy: f32,
-    vz: f32,
-    yaw: f32,
-    ang_vel_y: f32,
-    half_extent: f32,
-    inv_mass: f32,
-    stiffness_hz: f32,
-    damping_ratio: f32,
-    active: u8,
+pub const CALIBER_RIFLE: u16 = 0u16
+
+pub const CALIBER_EXPLOSIVE: u16 = 1u16
+
+pub const RIFLE_ENERGY_J: f32 = 1800.0f32
+
+pub const RIFLE_DRAG_K: f32 = 0.0004f32
+
+pub const SHOT_MAX_AGE_TICKS: u16 = 90u16
+
+// Explosive impact carve radius in 0.25 m voxels (1.0 m).
+pub const EXPLOSIVE_CARVE_RADIUS_VOX: u8 = 4u8
+
+// Uniform 2D (XZ) player broadphase for per-tick projectile-vs-hitbox queries.
+pub const HIT_CELL_M: f32 = 4.0f32
+
+pub const HIT_GRID_DIM: i32 = 16i32
+
+pub const HIT_GRID_CELLS: u64 = 256u64
+
+pub const HIT_NONE: u16 = 0xffffu16
+
+pub fn arena_physics_config(max_players: u64) -> physics.WorldConfig {
+    let mut cfg = physics.default_world_config()
+    cfg.body_capacity = int.narrow(MAX_CRATES)
+    cfg.character_capacity = int.narrow(max_players)
+    cfg.vehicle_capacity = 0u32
+    // Ramshoot owns its projectile pool (entity hits + explosive carves need per-shot events).
+    cfg.projectile_capacity = 0u32
+    cfg
 }
 
-pub type CapsuleResult {
-    pos: math3d.Vec3,
-    vel: math3d.Vec3,
-    grounded: u8,
+pub fn arena_ballistic_materials() -> Inline[physics.ballistics.MaterialBallistics, 16] {
+    let mut mats = physics.ballistics.empty_material_table()
+    physics.ballistics.set_material_ballistics(mut mats, MAT_GROUND,
+        physics.ballistics.MaterialBallistics(pen_cost_j_per_m: 12000.0f32, ricochet_cos: 0.10f32,
+        destruct_dmg_scale: 0.5f32))
+    physics.ballistics.set_material_ballistics(mut mats, MAT_CONCRETE,
+        physics.ballistics.MaterialBallistics(pen_cost_j_per_m: 25000.0f32, ricochet_cos: 0.20f32,
+        destruct_dmg_scale: 0.6f32))
+    physics.ballistics.set_material_ballistics(mut mats, MAT_BRICK,
+        physics.ballistics.MaterialBallistics(pen_cost_j_per_m: 8000.0f32, ricochet_cos: 0.12f32,
+        destruct_dmg_scale: 0.9f32))
+    physics.ballistics.set_material_ballistics(mut mats, MAT_WOOD,
+        physics.ballistics.MaterialBallistics(pen_cost_j_per_m: 3600.0f32, ricochet_cos: 0.05f32,
+        destruct_dmg_scale: 1.2f32))
+    physics.ballistics.set_material_ballistics(mut mats, MAT_STEEL,
+        physics.ballistics.MaterialBallistics(pen_cost_j_per_m: 60000.0f32, ricochet_cos: 0.21f32,
+        destruct_dmg_scale: 0.2f32))
+    mats
 }
 
-fn world_m_to_vox(m: f32) -> i32 {
-    f32_to_i32_floor(m * INV_VOXEL_SIZE_M)
+pub fn new_pose_rings() -> List[physics.ballistics.PoseRing] {
+    let mut rings: List[physics.ballistics.PoseRing] = list.with_capacity(POSE_RING_COUNT)
+    for _ in 0u64 .. POSE_RING_COUNT {
+        list.push(mut rings, physics.ballistics.new_pose_ring())
+    }
+    take rings
 }
 
-// Hirsel gap: `hirsel.ai/voxel` has no bulk `world_box_has_solid` query, and `voxel.world_is_solid`
-// hashes `Map[ChunkCoord, u64]` on every voxel lookup (~36x per capsule overlap check). Cache the
-// last `(ChunkCoord, slot)` across the small capsule AABB and call `voxel.chunk_is_solid` directly.
-fn capsule_overlaps_solid(w: voxel.World, pos: math3d.Vec3) -> bool {
-    let x0 = world_m_to_vox(pos.x - CAPSULE_RADIUS_M)
-    let x1 = world_m_to_vox(pos.x + CAPSULE_RADIUS_M)
-    let y0 = world_m_to_vox(pos.y + 0.02f32)
-    let y1 = world_m_to_vox(pos.y + CAPSULE_HEIGHT_M)
-    let z0 = world_m_to_vox(pos.z - CAPSULE_RADIUS_M)
-    let z1 = world_m_to_vox(pos.z + CAPSULE_RADIUS_M)
-    let mut cached_coord = voxel.ChunkCoord(x: 0x7fffffffi32, y: 0x7fffffffi32, z: 0x7fffffffi32)
-    let mut cached_slot: Option[u64] = None
-    let mut vy = y0
-    while vy <= y1 {
-        let mut vz = z0
-        while vz <= z1 {
-            let mut vx = x0
-            while vx <= x1 {
-                let cc = voxel.voxel_to_chunk(vx, vy, vz)
-                if cc != cached_coord {
-                    cached_coord = cc
-                    cached_slot = voxel.world_chunk_slot(w, cc)
-                }
-                if let Some(slot) = cached_slot {
-                    if voxel.chunk_is_solid(w.chunks[slot], voxel.local_mod32(vx),
-                        voxel.local_mod32(vy), voxel.local_mod32(vz)) {
-                        return true
-                    }
-                }
-                vx += 1i32
-            }
-            vz += 1i32
+// Box3D dynamic crates dropped onto open ground between the arena buildings.
+pub fn spawn_crates(mut w: physics.World, seed: u64) {
+    let mut rng = seed
+    let lanes: Inline[f32, 4] =[6.0f32, 25.0f32, 38.0f32, 58.0f32]
+    let he = CRATE_HALF_EXTENT_M
+    let mat = physics.shape.ShapeMaterial(friction: 0.6f32, restitution: 0.0f32,
+        rolling_resistance: 0.05f32, density: 40.0f32)
+    for b in 0u64 .. MAX_CRATES {
+        let mut def = physics.body.default_body_def(Dynamic, physics.shape.make_box(
+            math3d.vec3.splat(he), mat))
+        let bvx = (rng_unit_f32(next_rng(mut rng)) - 0.5f32) * 8.0f32
+        let bvz = (rng_unit_f32(next_rng(mut rng)) - 0.5f32) * 8.0f32
+        def.position = math3d.vec3.new(lanes[b % 4u64], 3.5f32, lanes[b / 4u64])
+        def.linear_velocity = math3d.vec3.new(bvx, 0.0f32, bvz)
+        def.angular_velocity = math3d.vec3.new(0.0f32, 0.2f32, 0.0f32)
+        let _ = physics.create_body(mut w, def)
+    }
+}
+
+pub fn stance_code(st: physics.character.Stance) -> u8 {
+    match st {
+        Stand => 0u8,
+        Crouch => 1u8,
+        Prone => 2u8,
+    }
+}
+
+// Record the current hitbox capsules of every player into the 64-tick `PoseRing`s at `tick`.
+pub fn record_player_poses(mut rings: List[physics.ballistics.PoseRing],
+    mut scratch: physics.ballistics.PoseFrame, chars: Columns[physics.character.Character],
+    alive: Columns[PlayerRow], n_players: u64, tick: u32) {
+    for r in 0u64 .. POSE_RING_COUNT {
+        let base = r * POSES_PER_RING
+        let count = if n_players > base {
+            order.min(n_players - base, POSES_PER_RING)
+        } else {
+            0u64
         }
-        vy += 1i32
+        scratch.count = int.narrow(count)
+        for k in 0u64 .. POSES_PER_RING {
+            let e = base + k
+            scratch.poses[k] = if k < count && alive.alive[e] != 0u8 {
+                physics.ballistics.make_capsule_hitbox(int.narrow(e), 0u8,
+                    physics.character.character_capsule(chars.position[e], chars.radius[e],
+                    chars.stance[e]))
+            } else {
+                physics.ballistics.HITBOX_POSE_EMPTY
+            }
+        }
+        physics.ballistics.record_pose_frame(mut rings[r], tick, scratch)
     }
-    false
 }
 
-// Deterministic kinematic swept-capsule step (axis-separated sweep with 0.5 m auto-step-up).
-pub fn step_infantry_capsule(w: voxel.World, pos: math3d.Vec3, vel: math3d.Vec3, dt: f32) ->
-    CapsuleResult {
-    let min_m: f32 = 1.5f32
-    let max_m: f32 = 62.5f32
-    let mut p = pos
-    let mut v = math3d.vec3.new(vel.x, vel.y - GRAVITY_M_S2 * dt, vel.z)
-    let try_x = std.float.clamp_f32(p.x + v.x * dt, min_m, max_m)
-    if !capsule_overlaps_solid(w, math3d.vec3.new(try_x, p.y, p.z)) {
-        p = math3d.vec3.new(try_x, p.y, p.z)
-    } else if !capsule_overlaps_solid(w, math3d.vec3.new(try_x, p.y + VOXEL_SIZE_M, p.z)) {
-        p = math3d.vec3.new(try_x, p.y + VOXEL_SIZE_M, p.z)
-    } else {
-        v = math3d.vec3.new(-v.x * 0.25f32, v.y, v.z)
-    }
-    let try_z = std.float.clamp_f32(p.z + v.z * dt, min_m, max_m)
-    if !capsule_overlaps_solid(w, math3d.vec3.new(p.x, p.y, try_z)) {
-        p = math3d.vec3.new(p.x, p.y, try_z)
-    } else if !capsule_overlaps_solid(w, math3d.vec3.new(p.x, p.y + VOXEL_SIZE_M, try_z)) {
-        p = math3d.vec3.new(p.x, p.y + VOXEL_SIZE_M, try_z)
-    } else {
-        v = math3d.vec3.new(v.x, v.y, -v.z * 0.25f32)
-    }
-    let mut grounded: u8 = 0u8
-    let try_y = std.float.clamp_f32(p.y + v.y * dt, 1.0f32, 30.0f32)
-    if !capsule_overlaps_solid(w, math3d.vec3.new(p.x, try_y, p.z)) {
-        p = math3d.vec3.new(p.x, try_y, p.z)
-    } else {
-        if float.lt(v.y, 0.0f32) {
-            let foot_v = world_m_to_vox(try_y)
-            p = math3d.vec3.new(p.x, i32_to_f32(foot_v + 1i32) * VOXEL_SIZE_M, p.z)
-            grounded = 1u8
-        }
-        v = math3d.vec3.new(v.x, 0.0f32, v.z)
-    }
-    CapsuleResult(pos: p, vel: v, grounded: grounded)
+pub fn pose_at(rings: List[physics.ballistics.PoseRing], e: u64, tick: u32) ->
+    physics.ballistics.HitboxPose {
+    let slot: u64 = int.widen(tick & physics.ballistics.POSE_RING_MASK)
+    rings[e / POSES_PER_RING].frames[slot].poses[e % POSES_PER_RING]
 }
 
-fn sample_support_height_m(w: voxel.World, pos: math3d.Vec3) -> f32 {
-    let vx = world_m_to_vox(pos.x)
-    let vz = world_m_to_vox(pos.z)
-    let start_vy = world_m_to_vox(pos.y + 1.0f32)
-    let mut vy = if start_vy >= WORLD_SIZE_Y {
-        WORLD_SIZE_Y - 1i32
+fn hit_cell_coord(m: f32) -> i32 {
+    let c = f32_to_i32_floor(m * (1.0f32 / HIT_CELL_M))
+    if c < 0i32 {
+        0i32
+    } else if c >= HIT_GRID_DIM {
+        HIT_GRID_DIM - 1i32
     } else {
-        start_vy
+        c
     }
-    while vy >= 0i32 {
-        if voxel.world_is_solid(w, vx, vy, vz) {
-            return i32_to_f32(vy + 1i32) * VOXEL_SIZE_M
-        }
-        vy -= 1i32
-    }
-    1.0f32
 }
 
-// A4 Soft Step (Box2D v3 / Erin Catto): velocity-level compliant sub-stepped Gauss-Seidel solver
-// operating on position deltas across 4 substeps using deterministic math3d.Vec3 ops. Zero allocations.
-pub fn step_soft_bodies(w: voxel.World, mut bodies: Columns[SoftBodyRow], dt: f32) {
-    let n = columns.len(bodies)
-    let sub_dt = dt / u32_to_f32(SOFT_STEP_SUBSTEPS)
-    let min_m: f32 = 2.5f32
-    let max_m: f32 = 61.5f32
-    for _sub in 0u32 .. SOFT_STEP_SUBSTEPS {
-        for i in 0u64 .. n {
-            if bodies.active[i] == 0u8 || float.eq(bodies.inv_mass[i], 0.0f32) {
-                continue
-            }
-            let pos = math3d.vec3.new(bodies.px[i], bodies.py[i], bodies.pz[i])
-            let mut vel = math3d.vec3.new(bodies.vx[i], bodies.vy[i] - GRAVITY_M_S2 * sub_dt,
-                bodies.vz[i])
-            let he = bodies.half_extent[i]
-            let omega = math3d.TAU * bodies.stiffness_hz[i]
-            let zeta = bodies.damping_ratio[i]
-            let a1 = 2.0f32 * zeta + sub_dt * omega
-            let a2 = sub_dt * omega * a1
-            let a3 = 1.0f32 / (1.0f32 + a2)
-            let bias_rate = omega / a1
-            let mass_scale = a2 * a3
-            let impulse_scale = a3
-            let floor_y = sample_support_height_m(w, pos)
-            let sep_y = (pos.y - he) - floor_y
-            if float.lt(sep_y, 0.05f32) {
-                let bias = if float.lt(sep_y, 0.0f32) {
-                    std.float.max_f32(-bias_rate * sep_y, 0.0f32)
-                } else {
-                    0.0f32
-                }
-                let j_n = std.float.max_f32((bias - vel.y) * mass_scale, 0.0f32)
-                let new_vy = vel.y + j_n * (1.0f32 - impulse_scale * 0.05f32)
-                let mu: f32 = 0.65f32
-                let max_f = mu * j_n + 0.08f32 * sub_dt
-                let vel_xz = math3d.vec2.new(vel.x, vel.z)
-                let speed_xz = math3d.vec2.length(vel_xz)
-                if float.gt(speed_xz, 1.0e-4f32) {
-                    let v_drop = std.float.min_f32(speed_xz, max_f)
-                    let scaled_xz = math3d.vec2.scale(vel_xz, (speed_xz - v_drop) / speed_xz)
-                    vel = math3d.vec3.new(scaled_xz.x, new_vy, scaled_xz.y)
-                } else {
-                    vel = math3d.vec3.new(0.0f32, new_vy, 0.0f32)
-                }
-            }
-            if (float.lt(pos.x - he, min_m) && float.lt(vel.x, 0.0f32)) || (float.gt(pos.x + he,
-                max_m) && float.gt(vel.x, 0.0f32)) {
-                vel = math3d.vec3.new(-vel.x * 0.35f32, vel.y, vel.z)
-            }
-            if (float.lt(pos.z - he, min_m) && float.lt(vel.z, 0.0f32)) || (float.gt(pos.z + he,
-                max_m) && float.gt(vel.z, 0.0f32)) {
-                vel = math3d.vec3.new(vel.x, vel.y, -vel.z * 0.35f32)
-            }
-            let dp = math3d.vec3.scale(vel, sub_dt)
-            let next = math3d.vec3.clamp(math3d.vec3.add(pos, dp), math3d.vec3.new(min_m, floor_y +
-                he * 0.9f32, min_m), math3d.vec3.new(max_m, 30.0f32, max_m))
-            bodies.px[i] = next.x
-            bodies.py[i] = next.y
-            bodies.pz[i] = next.z
-            bodies.vx[i] = vel.x
-            bodies.vy[i] = vel.y
-            bodies.vz[i] = vel.z
-            bodies.yaw[i] = bodies.yaw[i] + bodies.ang_vel_y[i] * sub_dt
-            bodies.ang_vel_y[i] = bodies.ang_vel_y[i] * 0.995f32
+fn hit_cell_index(cx: i32, cz: i32) -> u64 {
+    let idx: u32 = int.narrow(cz * HIT_GRID_DIM + cx)
+    int.widen(idx)
+}
+
+// Rebuild the XZ player broadphase (intrusive singly-linked buckets; zero-alloc).
+pub fn rebuild_hit_grid(mut heads: List[u16], mut next: List[u16], chars: Columns[
+    physics.character.Character], alive: Columns[PlayerRow], n_players: u64) {
+    for c in 0u64 .. HIT_GRID_CELLS {
+        heads[c] = HIT_NONE
+    }
+    for i in 0u64 .. n_players {
+        next[i] = HIT_NONE
+        if alive.alive[i] == 0u8 {
+            continue
         }
-        for i in 0u64 .. n {
-            if bodies.active[i] == 0u8 {
-                continue
-            }
-            let pos_i = math3d.vec3.new(bodies.px[i], bodies.py[i], bodies.pz[i])
-            for j in (i + 1u64) .. n {
-                if bodies.active[j] == 0u8 {
+        let p = chars.position[i]
+        let cell = hit_cell_index(hit_cell_coord(p.x), hit_cell_coord(p.z))
+        next[i] = heads[cell]
+        heads[cell] = int.narrow(i)
+    }
+}
+
+pub type ShotHit {
+    hit: bool,
+    entity: u64,
+    t: f32,
+}
+
+// Earliest enemy hitbox crossed by segment `p0 -> p1` at `tick` (broadphase + `ray_vs_capsule`).
+pub fn first_enemy_hit(rings: List[physics.ballistics.PoseRing], heads: List[u16], next: List[u16],
+    players: Columns[PlayerRow], tick: u32, owner: u64, p0: math3d.Vec3, p1: math3d.Vec3) ->
+    ShotHit {
+    let owner_team = players.team[owner]
+    let pad: f32 = 1.0f32
+    let cx0 = hit_cell_coord(std.float.min_f32(p0.x, p1.x) - pad)
+    let cx1 = hit_cell_coord(std.float.max_f32(p0.x, p1.x) + pad)
+    let cz0 = hit_cell_coord(std.float.min_f32(p0.z, p1.z) - pad)
+    let cz1 = hit_cell_coord(std.float.max_f32(p0.z, p1.z) + pad)
+    let seg_aabb = math3d.Aabb(min: math3d.vec3.min(p0, p1), max: math3d.vec3.max(p0, p1))
+    let mut best = ShotHit(hit: false, entity: 0u64, t: 2.0f32)
+    let mut cz = cz0
+    while cz <= cz1 {
+        let mut cx = cx0
+        while cx <= cx1 {
+            let mut e16 = heads[hit_cell_index(cx, cz)]
+            while e16 != HIT_NONE {
+                let e: u64 = int.widen(e16)
+                e16 = next[e]
+                if e == owner || players.team[e] == owner_team {
                     continue
                 }
-                let pos_j = math3d.vec3.new(bodies.px[j], bodies.py[j], bodies.pz[j])
-                let r = math3d.vec3.sub(pos_j, pos_i)
-                let min_d = bodies.half_extent[i] + bodies.half_extent[j]
-                let d2 = math3d.vec3.length_squared(r)
-                if float.gt(d2, 1.0e-6f32) && float.lt(d2, min_d * min_d) {
-                    let dist = float.sqrt(d2)
-                    let normal = math3d.vec3.scale(r, 1.0f32 / dist)
-                    let pen = min_d - dist
-                    let vel_i = math3d.vec3.new(bodies.vx[i], bodies.vy[i], bodies.vz[i])
-                    let vel_j = math3d.vec3.new(bodies.vx[j], bodies.vy[j], bodies.vz[j])
-                    let vn = math3d.vec3.dot(math3d.vec3.sub(vel_j, vel_i), normal)
-                    let inv_sum = bodies.inv_mass[i] + bodies.inv_mass[j]
-                    if float.gt(inv_sum, 0.0f32) {
-                        let bias = 4.0f32 * pen
-                        let jn = std.float.max_f32((bias - vn) / inv_sum, 0.0f32) * 0.5f32
-                        let new_vi = math3d.vec3.sub(vel_i, math3d.vec3.scale(normal, jn *
-                            bodies.inv_mass[i]))
-                        let new_vj = math3d.vec3.add(vel_j, math3d.vec3.scale(normal, jn *
-                            bodies.inv_mass[j]))
-                        bodies.vx[i] = new_vi.x
-                        bodies.vy[i] = new_vi.y
-                        bodies.vz[i] = new_vi.z
-                        bodies.vx[j] = new_vj.x
-                        bodies.vy[j] = new_vj.y
-                        bodies.vz[j] = new_vj.z
+                let hp = pose_at(rings, e, tick)
+                if !hp.active || !physics.math.aabb_overlaps(seg_aabb, hp.aabb) {
+                    continue
+                }
+                let hit_opt: Option[(f32, math3d.Vec3)] = match hp.shape {
+                    HitCapsule(cap) => physics.ballistics.ray_vs_capsule(p0, p1, cap),
+                    HitObb(xf, half_extents: half) => physics.ballistics.ray_vs_obb(p0, p1, xf,
+                        half),
+                }
+                if let Some((t, _)) = hit_opt {
+                    if float.lt(t, best.t) {
+                        best = ShotHit(hit: true, entity: e, t: t)
                     }
                 }
             }
+            cx += 1i32
         }
+        cz += 1i32
     }
+    best
+}
+
+pub fn max_rewind_ticks(tick_hz: u32) -> u32 {
+    let hz64: u64 = int.widen(tick_hz)
+    let ticks: u64 = (180u64 * hz64) / 1000u64
+    int.narrow(ticks)
 }
