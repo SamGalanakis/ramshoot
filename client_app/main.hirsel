@@ -1,0 +1,474 @@
+const MATCH_ID: u64 = 1u64
+
+const MAP_SEED: u64 = 0x52414d53484f4f54u64
+
+const SOLO_HZ: u32 = 60u32
+
+const REMOTE_HZ: u32 = 120u32
+
+const HANDSHAKE_TIMEOUT_NS: u64 = 5000000000u64
+
+const AUDIO_BLOCK_NS: u64 = 20000000u64
+
+const USAGE: String =
+    "ramshoot-client (--solo | --connect IP:PORT) [--headless] [--frames N] [--bots 0..253] [--null-audio]\n"
+
+type Options {
+    remote: Option[Addr],
+    bots: u16,
+    frames: Option[u64],
+    headless: bool,
+    null_audio: bool,
+}
+
+type Match {
+    solo: Option[server.MatchServer],
+    session: client_core.ClientSession,
+}
+
+type Audio {
+    engine: client_audio.AudioEngine,
+    voip: client_audio.VoipPipeline,
+    stereo: Bytes,
+    radio: Bytes,
+    next_block_ns: u64,
+    shot_mag: u16,
+    carve_count: u64,
+    last_step_ns: u64,
+    frames_played: u64,
+}
+
+fn parse_endpoint(raw: String) -> Result[Addr, String] {
+    let pair = if std.string.starts_with(raw, "[") {
+        std.string.split_once(string.slice(raw, 1u64, list.len(string.as_bytes(raw))), "]:")
+    } else {
+        std.string.split_once(raw, ":")
+    }
+    let Some((ip_text, port_text)) = pair else {
+        return Error("--connect expects IP:PORT or [IPv6]:PORT")
+    }
+    let Ok(ip) = std.net.parse_ip(ip_text) else {
+        return Error("--connect expects a numeric IP address")
+    }
+    let Ok(port) = (int.parse(port_text) : Result[u16, ParseError]) else {
+        return Error("--connect expects a port in 1..65535")
+    }
+    if port == 0u16 {
+        return Error("--connect expects a port in 1..65535")
+    }
+    Ok(Addr(ip: ip, port: port))
+}
+
+fn parse_options(argv: Args) -> Result[Options, String] {
+    let mut options = Options(remote: None, bots: 8u16, frames: None, headless: false,
+        null_audio: false)
+    let mut solo = false
+    let mut bots_given = false
+    let mut i = 0u64
+    while i < args.len(argv) {
+        let arg = option.unwrap(args.get(argv, i))
+        i += 1u64
+        match arg {
+            "--solo" => {
+                solo = true
+            },
+            "--headless" => {
+                options.headless = true
+            },
+            "--null-audio" => {
+                options.null_audio = true
+            },
+            "--connect" => {
+                let Some(endpoint) = args.get(argv, i) else {
+                    return Error("--connect requires an endpoint")
+                }
+                options.remote = Some(parse_endpoint(endpoint)?)
+                i += 1u64
+            },
+            "--frames" => {
+                let Some(raw) = args.get(argv, i) else {
+                    return Error("--frames requires a positive integer")
+                }
+                let Ok(count) = (int.parse(raw) : Result[u64, ParseError]) else {
+                    return Error("--frames requires a positive integer")
+                }
+                if count == 0u64 {
+                    return Error("--frames requires a positive integer")
+                }
+                options.frames = Some(count)
+                i += 1u64
+            },
+            "--bots" => {
+                let Some(raw) = args.get(argv, i) else {
+                    return Error("--bots requires a count in 0..253")
+                }
+                let Ok(count) = (int.parse(raw) : Result[u16, ParseError]) else {
+                    return Error("--bots requires a count in 0..253")
+                }
+                if count > 253u16 {
+                    return Error("--bots requires a count in 0..253")
+                }
+                options.bots = count
+                bots_given = true
+                i += 1u64
+            },
+            _ => return Error("unknown client option"),
+        }
+    }
+    if solo == (options.remote != None) {
+        return Error("choose exactly one of --solo and --connect")
+    }
+    if !solo && bots_given {
+        return Error("--bots requires --solo")
+    }
+    Ok(options)
+}
+
+fn gfx_result[T](take result: Result[T, gfx.GfxError]) -> Result[T, String] {
+    match take result {
+        Ok(take value) => Ok(take value),
+        Error(err) => Error(clone(err.message)),
+    }
+}
+
+fn open_match(network: Net, clk: Clock, rnd: Random, tasks: Tasks, options: Options) -> Result[
+    Match, String] waits {
+    let mut entropy: Bytes = list.with_capacity(24u64)
+    host.random(rnd, mut entropy)
+    let nonce: u64 = list.word_be(entropy, 16u64)
+    let key = fleet_control.directory_signing_key()
+    let mut local = if (options.remote != None) {
+        None
+    } else {
+        let config = server.MatchServerConfig(match_id: MATCH_ID, seed: MAP_SEED, zone: "solo",
+            tick_hz: SOLO_HZ, shards: 1u64, bind_addr: Addr(ip: net.LOCALHOST_V4, port: 0u16),
+            cookie_k0: list.word_be(entropy, 0u64), cookie_k1: list.word_be(entropy, 8u64),
+            ticket_key: clone(key), enable_fow: true)
+        let Ok(take srv) = server.new_match_server(network, clk, tasks, config) else {
+            return Error("could not initialize the loopback match server")
+        }
+        Some(take srv)
+    }
+    let (endpoint, hz) = if let Some(srv) = local {
+        (srv.bound_addr, srv.tick_hz)
+    } else {
+        (option.unwrap(options.remote), REMOTE_HZ)
+    }
+    let ticket = fleet_control.sign_join_ticket(key, MATCH_ID, nonce, "desktop", host.wall_ms(clk),
+        fleet_control.DIRECTORY_TICKET_TTL_MS)
+    let mut pending = client_core.begin_connection(network, endpoint, take ticket, nonce,
+        game_rules.TEAM_A_U8, game_rules.CLASS_ENGINEER)?
+    let deadline = host.mono_ns(clk) + HANDSHAKE_TIMEOUT_NS
+    while host.mono_ns(clk) < deadline {
+        if let Some(mut srv) = local {
+            let _ = server.server_poll_udp(mut srv, clk, host.wall_ms(clk), 50000000u64, 4u64)
+        }
+        match client_core.pending_poll(mut pending, clk, 50000000u64)? {
+            Connected => {
+                let take session = client_core.finish_connection(take pending, hz)?
+                if let Some(mut srv) = local {
+                    if let Error(_) = server.fill_bots(mut srv, options.bots) {
+                        return Error("could not populate the requested bots")
+                    }
+                }
+                return Ok(Match(solo: take local, session: take session))
+            },
+            Rejected(_) => return Error("server rejected the client handshake"),
+            _ => {},
+        }
+    }
+    Error("client handshake timed out")
+}
+
+fn advance_match(mut game: Match, clk: Clock, cmd: netcode.types.InputCmd) -> Result[(),
+    String] waits {
+    let _ = client_core.session_send_input(mut game.session, clk, cmd)?
+    let wait = if let Some(mut srv) = game.solo {
+        let _ = server.server_poll_udp(mut srv, clk, host.wall_ms(clk), 5000000u64, 4u64)
+        let _ = server.server_step_fow(mut srv, host.wall_ms(clk))
+        let report = server.server_step_and_send_tick(mut srv, clk)
+        if !report.bound_zero_ok {
+            return Error("solo server tick refused its allocation bound")
+        }
+        50000000u64
+    } else {
+        0u64
+    }
+    let _ = client_core.session_poll(mut game.session, clk, wait)?
+    client_core.session_render(mut game.session, clk)
+    Ok(())
+}
+
+fn close_match(take game: Match) waits {
+    let Match(solo: take solo, session: take session) = take game
+    client_core.close_session(take session)
+    if let Some(take srv) = take solo {
+        server.close_match_server(take srv)
+    }
+}
+
+fn open_audio(grant: Foreign[miniaudio.Audio], opus: Foreign[opus_native.Opus], null_audio: bool) ->
+    Result[Audio, String] waits {
+    let Ok(take opened) = client_audio.create_audio_engine(grant, null_audio) else {
+        return Error("could not open the playback device")
+    }
+    let mut engine = take opened
+    if let Error(_) = client_audio.engine_start(mut engine) {
+        return Error("could not start the playback device")
+    }
+    let Ok(take voip) = client_audio.create_voip_pipeline(opus) else {
+        return Error("could not open Opus decoders")
+    }
+    let pcm_size = client_audio.AUDIO_BLOCK_FRAMES * client_audio.AUDIO_CHANNELS * 4u64
+    Ok(Audio(engine: take engine, voip: take voip, stereo: client_audio.alloc_zero_bytes(pcm_size),
+        radio: client_audio.alloc_zero_bytes(pcm_size), next_block_ns: 0u64, shot_mag: 0u16,
+        carve_count: 0u64, last_step_ns: 0u64, frames_played: 0u64))
+}
+
+fn close_audio(take audio: Audio) waits {
+    let Audio(engine: take engine, voip: take voip, ..) = take audio
+    client_audio.destroy_voip_pipeline(take voip)
+    client_audio.destroy_audio_engine(take engine)
+}
+
+fn camera_angles(input: InputState) -> (f32, f32) noalloc {
+    let yaw: f32 = float.from_int(input.yaw)
+    let pitch: f32 = float.from_int(input.pitch)
+    (yaw * (math3d.TAU / 65536.0f32), pitch * (math3d.FRAC_PI_2 / 32768.0f32))
+}
+
+fn camera_for(s: client_core.ClientSession, input: InputState, gpu: Gpu) ->
+    client_render.CameraParams noalloc {
+    let (yaw, pitch) = camera_angles(input)
+    let me = s.predictor.current.capsule.position
+    let w: f32 = float.from_int(gpu.targets.width)
+    let h: f32 = float.from_int(gpu.targets.height)
+    client_render.CameraParams(pos_m: math3d.vec3.new(me.x, me.y + server.PLAYER_EYE_HEIGHT_M,
+        me.z), yaw_rad: yaw, pitch_rad: pitch, fov_y_deg: s.hud.vm.fov_deg, aspect: w / h,
+        z_near: 0.1f32, z_far: 256.0f32, cull_widen_rad: 0.20f32)
+}
+
+fn mix_audio(mut audio: Audio, mut s: client_core.ClientSession, cam: client_render.CameraParams,
+    now: u64) -> Result[(), String] {
+    let (sy, cy) = std.float.sin_cos_f32(cam.yaw_rad)
+    let (sp, cp) = std.float.sin_cos_f32(cam.pitch_rad)
+    let dir = math3d.vec3.new(cy * cp, sp, sy * cp)
+    let vel = s.predictor.current.capsule.velocity
+    let world = view s.replica.map.world
+    let mats = view s.replica.map.mats
+    if let Error(_) = client_audio.engine_update_listener(mut audio.engine, world, cam.pos_m, dir,
+        math3d.vec3.new(vel.x, vel.y, vel.z)) {
+        return Error("could not update spatial audio")
+    }
+    let mag = s.hud.vm.mag
+    let mut ping: Option[client_audio.SfxKind] = None
+    if s.stats.carves_applied > audio.carve_count {
+        ping = Some(SfxExplosion)
+    } else if mag < audio.shot_mag && s.predictor.current.cmd.buttons & netcode.types.BTN_FIRE !=
+        0u16 {
+        ping = Some(if s.predictor.current.cmd.weapon_slot == game_rules.SLOT_GADGET {
+            SfxRpgLaunch
+        } else {
+            SfxRifleCrack
+        })
+    } else if now >= audio.last_step_ns + 350000000u64 && (s.predictor.current.cmd.move_x != 0i8 ||
+        s.predictor.current.cmd.move_y != 0i8) {
+        ping = Some(SfxFootstep)
+        audio.last_step_ns = now
+    }
+    if let Some(cue) = ping {
+        if let Error(_) = client_audio.engine_trigger_sfx(mut audio.engine, world, mats, cue,
+            cam.pos_m, 0.6f32) {
+            return Error("could not start sound cue")
+        }
+    }
+    audio.shot_mag = mag
+    audio.carve_count = s.stats.carves_applied
+    if now < audio.next_block_ns {
+        return Ok(())
+    }
+    audio.next_block_ns = now + AUDIO_BLOCK_NS
+    client_audio.clear_pcm_bytes(mut audio.stereo)
+    client_audio.clear_pcm_bytes(mut audio.radio)
+    for i in 0u64 .. int.widen(s.iv.count) {
+        let e = s.iv.entities[i]
+        client_audio.voip_set_speaker_position(mut audio.voip, e.entity_id,
+            math3d.vec3.new(e.x, e.y, e.z))
+    }
+    let _ = client_audio.voip_drain_and_mix(mut audio.voip, mut s.voip, mut audio.engine, world,
+        mats, mut audio.stereo, mut audio.radio)?
+    if let Error(_) = client_audio.engine_mix_sfx_into(mut audio.engine, mut audio.stereo) {
+        return Error("could not mix spatial audio")
+    }
+    client_audio.mix_dry_radio_into_master(mut audio.stereo, audio.radio,
+        client_audio.AUDIO_BLOCK_FRAMES)
+    let Ok(frames) = miniaudio.push_playback(mut audio.engine.dev, audio.stereo) else {
+        return Error("could not write playback samples")
+    }
+    audio.frames_played += frames
+    Ok(())
+}
+
+fn seed_pages(mut pool: client_render.ChunkPagePool, map: conquest_map.GeneratedMap) -> Result[(),
+    String] {
+    let initial = bound bytes 0 {
+        client_render.pool_mesh_all_world_chunks(mut pool, map.world, map.mats, false)
+    }
+    match initial {
+        Ok(n) => {
+            if (int.widen(n) : u64) != voxel.world_chunk_count(map.world) {
+                return Error("could not mesh all map chunks")
+            }
+            if list.len(pool.upload_spans) != (int.widen(pool.active_pages) : u64) {
+                return Error("initial mesh exceeds page staging capacity")
+            }
+            Ok(())
+        },
+        Error(_) => Error("initial meshing refused its allocation bound"),
+    }
+}
+
+fn update_pages(mut pool: client_render.ChunkPagePool, mut replica: client_core.VoxelReplica) ->
+    Result[(), String] {
+    let prior = pool.out_of_pages_count
+    let allocated = pool.total_allocated_pages
+    let update = bound bytes 0 {
+        let _ = client_render.pool_begin_frame(mut pool)
+        let _ = client_render.pool_drain_replica_dirty(mut pool, mut replica, false)
+    }
+    if let Error(_) = update {
+        return Error("dirty chunk meshing refused its allocation bound")
+    }
+    if prior != pool.out_of_pages_count {
+        return Error("dirty chunk meshing ran out of resident pages")
+    }
+    if pool.total_allocated_pages - allocated != list.len(pool.upload_spans) {
+        return Error("dirty chunk mesh exceeds page staging capacity")
+    }
+    Ok(())
+}
+
+fn render_match(mut gpu: Gpu, mut game: Match, mut pool: client_render.ChunkPagePool,
+    mut hud: client_hud.HudRenderer, mut input: InputState, mut audio: Audio, clk: Clock,
+    cam: client_render.CameraParams, begin_ns: u64) -> Result[(), String] waits {
+    update_pages(mut pool, mut game.session.replica)?
+    gfx_result(gpu_upload_pages(mut gpu, pool))?
+    game.session.hud.vm.scoreboard_open = input.scoreboard
+    hud.show_telemetry = input.telemetry
+    let w: f32 = float.from_int(gpu.targets.width)
+    let h: f32 = float.from_int(gpu.targets.height)
+    let map = game.session.replica.map.layout
+    let rendered = bound bytes 0 {
+        client_hud.render_hud_frame(mut hud, game.session.hud.vm, map, w, h)
+    }
+    if let Error(_) = rendered {
+        return Error("POSTER HUD refused its allocation bound")
+    }
+    mix_audio(mut audio, mut game.session, cam, host.mono_ns(clk))?
+    gfx_result(gpu_encode(mut gpu, pool, cam, game.session.iv,
+        game.session.predictor.current.weapon, map, hud.ctx.draw_list))?
+    if !gpu.headless {
+        // Wayland dispatches new pointer events while polling the display.
+        gfx_result(poll_input(mut gpu.ctx, mut input, gpu.surface.backend_id))?
+        let mouse = gfx_result(gfx.drain_raw_mouse(mut gpu.ctx))?
+        input_mouse(mut input, mouse)
+    }
+    let (yaw, pitch) = camera_angles(input)
+    gfx_result(gpu_submit(mut gpu, clk, yaw, pitch, cam.pos_m, begin_ns))
+}
+
+fn run_match(mut game: Match, mut gpu: Gpu, mut audio: Audio, mut pool: client_render.ChunkPagePool,
+    clk: Clock, limit: Option[u64]) -> Result[u64, String] waits {
+    seed_pages(mut pool, game.session.replica.map)?
+    gfx_result(gpu_upload_pages(mut gpu, pool))?
+    let mut hud = client_hud.new_hud_renderer()
+    let mut input = new_input()
+    let mut submitted = 0u64
+    let mut next_tick = host.mono_ns(clk)
+    loop {
+        if !gpu.headless {
+            gfx_result(poll_input(mut gpu.ctx, mut input, gpu.surface.backend_id))?
+            if input.closed {
+                break
+            }
+        }
+        let now = host.mono_ns(clk)
+        while next_tick <= now {
+            advance_match(mut game, clk, input_command(input))?
+            next_tick += client_core.session_next_tick_dt_ns(game.session)
+            if let Some(_) = game.solo {
+                // Solo runs exactly one authoritative tick for each local frame.
+                next_tick = host.mono_ns(clk) + client_core.session_next_tick_dt_ns(game.session)
+                break
+            }
+        }
+        let begin_ns = host.mono_ns(clk)
+        if gfx_result(gpu_begin(mut gpu, clk))? {
+            let camera = camera_for(game.session, input, gpu)
+            render_match(mut gpu, mut game, mut pool, mut hud, mut input, mut audio, clk, camera,
+                begin_ns)?
+            submitted += 1u64
+            if limit == Some(submitted) {
+                break
+            }
+        }
+        if gpu.headless || next_tick > host.mono_ns(clk) {
+            host.sleep_until(clk, next_tick)
+        }
+    }
+    Ok(submitted)
+}
+
+fn print_error(err: Stderr, message: String) waits {
+    let _ = stderr.write(err, "ramshoot-client: ")
+    let _ = stderr.write(err, message)
+    let _ = stderr.write(err, "\n")
+}
+
+fn start_client(options: Options, network: Net, clk: Clock, rnd: Random, tasks: Tasks,
+    graphics: Foreign[gfx.Gfx], playback: Foreign[miniaudio.Audio], opus: Foreign[
+    opus_native.Opus]) -> Result[u64, String] waits {
+    let mut pool = client_render.new_chunk_page_pool(client_render.DEFAULT_PAGE_CAPACITY,
+        client_render.MAX_CHUNKS_TRACKED)
+    let mut gpu = gfx_result(
+        new_gpu(graphics, WINDOW_WIDTH, WINDOW_HEIGHT, options.headless, false, pool))?
+    let mut audio = open_audio(playback, opus, options.null_audio || options.headless)?
+    let mut game = open_match(network, clk, rnd, tasks, options)?
+    let result = run_match(mut game, mut gpu, mut audio, mut pool, clk, options.frames)
+    let idle = gfx_result(gfx.wait_idle(mut gpu.ctx))
+    close_audio(take audio)
+    close_match(take game)
+    let frames = result?
+    idle?
+    Ok(frames)
+}
+
+pub fn main(argv: Args, network: Net, clk: Clock, rnd: Random, tasks: Tasks, graphics: Foreign[
+    gfx.Gfx], playback: Foreign[miniaudio.Audio], opus: Foreign[opus_native.Opus], out: Stdout,
+    err: Stderr) -> Result[(), Exit] waits {
+    if args.len(argv) == 1u64 && option.unwrap(args.get(argv, 0u64)) == "--help" {
+        let _ = stdout.write(out, USAGE)
+        return Ok(())
+    }
+    let options = match parse_options(argv) {
+        Ok(options) => options,
+        Error(message) => {
+            print_error(err, message)
+            let _ = stderr.write(err, USAGE)
+            return Error(Exit(status: 2u8))
+        },
+    }
+    match start_client(options, network, clk, rnd, tasks, graphics, playback, opus) {
+        Ok(frames) => {
+            let mut line = string.with_capacity(64u64)
+            string.push_u64(mut line, frames)
+            string.push(mut line, " frames submitted\n")
+            let _ = stdout.write(out, line)
+            Ok(())
+        },
+        Error(message) => {
+            print_error(err, message)
+            Error(Exit(status: 1u8))
+        },
+    }
+}

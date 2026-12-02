@@ -59,11 +59,12 @@ ramshoot/
 ├── client_core/     # UDP session, prediction, interpolation, HUD model
 ├── client_audio/    # Playback, Opus VoIP, voxel acoustics
 ├── client_hud/      # ui_im match HUD, minimap, scoreboard
-└── client_render/   # HGFX commands, chunk page pool, scene instances
+├── client_render/   # HGFX commands, chunk page pool, scene instances
+└── client_app/      # Native client, input, and headless GPU laws
 ```
 
-`client_app` is the planned 14th member. Lane 14004c awaits the public `gfx` wrappers for
-desktop GPU, input, and readback operations.
+`client_app` is the 14th member and integrates the pinned `gfx`, `miniaudio`, and
+`opus_native` packages with the Linux client.
 
 | Member | Direct dependencies |
 |---|---|
@@ -80,6 +81,7 @@ desktop GPU, input, and readback operations.
 | `client_audio` | `std@1`, `miniaudio@1`, `opus_native@1`, `voxel@1`, `math3d@1`, `game_rules`, `conquest_map`, `client_core` |
 | `client_hud` | `std@1`, `ui_im@1`, `netcode@1`, `math3d@1`, `client_core`, `game_rules`, `conquest_map`, `server` |
 | `client_render` | `std@1`, `voxel@1`, `math3d@1`, `ui_im@1`, `conquest_map`, `game_rules`, `vehicles`, `client_core`, `client_hud` |
+| `client_app` | `std@1`, `gfx@1`, `miniaudio@1`, `opus_native@1`, `ui_im@1`, `math3d@1`, `voxel@1`, `netcode@1`, `client_core`, `client_render`, `client_hud`, `client_audio`, `conquest_map`, `game_rules`, `server`, `fleet_control` |
 
 ---
 
@@ -243,12 +245,18 @@ playback and Opus archives.
 
 ### Wave 3 — Native desktop client
 
-Lane 14004c adds `client_app` once `hirsel.ai/gfx` exposes the public wrappers for frame
-submission, input, shader and pipeline creation, uploads, and readback. The shell integrates
-Vulkan 1.3 with Wayland and Metal 3 with Cocoa, offline Slang shaders, and the existing audio
-and UDP session libraries. Its headless laws cover SWISS WORKS rendering and a live loopback
-session. The remaining delivery target is a 254-player Linux and macOS client connected
-to the Fleet Directory, Squad, and Match services.
+`client_app` links Vulkan 1.3, Wayland, PipeWire, and the existing UDP session libraries.
+`--solo` starts a loopback match with bots. `--connect IP:PORT` joins a standalone server.
+The headless laws read back SWISS WORKS with the POSTER HUD and exercise 60 interactive
+loopback frames. Frame command encoding and late latching run under `bound bytes 0`.
+The pinned `gfx` frame-begin and input wrappers allocate scratch lists.
+
+The Cocoa/Metal route needs a precompiled shader library from the pinned `gfx` shaders.
+The pin ships the Vulkan shader binaries. On macOS, compile the pinned shaders with
+its `shaders/build_shaders.sh` and pass the resulting library to
+`python3 client_app/build_assets.py GFX_CHECKOUT --metal-library PATH` before building.
+The Darwin archives declare the Metal, Cocoa, and CoreAudio framework dependencies.
+The macOS client and the connection to Fleet Directory and Squad remain delivery work.
 
 Prototype gates cover `P1` fog-of-war cost, `P2` fixed packing versus rANS, `P3` duel-set
 rewind under burst loss, `P6` geodesic diffraction, and the `P4`, `P5`, `P7`, and `P9`

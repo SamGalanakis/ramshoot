@@ -1,0 +1,320 @@
+const WINDOW_WIDTH: u32 = 1280u32
+
+const WINDOW_HEIGHT: u32 = 720u32
+
+const STORAGE_UPLOAD: u32 = gfx.USAGE_STORAGE | gfx.USAGE_HOST_RING
+
+const INDEX_UPLOAD: u32 = gfx.USAGE_INDEX | gfx.USAGE_HOST_RING
+
+type FrameTargets {
+    color: gfx.Texture,
+    depth: gfx.Texture,
+    output: Option[gfx.Texture],
+    readback: Option[gfx.Buffer],
+    width: u16,
+    height: u16,
+}
+
+type Gpu {
+    ctx: gfx.Context,
+    surface: gfx.SurfaceInfo,
+    headless: bool,
+    targets: FrameTargets,
+    quad_pool: gfx.Buffer,
+    blocks: gfx.Buffer,
+    visible: gfx.Buffer,
+    indirect: gfx.Buffer,
+    cull: gfx.Buffer,
+    camera: gfx.Buffer,
+    quad_index: gfx.Buffer,
+    mesh_vertex: gfx.Buffer,
+    instances: gfx.Buffer,
+    mesh_index: gfx.Buffer,
+    palette: gfx.Buffer,
+    decals: gfx.Buffer,
+    ui_vertex: gfx.Buffer,
+    ui_index: gfx.Buffer,
+    decal_atlas: gfx.Texture,
+    font: gfx.Texture,
+    solid: gfx.Texture,
+    voxel_cull: gfx.Pipeline,
+    voxel_opaque: gfx.Pipeline,
+    meshes: gfx.Pipeline,
+    stencil: gfx.Pipeline,
+    ui: gfx.Pipeline,
+    encoder: client_render.FrameEncoderState,
+    scene: client_render.SceneBuffers,
+    latch: List[f32],
+    uploads: Bytes,
+    pacer: gfx.pacer.Pacer,
+    submitted_ns: u64,
+    uploaded_pages: u64,
+}
+
+fn new_texture(mut ctx: gfx.Context, width: u32, height: u32, format: u32, usage: u32,
+    samples: u32) -> Result[gfx.Texture, gfx.GfxError] waits {
+    gfx.create_texture(mut ctx, gfx.TextureDesc(width: width, height: height, mips: 1u32,
+        layers: 1u32, format: format, usage: usage, sample_count: samples))
+}
+
+fn target_format(headless: bool) -> u32 noalloc {
+    if headless {
+        gfx.FORMAT_RGBA8_UNORM
+    } else {
+        gfx.FORMAT_BGRA8_SRGB
+    }
+}
+
+fn new_targets(mut ctx: gfx.Context, surface: gfx.SurfaceInfo, headless: bool, capture: bool) ->
+    Result[FrameTargets, gfx.GfxError] waits {
+    if surface.pixel_w == 0u32 || surface.pixel_h == 0u32 || surface.pixel_w > 65535u32 ||
+        surface.pixel_h > 65535u32 {
+        return Error(gfx.error_for_code(gfx.ERR_INVALID_ARG))
+    }
+    let w = surface.pixel_w
+    let h = surface.pixel_h
+    let take color = new_texture(mut ctx, w, h, target_format(headless), gfx.TEX_RT |
+        gfx.TEX_MEMORYLESS | gfx.TEX_MSAA_4X, 4u32)?
+    let take depth = new_texture(mut ctx, w, h, gfx.FORMAT_D32_FLOAT, gfx.TEX_DEPTH |
+        gfx.TEX_MEMORYLESS | gfx.TEX_MSAA_4X, 4u32)?
+    let take output = if headless {
+        let take resolve = new_texture(mut ctx, w, h, gfx.FORMAT_RGBA8_UNORM, gfx.TEX_RT |
+            gfx.TEX_TRANSFER_SRC, 1u32)?
+        Some(take resolve)
+    } else {
+        None
+    }
+    let take readback = if capture {
+        let width: u64 = int.widen(w)
+        let height: u64 = int.widen(h)
+        let size = width * height * 4u64
+        let take buf = gfx.create_buffer(mut ctx, size, gfx.USAGE_READBACK)?
+        Some(take buf)
+    } else {
+        None
+    }
+    Ok(FrameTargets(color: take color, depth: take depth, output: take output,
+        readback: take readback, width: int.narrow(w), height: int.narrow(h)))
+}
+
+fn output_id(t: FrameTargets) -> u32 {
+    if let Some(texture) = t.output {
+        gfx.texture_id(texture)
+    } else {
+        gfx.TEX_ID_SWAPCHAIN
+    }
+}
+
+fn graphics_pipeline(mut ctx: gfx.Context, vertex: Bytes, fragment: Bytes, color: u32, depth: u32,
+    samples: u32, flags: u32, push_bytes: u32) -> Result[gfx.Pipeline, gfx.GfxError] waits {
+    gfx.create_graphics_pipeline(mut ctx, vertex, fragment, gfx.GraphicsPipelineDesc(slot_id: 0u32,
+        color_format: color, depth_format: depth, sample_count: samples, flags: flags,
+        push_const_bytes: push_bytes, vs_entry_len: 0u32, fs_entry_len: 0u32))
+}
+
+fn new_gpu(grant: Foreign[gfx.Gfx], width: u32, height: u32, headless: bool, capture: bool,
+    pool: client_render.ChunkPagePool) -> Result[Gpu, gfx.GfxError] waits {
+    let empty: Bytes = list.new()
+    let flags = if headless {
+        gfx.FLAG_HEADLESS
+    } else {
+        0u32
+    }
+    let create_flags = if capture {
+        flags | gfx.FLAG_VALIDATION
+    } else {
+        flags
+    }
+    let mut ctx = gfx.create(grant, width, height, create_flags, "RAMSHOOT — SWISS WORKS", empty)?
+    gfx.set_present_mode(mut ctx, gfx.PRESENT_LOW_LATENCY_PACED)?
+    let surface = gfx.get_surface_info(ctx)?
+    let metal = surface.backend_id == gfx.BACKEND_METAL
+    if metal {
+        let Some(library) = metal_library() else {
+            return Error(gfx.GfxError(code: gfx.ERR_UNSUPPORTED,
+                message: "gfx: precompiled Metal library is missing"))
+        }
+        gfx.load_shader_library(mut ctx, library)?
+    }
+    if !headless {
+        gfx.set_cursor_locked(mut ctx, true)?
+    }
+    let take targets = new_targets(mut ctx, surface, headless, capture)?
+    let format = target_format(headless)
+    let depth_flags = gfx.PSO_DEPTH_TEST | gfx.PSO_DEPTH_WRITE | gfx.PSO_REVERSE_Z
+    let take voxel_cull = gfx.create_compute_pipeline(mut ctx, shader_voxel_cull(metal), list.new(),
+        32u32)?
+    let take voxel_opaque = graphics_pipeline(mut ctx, shader_voxel_vs(metal),
+        shader_voxel_fs_opaque(metal), format, gfx.FORMAT_D32_FLOAT, 4u32, depth_flags, 40u32)?
+    let take meshes = graphics_pipeline(mut ctx, shader_mesh_vs(metal), shader_mesh_fs(metal),
+        format, gfx.FORMAT_D32_FLOAT, 4u32, depth_flags, 32u32)?
+    let take stencil = graphics_pipeline(mut ctx, shader_sdf_decal_vs(metal),
+        shader_sdf_decal_fs(metal), format, gfx.FORMAT_D32_FLOAT, 4u32, gfx.PSO_DEPTH_TEST |
+        gfx.PSO_REVERSE_Z | gfx.PSO_ALPHA_TO_COVERAGE | gfx.PSO_DEPTH_BIAS, 32u32)?
+    let take ui = graphics_pipeline(mut ctx, shader_ui_vs(metal), shader_ui_fs(metal), format, 0u32,
+        1u32, gfx.PSO_BLEND_ENABLE, 20u32)?
+    let pages: u64 = int.widen(pool.page_capacity)
+    let take quad_pool = gfx.create_buffer(mut ctx, pages * client_render.PAGE_BYTES,
+        STORAGE_UPLOAD)?
+    let take blocks = gfx.create_buffer(mut ctx, client_render.BLOCK_DESC_CAP_BLOCKS *
+        client_render.BLOCK_DESC_BYTES, STORAGE_UPLOAD)?
+    let take visible = gfx.create_buffer(mut ctx, pages * client_render.QUADS_PER_PAGE * 16u64,
+        gfx.USAGE_STORAGE | gfx.USAGE_DEVICE_ONLY)?
+    let take indirect = gfx.create_buffer(mut ctx, client_render.DRAW_INDIRECT_ARGS_BYTES,
+        gfx.USAGE_STORAGE | gfx.USAGE_INDIRECT | gfx.USAGE_DEVICE_ONLY)?
+    let take cull = gfx.create_buffer(mut ctx, client_render.CULL_UBO_BYTES, STORAGE_UPLOAD)?
+    let take camera = gfx.create_buffer(mut ctx, client_render.CAMERA_UBO_BYTES, STORAGE_UPLOAD |
+        gfx.USAGE_UNIFORM)?
+    let take quad_index = gfx.create_buffer(mut ctx, 12u64, INDEX_UPLOAD)?
+    let mesh_vertices = mesh_vertex_bytes()
+    let mesh_indices = mesh_index_bytes()
+    let take mesh_vertex = gfx.create_buffer(mut ctx, list.len(mesh_vertices), STORAGE_UPLOAD)?
+    let take mesh_index = gfx.create_buffer(mut ctx, list.len(mesh_indices), INDEX_UPLOAD)?
+    let take instances = gfx.create_buffer(mut ctx, client_render.MAX_SCENE_INSTANCES *
+        client_render.INSTANCE_RECORD_BYTES, STORAGE_UPLOAD)?
+    let take palette = gfx.create_buffer(mut ctx, client_render.MATERIAL_LUT_ENTRIES * 4u64,
+        STORAGE_UPLOAD)?
+    let take decals = gfx.create_buffer(mut ctx, client_render.MAX_SDF_DECALS *
+        client_render.SDF_DECAL_BYTES, STORAGE_UPLOAD)?
+    let take ui_vertex = gfx.create_buffer(mut ctx, client_hud.HUD_QUAD_CAP * 4u64 * 24u64,
+        STORAGE_UPLOAD)?
+    let take ui_index = gfx.create_buffer(mut ctx, client_hud.HUD_QUAD_CAP * 6u64 * 4u64,
+        INDEX_UPLOAD)?
+    let take decal_atlas = new_texture(mut ctx, 256u32, 64u32, gfx.FORMAT_R8_UNORM, gfx.TEX_SAMPLED,
+        1u32)?
+    let take font = new_texture(mut ctx, 128u32, 64u32, gfx.FORMAT_RGBA8_UNORM, gfx.TEX_SAMPLED,
+        1u32)?
+    let take solid = new_texture(mut ctx, 1u32, 1u32, gfx.FORMAT_RGBA8_UNORM, gfx.TEX_SAMPLED,
+        1u32)?
+    gfx.upload_u8(mut ctx, quad_index, 0u64, [0u8, 0u8, 1u8, 0u8, 2u8, 0u8, 0u8, 0u8, 2u8, 0u8, 3u8,
+        0u8])?
+    gfx.upload_u8(mut ctx, mesh_vertex, 0u64, mesh_vertices)?
+    gfx.upload_u8(mut ctx, mesh_index, 0u64, mesh_indices)?
+    gfx.upload_u32(mut ctx, palette, 0u64, pool.material_lut.gpu_words)?
+    gfx.upload_texture_u8(mut ctx, decal_atlas, 0u32, 0u32, stencil_atlas_bytes())?
+    let mut bitmap: Bytes = list.with_capacity(32768u64)
+    ui_im.font.bitmap_atlas_rgba8(mut bitmap)
+    gfx.upload_texture_u8(mut ctx, font, 0u32, 0u32, bitmap)?
+    gfx.upload_texture_u8(mut ctx, solid, 0u32, 0u32, [255u8, 255u8, 255u8, 255u8])?
+    let ids = client_render.RenderResourceIds(quad_pool_buf_id: gfx.buffer_id(quad_pool),
+        blocks_buf_id: gfx.buffer_id(blocks), visible_buf_id: gfx.buffer_id(visible),
+        indirect_buf_id: gfx.buffer_id(indirect), cull_ubo_buf_id: gfx.buffer_id(cull),
+        camera_ubo_buf_id: gfx.buffer_id(camera), camera_ubo_offset: 0u32,
+        quad_index_buf_id: gfx.buffer_id(quad_index), mesh_vertex_buf_id: gfx.buffer_id(
+        mesh_vertex), instance_buf_id: gfx.buffer_id(instances),
+        mesh_index_buf_id: gfx.buffer_id(mesh_index), material_lut_buf_id: gfx.buffer_id(palette),
+        decal_buf_id: gfx.buffer_id(decals), ui_vertex_buf_id: gfx.buffer_id(ui_vertex),
+        ui_index_buf_id: gfx.buffer_id(ui_index), msaa_color_tex_id: gfx.texture_id(targets.color),
+        msaa_depth_tex_id: gfx.texture_id(targets.depth), output_tex_id: output_id(targets),
+        sdf_decal_atlas_tex_id: gfx.texture_id(decal_atlas), ui_font_tex_id: gfx.texture_id(font),
+        ui_solid_tex_id: gfx.texture_id(solid), linear_sampler_id: 0u32,
+        pso_voxel_cull: gfx.pipeline_id(voxel_cull), pso_voxel_opaque: gfx.pipeline_id(
+        voxel_opaque), pso_instanced_mesh: gfx.pipeline_id(meshes),
+        pso_sdf_decal: gfx.pipeline_id(stencil), pso_ui_im: gfx.pipeline_id(ui))
+    let mut latch: List[f32] = list.with_capacity(16u64)
+    list.fill(mut latch, 16u64, 0.0f32)
+    Ok(Gpu(ctx: take ctx, surface: surface, headless: headless, targets: take targets,
+        quad_pool: take quad_pool, blocks: take blocks, visible: take visible,
+        indirect: take indirect, cull: take cull, camera: take camera, quad_index: take quad_index,
+        mesh_vertex: take mesh_vertex, instances: take instances, mesh_index: take mesh_index,
+        palette: take palette, decals: take decals, ui_vertex: take ui_vertex,
+        ui_index: take ui_index, decal_atlas: take decal_atlas, font: take font, solid: take solid,
+        voxel_cull: take voxel_cull, voxel_opaque: take voxel_opaque, meshes: take meshes,
+        stencil: take stencil, ui: take ui, encoder: client_render.new_frame_encoder(ids),
+        scene: client_render.new_scene_buffers(), latch: take latch,
+        uploads: list.with_capacity(client_render.PAGE_BYTES),
+        pacer: gfx.pacer.init(16666667u64, 1000000u64), submitted_ns: 0u64, uploaded_pages: 0u64))
+}
+
+fn gpu_upload_pages(mut gpu: Gpu, pool: client_render.ChunkPagePool) -> Result[(),
+    gfx.GfxError] waits {
+    for i in 0u64 .. list.len(pool.upload_spans) {
+        let span = pool.upload_spans[i]
+        list.clear(mut gpu.uploads)
+        for w in 0u64 .. span.word_count {
+            list.put_word_le(mut gpu.uploads, pool.upload_words[span.src_word_offset + w])
+        }
+        gfx.upload_u8(mut gpu.ctx, gpu.quad_pool, span.dst_byte_offset, gpu.uploads)?
+        gpu.uploaded_pages += 1u64
+    }
+    Ok(())
+}
+
+fn gpu_begin(mut gpu: Gpu, clk: Clock) -> Result[bool, gfx.GfxError] waits {
+    let delay = gfx.pacer.compute_delay_ns(gpu.pacer, host.mono_ns(clk),
+        gfx.PRESENT_LOW_LATENCY_PACED, gpu.headless)
+    if delay != 0u64 {
+        std.clock.sleep_ns(clk, delay)
+    }
+    // The uploads below share mapped buffers across frames. Retire the last reader before writing.
+    if gpu.submitted_ns != 0u64 {
+        gfx.wait_idle(mut gpu.ctx)?
+        gfx.pacer.record_completion(mut gpu.pacer, gpu.submitted_ns, host.mono_ns(clk))
+    }
+    match gfx.frame_begin(mut gpu.ctx)? {
+        Ready(timing) => {
+            gpu.pacer.refresh_period_ns = timing.refresh_period_ns
+            Ok(true)
+        },
+        Occluded => Ok(false),
+        Resized => {
+            gpu.surface = gfx.get_surface_info(gpu.ctx)?
+            gpu.targets = new_targets(mut gpu.ctx, gpu.surface, false, false)?
+            gpu.encoder.res.msaa_color_tex_id = gfx.texture_id(gpu.targets.color)
+            gpu.encoder.res.msaa_depth_tex_id = gfx.texture_id(gpu.targets.depth)
+            Ok(false)
+        },
+    }
+}
+
+fn gpu_encode(mut gpu: Gpu, pool: client_render.ChunkPagePool, cam: client_render.CameraParams,
+    iv: client_core.InterpView, weapon: game_rules.WeaponStateRow,
+    layout: conquest_map.ConquestMapLayout, hud: ui_im.DrawList) -> Result[(), gfx.GfxError] waits {
+    let rw = gpu.targets.width
+    let rh = gpu.targets.height
+    let encoded = bound bytes 0 {
+        let _ = client_render.encode_frame(mut gpu.encoder, pool, mut gpu.scene, cam, iv, weapon,
+            layout, hud, rw, rh)
+        if let Some(readback) = gpu.targets.readback {
+            client_render.cmd_barrier(mut gpu.encoder.cmd_buf,
+                client_render.HGFX_BARRIER_RENDER_TO_TRANSFER, 0u32, 0u32, 0u32, 0u32)
+            client_render.cmd_copy_texture_to_buffer(mut gpu.encoder.cmd_buf,
+                gpu.encoder.res.output_tex_id, gfx.buffer_id(readback), 0u32, 0u64, int.widen(rw),
+                int.widen(rh))
+        }
+    }
+    if let Error(_) = encoded {
+        return Error(gfx.error_for_code(gfx.ERR_OOM))
+    }
+    gfx.upload_u8(mut gpu.ctx, gpu.blocks, 0u64, gpu.encoder.block_desc_bytes)?
+    gfx.upload_u8(mut gpu.ctx, gpu.cull, 0u64, gpu.encoder.cull_ubo_bytes)?
+    gfx.upload_u8(mut gpu.ctx, gpu.instances, 0u64, gpu.scene.instance_bytes)?
+    gfx.upload_u8(mut gpu.ctx, gpu.decals, 0u64, gpu.scene.decal_bytes)?
+    gfx.upload_u8(mut gpu.ctx, gpu.ui_vertex, 0u64, hud.vertices)?
+    gfx.upload_u8(mut gpu.ctx, gpu.ui_index, 0u64, hud.indices)?
+    let sent = bound bytes 0 {
+        gfx.frame_encode(mut gpu.ctx, gpu.encoder.cmd_buf)
+    }
+    match take sent {
+        Ok(result) => result,
+        Error(_) => Error(gfx.error_for_code(gfx.ERR_OOM)),
+    }
+}
+
+fn gpu_submit(mut gpu: Gpu, clk: Clock, yaw: f32, pitch: f32, pos: math3d.Vec3, begin_ns: u64) ->
+    Result[(), gfx.GfxError] waits {
+    let computed = bound bytes 0 {
+        client_render.latch_late_view(mut gpu.encoder, yaw, pitch, pos)
+        for i in 0u64 .. 16u64 {
+            gpu.latch[i] = gpu.encoder.camera_ubo_f32[i]
+        }
+    }
+    if let Error(_) = computed {
+        return Error(gfx.error_for_code(gfx.ERR_OOM))
+    }
+    let now = host.mono_ns(clk)
+    gfx.pacer.record_cpu_encode(mut gpu.pacer, now - begin_ns)
+    gfx.frame_latch_and_submit(mut gpu.ctx, gpu.camera, 0u64, gpu.latch)?
+    gpu.submitted_ns = now
+    Ok(())
+}

@@ -1,0 +1,187 @@
+const KEY_FORWARD: u16 = 1u16
+
+const KEY_BACK: u16 = 2u16
+
+const KEY_LEFT: u16 = 4u16
+
+const KEY_RIGHT: u16 = 8u16
+
+type InputState {
+    movement: u16,
+    buttons: u16,
+    weapon_slot: u8,
+    yaw: i64,
+    pitch: i64,
+    scoreboard: bool,
+    telemetry: bool,
+    telemetry_down: bool,
+    closed: bool,
+    events: Bytes,
+}
+
+fn new_input() -> InputState {
+    let events = client_audio.alloc_zero_bytes(256u64 * 16u64)
+    InputState(movement: 0u16, buttons: 0u16, weapon_slot: game_rules.SLOT_PRIMARY, yaw: 0i64,
+        pitch: 0i64, scoreboard: false, telemetry: false, telemetry_down: false, closed: false,
+        events: take events)
+}
+
+fn set_bit(bits: u16, mask: u16, down: bool) -> u16 noalloc {
+    if down {
+        bits | mask
+    } else {
+        bits & ~mask
+    }
+}
+
+fn input_key(mut input: InputState, key: u32, down: bool) noalloc {
+    match key {
+        17u32 => {
+            input.movement = set_bit(input.movement, KEY_FORWARD, down)
+        },
+        31u32 => {
+            input.movement = set_bit(input.movement, KEY_BACK, down)
+        },
+        30u32 => {
+            input.movement = set_bit(input.movement, KEY_LEFT, down)
+        },
+        32u32 => {
+            input.movement = set_bit(input.movement, KEY_RIGHT, down)
+        },
+        57u32 => {
+            input.buttons = set_bit(input.buttons, netcode.types.BTN_JUMP, down)
+        },
+        42u32 => {
+            input.buttons = set_bit(input.buttons, netcode.types.BTN_SPRINT, down)
+        },
+        54u32 => {
+            input.buttons = set_bit(input.buttons, netcode.types.BTN_SPRINT, down)
+        },
+        29u32 => {
+            input.buttons = set_bit(input.buttons, netcode.types.BTN_CROUCH, down)
+        },
+        97u32 => {
+            input.buttons = set_bit(input.buttons, netcode.types.BTN_CROUCH, down)
+        },
+        19u32 => {
+            input.buttons = set_bit(input.buttons, netcode.types.BTN_RELOAD, down)
+        },
+        18u32 => {
+            input.buttons = set_bit(input.buttons, netcode.types.BTN_USE_SEAT, down)
+        },
+        15u32 => {
+            input.scoreboard = down
+        },
+        1u32 => {
+            if down {
+                input.closed = true
+            }
+        },
+        61u32 => {
+            if down && !input.telemetry_down {
+                input.telemetry = !input.telemetry
+            }
+            input.telemetry_down = down
+        },
+        2u32 => {
+            if down {
+                input.weapon_slot = int.narrow(key - 2u32)
+            }
+        },
+        3u32 => {
+            if down {
+                input.weapon_slot = int.narrow(key - 2u32)
+            }
+        },
+        4u32 => {
+            if down {
+                input.weapon_slot = int.narrow(key - 2u32)
+            }
+        },
+        5u32 => {
+            input.buttons = set_bit(input.buttons, netcode.types.BTN_GRENADE, down)
+        },
+        _ => {},
+    }
+}
+
+// Wayland supplies evdev keycodes. Cocoa supplies the macOS hardware keycodes.
+fn input_keycode(backend: u32, key: u32) -> u32 noalloc {
+    if backend != gfx.BACKEND_METAL {
+        return key
+    }
+    match key {
+        13u32 => 17u32,
+        1u32 => 31u32,
+        0u32 => 30u32,
+        2u32 => 32u32,
+        49u32 => 57u32,
+        56u32 => 42u32,
+        60u32 => 54u32,
+        59u32 => 29u32,
+        62u32 => 97u32,
+        15u32 => 19u32,
+        14u32 => 18u32,
+        48u32 => 15u32,
+        53u32 => 1u32,
+        99u32 => 61u32,
+        18u32 => 2u32,
+        19u32 => 3u32,
+        20u32 => 4u32,
+        21u32 => 5u32,
+        _ => 0u32,
+    }
+}
+
+fn input_mouse(mut input: InputState, mouse: gfx.RawMouse) noalloc {
+    // One pixel of relative motion rotates by 24 angle units (0.132 degrees).
+    let dx = order.clamp(mouse.dx_fp16, -4294967296i64, 4294967296i64)
+    let dy = order.clamp(mouse.dy_fp16, -4294967296i64, 4294967296i64)
+    input.yaw = (input.yaw + (dx * 24i64) / 65536i64) & 65535i64
+    input.pitch = order.clamp(input.pitch - (dy * 24i64) / 65536i64, -32000i64, 32000i64)
+    input.buttons = set_bit(input.buttons, netcode.types.BTN_FIRE, mouse.buttons_mask & 1i64 !=
+        0i64)
+    input.buttons = set_bit(input.buttons, netcode.types.BTN_ADS, mouse.buttons_mask & 2i64 != 0i64)
+}
+
+fn poll_input(mut ctx: gfx.Context, mut input: InputState, backend: u32) -> Result[(),
+    gfx.GfxError] waits {
+    let poll = gfx.poll_input(mut ctx, mut input.events)?
+    for i in 0u64 .. poll.event_count {
+        let ev = gfx.decode_input_event(input.events, i * 16u64)?
+        let kind: u32 = int.widen(ev.kind)
+        if kind == gfx.EVENT_CLOSE {
+            input.closed = true
+        } else if kind == gfx.EVENT_KEY_DOWN || kind == gfx.EVENT_KEY_UP {
+            input_key(mut input, input_keycode(backend, ev.code), kind == gfx.EVENT_KEY_DOWN)
+        } else if kind == gfx.EVENT_FOCUS && ev.value == 0u32 {
+            input.buttons = 0u16
+            input.movement = 0u16
+            input.scoreboard = false
+            input.telemetry_down = false
+        }
+    }
+    input_mouse(mut input, poll.mouse)
+    Ok(())
+}
+
+fn axis(movement: u16, positive: u16, negative: u16) -> i8 noalloc {
+    let pos = if movement & positive != 0u16 {
+        127i8
+    } else {
+        0i8
+    }
+    let neg = if movement & negative != 0u16 {
+        127i8
+    } else {
+        0i8
+    }
+    pos - neg
+}
+
+fn input_command(input: InputState) -> netcode.types.InputCmd noalloc {
+    netcode.types.InputCmd(tick: 0u32, yaw_q16: int.narrow(input.yaw),
+        pitch_q16: int.narrow(input.pitch), move_x: axis(input.movement, KEY_RIGHT, KEY_LEFT),
+        move_y: axis(input.movement, KEY_FORWARD, KEY_BACK), buttons: input.buttons,
+        weapon_slot: input.weapon_slot, subtick_fire: 0u8)
+}

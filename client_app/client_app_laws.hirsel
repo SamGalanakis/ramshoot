@@ -1,0 +1,208 @@
+const LAW_WIDTH: u32 = 640u32
+
+const LAW_HEIGHT: u32 = 360u32
+
+fn require(ok: bool, message: String) -> Result[(), String] {
+    if !ok {
+        return Error(clone(message))
+    }
+    Ok(())
+}
+
+fn law_options() -> Options {
+    Options(remote: None, bots: 8u16, frames: Some(60u64), headless: true, null_audio: true)
+}
+
+fn read_pixels(mut gpu: Gpu, mut rgba: Bytes) -> Result[(), String] waits {
+    gfx_result(gfx.wait_idle(mut gpu.ctx))?
+    let Some(readback) = view gpu.targets.readback else {
+        return Error("the frame has no readback buffer")
+    }
+    gfx_result(gfx.download_u8(mut gpu.ctx, readback, 0u64, mut rgba))
+}
+
+fn render_readback(mut gpu: Gpu, pool: client_render.ChunkPagePool, cam: client_render.CameraParams,
+    session: client_core.ClientSession, dl: ui_im.DrawList, clk: Clock, mut rgba: Bytes) -> Result[
+    (), String] waits {
+    let now = host.mono_ns(clk)
+    require(gfx_result(gpu_begin(mut gpu, clk))?, "headless frame did not begin")?
+    gfx_result(gpu_encode(mut gpu, pool, cam, session.iv, session.predictor.current.weapon,
+        session.replica.map.layout, dl))?
+    gfx_result(gpu_submit(mut gpu, clk, cam.yaw_rad, cam.pitch_rad, cam.pos_m, now))?
+    read_pixels(mut gpu, mut rgba)
+}
+
+@test
+fn law_headless_render_swiss_works_and_hud(graphics: Foreign[gfx.Gfx], network: Net, clk: Clock,
+    rnd: Random, tasks: Tasks, out: Stdout) -> Result[(), String] waits {
+    let mut game = open_match(network, clk, rnd, tasks, law_options())?
+    for _ in 0u32 .. 12u32 {
+        advance_match(mut game, clk, netcode.types.empty_input_cmd(0u32))?
+    }
+    let mut pool = client_render.new_chunk_page_pool(client_render.DEFAULT_PAGE_CAPACITY,
+        client_render.MAX_CHUNKS_TRACKED)
+    seed_pages(mut pool, game.session.replica.map)?
+    let mut gpu = gfx_result(new_gpu(graphics, LAW_WIDTH, LAW_HEIGHT, true, true, pool))?
+    require(gpu.surface.backend_id == gfx.BACKEND_VULKAN, "test requires native headless Vulkan")?
+    gfx_result(gpu_upload_pages(mut gpu, pool))?
+    let mut hud = client_hud.new_hud_renderer()
+    let map = game.session.replica.map.layout
+    let cam = client_render.CameraParams(pos_m: math3d.vec3.new(12.0f32, 13.0f32, 60.0f32),
+        yaw_rad: -0.5f32, pitch_rad: -0.12f32, fov_y_deg: 70.0f32, aspect: 16.0f32 / 9.0f32,
+        z_near: 0.1f32, z_far: 256.0f32, cull_widen_rad: 0.20f32)
+    let w: u64 = int.widen(LAW_WIDTH)
+    let h: u64 = int.widen(LAW_HEIGHT)
+    let mut world = client_audio.alloc_zero_bytes(w * h * 4u64)
+    let mut poster = client_audio.alloc_zero_bytes(w * h * 4u64)
+    render_readback(mut gpu, pool, cam, game.session, hud.ctx.draw_list, clk, mut world)?
+    client_hud.render_hud_frame(mut hud, game.session.hud.vm, map, float.from_int(w),
+        float.from_int(h))
+    render_readback(mut gpu, pool, cam, game.session, hud.ctx.draw_list, clk, mut poster)?
+    let mut sky = 0u64
+    let mut warm = 0u64
+    let mut black = 0u64
+    let mut hud_changed = 0u64
+    let mut hud_ink = 0u64
+    for p in 0u64 .. w * h {
+        let i = p * 4u64
+        let rgba: u32 = list.word_le(world, i)
+        if rgba == client_render.pack_gfx_rgba8(216u8, 228u8, 238u8, 255u8) {
+            sky += 1u64
+        }
+        let r = world[i]
+        let g = world[i + 1u64]
+        let b = world[i + 2u64]
+        if r > g && g > b && r > 64u8 && b > 24u8 {
+            warm += 1u64
+        }
+        let combined: u32 = list.word_le(poster, i)
+        if combined & 0x00ffffffu32 == 0u32 {
+            black += 1u64
+        }
+        if rgba != combined {
+            hud_changed += 1u64
+            if poster[i] < 80u8 && poster[i + 1u64] < 80u8 && poster[i + 2u64] < 100u8 {
+                hud_ink += 1u64
+            }
+        }
+    }
+    let mut line = string.with_capacity(160u64)
+    string.push(mut line, "RGBA8 pixels=")
+    string.push_u64(mut line, w * h)
+    string.push(mut line, " sky=")
+    string.push_u64(mut line, sky)
+    string.push(mut line, " warm=")
+    string.push_u64(mut line, warm)
+    string.push(mut line, " black=")
+    string.push_u64(mut line, black)
+    string.push(mut line, " HUD changed=")
+    string.push_u64(mut line, hud_changed)
+    string.push(mut line, " HUD ink=")
+    string.push_u64(mut line, hud_ink)
+    string.push(mut line, "\n")
+    let _ = stdout.write(out, line)
+    require(sky > w * h / 20u64 && warm > w * h / 40u64,
+        "readback must show both sky and warm Industrial Works geometry")?
+    require(black < w * h / 100u64, "readback is missing the opaque scene")?
+    require(hud_changed > w * h / 100u64 && hud_ink > 100u64,
+        "POSTER HUD must visibly change the scene pixels and draw dark ink")?
+    require(gpu.scene.soldier_count > 0u32 && gpu.scene.vehicle_count > 0u32 &&
+        gpu.scene.decal_count == 16u32,
+        "scene must include soldiers, vehicles, and all SDF stencils")?
+    close_match(take game)
+    Ok(())
+}
+
+@test
+fn law_headless_live_udp_solo_60_frames(graphics: Foreign[gfx.Gfx], playback: Foreign[
+    miniaudio.Audio], opus: Foreign[opus_native.Opus], network: Net, clk: Clock, rnd: Random,
+    tasks: Tasks, out: Stdout) -> Result[(), String] waits {
+    let mut game = open_match(network, clk, rnd, tasks, law_options())?
+    let mut pool = client_render.new_chunk_page_pool(client_render.DEFAULT_PAGE_CAPACITY,
+        client_render.MAX_CHUNKS_TRACKED)
+    seed_pages(mut pool, game.session.replica.map)?
+    let mut gpu = gfx_result(new_gpu(graphics, LAW_WIDTH, LAW_HEIGHT, true, false, pool))?
+    gfx_result(gpu_upload_pages(mut gpu, pool))?
+    let initial_pages = gpu.uploaded_pages
+    let initial_meshes = pool.total_remeshes
+    let mut hud = client_hud.new_hud_renderer()
+    let mut input = new_input()
+    let mut audio = open_audio(playback, opus, true)?
+    if let Some(mut srv) = game.solo {
+        // Put the Engineer next to the B-2 West Hall wall before the first snapshot.
+        game_rules.set_player_position(mut srv.rules, int.widen(game.session.client_id), 23.0f32,
+            4.0f32, 49.0f32)
+    }
+    input.yaw = 49152i64
+    input.weapon_slot = game_rules.SLOT_GADGET
+    let mut start = math3d.vec3.zero()
+    let mut published = 0u64
+    let mut renderable_bots = 0u8
+    for frame in 0u64 .. 60u64 {
+        input.buttons = if frame >= 18u64 && frame <= 22u64 {
+            netcode.types.BTN_FIRE
+        } else {
+            0u16
+        }
+        input.movement = if frame >= 30u64 {
+            KEY_RIGHT
+        } else {
+            0u16
+        }
+        input.scoreboard = frame >= 24u64 && frame < 32u64
+        input.telemetry = frame >= 32u64
+        advance_match(mut game, clk, input_command(input))?
+        if frame == 0u64 {
+            let p = game.session.predictor.current.capsule.position
+            start = math3d.vec3.new(p.x, p.y, p.z)
+        }
+        let begin_ns = host.mono_ns(clk)
+        require(gfx_result(gpu_begin(mut gpu, clk))?, "headless frame did not begin")?
+        let cam = camera_for(game.session, input, gpu)
+        render_match(mut gpu, mut game, mut pool, mut hud, mut input, mut audio, clk, cam,
+            begin_ns)?
+        renderable_bots = order.max(renderable_bots, game.session.iv.count)
+        published += 1u64
+    }
+    gfx_result(gfx.wait_idle(mut gpu.ctx))?
+    let active = if let Some(srv) = game.solo {
+        server.match_status(srv)
+    } else {
+        fail("missing solo match")
+    }
+    let stats = game.session.stats
+    let p = game.session.predictor.current.capsule.position
+    let dx = p.x - start.x
+    let dz = p.z - start.z
+    let mut line = string.with_capacity(180u64)
+    string.push(mut line, "solo frames=")
+    string.push_u64(mut line, published)
+    string.push(mut line, " snapshots=")
+    string.push_u64(mut line, stats.snapshots)
+    string.push(mut line, " carves=")
+    string.push_u64(mut line, stats.carves_applied)
+    string.push(mut line, " dirty pages uploaded=")
+    string.push_u64(mut line, gpu.uploaded_pages - initial_pages)
+    string.push(mut line, " playback frames=")
+    string.push_u64(mut line, audio.frames_played)
+    string.push(mut line, "\n")
+    let _ = stdout.write(out, line)
+    require(published == 60u64 && gpu.encoder.frames_encoded == 60u64 && gpu.encoder.late_latches ==
+        60u64 && hud.frames == 60u64, "must encode, latch, and submit all 60 frames")?
+    require(active.tick == 60u32 && active.humans == 1u16 && active.bots == 8u16 &&
+        renderable_bots > 0u8, "eight running bots must share the live match")?
+    require(stats.inputs_sent == 60u64 && stats.snapshots == 60u64 && stats.lost_pkts == 0u64 &&
+        stats.open_failures == 0u64 && stats.decode_failures == 0u64 && stats.bound_refusals ==
+        0u64,
+        "every input and snapshot must traverse loopback without packet loss, decode error, or bound refusal")?
+    require(float.gt(dx * dx + dz * dz, 0.01f32),
+        "movement input must change the player's position")?
+    require(active.carves > 0u64 && stats.carves_applied > 0u64 && stats.carved_voxels > 0u64 &&
+        pool.total_remeshes > initial_meshes && gpu.uploaded_pages > initial_pages &&
+        client_render.pool_check_conservation(pool),
+        "live carve must replace and upload resident pages")?
+    require(audio.frames_played > 0u64, "mixed audio must feed the playback device")?
+    close_audio(take audio)
+    close_match(take game)
+    Ok(())
+}
