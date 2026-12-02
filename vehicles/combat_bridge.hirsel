@@ -1,20 +1,14 @@
 // Lag-compensated hit resolution over `hirsel.ai/physics` `ballistics.PoseRing` (64 ticks):
-// infantry capsules + vehicle hull OBBs are recorded every tick, and shots are rewound by at most
-// 180 ms (10 ticks at 60 Hz) and traced against the map voxels (per-material penetration),
-// players, and vehicles. All positions inside the rings are in the physics frame.
-//
-// Hirsel gap: `ballistics.PoseFrame` holds at most 64 hitboxes, so 254 players + 8 vehicles are
-// sharded across `POSE_SHARDS` rings of 64 entities each and every shot queries all shards.
+// infantry capsules + vehicle hull OBBs are recorded every tick in a single caller-sized ring
+// (`POSE_CAPACITY` = 254 players + 8 vehicles), and shots are rewound by at most 180 ms (10 ticks
+// at 60 Hz) and traced against the map voxels (per-material penetration), players, and vehicles.
+// All positions inside the ring are in map meters.
 pub const MAX_REWIND_MS: u32 = 180u32
 
 pub const MAX_REWIND_TICKS: u32 = 10u32
 
-pub const POSE_SHARDS: u64 = 5u64
-
-pub const POSE_SHARD_SLOTS: u64 = 64u64
-
-// Shard 4 holds vehicle hulls; entity id = `VEHICLE_ENTITY_BASE + slot`.
-pub const VEHICLE_SHARD: u64 = 4u64
+// 254 players + 8 vehicles in one caller-sized `PoseRing`.
+pub const POSE_CAPACITY: u32 = 262u32
 
 pub const VEHICLE_ENTITY_BASE: u32 = 1000u32
 
@@ -45,7 +39,7 @@ pub type ShotOutcome {
 }
 
 pub type CombatBridge {
-    rings: List[physics.ballistics.PoseRing],
+    ring: physics.ballistics.PoseRing,
     frame: physics.ballistics.PoseFrame,
 }
 
@@ -53,18 +47,17 @@ pub fn max_rewind_ticks(tick_hz: u32) -> u32 noalloc {
     MAX_REWIND_MS * tick_hz / 1000u32
 }
 
-// Per-material ballistic response for the conquest material palette (physics frame: costs are
-// per physics unit = 2 m).
+// Per-material ballistic response for the conquest material palette (J per meter).
 pub fn configure_ballistic_materials(mut tbl: Inline[physics.ballistics.MaterialBallistics,
     16]) noalloc {
-    let soft = physics.ballistics.MaterialBallistics(pen_cost_j_per_m: 3600.0 * M_PER_PHYS,
-        ricochet_cos: 0.10, destruct_dmg_scale: 1.0)
-    let masonry = physics.ballistics.MaterialBallistics(pen_cost_j_per_m: 60000.0 * M_PER_PHYS,
+    let soft = physics.ballistics.MaterialBallistics(pen_cost_j_per_m: 3600.0, ricochet_cos: 0.10,
+        destruct_dmg_scale: 1.0)
+    let masonry = physics.ballistics.MaterialBallistics(pen_cost_j_per_m: 60000.0,
         ricochet_cos: 0.20, destruct_dmg_scale: 0.5)
-    let metal = physics.ballistics.MaterialBallistics(pen_cost_j_per_m: 250000.0 * M_PER_PHYS,
+    let metal = physics.ballistics.MaterialBallistics(pen_cost_j_per_m: 250000.0,
         ricochet_cos: 0.21, destruct_dmg_scale: 0.2)
-    let brittle = physics.ballistics.MaterialBallistics(pen_cost_j_per_m: 500.0 * M_PER_PHYS,
-        ricochet_cos: 0.0, destruct_dmg_scale: 1.2)
+    let brittle = physics.ballistics.MaterialBallistics(pen_cost_j_per_m: 500.0, ricochet_cos: 0.0,
+        destruct_dmg_scale: 1.2)
     physics.ballistics.set_material_ballistics(mut tbl, conquest_map.MAT_GROUND, masonry)
     physics.ballistics.set_material_ballistics(mut tbl, conquest_map.MAT_CONCRETE, masonry)
     physics.ballistics.set_material_ballistics(mut tbl, conquest_map.MAT_BRICK, masonry)
@@ -80,25 +73,10 @@ pub fn configure_ballistic_materials(mut tbl: Inline[physics.ballistics.Material
 }
 
 pub fn new_combat_bridge() -> CombatBridge {
-    let mut rings: List[physics.ballistics.PoseRing] = list.with_capacity(POSE_SHARDS)
-    for _ in 0u64 .. POSE_SHARDS {
-        list.push(mut rings, physics.ballistics.new_pose_ring())
-    }
-    CombatBridge(rings: take rings, frame: physics.ballistics.empty_pose_frame())
-}
-
-fn reset_frame(mut f: physics.ballistics.PoseFrame) noalloc {
-    let n: u64 = int.widen(f.count)
-    for i in 0u64 .. n {
-        f.poses[i] = physics.ballistics.HITBOX_POSE_EMPTY
-    }
-    f.count = 0u32
-}
-
-fn push_pose(mut f: physics.ballistics.PoseFrame, pose: physics.ballistics.HitboxPose) noalloc {
-    let i: u64 = int.widen(f.count)
-    f.poses[i] = pose
-    f.count += 1u32
+    CombatBridge(
+        ring: physics.ballistics.new_pose_ring(POSE_CAPACITY),
+        frame: physics.ballistics.new_pose_frame(POSE_CAPACITY),
+    )
 }
 
 // Seated players ride their vehicle: their combatant position follows the hull every tick.
@@ -119,45 +97,38 @@ pub fn sync_occupant_positions(bf: Battlefield, mut m: game_rules.ConquestMatch)
     }
 }
 
-fn infantry_capsule_phys(px: f32, py: f32, pz: f32) -> math3d.Capsule noalloc {
+fn infantry_capsule_m(px: f32, py: f32, pz: f32) -> math3d.Capsule noalloc {
     let r = INFANTRY_RADIUS_M
-    math3d.Capsule(a: m_to_phys(v3(px, py + r, pz)), b: m_to_phys(v3(px, py + INFANTRY_HEIGHT_M - r,
-        pz)), radius: r * PHYS_PER_M)
+    math3d.Capsule(a: v3(px, py + r, pz), b: v3(px, py + INFANTRY_HEIGHT_M - r, pz), radius: r)
 }
 
-// Records this tick's hitboxes: alive on-foot infantry capsules (shards 0..3 by player id) and
-// live vehicle hull OBBs (shard 4). Seated players are covered by their hull.
+// Records this tick's hitboxes into one caller-sized `PoseFrame`: alive on-foot infantry capsules
+// and live vehicle hull OBBs. Seated players are covered by their hull.
 pub fn record_combat_frame(mut cb: CombatBridge, bf: Battlefield,
     m: game_rules.ConquestMatch) noalloc {
-    for shard in 0u64 .. 4u64 {
-        reset_frame(mut cb.frame)
-        for j in 0u64 .. POSE_SHARD_SLOTS {
-            let pid = shard * POSE_SHARD_SLOTS + j
-            if pid < game_rules.MAX_PLAYERS && m.combatants.life_state[pid] ==
-                game_rules.LIFE_ALIVE {
-                let (vs, _) = find_player_seat(bf, int.truncate(pid))
-                if vs == NO_SLOT {
-                    let cap = infantry_capsule_phys(m.combatants.px[pid], m.combatants.py[pid],
-                        m.combatants.pz[pid])
-                    push_pose(mut cb.frame, physics.ballistics.make_capsule_hitbox(int.truncate(
-                        pid), ZONE_TORSO, cap))
-                }
+    physics.ballistics.clear_pose_frame(mut cb.frame)
+    for pid in 0u64 .. game_rules.MAX_PLAYERS {
+        if m.combatants.life_state[pid] == game_rules.LIFE_ALIVE {
+            let (vs, _) = find_player_seat(bf, int.truncate(pid))
+            if vs == NO_SLOT {
+                let cap = infantry_capsule_m(m.combatants.px[pid], m.combatants.py[pid],
+                    m.combatants.pz[pid])
+                physics.ballistics.push_hitbox(mut cb.frame, physics.ballistics.make_capsule_hitbox(
+                    int.truncate(pid), ZONE_TORSO, cap))
             }
         }
-        physics.ballistics.record_pose_frame(mut cb.rings[shard], bf.tick, cb.frame)
     }
-    reset_frame(mut cb.frame)
     let mut si: u32 = 0u32
     while si < bf.slot_count {
         if bf.slots[si].active && !bf.slots[si].destroyed {
             let xf = vehicle_transform_phys(bf, si)
-            let half = m_to_phys(kind_half_extents_m(bf.slots[si].kind))
-            push_pose(mut cb.frame, physics.ballistics.make_obb_hitbox(VEHICLE_ENTITY_BASE + si,
-                ZONE_HULL, xf, half))
+            let half = kind_half_extents_m(bf.slots[si].kind)
+            physics.ballistics.push_hitbox(mut cb.frame, physics.ballistics.make_obb_hitbox(
+                VEHICLE_ENTITY_BASE + si, ZONE_HULL, xf, half))
         }
         si += 1u32
     }
-    physics.ballistics.record_pose_frame(mut cb.rings[VEHICLE_SHARD], bf.tick, cb.frame)
+    physics.ballistics.record_pose_frame(mut cb.ring, bf.tick, cb.frame)
 }
 
 fn weapon_muzzle_speed_mps(weapon_id: u8) -> f32 noalloc {
@@ -194,75 +165,28 @@ pub fn resolve_shot(
     rewind_tick: u32,
 ) -> ShotOutcome {
     let server_tick = bf.tick
-    let start = m_to_phys(origin_m)
-    let vel = physics.math.v3_scale(weapon_muzzle_speed_mps(weapon_id) * PHYS_PER_M,
-        physics.math.v3_normalize(dir))
+    let start = origin_m
+    let vel = physics.math.v3_scale(weapon_muzzle_speed_mps(weapon_id), physics.math.v3_normalize(
+        dir))
     let gravity = bf.world.config.solver.gravity
     let (seat_slot, _) = find_player_seat(bf, shooter)
-    let ignore_vehicle = if seat_slot == NO_SLOT {
-        NO_ENTITY
+    // Seated shooters have no infantry capsule in the ring, so ignoring either the occupied hull
+    // (when seated) or `shooter` (when on foot) suffices in a single query.
+    let ignore: u32 = if seat_slot == NO_SLOT {
+        int.widen(shooter)
     } else {
         VEHICLE_ENTITY_BASE + seat_slot
     }
-    // Hirsel gap: `physics.shape.StaticWorld` is a scoped callback record, so it cannot be built
-    // by a helper and returned; every caller spells out the voxel closures (as `physics` does).
-    let sw = physics.shape.StaticWorld(
-        is_solid: fn(vx: i32, vy: i32, vz: i32) -> bool noalloc {
-            physics.voxel_collide.voxel_is_solid(grid, vx, vy, vz)
-        },
-        material_at: fn(vx: i32, vy: i32, vz: i32) -> u8 noalloc {
-            physics.voxel_collide.voxel_material(grid, vx, vy, vz)
-        },
-        raycast: fn(r: math3d.Ray, max_dist: f32) -> physics.shape.StaticRayHit noalloc {
-            physics.voxel_collide.raycast_voxels(grid, r, max_dist)
-        },
-        collide_shape: fn(
-            k: physics.shape.ShapeKind,
-            xf: physics.math.Transform,
-            c: math3d.Vec3,
-            mut out: physics.shape.StaticContactBatch,
-        ) noalloc {
-            physics.voxel_collide.collide_shape_into_batch(grid, k, xf, c, mut out)
-        },
-    )
-    let mut best = physics.ballistics.RewindQueryResult(
-        accepted: false,
-        hit_entity: false,
-        entity_id: NO_ENTITY,
-        hitbox_zone: 0u8,
-        hit_tick: 0u32,
-        hit_point: start,
-        hit_normal: physics.math.VEC3_AXIS_Y,
-        remaining_energy_j: 0.0,
-        final_pos: start,
-        final_vel: vel,
-    )
-    let mut best_d2: f32 = 1.0e30
-    for shard in 0u64 .. POSE_SHARDS {
-        let ignore: u32 = if shard == VEHICLE_SHARD {
-            ignore_vehicle
-        } else {
-            int.widen(shooter)
-        }
-        let r = physics.ballistics.rewind_ballistic_query(cb.rings[shard], sw,
-            bf.world.projectiles.materials, server_tick, rewind_tick, MAX_REWIND_TICKS, start, vel,
-            SHOT_DRAG_K * M_PER_PHYS, SHOT_ENERGY_J, 1u8, ignore, gravity, TICK_DT)
-        if !r.accepted {
-            return ShotOutcome(hit: ShotRejected, hit_tick: 0u32, hit_point_m: origin_m,
-                damage: 0i32)
-        }
-        if r.hit_entity {
-            let d2 = physics.math.v3_dist_sq(start, r.hit_point)
-            if !best.hit_entity || r.hit_tick < best.hit_tick || (r.hit_tick == best.hit_tick &&
-                float.lt(d2, best_d2)) {
-                best = r
-                best_d2 = d2
-            }
-        } else if !best.hit_entity {
-            best = r
-        }
+    let best = physics.voxel_collide.with_static_world(grid, bf.voxel_space, fn(
+        sw: physics.shape.StaticWorld) -> physics.ballistics.RewindQueryResult noalloc {
+        physics.ballistics.rewind_ballistic_query(cb.ring, sw, bf.world.projectiles.materials,
+            server_tick, rewind_tick, MAX_REWIND_TICKS, start, vel, SHOT_DRAG_K, SHOT_ENERGY_J, 1u8,
+            ignore, gravity, TICK_DT)
+    })
+    if !best.accepted {
+        return ShotOutcome(hit: ShotRejected, hit_tick: 0u32, hit_point_m: origin_m, damage: 0i32)
     }
-    let hit_m = phys_to_m(best.hit_point)
+    let hit_m = best.hit_point
     let dist_m = physics.math.v3_dist(origin_m, hit_m)
     if best.hit_entity {
         if best.entity_id >= VEHICLE_ENTITY_BASE {
@@ -278,8 +202,10 @@ pub fn resolve_shot(
             damage: dmg)
     }
     let p = best.final_pos
-    let mat = physics.voxel_collide.voxel_material(grid, physics.math.floor_to_i32(p.x * 4.0),
-        physics.math.floor_to_i32(p.y * 4.0), physics.math.floor_to_i32(p.z * 4.0))
+    let mat = physics.voxel_collide.voxel_material(grid, bf.voxel_space, physics.math.floor_to_i32(
+        p.x * conquest_map.INV_VOXEL_SIZE_M), physics.math.floor_to_i32(p.y *
+        conquest_map.INV_VOXEL_SIZE_M), physics.math.floor_to_i32(p.z *
+        conquest_map.INV_VOXEL_SIZE_M))
     if float.lt(physics.math.v3_len_sq(best.final_vel), 1.0e-6) {
         return ShotOutcome(hit: ShotVoxel(mat), hit_tick: best.hit_tick, hit_point_m: hit_m,
             damage: 0i32)
@@ -287,30 +213,28 @@ pub fn resolve_shot(
     ShotOutcome(hit: ShotMissed, hit_tick: best.hit_tick, hit_point_m: hit_m, damage: 0i32)
 }
 
-// Direct-hit check of a tank HE segment (physics frame) against this tick's hull and infantry
-// hitboxes. Returns (entity, segment fraction) of the nearest hit, or (NO_ENTITY, 2.0).
+// Direct-hit check of a tank HE segment (meters) against this tick's hull and infantry hitboxes.
+// Returns (entity, segment fraction) of the nearest hit, or (NO_ENTITY, 2.0).
 pub fn shell_segment_hit(cb: CombatBridge, tick: u32, p0: math3d.Vec3, p1: math3d.Vec3,
     ignore_entity: u32) -> (u32, f32) noalloc {
     let slot: u64 = int.widen(tick & physics.ballistics.POSE_RING_MASK)
     let mut best_t: f32 = 2.0
     let mut best_e: u32 = NO_ENTITY
-    for shard in 0u64 .. POSE_SHARDS {
-        let f = cb.rings[shard].frames[slot]
-        if f.tick == tick {
-            let n: u64 = int.widen(f.count)
-            for i in 0u64 .. n {
-                let hp = f.poses[i]
-                if hp.active && hp.entity_id != ignore_entity {
-                    let h: Option[(f32, math3d.Vec3)] = match hp.shape {
-                        HitCapsule(cap) => physics.ballistics.ray_vs_capsule(p0, p1, cap),
-                        HitObb(xf, half_extents: half) => physics.ballistics.ray_vs_obb(p0, p1, xf,
-                            half),
-                    }
-                    if let Some((t, _)) = h {
-                        if float.lt(t, best_t) {
-                            best_t = t
-                            best_e = hp.entity_id
-                        }
+    let f = cb.ring.frames[slot]
+    if f.tick == tick {
+        let n: u64 = int.widen(f.count)
+        for i in 0u64 .. n {
+            let hp = f.poses[i]
+            if hp.active && hp.entity_id != ignore_entity {
+                let h: Option[(f32, math3d.Vec3)] = match hp.shape {
+                    HitCapsule(cap) => physics.ballistics.ray_vs_capsule(p0, p1, cap),
+                    HitObb(xf, half_extents: half) => physics.ballistics.ray_vs_obb(p0, p1, xf,
+                        half),
+                }
+                if let Some((t, _)) = h {
+                    if float.lt(t, best_t) {
+                        best_t = t
+                        best_e = hp.entity_id
                     }
                 }
             }

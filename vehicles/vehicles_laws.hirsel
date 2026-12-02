@@ -74,7 +74,7 @@ fn xz_dist(a: math3d.Vec3, b: math3d.Vec3) -> f32 {
 @test
 fn law_jeep_drives_from_pad_across_rivet_field_bridge() -> Result[(), String] {
     let mut g = conquest_map.generate_riverfront_map(0x14002c001u64)
-    let mut bf = new_battlefield()
+    let mut bf = new_battlefield(g.world)
     let pad = g.layout.vehicle_pads[0]
     let jeep = spawn_vehicle_on_pad(mut bf, pad)
     let p0 = vehicle_position_m(bf, jeep)
@@ -146,7 +146,7 @@ fn law_jeep_drives_from_pad_across_rivet_field_bridge() -> Result[(), String] {
 fn aim_turret_at(mut bf: Battlefield, slot: u32, gunner: u16, target_m: math3d.Vec3) -> bool {
     let xf = vehicle_transform_phys(bf, slot)
     let h = kind_half_extents_m(Tank)
-    let pivot = phys_to_m(physics.math.tf_point(xf, v3(0.0, (h.y + 0.6) * PHYS_PER_M, 0.0)))
+    let pivot = physics.math.tf_point(xf, v3(0.0, h.y + 0.6, 0.0))
     let d = physics.math.q_inv_rotate(xf.q, physics.math.v3_sub(target_m, pivot))
     let yaw = physics.math.b3_atan2(d.x, d.z)
     let flat = float.sqrt(d.x * d.x + d.z * d.z)
@@ -168,7 +168,7 @@ fn law_tank_he_breach_collapses_skybridge_into_settled_cube_rubble() -> Result[(
     let mats = g.mats
     let mut d = conquest_map.new_destruction_state(g.world, mats)
     let mut m = game_rules.new_conquest_match(0x14002c002u64, TICK_HZ, 0u32, 36000u32)
-    let mut bf = new_battlefield()
+    let mut bf = new_battlefield(g.world)
     let cb = new_combat_bridge()
     let tank = spawn_vehicle_on_pad(mut bf, g.layout.vehicle_pads[1])
     let gunner: u16 = 2u16
@@ -179,7 +179,7 @@ fn law_tank_he_breach_collapses_skybridge_into_settled_cube_rubble() -> Result[(
     for _ in 0u32 .. 60u32 {
         step_battlefield(mut bf, g.world)
     }
-    require(physics.voxel_collide.voxel_is_solid(g.world, 128i32, 16i32, 38i32),
+    require(physics.voxel_collide.voxel_is_solid(g.world, bf.voxel_space, 128i32, 16i32, 38i32),
         "skybridge span must be intact before the breach")?
     // Driver may not fire; gunner fires west end, reloads, then the east end.
     require(aim_turret_at(mut bf, tank, gunner, voxel_center_m(113i32, 16i32, 36i32)),
@@ -208,10 +208,11 @@ fn law_tank_he_breach_collapses_skybridge_into_settled_cube_rubble() -> Result[(
         let r = conquest_map.step_destruction(mut g.world, mut d,
             conquest_map.DEFAULT_COLLAPSE_STEP_BUDGET)
         detached += r.detached_components
-        cubes += spawn_rubble_from_collapse(mut bf.rubble, mut bf.world, g.world, mut d)
+        cubes += spawn_rubble_from_collapse(mut bf.rubble, mut bf.world, g.world, bf.voxel_space,
+            mut d)
     }
     require(detached >= 1u32, "breaching both ends must detach the skybridge span")?
-    require(!physics.voxel_collide.voxel_is_solid(g.world, 128i32, 16i32, 38i32),
+    require(!physics.voxel_collide.voxel_is_solid(g.world, bf.voxel_space, 128i32, 16i32, 38i32),
         "detached span must be cleared from the voxel g.world")?
     require(cubes >= 4u32, "collapse must spawn Box3D cube rubble")?
     require(bf.rubble.live_count <= MAX_RUBBLE_CUBES, "rubble ring is bounded")?
@@ -245,8 +246,9 @@ fn law_tank_he_breach_collapses_skybridge_into_settled_cube_rubble() -> Result[(
             let vx = conquest_map.meters_to_voxel_floor(p.x)
             let vz = conquest_map.meters_to_voxel_floor(p.z)
             let below = conquest_map.meters_to_voxel_floor(p.y - RUBBLE_CUBE_M)
-            let on_voxel = physics.voxel_collide.voxel_is_solid(g.world, vx, below, vz) ||
-                physics.voxel_collide.voxel_is_solid(g.world, vx, below - 1i32, vz)
+            let on_voxel = physics.voxel_collide.voxel_is_solid(g.world, bf.voxel_space, vx, below,
+                vz) || physics.voxel_collide.voxel_is_solid(g.world, bf.voxel_space, vx, below -
+                1i32, vz)
             require(on_voxel || float.gt(p.y, 4.4), fail_at("rubble cube must rest on solid ground",
                 p, bf.tick))?
             checked += 1u32
@@ -272,7 +274,7 @@ fn rubble_at_rest(bf: Battlefield) -> bool {
 fn law_heli_lift_off_climb_bank_seat_switch_and_destruction() -> Result[(), String] {
     let mut g = conquest_map.generate_riverfront_map(0x14002c003u64)
     let mut m = game_rules.new_conquest_match(0x14002c003u64, TICK_HZ, 0u32, 36000u32)
-    let mut bf = new_battlefield()
+    let mut bf = new_battlefield(g.world)
     let heli = spawn_vehicle_on_pad(mut bf, g.layout.vehicle_pads[2])
     let pilot: u16 = 0u16
     let rider: u16 = 2u16
@@ -367,7 +369,7 @@ fn run_rewind_scenario(seed: u64) -> Result[RewindRun, String] {
     let mats = g.mats
     let mut d = conquest_map.new_destruction_state(g.world, mats)
     let mut m = game_rules.new_conquest_match(seed, TICK_HZ, 0u32, 36000u32)
-    let mut bf = new_battlefield()
+    let mut bf = new_battlefield(g.world)
     let mut cb = new_combat_bridge()
     let jeep = spawn_vehicle_on_pad(mut bf, g.layout.vehicle_pads[0])
     let tank = spawn_vehicle_on_pad(mut bf, g.layout.vehicle_pads[1])
@@ -414,8 +416,7 @@ fn run_rewind_scenario(seed: u64) -> Result[RewindRun, String] {
                 }
                 let xf = vehicle_transform_phys(bf, tank)
                 let h = kind_half_extents_m(Tank)
-                let pivot = phys_to_m(physics.math.tf_point(xf, v3(0.0, (h.y + 0.6) * PHYS_PER_M,
-                    0.0)))
+                let pivot = physics.math.tf_point(xf, v3(0.0, h.y + 0.6, 0.0))
                 let dl = physics.math.q_inv_rotate(xf.q, physics.math.v3_sub(tank_target, pivot))
                 let _ = set_turret_aim(mut bf, tank, 4u16, physics.math.b3_atan2(dl.x, dl.z),
                     physics.math.b3_atan2(dl.y, float.sqrt(dl.x * dl.x + dl.z * dl.z)))
@@ -424,7 +425,7 @@ fn run_rewind_scenario(seed: u64) -> Result[RewindRun, String] {
             let _ = conquest_map.step_destruction(mut g.world, mut d,
                 conquest_map.DEFAULT_COLLAPSE_STEP_BUDGET)
             rubble_spawned += spawn_rubble_from_collapse(mut bf.rubble, mut bf.world, g.world,
-                mut d)
+                bf.voxel_space, mut d)
             i += 1u32
         }
         let server_tick = bf.tick

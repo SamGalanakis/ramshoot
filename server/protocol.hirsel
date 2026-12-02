@@ -22,6 +22,12 @@ pub const SERVER_FOW_HZ: u32 = 30u32
 
 pub const SERVER_FOW_PERSIST_MS: u64 = 200u64
 
+pub const SERVER_MAX_AGE_TICKS: u32 = 30u32
+
+pub const SERVER_CH1_QUEUE_CAP: u64 = 64u64
+
+pub const SERVER_CONTROL_RING_CAP: u64 = 64u64
+
 pub const SERVER_MAP_DISPLAY_NAME: String = "SWISS WORKS (A3)"
 
 pub const VOXEL_CARVE_WIRE_BYTES: u64 = 12u64
@@ -76,6 +82,9 @@ pub fn ramshoot_net_config(tick_hz: u32) -> netcode.types.NetConfig {
         max_rewind_ms: SERVER_MAX_REWIND_MS,
         fow_hz: SERVER_FOW_HZ,
         fow_persist_ms: SERVER_FOW_PERSIST_MS,
+        max_age_ticks: SERVER_MAX_AGE_TICKS,
+        ch1_queue_capacity: SERVER_CH1_QUEUE_CAP,
+        control_ring_capacity: SERVER_CONTROL_RING_CAP,
     )
 }
 
@@ -340,51 +349,6 @@ pub fn combat_event_to_control_event(ev: game_rules.CombatEvent) -> netcode.type
         param_a: int.widen(ev.weapon_or_flag_id),
         param_b: ev.tick,
     )
-}
-
-// Hirsel gap: `hirsel.ai/netcode` `transport.client_handle_snapshot_payload` parses Ch 0
-// `ControlEvent` records and increments `cli.ch0_received`, but discards the decoded event
-// structs instead of retaining a ring buffer on `NetClient`. Provide a zero-alloc inspector
-// using `netcode.wire`'s public readers so clients/laws can inspect Ch 0 & Ch 1 payloads.
-pub type DecodedSnapshotChannels: send + cross {
-    snap_hdr: netcode.types.SnapshotHeader,
-    own: netcode.types.OwnPlayerState,
-    ch0_count: u8,
-    ch0_events: Inline[netcode.types.ControlEvent, 16],
-    has_ch1: bool,
-    ch1_frag: netcode.types.BlockFragment,
-}
-
-pub fn inspect_snapshot_channels(plain: Bytes, pkt_seq: u32) -> Result[DecodedSnapshotChannels,
-    netcode.types.WireError] noalloc {
-    let mut r = bitpack.reader(plain)
-    let _ = netcode.wire.read_ack_header(mut r, pkt_seq)?
-    let snap_hdr = netcode.wire.read_snapshot_header(mut r)?
-    let own = netcode.wire.read_own_player_state(mut r)?
-    let ch0_n = netcode.wire.read_sym(mut r, bitpack.model(int.widen(netcode.types.MODEL_CH_COUNT),
-        15u64))?
-    let has_ch1 = netcode.wire.read_sym(mut r, bitpack.model(int.widen(
-        netcode.types.MODEL_BOOL_FLAG), 1u64))? != 0u64
-    let mut evs: Inline[netcode.types.ControlEvent, 16] =[netcode.types.empty_control_event(); 16]
-    for i in 0u64 .. ch0_n {
-        let ev = netcode.wire.read_control_event(mut r)?
-        if i < 16u64 {
-            evs[i] = ev
-        }
-    }
-    let ch1_frag = if has_ch1 {
-        netcode.wire.read_block_fragment(mut r)?
-    } else {
-        netcode.types.empty_block_fragment()
-    }
-    Ok(DecodedSnapshotChannels(
-        snap_hdr: snap_hdr,
-        own: own,
-        ch0_count: int.truncate(ch0_n),
-        ch0_events: evs,
-        has_ch1: has_ch1,
-        ch1_frag: ch1_frag,
-    ))
 }
 
 pub fn format_addr_endpoint(addr: Addr) -> String {

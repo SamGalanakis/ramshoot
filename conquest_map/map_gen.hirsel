@@ -212,9 +212,6 @@ fn next_rng(mut state: u64) -> u64 {
     z ^ (z >> 31u64)
 }
 
-// Hirsel gap: `hirsel.ai/voxel` has `carve_box` for bulk clearing but no bulk `fill_box` helper;
-// calling `world_set_voxel` per voxel during map generation recomputes brick mips on every write.
-// Fill `occ_l0`/`materials` directly and call `voxel.recompute_chunk_mips` once per chunk at end.
 fn fill_box(
     mut w: voxel.World,
     x0: i32,
@@ -255,32 +252,12 @@ fn fill_box(
     } else {
         z1
     }
-    let mut y = cy0
-    while y < cy1 {
-        let mut z = cz0
-        while z < cz1 {
-            let mut x = cx0
-            while x < cx1 {
-                let coord = voxel.voxel_to_chunk(x, y, z)
-                if let Some(slot) = voxel.world_chunk_slot(w, coord) {
-                    let lx = voxel.local_mod32(x)
-                    let ly = voxel.local_mod32(y)
-                    let lz = voxel.local_mod32(z)
-                    let col = voxel.col_index(lx, ly)
-                    let bit: u32 = 1u32 << (int.truncate(lz) : u32)
-                    if mat != voxel.MAT_AIR {
-                        w.chunks[slot].occ_l0[col] = w.chunks[slot].occ_l0[col] | bit
-                    } else {
-                        w.chunks[slot].occ_l0[col] = w.chunks[slot].occ_l0[col] & ~bit
-                    }
-                    w.chunks[slot].materials[voxel.mat_index(lx, ly, lz)] = mat
-                }
-                x += 1i32
-            }
-            z += 1i32
-        }
-        y += 1i32
-    }
+    let _ = voxel.world_fill_box(
+        mut w,
+        voxel.VoxelCoord(x: cx0, y: cy0, z: cz0),
+        voxel.VoxelCoord(x: cx1, y: cy1, z: cz1),
+        mat,
+    )
 }
 
 // Builds a sandbag barricade along X or Z at ground level y = GROUND_TOP_Y.
@@ -769,12 +746,12 @@ pub fn generate_riverfront_map(seed: u64) -> GeneratedMap {
         let cz = crate_zs[ci] + dz
         fill_box(mut w, cx, GROUND_TOP_Y, cz, cx + 4i32, GROUND_TOP_Y + 3i32, cz + 4i32, MAT_WOOD)
     }
-    // 7. Recompute dual OR/AND brick mips, A3 15-bit air connectivity, and count solid voxels.
+    // 7. Recompute A3 15-bit air connectivity and count solid voxels (`world_fill_box` maintains
+    //    OR/AND brick mips and solid sides per touched chunk).
     let mut air_scratch = voxel.air_flood_scratch_new()
     let mut solid_voxels: u64 = 0u64
     let n_chunks = voxel.world_chunk_count(w)
     for ci in 0u64 .. n_chunks {
-        voxel.recompute_chunk_mips(mut w.chunks[ci])
         let _ = voxel.update_chunk_air_vis(mut w.chunks[ci], mut air_scratch)
         for col in 0u64 .. voxel.CHUNK_COLS {
             let bits = w.chunks[ci].occ_l0[col]

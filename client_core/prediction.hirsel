@@ -17,20 +17,12 @@ pub const RECONCILE_EPSILON_M: f32 = 0.01f32
 
 pub const MAX_REPLAY_TICKS: u32 = 127u32
 
-// Hirsel gap: `hirsel.ai/physics` `voxel_collide` hard-codes `VOXEL_SIZE` 0.25 m while the SWISS
-// WORKS map is authored at `conquest_map.VOXEL_SIZE_M` 0.5 m. The replica adapter below runs the
-// physics queries in a uniformly half-scaled space (exact power-of-two scaling) and scales contacts
-// back; physics' absolute slops (`LINEAR_SLOP`, speculative distance) are therefore effectively
-// doubled in map space. A `voxel_size` field on the grid / StaticWorld would remove the adapter.
-const MAP_TO_PHYSICS: f32 = 0.5f32
-
-const PHYSICS_TO_MAP: f32 = 2.0f32
-
 // ---------------------------------------------------------------------------------------------
 // Voxel replica (client copy of the authoritative SWISS WORKS world)
 // ---------------------------------------------------------------------------------------------
 pub type VoxelReplica {
     map: conquest_map.GeneratedMap,
+    voxel_space: physics.voxel_collide.VoxelSpace,
     // Reuses the server's dirty-chunk set (`mark_chunk_dirty` / `pop_dirty_chunk`) and A3 air-vis
     // scratch so 14004 drains it with `conquest_map.remesh_dirty_chunk` unchanged.
     dirty: conquest_map.DestructionState,
@@ -44,9 +36,11 @@ pub type VoxelReplica {
 // replica; a mismatched seed silently desynchronizes collision until the first carve.
 pub fn new_voxel_replica(seed: u64) -> VoxelReplica {
     let map = conquest_map.generate_riverfront_map(seed)
+    let voxel_space = physics.voxel_collide.voxel_space(map.world, conquest_map.VOXEL_SIZE_M)
     let dirty = conquest_map.new_destruction_state(map.world, map.mats)
     VoxelReplica(
         map: take map,
+        voxel_space: take voxel_space,
         dirty: take dirty,
         applied_carves: 0u64,
         carved_voxels: 0u64,
@@ -79,13 +73,17 @@ pub fn carve_cmd_voxel_bounds(cmd: voxel.VoxelCarveCmd) -> Option[(i32, i32, i32
     }
     if cmd.op == voxel.CMD_BRICK_CLEAR {
         // (x, y, z) is the chunk; brick_idx = param | (flags & 1) << 8 selects one 4^3 brick.
-        // Hirsel gap (upstream hirsel.ai/voxel): the collapse solver clears only the detached
-        // component's voxels inside the brick (`clear_component_voxels`) but emits a whole-brick
-        // CMD_BRICK_CLEAR without the component mask, so a replica that applies the 12-byte stream
-        // over-clears partially detached bricks relative to the authoritative world.
         let lo: i32 = int.widen(cmd.param)
         let hi: i32 = int.widen(cmd.flags & 1u16)
         let bi = lo | (hi << 8i32)
+        let bx = x * 32i32 + (bi & 7i32) * 4i32
+        let by = y * 32i32 + ((bi >> 3i32) & 7i32) * 4i32
+        let bz = z * 32i32 + ((bi >> 6i32) & 7i32) * 4i32
+        return Some((bx, by, bz, bx + 3i32, by + 3i32, bz + 3i32))
+    }
+    if cmd.op == voxel.CMD_BRICK_MASK_CLEAR {
+        // (x, y, z) is the chunk; brick_idx = flags & 0x1FF selects one 4^3 brick (masked byte).
+        let bi: i32 = int.widen(cmd.flags & 0x1FFu16)
         let bx = x * 32i32 + (bi & 7i32) * 4i32
         let by = y * 32i32 + ((bi >> 3i32) & 7i32) * 4i32
         let bz = z * 32i32 + ((bi >> 6i32) & 7i32) * 4i32
@@ -150,91 +148,17 @@ pub fn replica_pop_dirty_chunk(mut r: VoxelReplica) -> Option[voxel.ChunkCoord] 
 }
 
 // ---------------------------------------------------------------------------------------------
-// Map-scale StaticWorld adapter over the physics voxel queries
+// Native 0.5 m StaticWorld capsule step over `physics.voxel_collide.with_static_world`
 // ---------------------------------------------------------------------------------------------
-fn floor_half(v: i32) -> i32 noalloc {
-    if v >= 0i32 {
-        v / 2i32
-    } else {
-        (v - 1i32) / 2i32
-    }
-}
-
-fn scale_hull(h: physics.shape.SmallHull, s: f32) -> physics.shape.SmallHull noalloc {
-    let mut out = h
-    out.centroid = physics.math.v3_scale(s, h.centroid)
-    out.min_extent = h.min_extent * s
-    out.max_extent = physics.math.v3_scale(s, h.max_extent)
-    for i in 0u64 .. 16u64 {
-        out.points[i] = physics.math.v3_scale(s, h.points[i])
-    }
-    for i in 0u64 .. 12u64 {
-        let p = h.planes[i]
-        out.planes[i] = physics.math.Plane(normal: p.normal, offset: p.offset * s)
-    }
-    out
-}
-
-fn scale_shape_kind(kind: physics.shape.ShapeKind, s: f32) -> physics.shape.ShapeKind noalloc {
-    match kind {
-        Sphere(center, radius) => Sphere(center: physics.math.v3_scale(s, center), radius: radius *
-            s),
-        Capsule(c) => Capsule(math3d.Capsule(a: physics.math.v3_scale(s, c.a),
-            b: physics.math.v3_scale(s, c.b), radius: c.radius * s)),
-        Box(half_extents) => Box(half_extents: physics.math.v3_scale(s, half_extents)),
-        Hull(h) => Hull(scale_hull(h, s))
-    }
-}
-
-fn map_collide_shape(world: voxel.World, kind: physics.shape.ShapeKind, xf: physics.math.Transform,
-    center: physics.math.Vec3, mut out: physics.shape.StaticContactBatch) noalloc {
-    let before = out.count
-    let sxf = physics.math.Transform(p: physics.math.v3_scale(MAP_TO_PHYSICS, xf.p), q: xf.q)
-    physics.voxel_collide.collide_shape_into_batch(world, scale_shape_kind(kind, MAP_TO_PHYSICS),
-        sxf, physics.math.v3_scale(MAP_TO_PHYSICS, center), mut out)
-    let mut i = before
-    while i < out.count {
-        let c = out.contacts[i]
-        out.contacts[i] = physics.shape.StaticContact(point: physics.math.v3_scale(PHYSICS_TO_MAP,
-            c.point), normal: c.normal, separation: c.separation * PHYSICS_TO_MAP,
-            feature_id: c.feature_id, material_id: c.material_id)
-        i += 1u32
-    }
-}
-
-fn map_raycast(world: voxel.World, ray: physics.math.Ray, max_dist: f32) ->
-    physics.shape.StaticRayHit noalloc {
-    let sray = math3d.Ray(origin: physics.math.v3_scale(MAP_TO_PHYSICS, ray.origin), dir: ray.dir)
-    let mut hit = physics.voxel_collide.raycast_voxels(world, sray, max_dist * MAP_TO_PHYSICS)
-    if hit.hit {
-        hit.point = physics.math.v3_scale(PHYSICS_TO_MAP, hit.point)
-    }
-    hit
-}
-
 // One kinematic capsule step against the map-scale replica world.
 pub fn step_capsule_on_map(ch: physics.character.Character, input: physics.character.CharacterInput,
-    world: voxel.World, bodies: physics.body.BodyStore, gravity: physics.math.Vec3, dt: f32) ->
-    physics.character.Character noalloc {
-    let static_world = physics.shape.StaticWorld(
-        is_solid: fn(vx: i32, vy: i32, vz: i32) -> bool noalloc {
-            physics.voxel_collide.voxel_is_solid(world, floor_half(vx), floor_half(vy), floor_half(
-                vz))
-        },
-        material_at: fn(vx: i32, vy: i32, vz: i32) -> u8 noalloc {
-            physics.voxel_collide.voxel_material(world, floor_half(vx), floor_half(vy), floor_half(
-                vz))
-        },
-        raycast: fn(r: physics.math.Ray, max_d: f32) -> physics.shape.StaticRayHit noalloc {
-            map_raycast(world, r, max_d)
-        },
-        collide_shape: fn(k: physics.shape.ShapeKind, xf: physics.math.Transform,
-            c: physics.math.Vec3, mut out: physics.shape.StaticContactBatch) noalloc {
-            map_collide_shape(world, k, xf, c, mut out)
-        },
-    )
-    let mut next = ch
-    physics.character.step_character(mut next, input, static_world, bodies, gravity, dt)
+    world: voxel.World, space: physics.voxel_collide.VoxelSpace, bodies: physics.body.BodyStore,
+    gravity: physics.math.Vec3, dt: f32) -> physics.character.Character noalloc {
+    physics.voxel_collide.with_static_world(world, space, fn(
+        static_world: physics.shape.StaticWorld) -> physics.character.Character noalloc {
+        let mut next = ch
+        physics.character.step_character(mut next, input, static_world, bodies, gravity, dt)
+    })
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -377,8 +301,8 @@ fn stance_u8(st: physics.character.Stance) -> u8 noalloc {
 
 // Deterministic one-tick simulation of the local player from `prev` under `cmd`.
 fn simulate_frame(prev: PredictedFrame, cmd: netcode.types.InputCmd, world: voxel.World,
-    mut wp: WeaponPredictor, bodies: physics.body.BodyStore, gravity: physics.math.Vec3, dt: f32) ->
-    PredictedFrame {
+    space: physics.voxel_collide.VoxelSpace, mut wp: WeaponPredictor,
+    bodies: physics.body.BodyStore, gravity: physics.math.Vec3, dt: f32) -> PredictedFrame {
     let mut next = prev
     next.tick = cmd.tick
     next.cmd = cmd
@@ -386,7 +310,7 @@ fn simulate_frame(prev: PredictedFrame, cmd: netcode.types.InputCmd, world: voxe
     match role {
         Infantry => {
             next.capsule = step_capsule_on_map(prev.capsule, character_input_from_cmd(cmd), world,
-                bodies, gravity, dt)
+                space, bodies, gravity, dt)
             next.hull.tick = cmd.tick
         },
         VehicleDriver => {
@@ -413,9 +337,10 @@ fn simulate_frame(prev: PredictedFrame, cmd: netcode.types.InputCmd, world: voxe
 }
 
 // Predicts the local tick `cmd.tick` (already assigned by `NetClient`) and records it.
-pub fn predictor_step(mut p: MovementPredictor, world: voxel.World, cmd: netcode.types.InputCmd) ->
-    PredictedFrame {
-    let next = simulate_frame(p.current, cmd, world, mut p.weapon, p.bodies, p.gravity, p.dt_s)
+pub fn predictor_step(mut p: MovementPredictor, world: voxel.World,
+    space: physics.voxel_collide.VoxelSpace, cmd: netcode.types.InputCmd) -> PredictedFrame {
+    let next = simulate_frame(p.current, cmd, world, space, mut p.weapon, p.bodies, p.gravity,
+        p.dt_s)
     history_record(mut p.history, next)
     p.current = next
     next
@@ -503,7 +428,8 @@ pub fn predictor_seed(mut p: MovementPredictor, own: netcode.types.OwnPlayerStat
 // mismatch) snaps the ack frame and replays every recorded input ack+1 ..= `local_tick`.
 // Allocation-free; the session runs it inside `bound bytes 0`.
 pub fn reconcile_with_snapshot(mut p: MovementPredictor, world: voxel.World,
-    own: netcode.types.OwnPlayerState, local_tick: u32) -> ReconcileOutcome {
+    space: physics.voxel_collide.VoxelSpace, own: netcode.types.OwnPlayerState, local_tick: u32) ->
+    ReconcileOutcome {
     p.stats.checks += 1u64
     if !p.seeded {
         predictor_seed(mut p, own, local_tick)
@@ -546,8 +472,8 @@ pub fn reconcile_with_snapshot(mut p: MovementPredictor, world: voxel.World,
             let Some(rec) = history_get(p.history, t) else {
                 break
             }
-            let next = simulate_frame(prev, rec.cmd, world, mut p.weapon, p.bodies, p.gravity,
-                p.dt_s)
+            let next = simulate_frame(prev, rec.cmd, world, space, mut p.weapon, p.bodies,
+                p.gravity, p.dt_s)
             history_record(mut p.history, next)
             prev = next
             replayed += 1u32
@@ -565,9 +491,10 @@ pub fn reconcile_with_snapshot(mut p: MovementPredictor, world: voxel.World,
 
 // `reconcile_with_snapshot` wrapped in `bound bytes 0`; a refusal is counted and reported.
 pub fn reconcile_bounded(mut p: MovementPredictor, world: voxel.World,
-    own: netcode.types.OwnPlayerState, local_tick: u32) -> Result[ReconcileOutcome, ()] {
+    space: physics.voxel_collide.VoxelSpace, own: netcode.types.OwnPlayerState, local_tick: u32) ->
+    Result[ReconcileOutcome, ()] {
     let res = bound bytes 0 {
-        reconcile_with_snapshot(mut p, world, own, local_tick)
+        reconcile_with_snapshot(mut p, world, space, own, local_tick)
     }
     match res {
         Ok(o) => Ok(o),

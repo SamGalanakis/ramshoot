@@ -11,6 +11,10 @@ fn require(cond: bool, msg: String) -> Result[(), String] {
     }
 }
 
+fn no_predict(_cmd: netcode.types.InputCmd) {}
+
+fn no_reconcile(_own: netcode.types.OwnPlayerState, _ring: netcode.input.ClientInputRing) {}
+
 fn default_test_server_cfg(match_id: u64, seed: u64, enable_fow: bool) -> MatchServerConfig {
     MatchServerConfig(
         match_id: match_id,
@@ -280,7 +284,7 @@ fn law_1_ticket_handshake_and_replay_security_udp(clk: Clock, network: Net) -> R
     let cmd = netcode.types.InputCmd(tick: 1u32, yaw_q16: 16384u16, pitch_q16: 0i16, move_x: 0i8,
         move_y: 127i8, buttons: 0u16, weapon_slot: game_rules.SLOT_PRIMARY, subtick_fire: 0u8)
     let (seq1, _) = result.unwrap(netcode.transport.client_step_and_build_input(mut cli.net_cli,
-        host.mono_ns(clk), cmd, 2u8, 0u8))
+        host.mono_ns(clk), cmd, 2u8, 0u8, no_predict))
     let _ = result.unwrap(netcode.transport.client_seal_input(mut cli.net_cli, mut cli.sealer,
         seq1))
     let saved_wire: Bytes = clone(cli.net_cli.scratch.sealed)
@@ -294,7 +298,7 @@ fn law_1_ticket_handshake_and_replay_security_udp(clk: Clock, network: Net) -> R
         "replayed UDP datagram must be dropped by replay protector")?
     // 7. Tampering with a fresh sealed datagram must fail AEAD authentication without replay advance.
     let (seq2, _) = result.unwrap(netcode.transport.client_step_and_build_input(mut cli.net_cli,
-        host.mono_ns(clk), cmd, 2u8, 0u8))
+        host.mono_ns(clk), cmd, 2u8, 0u8, no_predict))
     let _ = result.unwrap(netcode.transport.client_seal_input(mut cli.net_cli, mut cli.sealer,
         seq2))
     let mut bad_wire: Bytes = clone(cli.net_cli.scratch.sealed)
@@ -386,7 +390,7 @@ fn law_2_combat_ch0_events_and_ch1_destruction_udp(clk: Clock, network: Net) -> 
             },
         )
         let (s0, _) = result.unwrap(netcode.transport.client_step_and_build_input(mut cli0.net_cli,
-            now_ns, cmd0, 2u8, 0u8))
+            now_ns, cmd0, 2u8, 0u8, no_predict))
         let _ = result.unwrap(netcode.transport.client_seal_input(mut cli0.net_cli, mut cli0.sealer,
             s0))
         let _ = send_one_udp(mut cli0.sock, srv.bound_addr, cli0.net_cli.scratch.sealed,
@@ -402,7 +406,7 @@ fn law_2_combat_ch0_events_and_ch1_destruction_udp(clk: Clock, network: Net) -> 
             subtick_fire: 0u8,
         )
         let (s1, _) = result.unwrap(netcode.transport.client_step_and_build_input(mut cli1.net_cli,
-            now_ns, cmd1, 2u8, 0u8))
+            now_ns, cmd1, 2u8, 0u8, no_predict))
         let _ = result.unwrap(netcode.transport.client_seal_input(mut cli1.net_cli, mut cli1.sealer,
             s1))
         let _ = send_one_udp(mut cli1.sock, srv.bound_addr, cli1.net_cli.scratch.sealed,
@@ -411,7 +415,7 @@ fn law_2_combat_ch0_events_and_ch1_destruction_udp(clk: Clock, network: Net) -> 
         let _ = server_poll_udp(mut srv, clk, now_ms, 5000000u64, 4u64)
         let rep = server_step_and_send_tick(mut srv, clk)
         require(rep.bound_zero_ok, "Law 2 hot tick tripped bound bytes 0")?
-        // Receive and decode client 0's live UDP snapshot.
+        // Receive and decode client 0's live UDP snapshot (single pass via NetClient's Ch 0 ring).
         let pkt0 = recv_one_udp(mut cli0.sock, clk, 50000000u64, mut rx_buf, mut rx_pkts)?
         let wlen0 = list.len(pkt0)
         require(wlen0 <= SERVER_MAX_DATAGRAM_BYTES, "Law 2 snapshot exceeded 1,200 B MTU")?
@@ -420,10 +424,10 @@ fn law_2_combat_ch0_events_and_ch1_destruction_udp(clk: Clock, network: Net) -> 
         }
         let (hdr0, _) = result.unwrap(netcode.wire.open_packet(cli0.opener, mut cli0.net_cli.replay,
             SERVER_MAX_DATAGRAM_BYTES, pkt0, empty_extra, mut open_plain))
-        let ch = result.unwrap(inspect_snapshot_channels(open_plain, hdr0.pkt_seq))
-        let ch0_n: u64 = int.widen(ch.ch0_count)
-        for ei in 0u64 .. ch0_n {
-            let ev = ch.ch0_events[ei]
+        let prev_ch1 = cli0.net_cli.ch1_completed
+        let _ = result.unwrap(netcode.transport.client_handle_snapshot_payload(mut cli0.net_cli,
+            hdr0.pkt_seq, host.mono_ns(clk), open_plain, no_reconcile))
+        while let Some(ev) = netcode.transport.client_next_control_event(mut cli0.net_cli) {
             if ev.kind == CH0_EV_DOWNED || ev.kind == CH0_EV_KILL {
                 saw_ch0_combat = true
             }
@@ -431,9 +435,7 @@ fn law_2_combat_ch0_events_and_ch1_destruction_udp(clk: Clock, network: Net) -> 
                 saw_ch0_flag = true
             }
         }
-        let _ = result.unwrap(netcode.transport.client_handle_snapshot_payload(mut cli0.net_cli,
-            hdr0.pkt_seq, host.mono_ns(clk), 0.0f32, open_plain))
-        if ch.has_ch1 && cli0.net_cli.ch1_completed > 0u64 {
+        if cli0.net_cli.ch1_completed > prev_ch1 {
             if let Some(c) = decode_voxel_carve_cmd(cli0.net_cli.reassembler.buf,
                 cli0.net_cli.reassembler.total_bytes) {
                 if c.op == voxel.CMD_SPHERE_CARVE {
@@ -443,12 +445,13 @@ fn law_2_combat_ch0_events_and_ch1_destruction_udp(clk: Clock, network: Net) -> 
             }
         }
         snaps_decoded += 1u64
-        // Drain client 1's snapshot as well so its socket buffer stays clear.
+        // Drain client 1's snapshot as well so its socket buffer and Ch 0 ring stay clear.
         let pkt1 = recv_one_udp(mut cli1.sock, clk, 50000000u64, mut rx_buf, mut rx_pkts)?
         let (hdr1, _) = result.unwrap(netcode.wire.open_packet(cli1.opener, mut cli1.net_cli.replay,
             SERVER_MAX_DATAGRAM_BYTES, pkt1, empty_extra, mut open_plain))
         let _ = result.unwrap(netcode.transport.client_handle_snapshot_payload(mut cli1.net_cli,
-            hdr1.pkt_seq, host.mono_ns(clk), 0.0f32, open_plain))
+            hdr1.pkt_seq, host.mono_ns(clk), open_plain, no_reconcile))
+        while let Some(_) = netcode.transport.client_next_control_event(mut cli1.net_cli) {}
     }
     require(srv.stats.bound_zero_refusals == 0u64, "Law 2 had bound bytes 0 refusals")?
     require(srv.destruction.total_carved_voxels > 20u64,
@@ -485,7 +488,7 @@ fn soak_bot_build_and_seal_input(
     cmd: netcode.types.InputCmd,
 ) -> Result[Bytes, String] {
     let (cseq, _) = result.unwrap(netcode.transport.client_step_and_build_input(mut bot.net_cli,
-        now_ns, cmd, 2u8, 0u8))
+        now_ns, cmd, 2u8, 0u8, no_predict))
     let _ = result.unwrap(netcode.transport.client_seal_input(mut bot.net_cli, mut bot.sealer,
         cseq))
     let wire_pkt: Bytes = clone(bot.net_cli.scratch.sealed)
@@ -508,7 +511,8 @@ fn soak_bot_open_and_handle_snapshot(
     let (shdr, _) = result.unwrap(netcode.wire.open_packet(bot.opener, mut bot.net_cli.replay,
         SERVER_MAX_DATAGRAM_BYTES, pkt, empty_extra, mut open_plain))
     let (snap_hdr, _) = result.unwrap(netcode.transport.client_handle_snapshot_payload(
-        mut bot.net_cli, shdr.pkt_seq, recv_now, 0.0f32, open_plain))
+        mut bot.net_cli, shdr.pkt_seq, recv_now, open_plain, no_reconcile))
+    while let Some(_) = netcode.transport.client_next_control_event(mut bot.net_cli) {}
     require(snap_hdr.server_tick == expected_tick, "bot decoded unexpected server_tick")?
     bot.snapshots_ok += 1u64
     bot.last_snap_hdr = snap_hdr

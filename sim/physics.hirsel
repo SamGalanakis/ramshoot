@@ -1,13 +1,7 @@
 // Ramshoot simulation physics over `hirsel.ai/physics`: Box3D Soft Step rigid bodies and kinematic
 // swept-capsule infantry (`physics.World` stepped against the arena `voxel.World`), fixed-step
-// ballistics with voxel DDA penetration/ricochet, and 64-tick `PoseRing` hitbox recording for
-// lag-compensated rewind queries. Zero allocations on the hot tick (`bound bytes 0`).
-// `hirsel.ai/physics` `PoseFrame` holds 64 hitboxes, so 254 players span 4 rings (player `i` lives
-// in ring `i / 64`, slot `i % 64`).
-pub const POSE_RING_COUNT: u64 = 4u64
-
-pub const POSES_PER_RING: u64 = 64u64
-
+// ballistics with voxel DDA penetration/ricochet, and a single 64-tick caller-sized `PoseRing`
+// holding all 254 players for lag-compensated rewind queries. Zero allocations on the hot tick.
 pub const MAX_CRATES: u64 = 16u64
 
 pub const CRATE_HALF_EXTENT_M: f32 = 0.6f32
@@ -22,8 +16,8 @@ pub const RIFLE_DRAG_K: f32 = 0.0004f32
 
 pub const SHOT_MAX_AGE_TICKS: u16 = 90u16
 
-// Explosive impact carve radius in 0.25 m voxels (1.0 m).
-pub const EXPLOSIVE_CARVE_RADIUS_VOX: u8 = 4u8
+// Explosive impact carve radius in 0.5 m voxels (1.0 m).
+pub const EXPLOSIVE_CARVE_RADIUS_VOX: u8 = 2u8
 
 // Uniform 2D (XZ) player broadphase for per-tick projectile-vs-hitbox queries.
 pub const HIT_CELL_M: f32 = 4.0f32
@@ -34,13 +28,12 @@ pub const HIT_GRID_CELLS: u64 = 256u64
 
 pub const HIT_NONE: u16 = 0xffffu16
 
-pub fn arena_physics_config(max_players: u64) -> physics.WorldConfig {
-    let mut cfg = physics.default_world_config()
+pub fn arena_physics_config(max_players: u64, projectile_cap: u64) -> physics.WorldConfig {
+    let mut cfg = physics.default_world_config(VOXEL_SIZE_M)
     cfg.body_capacity = int.narrow(MAX_CRATES)
     cfg.character_capacity = int.narrow(max_players)
     cfg.vehicle_capacity = 0u32
-    // Ramshoot owns its projectile pool (entity hits + explosive carves need per-shot events).
-    cfg.projectile_capacity = 0u32
+    cfg.projectile_capacity = int.narrow(projectile_cap)
     cfg
 }
 
@@ -64,12 +57,8 @@ pub fn arena_ballistic_materials() -> Inline[physics.ballistics.MaterialBallisti
     mats
 }
 
-pub fn new_pose_rings() -> List[physics.ballistics.PoseRing] {
-    let mut rings: List[physics.ballistics.PoseRing] = list.with_capacity(POSE_RING_COUNT)
-    for _ in 0u64 .. POSE_RING_COUNT {
-        list.push(mut rings, physics.ballistics.new_pose_ring())
-    }
-    take rings
+pub fn new_player_pose_ring(max_players: u64) -> physics.ballistics.PoseRing {
+    physics.ballistics.new_pose_ring(int.narrow(max_players))
 }
 
 // Box3D dynamic crates dropped onto open ground between the arena buildings.
@@ -91,7 +80,7 @@ pub fn spawn_crates(mut w: physics.World, seed: u64) {
     }
 }
 
-pub fn stance_code(st: physics.character.Stance) -> u8 {
+pub fn stance_code(st: physics.character.Stance) -> u8 noalloc {
     match st {
         Stand => 0u8,
         Crouch => 1u8,
@@ -99,36 +88,28 @@ pub fn stance_code(st: physics.character.Stance) -> u8 {
     }
 }
 
-// Record the current hitbox capsules of every player into the 64-tick `PoseRing`s at `tick`.
-pub fn record_player_poses(mut rings: List[physics.ballistics.PoseRing],
+// Record the current hitbox capsules of every player into the single 64-tick `PoseRing` at `tick`.
+pub fn record_player_poses(mut ring: physics.ballistics.PoseRing,
     mut scratch: physics.ballistics.PoseFrame, chars: Columns[physics.character.Character],
     alive: Columns[PlayerRow], n_players: u64, tick: u32) {
-    for r in 0u64 .. POSE_RING_COUNT {
-        let base = r * POSES_PER_RING
-        let count = if n_players > base {
-            order.min(n_players - base, POSES_PER_RING)
+    physics.ballistics.clear_pose_frame(mut scratch)
+    for e in 0u64 .. n_players {
+        let hp = if alive.alive[e] != 0u8 {
+            physics.ballistics.make_capsule_hitbox(int.narrow(e), 0u8,
+                physics.character.character_capsule(chars.position[e], chars.radius[e],
+                chars.stance[e]))
         } else {
-            0u64
+            physics.ballistics.HITBOX_POSE_EMPTY
         }
-        scratch.count = int.narrow(count)
-        for k in 0u64 .. POSES_PER_RING {
-            let e = base + k
-            scratch.poses[k] = if k < count && alive.alive[e] != 0u8 {
-                physics.ballistics.make_capsule_hitbox(int.narrow(e), 0u8,
-                    physics.character.character_capsule(chars.position[e], chars.radius[e],
-                    chars.stance[e]))
-            } else {
-                physics.ballistics.HITBOX_POSE_EMPTY
-            }
-        }
-        physics.ballistics.record_pose_frame(mut rings[r], tick, scratch)
+        physics.ballistics.push_hitbox(mut scratch, hp)
     }
+    physics.ballistics.record_pose_frame(mut ring, tick, scratch)
 }
 
-pub fn pose_at(rings: List[physics.ballistics.PoseRing], e: u64, tick: u32) ->
+pub fn pose_at(ring: physics.ballistics.PoseRing, e: u64, tick: u32) ->
     physics.ballistics.HitboxPose {
     let slot: u64 = int.widen(tick & physics.ballistics.POSE_RING_MASK)
-    rings[e / POSES_PER_RING].frames[slot].poses[e % POSES_PER_RING]
+    ring.frames[slot].poses[e]
 }
 
 fn hit_cell_coord(m: f32) -> i32 {
@@ -172,7 +153,7 @@ pub type ShotHit {
 }
 
 // Earliest enemy hitbox crossed by segment `p0 -> p1` at `tick` (broadphase + `ray_vs_capsule`).
-pub fn first_enemy_hit(rings: List[physics.ballistics.PoseRing], heads: List[u16], next: List[u16],
+pub fn first_enemy_hit(ring: physics.ballistics.PoseRing, heads: List[u16], next: List[u16],
     players: Columns[PlayerRow], tick: u32, owner: u64, p0: math3d.Vec3, p1: math3d.Vec3) ->
     ShotHit {
     let owner_team = players.team[owner]
@@ -194,7 +175,7 @@ pub fn first_enemy_hit(rings: List[physics.ballistics.PoseRing], heads: List[u16
                 if e == owner || players.team[e] == owner_team {
                     continue
                 }
-                let hp = pose_at(rings, e, tick)
+                let hp = pose_at(ring, e, tick)
                 if !hp.active || !physics.math.aabb_overlaps(seg_aabb, hp.aabb) {
                     continue
                 }

@@ -84,9 +84,10 @@ fn law_1_reconcile_snap_and_replay_matches_oracle() -> Result[(), String] {
     place_predictor(mut client, 26.0f32, 4.0f32, 51.0f32)
     place_predictor(mut server_side, 26.0f32, 4.0f32, 51.0f32)
     for t in 1u32 ..= local {
-        let _ = predictor_step(mut client, replica.map.world, walk_cmd(t))
+        let _ = predictor_step(mut client, replica.map.world, replica.voxel_space, walk_cmd(t))
         if t <= ack {
-            let _ = predictor_step(mut server_side, replica.map.world, walk_cmd(t))
+            let _ = predictor_step(mut server_side, replica.map.world, replica.voxel_space,
+                walk_cmd(t))
             if t == 8u32 {
                 let mut shoved = server_side.current
                 shoved.capsule.position.x += 0.5f32
@@ -103,9 +104,10 @@ fn law_1_reconcile_snap_and_replay_matches_oracle() -> Result[(), String] {
     oracle.current = apply_authoritative(client_ack_frame, own)
     oracle.seeded = true
     for t in (ack + 1u32) ..= local {
-        let _ = predictor_step(mut oracle, replica.map.world, walk_cmd(t))
+        let _ = predictor_step(mut oracle, replica.map.world, replica.voxel_space, walk_cmd(t))
     }
-    let Ok(outcome) = reconcile_bounded(mut client, replica.map.world, own, local) else {
+    let Ok(outcome) = reconcile_bounded(mut client, replica.map.world, replica.voxel_space, own,
+        local) else {
         return Error("reconcile refused under bound bytes 0")
     }
     let replayed = match outcome {
@@ -130,14 +132,14 @@ fn law_1_reconcile_snap_and_replay_matches_oracle() -> Result[(), String] {
     let mut agree = new_movement_predictor(60u32, game_rules.CLASS_ASSAULT)
     place_predictor(mut agree, 26.0f32, 4.0f32, 51.0f32)
     for t in 1u32 ..= local {
-        let _ = predictor_step(mut agree, replica.map.world, walk_cmd(t))
+        let _ = predictor_step(mut agree, replica.map.world, replica.voxel_space, walk_cmd(t))
     }
     let Some(agree_ack) = history_get(agree.history, ack) else {
         return Error("agree history lost the ack frame")
     }
     let before = agree.current
-    let Ok(o2) = reconcile_bounded(mut agree, replica.map.world, own_from_frame(agree_ack, ack),
-        local) else {
+    let Ok(o2) = reconcile_bounded(mut agree, replica.map.world, replica.voxel_space,
+        own_from_frame(agree_ack, ack), local) else {
         return Error("in-sync reconcile refused under bound bytes 0")
     }
     let in_sync = match o2 {
@@ -153,10 +155,10 @@ fn law_1_reconcile_snap_and_replay_matches_oracle() -> Result[(), String] {
     let mut stale = new_movement_predictor(60u32, game_rules.CLASS_ASSAULT)
     place_predictor(mut stale, 26.0f32, 4.0f32, 51.0f32)
     for t in 1u32 ..= 140u32 {
-        let _ = predictor_step(mut stale, replica.map.world, walk_cmd(t))
+        let _ = predictor_step(mut stale, replica.map.world, replica.voxel_space, walk_cmd(t))
     }
-    let Ok(o3) = reconcile_bounded(mut stale, replica.map.world, own_from_frame(server_side.current,
-        5u32), 140u32) else {
+    let Ok(o3) = reconcile_bounded(mut stale, replica.map.world, replica.voxel_space,
+        own_from_frame(server_side.current, 5u32), 140u32) else {
         return Error("stale reconcile refused under bound bytes 0")
     }
     let reset = match o3 {
@@ -519,7 +521,7 @@ fn law_4_live_udp_client_sessions_against_match_server(clk: Clock, network: Net,
         require(rep.bound_zero_ok, "Law 4 drain tick tripped bound bytes 0")?
         let _ = session_poll(mut s0, clk, 50000000u64)?
         let _ = session_poll(mut s1, clk, 50000000u64)?
-        if srv.ch1_q_len == 0u64 {
+        if server.server_max_pending_ch1(srv) == 0u64 {
             idle_after += 1u32
         }
         drain += 1u32
@@ -571,10 +573,8 @@ fn law_4_live_udp_client_sessions_against_match_server(clk: Clock, network: Net,
     require(st.open_failures == 0u64 && st.decode_failures == 0u64, "no AEAD or decode failures")?
     require(st.max_wire_bytes <= server.SERVER_MAX_DATAGRAM_BYTES, "snapshot exceeded 1,200 B MTU")?
     // Ch 1: every reliable carve block the server broadcast reached the replica (no loss, no
-    // duplicate application), including the RPG-7 radius-5 sphere carve.
-    // Hirsel gap (server, user space): `MatchServer` drains its 64-entry Ch 1 FIFO one carve per
-    // tick and `push_pending_carve` silently drops collapse bricks once it is full, so the replica
-    // cannot converge on the authoritative world after a large structural collapse.
+    // duplicate application), including the RPG-7 radius-5 sphere carve and any op-2/op-5 collapse
+    // clear commands from `ServerPeer`'s built-in Ch 1 FIFO.
     require(st.carves_applied == srv.stats.carves_broadcast && st.carves_applied >= 1u64,
         "replica must apply every broadcast Ch 1 carve exactly once")?
     require(saw_sphere && sphere.param == 5u8, "replica must receive the RPG-7 sphere carve")?

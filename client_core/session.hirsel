@@ -254,21 +254,27 @@ pub fn session_next_tick_dt_ns(s: ClientSession) -> u64 {
     netcode.clock.scale_dt_ns(s.net.clock_ctrl, 1000000000u64 / hz)
 }
 
-// Hirsel gap (upstream hirsel.ai/netcode): `client_step_and_build_input` always runs netcode's own
-// `step_sim` predictor with no pluggable movement model, so the session predicts every tick twice
-// (netcode's discarded copy plus the physics capsule below).
-// One client tick: NetClient assigns the tick and builds the redundant input bundle, the local
-// predictor simulates it (capsule / hull / turret + weapon), then the packet is sealed and sent.
+fn step_session_input(mut net: netcode.transport.NetClient, mut predictor: MovementPredictor,
+    replica: VoxelReplica, now_ns: u64, raw_cmd: netcode.types.InputCmd, off: u8, frac: u8) ->
+    Result[(u32, netcode.types.InputCmd, PredictedFrame), String] {
+    let mut cmd = raw_cmd
+    let mut frame = predictor.current
+    let Ok((seq, _)) = netcode.transport.client_step_and_build_input(mut net, now_ns, raw_cmd, off,
+        frac, scoped fn(merged: netcode.types.InputCmd) {
+        cmd = merged
+        frame = predictor_step(mut predictor, replica.map.world, replica.voxel_space, merged)
+    }) else {
+        return Error("client_step_and_build_input failed")
+    }
+    Ok((seq, cmd, frame))
+}
+
+// One client tick: NetClient assigns the tick, invokes the local predictor hook once (capsule /
+// hull / turret + weapon) with the merged input, builds the redundant bundle, seals and sends it.
 pub fn session_send_input(mut s: ClientSession, clk: Clock, raw_cmd: netcode.types.InputCmd) ->
     Result[netcode.types.InputCmd, String] waits {
     let now_ns = host.mono_ns(clk)
     let (off, frac) = interp_report_offset(s.iv)
-    let Ok((seq, _)) = netcode.transport.client_step_and_build_input(mut s.net, now_ns, raw_cmd,
-        off, frac) else {
-        return Error("client_step_and_build_input failed")
-    }
-    let mut cmd = raw_cmd
-    cmd.tick = s.net.client_tick
     let mode = seat_mode_of(s.predictor.current.hull.vehicle_id, s.predictor.current.hull.seat_idx)
     if seat_interpolates_hull(mode) {
         let est = clock_estimate_server_tick(s.clock_est, now_ns)
@@ -277,7 +283,8 @@ pub fn session_send_input(mut s: ClientSession, clk: Clock, raw_cmd: netcode.typ
             predictor_set_seat_hull(mut s.predictor, hx, hy, hz, hyaw)
         }
     }
-    let frame = predictor_step(mut s.predictor, s.replica.map.world, cmd)
+    let (seq, cmd, frame) = step_session_input(mut s.net, mut s.predictor, s.replica, now_ns,
+        raw_cmd, off, frac)?
     hud_apply_weapon(mut s.hud, frame.weapon)
     hud_tick(mut s.hud)
     let Ok(_) = netcode.transport.client_seal_input(mut s.net, mut s.sealer, seq) else {
@@ -288,16 +295,15 @@ pub fn session_send_input(mut s: ClientSession, clk: Clock, raw_cmd: netcode.typ
     Ok(cmd)
 }
 
-// Hirsel gap (upstream hirsel.ai/netcode): `client_handle_snapshot_payload` consumes Ch 0 without
-// surfacing its ControlEvents, so the session decodes the payload a second time with
-// `server.inspect_snapshot_channels` to feed the HUD.
+// Single-pass snapshot decode via `NetClient`: drains Ch 0 from `NetClient.control_ring`,
+// applies newly reassembled Ch 1 carves to the voxel replica, and reconciles via the hook.
 fn handle_snapshot(mut s: ClientSession, pkt_seq: u32, now_ns: u64) -> Result[(), String] {
-    let Ok(ch) = server.inspect_snapshot_channels(s.open_plain, pkt_seq) else {
-        s.stats.decode_failures += 1u64
-        return Error("inspect_snapshot_channels failed")
-    }
+    let mut auth_own = netcode.types.empty_own_player_state()
     let Ok((snap_hdr, action)) = netcode.transport.client_handle_snapshot_payload(mut s.net,
-        pkt_seq, now_ns, 0.0f32, s.open_plain) else {
+        pkt_seq, now_ns, s.open_plain, scoped fn(own: netcode.types.OwnPlayerState,
+        _ring: netcode.input.ClientInputRing) {
+        auth_own = own
+    }) else {
         s.stats.decode_failures += 1u64
         return Error("client_handle_snapshot_payload failed")
     }
@@ -328,20 +334,20 @@ fn handle_snapshot(mut s: ClientSession, pkt_seq: u32, now_ns: u64) -> Result[()
         }
     }
     // Own-player reconciliation (allocation-free, under `bound bytes 0`).
-    let rec = reconcile_bounded(mut s.predictor, s.replica.map.world, ch.own, s.net.client_tick)
+    let rec = reconcile_bounded(mut s.predictor, s.replica.map.world, s.replica.voxel_space,
+        auth_own, s.net.client_tick)
     match rec {
         Ok(_) => {},
         Error(()) => {
             s.stats.bound_refusals += 1u64
         }
     }
-    // Ch 0 events -> HUD.
-    let n0: u64 = int.widen(ch.ch0_count)
-    for i in 0u64 .. n0 {
-        hud_apply_control_event(mut s.hud, ch.ch0_events[i])
+    // Ch 0 events -> HUD directly from NetClient's built-in control ring.
+    while let Some(ev) = netcode.transport.client_next_control_event(mut s.net) {
+        hud_apply_control_event(mut s.hud, ev)
+        s.stats.ch0_events += 1u64
     }
-    s.stats.ch0_events += n0
-    hud_apply_own_state(mut s.hud, ch.own, snap_hdr.server_tick)
+    hud_apply_own_state(mut s.hud, auth_own, snap_hdr.server_tick)
     hud_apply_weapon(mut s.hud, s.predictor.current.weapon)
     s.stats.snapshots += 1u64
     s.stats.last_snap_hdr = snap_hdr

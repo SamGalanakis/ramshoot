@@ -63,6 +63,7 @@ pub type ServerStats: key + send + cross {
     snapshots_sent: u64,
     max_datagram_sent: u64,
     carves_broadcast: u64,
+    ch1_queue_overflows: u64,
     ch0_events_broadcast: u64,
     bound_zero_refusals: u64,
 }
@@ -78,6 +79,7 @@ pub fn empty_server_stats() -> ServerStats noalloc {
         snapshots_sent: 0u64,
         max_datagram_sent: 0u64,
         carves_broadcast: 0u64,
+        ch1_queue_overflows: 0u64,
         ch0_events_broadcast: 0u64,
         bound_zero_refusals: 0u64,
     )
@@ -126,19 +128,9 @@ pub type MatchServer {
     tx_batch_buf: Bytes,
     tx_batch_meta: List[UdpTx],
     tx_chunk_meta: List[UdpTx],
-    // Hirsel gap: `hirsel.ai/netcode` `ServerPeer` stores only one `ch1_frag` slot instead of a
-    // Ch 1 fragment FIFO queue, so multiple destruction commands on the same tick would overwrite
-    // each other; buffer 12-byte `VoxelCarveCmd`s in a zero-alloc 64-slot FIFO drained 1/tick.
-    ch1_carve_queue: Inline[voxel.VoxelCarveCmd, 64],
-    ch1_q_head: u64,
-    ch1_q_len: u64,
     next_ch1_block_id: u16,
     last_event_total_pushed: u64,
     stats: ServerStats,
-}
-
-fn zero_carve_cmd() -> voxel.VoxelCarveCmd noalloc {
-    voxel.VoxelCarveCmd(op: 0u8, param: 0u8, flags: 0u16, x: 0i16, y: 0i16, z: 0i16, seq: 0u16)
 }
 
 fn yaw_pitch_to_look(yaw_q16: u16, pitch_q16: i16) -> (f32, f32, f32) {
@@ -198,7 +190,9 @@ pub fn new_match_server(
     let opts = UdpOptions(slots: SERVER_UDP_SLOTS, slot_bytes: SERVER_UDP_SLOT_BYTES)
     let (take sock, bound_addr) = host.udp_bind(network, cfg.bind_addr, opts)?
     let net_cfg = ramshoot_net_config(hz)
-    let net_srv = netcode.transport.new_net_server(net_cfg, cfg.cookie_k0, cfg.cookie_k1)
+    let full_slice = netcode.types.ViewerSlice(start: 0u64, end: SERVER_MAX_PLAYERS)
+    let net_srv = result.unwrap(netcode.transport.new_net_server(net_cfg, full_slice, cfg.cookie_k0,
+        cfg.cookie_k1))
     let mut peer_crypto: List[Option[PeerCrypto]] = list.with_capacity(SERVER_MAX_PLAYERS)
     for _ in 0u64 .. SERVER_MAX_PLAYERS {
         list.push(mut peer_crypto, None)
@@ -282,13 +276,21 @@ pub fn new_match_server(
         tx_batch_buf: list.with_capacity(tx_cap),
         tx_batch_meta: list.with_capacity(SERVER_MAX_PLAYERS),
         tx_chunk_meta: list.with_capacity(64u64),
-        ch1_carve_queue: [zero_carve_cmd(); 64],
-        ch1_q_head: 0u64,
-        ch1_q_len: 0u64,
         next_ch1_block_id: 1u16,
         last_event_total_pushed: 0u64,
         stats: empty_server_stats(),
     ))
+}
+
+// Maximum number of Ch 1 carve fragments currently queued on any active peer's `ServerPeer` FIFO.
+pub fn server_max_pending_ch1(srv: MatchServer) -> u64 noalloc {
+    let mut best: u64 = 0u64
+    for pid in 0u64 .. SERVER_MAX_PLAYERS {
+        if srv.net_srv.peers[pid].active && srv.net_srv.peers[pid].ch1_len > best {
+            best = srv.net_srv.peers[pid].ch1_len
+        }
+    }
+    best
 }
 
 // Builds a live `fleet_control.MatchListing` heartbeat payload for the `Directory` Place.
@@ -604,10 +606,8 @@ pub fn server_poll_udp(
 }
 
 // Steps P1 Fog-of-War visibility (re-flattens voxel world after destruction if dirty, then runs
-// one staggered 30 Hz visibility slice).
-// Hirsel gap: `hirsel.ai/netcode` `fow.step_fow_slice` allocates temporary `boxes`/`futs` lists
-// per call instead of using preallocated scratch on `FowEngine`, so FoW updates run on the
-// outer tick cadence while the inner sim+encode hot tick stays strictly inside `bound bytes 0`.
+// one staggered 30 Hz visibility slice strictly inside `bound bytes 0` using `FowEngine`'s
+// preallocated scratch buffers).
 pub fn server_step_fow(mut srv: MatchServer, now_ms: u64) -> u64 {
     if !srv.use_fow {
         return 0u64
@@ -616,22 +616,31 @@ pub fn server_step_fow(mut srv: MatchServer, now_ms: u64) -> u64 {
         srv.fow_flat = netcode.fow.flatten_voxel_world(srv.map.world)
         srv.fow_world_dirty = false
     }
-    for i in 0u64 .. SERVER_MAX_PLAYERS {
-        let active = srv.net_srv.peers[i].active && srv.rules.combatants.life_state[i] ==
-            game_rules.LIFE_ALIVE
-        srv.fow_entities[i] = netcode.fow.FowEntity(
-            entity_id: int.truncate(i),
-            team: srv.rules.combatants.team[i],
-            active: active,
-            pos_x: srv.rules.combatants.px[i],
-            pos_y: srv.rules.combatants.py[i],
-            pos_z: srv.rules.combatants.pz[i],
-            vel_x: srv.peer_vel_x[i],
-            vel_y: srv.peer_vel_y[i],
-            vel_z: srv.peer_vel_z[i],
-        )
+    let res = bound bytes 0 {
+        for i in 0u64 .. SERVER_MAX_PLAYERS {
+            let active = srv.net_srv.peers[i].active && srv.rules.combatants.life_state[i] ==
+                game_rules.LIFE_ALIVE
+            srv.fow_entities[i] = netcode.fow.FowEntity(
+                entity_id: int.truncate(i),
+                team: srv.rules.combatants.team[i],
+                active: active,
+                pos_x: srv.rules.combatants.px[i],
+                pos_y: srv.rules.combatants.py[i],
+                pos_z: srv.rules.combatants.pz[i],
+                vel_x: srv.peer_vel_x[i],
+                vel_y: srv.peer_vel_y[i],
+                vel_z: srv.peer_vel_z[i],
+            )
+        }
+        netcode.fow.step_fow_slice(mut srv.fow_engine, srv.fow_flat, srv.fow_entities, now_ms)
     }
-    netcode.fow.step_fow_slice(mut srv.fow_engine, srv.fow_flat, srv.fow_entities, now_ms)
+    match res {
+        Ok(tested) => tested,
+        Error(_) => {
+            srv.stats.bound_zero_refusals += 1u64
+            0u64
+        },
+    }
 }
 
 // Deterministic zero-alloc ray march against `SWISS WORKS` voxels for RPG-7 / C4 / Frag impact.
@@ -707,24 +716,7 @@ fn find_ballistic_hit_enemy(
     (best_id, best_t)
 }
 
-fn push_pending_carve(mut srv: MatchServer, cmd: voxel.VoxelCarveCmd) noalloc {
-    if srv.ch1_q_len < 64u64 {
-        let tail = (srv.ch1_q_head + srv.ch1_q_len) & 63u64
-        srv.ch1_carve_queue[tail] = cmd
-        srv.ch1_q_len += 1u64
-    }
-}
-
-fn pop_pending_carve(mut srv: MatchServer) -> Option[voxel.VoxelCarveCmd] noalloc {
-    if srv.ch1_q_len == 0u64 {
-        return None
-    }
-    let cmd = srv.ch1_carve_queue[srv.ch1_q_head]
-    srv.ch1_q_head = (srv.ch1_q_head + 1u64) & 63u64
-    srv.ch1_q_len -= 1u64
-    Some(cmd)
-}
-
+// Enqueues one 12-byte `VoxelCarveCmd` into every active peer's built-in `ServerPeer` Ch 1 FIFO.
 fn queue_carve_to_active_peers(mut srv: MatchServer, cmd: voxel.VoxelCarveCmd) -> u32 noalloc {
     let block_id = srv.next_ch1_block_id
     srv.next_ch1_block_id = int.wrapping_add(srv.next_ch1_block_id, 1u16)
@@ -732,8 +724,14 @@ fn queue_carve_to_active_peers(mut srv: MatchServer, cmd: voxel.VoxelCarveCmd) -
     let mut queued: u32 = 0u32
     for pid in 0u64 .. SERVER_MAX_PLAYERS {
         if srv.net_srv.peers[pid].active {
-            netcode.transport.queue_block_fragment(mut srv.net_srv, int.truncate(pid), frag)
-            queued += 1u32
+            match netcode.transport.queue_block_fragment(mut srv.net_srv, int.truncate(pid), frag) {
+                Ok(()) => {
+                    queued += 1u32
+                },
+                Error(_) => {
+                    srv.stats.ch1_queue_overflows += 1u64
+                },
+            }
         }
     }
     queued
@@ -848,6 +846,7 @@ fn inner_hot_tick(mut srv: MatchServer, sim_now_ns: u64) -> HotTickReport {
     // 3. Resolve fired shots: explosive RPG-7/C4/Frag carve `SWISS WORKS` voxels + splash damage;
     //    ballistic shots resolve direct damage via `game_rules.apply_damage`.
     let mut explosions_triggered: u32 = 0u32
+    let mut carves_emitted: u32 = 0u32
     for pid in 0u64 .. SERVER_MAX_PLAYERS {
         if !srv.net_srv.peers[pid].active || srv.rules.combatants.life_state[pid] !=
             game_rules.LIFE_ALIVE {
@@ -881,7 +880,10 @@ fn inner_hot_tick(mut srv: MatchServer, sim_now_ns: u64) -> HotTickReport {
                 )
                 explosions_triggered += 1u32
                 if outcome.carved {
-                    push_pending_carve(mut srv, outcome.cmd)
+                    if queue_carve_to_active_peers(mut srv, outcome.cmd) > 0u32 {
+                        carves_emitted += 1u32
+                        srv.stats.carves_broadcast += 1u64
+                    }
                     srv.fow_world_dirty = true
                 }
                 // Apply explosive splash damage to enemies within blast radius.
@@ -924,25 +926,21 @@ fn inner_hot_tick(mut srv: MatchServer, sim_now_ns: u64) -> HotTickReport {
             }
         }
     }
-    // 4. Advance A2 structural support-forest collapse solver (zero-alloc budgeted step).
+    // 4. Advance A2 structural support-forest collapse solver (zero-alloc budgeted step) and
+    //    enqueue emitted op-2 / op-5 carve commands directly into `ServerPeer`'s Ch 1 FIFO.
     if srv.destruction.total_explosions > 0u64 {
         let _ = conquest_map.step_destruction(mut srv.map.world, mut srv.destruction, 25000u64)
         let n_col = list.len(srv.destruction.out_carves)
         for ci in 0u64 .. n_col {
             let ccmd = srv.destruction.out_carves[ci]
-            push_pending_carve(mut srv, ccmd)
+            if queue_carve_to_active_peers(mut srv, ccmd) > 0u32 {
+                carves_emitted += 1u32
+                srv.stats.carves_broadcast += 1u64
+            }
             srv.fow_world_dirty = true
         }
     }
-    // 5. Enqueue reliable Ch 1 12-byte `VoxelCarveCmd` destruction stream (FIFO, 1/tick so
-    //    `netcode` single-slot `ch1_frag` never overwrites an explosion carve with collapse bricks)
-    //    plus Ch 0 combat/flag events.
-    let mut carves_emitted: u32 = 0u32
-    if let Some(pcmd) = pop_pending_carve(mut srv) {
-        let _ = queue_carve_to_active_peers(mut srv, pcmd)
-        carves_emitted += 1u32
-        srv.stats.carves_broadcast += 1u64
-    }
+    // 5. Enqueue Ch 0 combat/flag events.
     let mut ch0_emitted: u32 = 0u32
     if srv.rules.events.total_pushed > srv.last_event_total_pushed {
         let delta = srv.rules.events.total_pushed - srv.last_event_total_pushed

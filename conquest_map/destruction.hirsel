@@ -31,9 +31,7 @@ pub type ExplosionOutcome: cross {
 // Preallocated destruction & remesh tracking state.
 // Once constructed via `new_destruction_state`, all hot-tick operations (`apply_weapon_explosion`,
 // `step_destruction`, `pop_dirty_chunk`, `remesh_dirty_chunk`) run under `bound bytes 0`.
-// Hirsel gap: `voxel.CollapseSolver` wraps `Cell[CollapseInner]` and is not `send`, so
-// `DestructionState` cannot be marked `: send` and must live on the owning sim unit.
-pub type DestructionState {
+pub type DestructionState: send {
     solver: voxel.CollapseSolver,
     dirty_chunks: Inline[voxel.ChunkCoord, 128],
     dirty_count: u8,
@@ -250,7 +248,8 @@ pub fn apply_carve_explosion(
     let z1 = clamp_i32(vz_i32 + r, 0i32, MAP_SIZE_Z - 1i32)
     let dirty_added = mark_box_chunks_dirty_and_refresh_air(mut w, mut d, x0, y0, z0, x1, y1, z1)
     // Notify A2 support-forest solver over the carved AABB (exclusive upper bound).
-    voxel.collapse_notify_box_carved(d.solver, w, x0, y0, z0, x1 + 1i32, y1 + 1i32, z1 + 1i32, mats)
+    voxel.collapse_notify_box_carved(mut d.solver, w, x0, y0, z0, x1 + 1i32, y1 + 1i32, z1 + 1i32,
+        mats)
     d.total_explosions += 1u64
     d.total_carved_voxels += int.widen(removed)
     ExplosionOutcome(
@@ -261,9 +260,9 @@ pub fn apply_carve_explosion(
     )
 }
 
-// Advances the A2 structural support-forest collapse solver within `step_budget` steps.
-// Clears detached bricks from `w`, marks affected chunks dirty, refreshes A3 air_vis, and
-// records `CollapseSpawn` descriptors for lane 14002c (Box3D falling islands).
+// Advances the A2 structural support-forest collapse solver within `step_budget` work units.
+// Clears detached bricks (emitting op 2 whole-brick clears or op 5 masked partial-brick clears),
+// marks affected chunks dirty, refreshes A3 air_vis, and records `CollapseSpawn` descriptors.
 pub fn step_destruction(
     mut w: voxel.World,
     mut d: DestructionState,
@@ -272,7 +271,7 @@ pub fn step_destruction(
     list.clear(mut d.out_carves)
     list.clear(mut d.out_debris)
     let res = voxel.collapse_step(
-        d.solver,
+        mut d.solver,
         mut w,
         step_budget,
         8u32,
@@ -282,14 +281,17 @@ pub fn step_destruction(
     let n_carves = list.len(d.out_carves)
     for i in 0u64 .. n_carves {
         let ccmd = d.out_carves[i]
-        let cc = voxel.ChunkCoord(
-            x: int.widen(ccmd.x),
-            y: int.widen(ccmd.y),
-            z: int.widen(ccmd.z),
-        )
-        if let Some(slot) = voxel.world_chunk_slot(w, cc) {
-            let _ = voxel.update_chunk_air_vis(mut w.chunks[slot], mut d.air_scratch)
-            let _ = mark_chunk_dirty(mut d, cc)
+        // Both CMD_BRICK_CLEAR (op 2) and CMD_BRICK_MASK_CLEAR (op 5) address a chunk in (x, y, z).
+        if ccmd.op == voxel.CMD_BRICK_CLEAR || ccmd.op == voxel.CMD_BRICK_MASK_CLEAR {
+            let cc = voxel.ChunkCoord(
+                x: int.widen(ccmd.x),
+                y: int.widen(ccmd.y),
+                z: int.widen(ccmd.z),
+            )
+            if let Some(slot) = voxel.world_chunk_slot(w, cc) {
+                let _ = voxel.update_chunk_air_vis(mut w.chunks[slot], mut d.air_scratch)
+                let _ = mark_chunk_dirty(mut d, cc)
+            }
         }
     }
     let n_debris = list.len(d.out_debris)

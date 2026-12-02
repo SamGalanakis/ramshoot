@@ -9,8 +9,8 @@ pub const RUBBLE_CUBE_M: f32 = 0.5
 
 pub const RUBBLE_CUBES_PER_SPAWN_MAX: u16 = 4u16
 
-// Parking lot below the map (physics frame), one 1-unit cell per cube so parked cubes never touch.
-pub const RUBBLE_PARK_Y_PHYS: f32 = -50.0
+// Parking lot below the map (meters), one 2 m cell per cube so parked cubes never touch.
+pub const RUBBLE_PARK_Y_M: f32 = -100.0
 
 // Mass of one 0.5 m concrete/brick cube (~2000 kg/m^3).
 pub const RUBBLE_CUBE_MASS_KG: f32 = 250.0
@@ -25,7 +25,7 @@ pub type RubbleRing {
 }
 
 fn rubble_shape() -> physics.shape.Shape noalloc {
-    let h = 0.5 * RUBBLE_CUBE_M * PHYS_PER_M
+    let h = 0.5 * RUBBLE_CUBE_M
     let vol = 8.0 * h * h * h
     physics.shape.make_box(v3(h, h, h), physics.shape.ShapeMaterial(friction: 0.8,
         restitution: 0.05, rolling_resistance: 0.02, density: RUBBLE_CUBE_MASS_KG / vol))
@@ -33,18 +33,15 @@ fn rubble_shape() -> physics.shape.Shape noalloc {
 
 fn park_position(i: u32) -> math3d.Vec3 noalloc {
     let fi: f32 = float.from_int(i)
-    v3(2.0 * fi, RUBBLE_PARK_Y_PHYS, -20.0)
+    v3(2.0 * fi, RUBBLE_PARK_Y_M, -20.0)
 }
 
-// Takes cube `idx` out of the simulation: no contacts (`alive = false`), no integration (asleep).
-// Hirsel gap: `hirsel.ai/physics` has no body disable/remove API; parking writes
-// `metas.alive` and `BODY_FLAG_SLEEPING` directly.
+// Takes cube `idx` out of the simulation cleanly via `physics.disable_body`.
 fn park_cube(mut w: physics.World, id: physics.body.BodyId) noalloc {
     physics.body.set_transform(mut w.bodies, id, park_position(id.index),
         physics.math.QUAT_IDENTITY)
     physics.body.set_velocity(mut w.bodies, id, physics.math.VEC3_ZERO, physics.math.VEC3_ZERO)
-    w.bodies.metas.alive[id.index] = false
-    w.bodies.sims.flags[id.index] = w.bodies.sims.flags[id.index] | physics.body.BODY_FLAG_SLEEPING
+    physics.disable_body(mut w, id)
 }
 
 pub fn new_rubble_ring(mut w: physics.World) -> RubbleRing {
@@ -87,7 +84,8 @@ fn rubble_surface(mat: u8) -> (f32, f32) noalloc {
 // cleared voxel itself), falling back to concrete.
 // Hirsel gap: `voxel.DebrisSpawnCmd` / `conquest_map.CollapseSpawn` carry no material id, so the
 // rubble material is re-sampled from the surviving neighbourhood of the detached cluster.
-pub fn sample_rubble_material(grid: voxel.World, pos_m: math3d.Vec3) -> u8 noalloc {
+pub fn sample_rubble_material(grid: voxel.World, space: physics.voxel_collide.VoxelSpace,
+    pos_m: math3d.Vec3) -> u8 noalloc {
     let cx = physics.math.floor_to_i32(pos_m.x * 2.0)
     let cy = physics.math.floor_to_i32(pos_m.y * 2.0)
     let cz = physics.math.floor_to_i32(pos_m.z * 2.0)
@@ -99,7 +97,8 @@ pub fn sample_rubble_material(grid: voxel.World, pos_m: math3d.Vec3) -> u8 noall
             while dz <= r {
                 let mut dx: i32 = -r
                 while dx <= r {
-                    let mat = physics.voxel_collide.voxel_material(grid, cx + dx, cy + dy, cz + dz)
+                    let mat = physics.voxel_collide.voxel_material(grid, space, cx + dx, cy + dy,
+                        cz + dz)
                     if mat != 0u8 && mat != conquest_map.MAT_GROUND {
                         return mat
                     }
@@ -147,13 +146,13 @@ pub fn spawn_rubble_cube(
     let (fr, rest) = rubble_surface(mat)
     w.bodies.metas.shape[id.index].material.friction = fr
     w.bodies.metas.shape[id.index].material.restitution = rest
-    w.bodies.metas.alive[id.index] = true
-    physics.body.wake_body(mut w.bodies, id.index)
-    physics.body.set_transform(mut w.bodies, id, m_to_phys(pos_m), physics.math.QUAT_IDENTITY)
+    physics.enable_body(mut w, id)
+    physics.wake_body(mut w, id)
+    physics.body.set_transform(mut w.bodies, id, pos_m, physics.math.QUAT_IDENTITY)
     // Deterministic tumble from the ring index so stacked cubes do not settle in lockstep.
     let fi: f32 = float.from_int(idx & 7u32)
     let spin = v3(0.3 * fi - 1.0, 0.0, 1.0 - 0.25 * fi)
-    physics.body.set_velocity(mut w.bodies, id, m_to_phys(vel_mps), spin)
+    physics.body.set_velocity(mut w.bodies, id, vel_mps, spin)
     idx
 }
 
@@ -163,13 +162,14 @@ pub fn spawn_rubble_from_collapse(
     mut rr: RubbleRing,
     mut w: physics.World,
     grid: voxel.World,
+    space: physics.voxel_collide.VoxelSpace,
     mut d: conquest_map.DestructionState,
 ) -> u32 {
     let n: u64 = int.widen(d.collapse_spawn_count)
     let mut spawned: u32 = 0u32
     for i in 0u64 .. n {
         let s = d.collapse_spawns[i]
-        let mat = sample_rubble_material(grid, s.pos_m)
+        let mat = sample_rubble_material(grid, space, s.pos_m)
         let mut cubes = s.approx_bricks
         if cubes < 1u16 {
             cubes = 1u16
@@ -182,8 +182,9 @@ pub fn spawn_rubble_from_collapse(
             let p = physics.math.v3_add(s.pos_m, cube_offset_m(k))
             // A cube centred inside surviving voxels can never be pushed out: the first cube falls
             // back to the (cleared) spawn voxel itself, further offsets are skipped.
-            let blocked = physics.voxel_collide.voxel_is_solid(grid, physics.math.floor_to_i32(p.x *
-                2.0), physics.math.floor_to_i32(p.y * 2.0), physics.math.floor_to_i32(p.z * 2.0))
+            let blocked = physics.voxel_collide.voxel_is_solid(grid, space,
+                physics.math.floor_to_i32(p.x * 2.0), physics.math.floor_to_i32(p.y * 2.0),
+                physics.math.floor_to_i32(p.z * 2.0))
             if !blocked || k == 0u16 {
                 let at = if blocked {
                     s.pos_m
@@ -201,9 +202,9 @@ pub fn spawn_rubble_from_collapse(
 }
 
 pub fn rubble_position_m(bf: Battlefield, idx: u32) -> math3d.Vec3 noalloc {
-    phys_to_m(physics.body.get_transform(bf.world.bodies, bf.rubble.bodies[idx]).p)
+    physics.body.get_transform(bf.world.bodies, bf.rubble.bodies[idx]).p
 }
 
 pub fn rubble_velocity_mps(bf: Battlefield, idx: u32) -> math3d.Vec3 noalloc {
-    phys_to_m(physics.body.get_linear_velocity(bf.world.bodies, bf.rubble.bodies[idx]))
+    physics.body.get_linear_velocity(bf.world.bodies, bf.rubble.bodies[idx])
 }

@@ -1,8 +1,12 @@
 // Ramshoot — Headless 254-Bot Match Server Benchmark over `hirsel.ai/physics` + `hirsel.ai/netcode`.
 // Measures real wall-clock p50 / p95 / p99 / max tick times (ms) at 60 Hz & 120 Hz,
-// compares 1-unit simulation+encoding vs sharded encoder units (Latest[T] + Shared[T] +
-// task.spawn_unit + conn.new), enforces zero allocations under `bound bytes 0`, and verifies
-// P3 16-enemy duel-set + priority scheduler packet fills strictly <= 1,200 B.
+// compares 1-unit simulation+encoding vs sharded character-physics + snapshot-encoder units
+// (`physics.step_character_shard` / `merge_character_shard` / `step_world_after_characters` +
+// `netcode.types.ViewerSlice` + `Latest[T]` + `Shared[T]` + `task.spawn_unit` + `conn.new`),
+// enforces zero allocations under `bound bytes 0`, and verifies P3 16-enemy duel-set + priority
+// scheduler packet fills strictly <= 1,200 B.
+const BENCH_SEED: u64 = 0x52414d53484f4f54u64
+
 pub type BenchSummary: cross {
     tick_hz: u32,
     ticks: u32,
@@ -29,12 +33,14 @@ pub type BenchSummary: cross {
     packet_checksum: u64,
 }
 
-type ShardReq: cross {
-    frame: Shared[sim.SnapshotFrame],
-    reply: Client[ShardReply],
+type CharShardReply: cross {
+    v_start: u64,
+    v_end: u64,
+    chars: List[sim.CharStateSync],
+    alloc_failures: u32,
 }
 
-type ShardReply: cross {
+type EncodeShardReply: cross {
     min_bytes: u32,
     max_bytes: u32,
     sum_bytes: u64,
@@ -46,7 +52,11 @@ type ShardReply: cross {
     alloc_failures: u32,
 }
 
+type ShardReq: cross = StepChars(frame: Shared[sim.CharTickFrame], reply: Client[CharShardReply])
+    | EncodeSnaps(frame: Shared[sim.SnapshotFrame], reply: Client[EncodeShardReply])
+
 type ShardWorkerArg: cross {
+    seed: u64,
     tick_hz: u32,
     v_start: u64,
     v_end: u64,
@@ -85,84 +95,111 @@ fn mix_checksum(acc: u64, viewer: u64, wire_bytes: u32, first_byte: u8, last_byt
     int.wrapping_mul(acc ^ v, 0x9e3779b97f4a7c15u64)
 }
 
-// Persistent sharded encoder worker unit (runs on its own OS worker via task.spawn_unit).
-// Owns its preallocated `hirsel.ai/netcode` `NetServer` so every tick's encoding runs strictly
-// under `bound bytes 0`!
-// Hirsel gap: `netcode.transport.NetServer` / `PriorityScheduler` / `ServerBaselines` always
-// allocate full `max_entities * max_entities` tables (~10 MB for 254 players) with no viewer-slice
-// constructor, so sharded encoder units each allocate full tables (~32 MB unit limit).
-fn shard_encoder_worker(take arg: ShardWorkerArg) -> u32 waits {
-    let ShardWorkerArg(tick_hz, v_start, v_end, ready_tx: take ready_tx) = take arg
+// Persistent sharded worker unit (runs on its own OS worker via `task.spawn_unit`).
+// Owns:
+//   1. `sim.ShardPhysicsWorker` for characters `v_start..v_end` (`physics.step_character_shard`),
+//   2. Sliced `netcode.transport.NetServer` for `ViewerSlice(v_start..v_end)` (`N/shards x N` state).
+// Both hot steps execute strictly under `bound bytes 0`!
+fn shard_worker(take arg: ShardWorkerArg) -> u32 waits {
+    let ShardWorkerArg(seed, tick_hz, v_start, v_end, ready_tx: take ready_tx) = take arg
     let span = v_end - v_start
+    let mut phys_w = sim.new_shard_physics_worker(seed, v_start, v_end)
+    let mut char_out: List[sim.CharStateSync] = list.with_capacity(span)
+    list.fill(mut char_out, span, sim.empty_char_state_sync())
     let cfg = sim.default_net_config(tick_hz)
-    let mut srv = netcode.transport.new_net_server(cfg, 0x52414d53u64, 0x484f4f54u64)
+    let slice = netcode.types.ViewerSlice(start: v_start, end: v_end)
+    let mut srv = result.unwrap(netcode.transport.new_net_server(cfg, slice, 0x52414d53u64,
+        0x484f4f54u64))
     for v in v_start .. v_end {
         let cid: u16 = int.truncate(v)
         netcode.transport.activate_peer(mut srv, cid, cid + 1u16, Addr(ip: net.LOCALHOST_V4,
             port: int.truncate(40000u64 + v)))
     }
     let vis_empty: List[u64] = list.with_capacity(0u64)
-    let made: Result[(Client[ShardReq], Inbox[ShardReq]), Capacity] = conn.new(4u64, bytes 0)
+    let made: Result[(Client[ShardReq], Inbox[ShardReq]), Capacity] = conn.new(4u64, bytes 4194304)
     let Ok((take req_client, take req_inbox)) = made else {
         return 1u32
     }
-    let _ = conn.send(ready_tx, take req_client)
+    if let Error(_) = conn.send(ready_tx, take req_client) {
+        return 2u32
+    }
     let mut processed: u32 = 0u32
     loop {
         match conn.receive(req_inbox) {
             Ok(take req) => {
-                let ShardReq(frame: take frame, reply: take reply) = take req
-                let mut r_min: u32 = 999999u32
-                let mut r_max: u32 = 0u32
-                let mut r_sum: u64 = 0u64
-                let mut r_duel: u64 = 0u64
-                let mut r_total: u64 = 0u64
-                let mut r_age: u32 = 0u32
-                let mut r_chk: u64 = 0u64
-                let mut r_fail: u32 = 0u32
-                let enc = bound bytes 0 {
-                    sim.ingest_snapshot_frame(mut srv, frame)
-                    for local_v in 0u64 .. span {
-                        let viewer = v_start + local_v
-                        if frame.tick >= 3u32 {
-                            let _ = sim.ack_viewer_packet(mut srv, viewer, frame.tick - 2u32)
+                match take req {
+                    StepChars(frame: take frame, reply: take reply) => {
+                        let mut fail_cnt: u32 = 0u32
+                        let step_res = bound bytes 0 {
+                            sim.run_char_shard_step(mut phys_w, frame, mut char_out)
                         }
-                        let stats = sim.pack_viewer_snapshot_from_frame(mut srv, frame, viewer,
-                            vis_empty)
-                        if stats.wire_bytes < r_min {
-                            r_min = stats.wire_bytes
+                        if let Error(_) = step_res {
+                            fail_cnt += 1u32
                         }
-                        if stats.wire_bytes > r_max {
-                            r_max = stats.wire_bytes
+                        if let Error(_) = conn.send(reply, CharShardReply(v_start: v_start,
+                            v_end: v_end, chars: clone(char_out), alloc_failures: fail_cnt)) {
+                            fail("shard_worker failed to send CharShardReply")
                         }
-                        r_sum = int.wrapping_add(r_sum, int.widen(stats.wire_bytes))
-                        r_duel = int.wrapping_add(r_duel, int.widen(stats.duel_packed))
-                        r_total = int.wrapping_add(r_total, int.widen(stats.total_packed))
-                        if stats.max_age_ticks > r_age {
-                            r_age = stats.max_age_ticks
+                        processed += 1u32
+                    },
+                    EncodeSnaps(frame: take frame, reply: take reply) => {
+                        let mut r_min: u32 = 999999u32
+                        let mut r_max: u32 = 0u32
+                        let mut r_sum: u64 = 0u64
+                        let mut r_duel: u64 = 0u64
+                        let mut r_total: u64 = 0u64
+                        let mut r_age: u32 = 0u32
+                        let mut r_chk: u64 = 0u64
+                        let mut r_fail: u32 = 0u32
+                        let enc = bound bytes 0 {
+                            sim.ingest_snapshot_frame(mut srv, frame)
+                            for local_v in 0u64 .. span {
+                                let viewer = v_start + local_v
+                                if frame.tick >= 3u32 {
+                                    let _ = sim.ack_viewer_packet(mut srv, viewer, frame.tick -
+                                        2u32)
+                                }
+                                let stats = sim.pack_viewer_snapshot_from_frame(mut srv, frame,
+                                    viewer, vis_empty)
+                                if stats.wire_bytes < r_min {
+                                    r_min = stats.wire_bytes
+                                }
+                                if stats.wire_bytes > r_max {
+                                    r_max = stats.wire_bytes
+                                }
+                                r_sum = int.wrapping_add(r_sum, int.widen(stats.wire_bytes))
+                                r_duel = int.wrapping_add(r_duel, int.widen(stats.duel_packed))
+                                r_total = int.wrapping_add(r_total, int.widen(stats.total_packed))
+                                if stats.max_age_ticks > r_age {
+                                    r_age = stats.max_age_ticks
+                                }
+                                let blen = list.len(srv.scratch.plain)
+                                let first_b = if blen > 0u64 {
+                                    srv.scratch.plain[0]
+                                } else {
+                                    0u8
+                                }
+                                let last_b = if blen > 0u64 {
+                                    srv.scratch.plain[blen - 1u64]
+                                } else {
+                                    0u8
+                                }
+                                r_chk = r_chk ^ mix_checksum(0x123456789abcdef0u64, viewer,
+                                    stats.wire_bytes, first_b, last_b)
+                            }
                         }
-                        let blen = list.len(srv.scratch.plain)
-                        let first_b = if blen > 0u64 {
-                            srv.scratch.plain[0]
-                        } else {
-                            0u8
+                        if let Error(_) = enc {
+                            r_fail += 1u32
                         }
-                        let last_b = if blen > 0u64 {
-                            srv.scratch.plain[blen - 1u64]
-                        } else {
-                            0u8
+                        if let Error(_) = conn.send(reply, EncodeShardReply(min_bytes: r_min,
+                            max_bytes: r_max, sum_bytes: r_sum, sum_duel: r_duel,
+                            sum_total: r_total, max_age: r_age, count: span, checksum: r_chk,
+                            alloc_failures: r_fail)) {
+                            fail("shard_worker failed to send EncodeShardReply")
                         }
-                        r_chk = r_chk ^ mix_checksum(0x123456789abcdef0u64, viewer,
-                            stats.wire_bytes, first_b, last_b)
-                    }
+                        processed += 1u32
+                    },
                 }
-                if let Error(_) = enc {
-                    r_fail += 1u32
-                }
-                let _ = conn.send(reply, ShardReply(min_bytes: r_min, max_bytes: r_max,
-                    sum_bytes: r_sum, sum_duel: r_duel, sum_total: r_total, max_age: r_age,
-                    count: span, checksum: r_chk, alloc_failures: r_fail))
-                processed += 1u32
             },
             Error(Capacity(_)) => (),
             Error(Closed) => break,
@@ -173,7 +210,7 @@ fn shard_encoder_worker(take arg: ShardWorkerArg) -> u32 waits {
 
 // 1-Unit baseline: simulation + 254-client `hirsel.ai/netcode` P3 snapshot encoding sequentially.
 pub fn run_single_unit_bench(clock: Clock, tick_hz: u32, ticks: u32) -> BenchSummary {
-    let mut m = sim.new_match(0x52414d53484f4f54u64, tick_hz)
+    let mut m = sim.new_match(BENCH_SEED, tick_hz)
     let ticks_u64: u64 = int.widen(ticks)
     let mut sim_samples: List[u64] = list.with_capacity(ticks_u64)
     let mut tot_samples: List[u64] = list.with_capacity(ticks_u64)
@@ -258,8 +295,9 @@ pub fn run_single_unit_bench(clock: Clock, tick_hz: u32, ticks: u32) -> BenchSum
         total_carves: m.total_carves, packet_checksum: checksum)
 }
 
-// Sharded encoder units: sim unit publishes Latest[SnapshotFrame] for intra-unit observers and
-// distributes zero-copy Shared[SnapshotFrame] across `num_shards` encoder units via task.spawn_unit.
+// Sharded physics + encoder units: parallelizes BOTH character physics (`step_character_shard` /
+// `merge_character_shard` / `step_world_after_characters`) AND `ViewerSlice` snapshot encoding
+// across `num_shards` persistent worker units via `task.spawn_unit` + `Shared[T]` + `Latest[T]`.
 pub fn run_sharded_units_bench(clock: Clock, tasks: Tasks, tick_hz: u32, ticks: u32,
     num_shards: u32) -> BenchSummary waits {
     let shards_u64: u64 = if num_shards < 2u32 {
@@ -269,10 +307,10 @@ pub fn run_sharded_units_bench(clock: Clock, tasks: Tasks, tick_hz: u32, ticks: 
     } else {
         int.widen(num_shards)
     }
-    let mut m = sim.new_match(0x52414d53484f4f54u64, tick_hz)
+    let mut m = sim.new_match(BENCH_SEED, tick_hz)
     let latest_snap: Latest[sim.SnapshotFrame] = latest.new(arc.new(sim.capture_snapshot_frame(m)))
     let (ready_tx, ready_rx): (Client[Client[ShardReq]], Inbox[Client[ShardReq]]) = result.unwrap(
-        conn.new(shards_u64, bytes 0))
+        conn.new(shards_u64, bytes 65536))
     let mut workers: List[Task[u32]] = list.with_capacity(shards_u64)
     let mut shard_clients: List[Client[ShardReq]] = list.with_capacity(shards_u64)
     let base_span = sim.MAX_PLAYERS / shards_u64
@@ -287,24 +325,26 @@ pub fn run_sharded_units_bench(clock: Clock, tasks: Tasks, tick_hz: u32, ticks: 
         let v_start = cursor
         let v_end = cursor + span
         cursor = v_end
-        let arg = ShardWorkerArg(tick_hz: tick_hz, v_start: v_start, v_end: v_end,
+        let arg = ShardWorkerArg(seed: BENCH_SEED, tick_hz: tick_hz, v_start: v_start, v_end: v_end,
             ready_tx: conn.client(ready_tx))
-        let h = match task.spawn_unit(tasks, bytes 33554432, take arg, shard_encoder_worker) {
+        let h = match task.spawn_unit(tasks, bytes 33554432, take arg, shard_worker) {
             Ok(take t) => t,
-            Error(_) => fail("failed to spawn sharded encoder unit"),
+            Error(_) => fail("failed to spawn sharded worker unit"),
         }
         list.push(mut workers, take h)
     }
     drop(take ready_tx)
     for _s in 0u64 .. shards_u64 {
         let Ok(take c) = conn.receive(ready_rx) else {
-            fail("shard encoder unit did not register")
+            fail("shard worker unit did not register")
         }
         list.push(mut shard_clients, take c)
     }
     drop(take ready_rx)
-    let (rep_client, rep_inbox): (Client[ShardReply], Inbox[ShardReply]) = result.unwrap(conn.new(
-        shards_u64, bytes 0))
+    let (char_rep_client, char_rep_inbox): (Client[CharShardReply], Inbox[CharShardReply]) =
+        result.unwrap(conn.new(shards_u64, bytes 4194304))
+    let (enc_rep_client, enc_rep_inbox): (Client[EncodeShardReply], Inbox[EncodeShardReply]) =
+        result.unwrap(conn.new(shards_u64, bytes 65536))
     let ticks_u64: u64 = int.widen(ticks)
     let mut sim_samples: List[u64] = list.with_capacity(ticks_u64)
     let mut tot_samples: List[u64] = list.with_capacity(ticks_u64)
@@ -318,28 +358,64 @@ pub fn run_sharded_units_bench(clock: Clock, tasks: Tasks, tick_hz: u32, ticks: 
     let mut checksum: u64 = 0u64
     for _t in 0u32 .. ticks {
         let t0 = host.mono_ns(clock)
-        let sres = bound bytes 0 {
-            sim.step_tick(mut m, true)
+        // Phase 1a: Bot AI, respawns, projectile spawns (zero-alloc).
+        let prep_res = bound bytes 0 {
+            sim.step_tick_prepare(mut m, true)
         }
-        let t1 = host.mono_ns(clock)
-        if let Error(_) = sres {
+        if let Error(_) = prep_res {
             alloc_fail += 1u32
         }
-        // Publish to Latest[SnapshotFrame] (intra-unit readers) + zero-copy Shared[SnapshotFrame]
-        // to sharded encoder units!
+        // Phase 1b: Fan out zero-copy `Shared[CharTickFrame]` to all `num_shards` character
+        // physics workers in parallel (`physics.step_character_shard` under `bound bytes 0`).
+        let cframe = sim.capture_char_tick_frame(m)
+        let shared_cframe = shared.new(take cframe)
+        for s in 0u64 .. shards_u64 {
+            let req = StepChars(frame: shared.share(shared_cframe), reply: conn.client(
+                char_rep_client))
+            if let Error(_) = conn.send(shard_clients[s], take req) {
+                fail("failed to send StepChars request to shard worker")
+            }
+        }
+        drop(take shared_cframe)
+        for _s in 0u64 .. shards_u64 {
+            let Ok(take crep) = conn.receive(char_rep_inbox) else {
+                fail("shard worker closed unexpectedly during character step")
+            }
+            alloc_fail += crep.alloc_failures
+            let mres = bound bytes 0 {
+                sim.merge_char_shard_states(mut m, crep.v_start, crep.v_end, crep.chars)
+            }
+            if let Error(_) = mres {
+                alloc_fail += 1u32
+            }
+        }
+        // Phase 1c: Finish physics tick (bodies, contacts, solver, ballistics `ProjectileHit`)
+        // + PoseRing + enemy hits + carves under `bound bytes 0`.
+        let post_res = bound bytes 0 {
+            sim.step_tick_after_characters(mut m)
+        }
+        let t1 = host.mono_ns(clock)
+        if let Error(_) = post_res {
+            alloc_fail += 1u32
+        }
+        // Phase 2: Publish `Latest[SnapshotFrame]` (intra-unit readers) + zero-copy
+        // `Shared[SnapshotFrame]` to all `num_shards` `ViewerSlice` encoder units in parallel!
         let snap = sim.capture_snapshot_frame(m)
         latest.publish(latest_snap, arc.new(clone(snap)))
         let _latest_tick = latest.read(latest_snap).tick
         let shared_snap = shared.new(take snap)
         for s in 0u64 .. shards_u64 {
-            let req = ShardReq(frame: shared.share(shared_snap), reply: conn.client(rep_client))
-            let _ = conn.send(shard_clients[s], take req)
+            let req = EncodeSnaps(frame: shared.share(shared_snap), reply: conn.client(
+                enc_rep_client))
+            if let Error(_) = conn.send(shard_clients[s], take req) {
+                fail("failed to send EncodeSnaps request to shard worker")
+            }
         }
         drop(take shared_snap)
         let mut tick_chk: u64 = 0u64
         for _s in 0u64 .. shards_u64 {
-            let Ok(rep) = conn.receive(rep_inbox) else {
-                fail("shard encoder worker closed unexpectedly")
+            let Ok(rep) = conn.receive(enc_rep_inbox) else {
+                fail("shard worker closed unexpectedly during snapshot encode")
             }
             if rep.min_bytes < pkt_min {
                 pkt_min = rep.min_bytes
@@ -363,8 +439,10 @@ pub fn run_sharded_units_bench(clock: Clock, tasks: Tasks, tick_hz: u32, ticks: 
     }
     // Clean shutdown of worker units.
     drop(take shard_clients)
-    drop(take rep_client)
-    drop(take rep_inbox)
+    drop(take char_rep_client)
+    drop(take char_rep_inbox)
+    drop(take enc_rep_client)
+    drop(take enc_rep_inbox)
     while let Some(take h) = list.pop(mut workers) {
         let _ = task.join(take h)
     }

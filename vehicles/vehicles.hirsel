@@ -2,16 +2,8 @@
 // skid-steer, 6-DOF rotor flight), spawned on `conquest_map` vehicle pads (`SWISS WORKS` `A3`
 // + `RIVET FIELD`), with seat management, HP/armor/destruction, and `game_rules` combat events.
 //
-// Physics frame: `hirsel.ai/physics` `voxel_collide` hard-codes `VOXEL_SIZE = 0.25` while the
-// conquest map uses 0.5 m voxels, so the physics world runs in a uniformly length-scaled frame
-// (1 physics unit = 2 map meters) directly over the map's own `voxel.World` (no copy, no adapter).
-// Mass and time are unscaled; lengths, speeds, accelerations and forces scale by `PHYS_PER_M`.
-// Hirsel gap: `hirsel.ai/physics` has no voxel-size parameter on `VoxelGrid`/`voxel_collide`;
-// a 0.5 m voxel world must run physics in a length-scaled frame.
-pub const PHYS_PER_M: f32 = 0.5
-
-pub const M_PER_PHYS: f32 = 2.0
-
+// Physics runs natively in map meters (`WorldConfig.voxel_size_m = conquest_map.VOXEL_SIZE_M` = 0.5 m)
+// directly over the map's own `voxel.World` via `physics.index_voxels` (no scaling, no copy).
 pub const GRAVITY_MPS2: f32 = 9.81
 
 pub const TICK_HZ: u32 = 60u32
@@ -75,6 +67,7 @@ pub type VehicleSlot {
 
 pub type Battlefield {
     world: physics.World,
+    voxel_space: physics.voxel_collide.VoxelSpace,
     slots: Inline[VehicleSlot, 8],
     slot_count: u32,
     veh_inputs: List[physics.vehicle.VehicleInput],
@@ -89,15 +82,6 @@ pub type TankShellResult {
     flight_ticks: u32,
     hit_entity: u32,
     explosion: conquest_map.ExplosionOutcome,
-}
-
-// ---------------------------------------------------------------- frame conversion
-pub fn m_to_phys(v: math3d.Vec3) -> math3d.Vec3 noalloc {
-    physics.math.v3_scale(PHYS_PER_M, v)
-}
-
-pub fn phys_to_m(v: math3d.Vec3) -> math3d.Vec3 noalloc {
-    physics.math.v3_scale(M_PER_PHYS, v)
 }
 
 fn v3(x: f32, y: f32, z: f32) -> math3d.Vec3 noalloc {
@@ -173,15 +157,15 @@ fn kind_mass_kg(kind: conquest_map.VehicleKind) -> f32 noalloc {
 }
 
 fn chassis_shape(kind: conquest_map.VehicleKind) -> physics.shape.Shape noalloc {
-    let h = m_to_phys(kind_half_extents_m(kind))
+    let h = kind_half_extents_m(kind)
     let vol = 8.0 * h.x * h.y * h.z
     let density = kind_mass_kg(kind) / vol
     physics.shape.make_box(h, physics.shape.ShapeMaterial(friction: 0.6, restitution: 0.0,
         rolling_resistance: 0.0, density: density))
 }
 
-// Scale one library wheel to the physics frame and the archetype's real dimensions (meters).
-fn scaled_wheel(
+// Configure one library wheel directly in map meters.
+fn make_wheel(
     base: physics.vehicle.WheelConfig,
     radius_m: f32,
     rest_m: f32,
@@ -191,65 +175,67 @@ fn scaled_wheel(
     hertz: f32,
 ) -> physics.vehicle.WheelConfig noalloc {
     let mut w = base
-    w.radius = radius_m * PHYS_PER_M
-    w.half_width = base.half_width * PHYS_PER_M
-    w.rest_length = rest_m * PHYS_PER_M
-    w.max_length = max_m * PHYS_PER_M
+    w.radius = radius_m
+    w.rest_length = rest_m
+    w.max_length = max_m
     // Tire lateral force acts this high above the contact point; raising it toward the chassis
     // center of mass lowers the roll moment of the high-clearance (step-climbing) suspension.
-    w.force_height = force_height_m * PHYS_PER_M
-    w.max_suspension_force = max_force_n * PHYS_PER_M
+    w.force_height = force_height_m
+    w.max_suspension_force = max_force_n
     w.hertz = hertz
     w
 }
 
+// Minimum ground normal Y accepted by vehicle wheel rays (rejects vertical voxel stair risers
+// while accepting flat ground and slopes up to 60 deg).
+pub const WHEEL_MIN_GROUND_NY: f32 = 0.5
+
 // Builds the library controller (`make_wheeled_vehicle` / `make_tracked_vehicle` /
-// `make_helicopter`) for `kind`, rescaled into the physics frame.
+// `make_helicopter`) for `kind` directly in map meters.
 fn make_controller(kind: conquest_map.VehicleKind, body_index: u32) ->
     physics.vehicle.Vehicle noalloc {
     let h = kind_half_extents_m(kind)
     match kind {
         Jeep => {
-            let mut v = physics.vehicle.make_wheeled_vehicle(body_index, (h.x - 0.1) * PHYS_PER_M,
-                (h.z - 0.1) * PHYS_PER_M, -h.y * PHYS_PER_M)
+            let mut v = physics.vehicle.make_wheeled_vehicle(body_index, h.x - 0.1, h.z - 0.1, -h.y,
+                WHEEL_MIN_GROUND_NY)
             // Axles at the bumpers + 1.2 m clearance: the jeep climbs the 0.5 m approach-ramp
             // stairs of `RIVET FIELD` on its wheels without the chassis catching a stair face.
             // 1.4 t utility jeep: ~8 m/s^2 launch, 30 m/s top speed.
-            v.max_drive_force = 11000.0 * PHYS_PER_M
-            v.max_brake_force = 16000.0 * PHYS_PER_M
-            v.max_speed = 30.0 * PHYS_PER_M
+            v.max_drive_force = 11000.0
+            v.max_brake_force = 16000.0
+            v.max_speed = 30.0
             v.anti_roll_bars[0].stiffness = 20000.0
             v.anti_roll_bars[1].stiffness = 20000.0
             let mut wi: u64 = 0u64
             while wi < 4u64 {
-                v.wheel_configs[wi] = scaled_wheel(v.wheel_configs[wi], 0.1, 1.1, 1.35, 18000.0,
-                    1.0, 4.0)
+                v.wheel_configs[wi] = make_wheel(v.wheel_configs[wi], 0.1, 1.1, 1.35, 18000.0, 1.0,
+                    4.0)
                 wi += 1u64
             }
             v
         },
         Tank => {
-            let mut v = physics.vehicle.make_tracked_vehicle(body_index, (h.x - 0.2) * PHYS_PER_M,
-                (h.z - 0.4) * PHYS_PER_M, -h.y * PHYS_PER_M)
+            let mut v = physics.vehicle.make_tracked_vehicle(body_index, h.x - 0.2, h.z - 0.4, -h.y,
+                WHEEL_MIN_GROUND_NY)
             // 9 t tracked hull: ~3.5 m/s^2 tractive limit, 14 m/s top speed, 6 m/s pivot.
-            v.max_drive_force = 32000.0 * PHYS_PER_M
-            v.max_brake_force = 60000.0 * PHYS_PER_M
-            v.max_speed = 14.0 * PHYS_PER_M
-            v.pivot_speed = 6.0 * PHYS_PER_M
+            v.max_drive_force = 32000.0
+            v.max_brake_force = 60000.0
+            v.max_speed = 14.0
+            v.pivot_speed = 6.0
             let mut wi: u64 = 0u64
             while wi < 8u64 {
-                v.wheel_configs[wi] = scaled_wheel(v.wheel_configs[wi], 0.55, 0.55, 0.8, 40000.0,
-                    0.6, 3.0)
+                v.wheel_configs[wi] = make_wheel(v.wheel_configs[wi], 0.55, 0.55, 0.8, 40000.0, 0.6,
+                    3.0)
                 wi += 1u64
             }
             v
         },
         Heli => {
             let mut v = physics.vehicle.make_helicopter(body_index)
-            v.heli.rotor_radius = 8.0 * PHYS_PER_M
-            v.heli.max_altitude = 450.0 * PHYS_PER_M
-            // Quadratic drag force ~ k * m * |v| * v scales by PHYS_PER_M^2; restore length scale.
-            v.heli.air_drag = physics.vehicle.HELI_CONFIG_DEFAULT.air_drag * M_PER_PHYS
+            v.heli.rotor_radius = 8.0
+            v.heli.max_altitude = 450.0
+            v.heli.air_drag = physics.vehicle.HELI_CONFIG_DEFAULT.air_drag
             v
         },
     }
@@ -279,22 +265,21 @@ fn empty_slot() -> VehicleSlot noalloc {
 }
 
 pub fn physics_world_config() -> physics.WorldConfig noalloc {
-    let mut cfg = physics.default_world_config()
+    let mut cfg = physics.default_world_config(conquest_map.VOXEL_SIZE_M)
     cfg.body_capacity = BODY_CAPACITY
     cfg.contact_capacity = CONTACT_CAPACITY
     cfg.character_capacity = 1u32
     cfg.vehicle_capacity = MAX_VEHICLES
     cfg.projectile_capacity = 16u32
-    cfg.solver.gravity = v3(0.0, -GRAVITY_MPS2 * PHYS_PER_M, 0.0)
-    cfg.solver.contact_speed = physics.math.CONTACT_SPEED * PHYS_PER_M
-    cfg.solver.max_linear_speed = physics.math.MAX_LINEAR_SPEED * PHYS_PER_M
+    cfg.solver.gravity = v3(0.0, -GRAVITY_MPS2, 0.0)
     cfg
 }
 
-// Allocates the whole battlefield up front (physics world, vehicle slots, input lists, rubble
-// ring bodies). Every later operation runs without allocation.
-pub fn new_battlefield() -> Battlefield {
+// Allocates the whole battlefield up front (physics world, O(1) voxel space index, vehicle slots,
+// input lists, rubble ring bodies). Every later operation runs without allocation.
+pub fn new_battlefield(grid: voxel.World) -> Battlefield {
     let mut world = physics.new_world(physics_world_config())
+    let voxel_space = physics.index_voxels(world, grid)
     configure_ballistic_materials(mut world.projectiles.materials)
     let mut veh_inputs: List[physics.vehicle.VehicleInput] = list.with_capacity(8u64)
     list.fill(mut veh_inputs, 8u64, physics.vehicle.VEHICLE_INPUT_ZERO)
@@ -302,6 +287,7 @@ pub fn new_battlefield() -> Battlefield {
     let rubble = new_rubble_ring(mut world)
     Battlefield(
         world: take world,
+        voxel_space: take voxel_space,
         slots: [empty_slot(); 8],
         slot_count: 0u32,
         veh_inputs: take veh_inputs,
@@ -326,7 +312,7 @@ pub fn spawn_vehicle_at(
 ) -> u32 {
     assert(bf.slot_count < MAX_VEHICLES)
     let mut def = physics.body.default_body_def(Dynamic, chassis_shape(kind))
-    def.position = m_to_phys(pos_m)
+    def.position = pos_m
     def.rotation = yaw_to_rotation(yaw_rad)
     def.enable_sleep = false
     def.angular_damping = 0.5
@@ -351,11 +337,11 @@ pub fn spawn_vehicle_at(
 
 // ---------------------------------------------------------------- queries
 pub fn vehicle_position_m(bf: Battlefield, slot: u32) -> math3d.Vec3 noalloc {
-    phys_to_m(physics.body.get_transform(bf.world.bodies, bf.slots[slot].body).p)
+    physics.body.get_transform(bf.world.bodies, bf.slots[slot].body).p
 }
 
 pub fn vehicle_velocity_mps(bf: Battlefield, slot: u32) -> math3d.Vec3 noalloc {
-    phys_to_m(physics.body.get_linear_velocity(bf.world.bodies, bf.slots[slot].body))
+    physics.body.get_linear_velocity(bf.world.bodies, bf.slots[slot].body)
 }
 
 pub fn vehicle_up(bf: Battlefield, slot: u32) -> math3d.Vec3 noalloc {
@@ -443,9 +429,9 @@ pub fn switch_seat(mut bf: Battlefield, player: u16, seat: u64) -> SeatResult no
 // Exit point beside the hull (left side of the chassis, at hull mid-height), in map meters.
 pub fn exit_point_m(bf: Battlefield, slot: u32) -> math3d.Vec3 noalloc {
     let xf = vehicle_transform_phys(bf, slot)
-    let h = m_to_phys(kind_half_extents_m(bf.slots[slot].kind))
-    let local = v3(-(h.x + 0.6 * PHYS_PER_M), 0.0, 0.0)
-    phys_to_m(physics.math.tf_point(xf, local))
+    let h = kind_half_extents_m(bf.slots[slot].kind)
+    let local = v3(-(h.x + 0.6), 0.0, 0.0)
+    physics.math.tf_point(xf, local)
 }
 
 pub fn exit_seat(mut bf: Battlefield, player: u16) -> Option[math3d.Vec3] noalloc {
@@ -502,10 +488,10 @@ pub fn tank_muzzle_m(bf: Battlefield, slot: u32) -> (math3d.Vec3, math3d.Vec3) n
     let dir = physics.math.q_rotate(xf.q, local_dir)
     let h = kind_half_extents_m(s.kind)
     // Turret ring sits on the hull roof; 4.5 m barrel.
-    let pivot_local = v3(0.0, (h.y + 0.6) * PHYS_PER_M, 0.0)
+    let pivot_local = v3(0.0, h.y + 0.6, 0.0)
     let pivot = physics.math.tf_point(xf, pivot_local)
-    let muzzle = physics.math.v3_mul_add(pivot, 4.5 * PHYS_PER_M, dir)
-    (phys_to_m(muzzle), dir)
+    let muzzle = physics.math.v3_mul_add(pivot, 4.5, dir)
+    (muzzle, dir)
 }
 
 // ---------------------------------------------------------------- tank HE cannon
@@ -545,8 +531,8 @@ pub fn fire_tank_cannon(
     }
     bf.slots[slot].cannon_cooldown = TANK_HE_RELOAD_TICKS
     let (muzzle_m, dir) = tank_muzzle_m(bf, slot)
-    let mut pos = m_to_phys(muzzle_m)
-    let mut vel = physics.math.v3_scale(TANK_HE_MUZZLE_SPEED_MPS * PHYS_PER_M, dir)
+    let mut pos = muzzle_m
+    let mut vel = physics.math.v3_scale(TANK_HE_MUZZLE_SPEED_MPS, dir)
     let gravity = bf.world.config.solver.gravity
     let own_entity = VEHICLE_ENTITY_BASE + slot
     let mut t: u32 = 0u32
@@ -555,8 +541,8 @@ pub fn fire_tank_cannon(
             TICK_DT)
         let seg = physics.math.v3_sub(np, pos)
         let seg_len = physics.math.v3_len(seg)
-        let hit = physics.voxel_collide.raycast_voxels(grid, math3d.Ray(origin: pos, dir: seg),
-            seg_len)
+        let hit = physics.voxel_collide.raycast_voxels(grid, bf.voxel_space, math3d.Ray(origin: pos,
+            dir: seg), seg_len)
         let voxel_t: f32 = if hit.hit {
             hit.fraction
         } else {
@@ -564,7 +550,7 @@ pub fn fire_tank_cannon(
         }
         let (ent, ent_t) = shell_segment_hit(cb, bf.tick, pos, np, own_entity)
         if ent != NO_ENTITY && float.le(ent_t, 1.0) && float.le(ent_t, voxel_t) {
-            let impact_m = phys_to_m(physics.math.v3_lerp(pos, np, ent_t))
+            let impact_m = physics.math.v3_lerp(pos, np, ent_t)
             if ent >= VEHICLE_ENTITY_BASE {
                 let _ = damage_vehicle(mut bf, mut m, ent - VEHICLE_ENTITY_BASE, player,
                     WPN_TANK_HE, TANK_HE_DIRECT_DAMAGE)
@@ -577,7 +563,7 @@ pub fn fire_tank_cannon(
                 hit_entity: ent, explosion: no_explosion)
         }
         if hit.hit {
-            let impact_m = phys_to_m(hit.point)
+            let impact_m = hit.point
             let cmd = voxel.make_sphere_carve_cmd(int.truncate(hit.vx), int.truncate(hit.vy),
                 int.truncate(hit.vz), TANK_HE_CARVE_RADIUS_VOXELS, d.next_seq)
             d.next_seq = int.wrapping_add(d.next_seq, 1u16)
@@ -649,39 +635,9 @@ pub fn damage_vehicle(
 // ---------------------------------------------------------------- tick
 // One fixed 60 Hz tick: vehicle controllers + Box3D Soft Step against the map voxels (including
 // live rubble cubes), turret reload, rubble ring aging. Allocation-free.
-// Ground-vehicle chassis self-levelling: blends the pitch/roll part of the chassis angular
-// velocity toward a rate that rotates chassis-up back toward world-up, so raycast wheels stay
-// near-vertical over voxel stair ramps (and the chassis resists rollover).
-// Hirsel gap: `hirsel.ai/physics` raycast wheels accept stair-riser hits (horizontal normal,
-// near-zero length) and the tire bottom-out stop then blocks or shoves the chassis; there is no
-// riser rejection / normal smoothing, so wheeled vehicles keep the chassis near level instead.
-pub const LEVEL_RATE_PER_RAD: f32 = 12.0
-
-pub const LEVEL_BLEND: f32 = 1.0
-
-fn level_ground_vehicles(mut bf: Battlefield) noalloc {
-    let mut si: u32 = 0u32
-    while si < bf.slot_count {
-        let s = bf.slots[si]
-        if s.active && !s.destroyed && s.kind != Heli {
-            let up = vehicle_up(bf, si)
-            let axis = physics.math.v3_cross(up, physics.math.VEC3_AXIS_Y)
-            let lin = physics.body.get_linear_velocity(bf.world.bodies, s.body)
-            let ang = physics.body.get_angular_velocity(bf.world.bodies, s.body)
-            let yaw_rate = physics.math.v3_dot(ang, up)
-            let tilt_rate = physics.math.v3_sub(ang, physics.math.v3_scale(yaw_rate, up))
-            let target = physics.math.v3_scale(LEVEL_RATE_PER_RAD, axis)
-            let delta = physics.math.v3_scale(LEVEL_BLEND, physics.math.v3_sub(target, tilt_rate))
-            physics.body.set_velocity(mut bf.world.bodies, s.body, lin, physics.math.v3_add(ang,
-                delta))
-        }
-        si += 1u32
-    }
-}
-
 pub fn step_battlefield(mut bf: Battlefield, grid: voxel.World) {
-    level_ground_vehicles(mut bf)
-    physics.step_world_with_voxels(mut bf.world, grid, bf.char_inputs, bf.veh_inputs, TICK_DT)
+    physics.step_world_with_voxels(mut bf.world, grid, bf.voxel_space, bf.char_inputs,
+        bf.veh_inputs, TICK_DT)
     let mut si: u32 = 0u32
     while si < bf.slot_count {
         if bf.slots[si].cannon_cooldown > 0u16 {
