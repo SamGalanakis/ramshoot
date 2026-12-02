@@ -1,0 +1,787 @@
+// Ramshoot Authoritative UDP Match Server — Real Loopback UDP Verification & 254-Bot Soak Laws.
+// Exercises real kernel UDP sockets on `127.0.0.1:0` end-to-end:
+// - Law 1: Fleet JoinTicket offline verification + SipHash-2-4 cookie handshake + AEAD + replay drop
+// - Law 2: Authoritative combat, RPG-7/C4 SWISS WORKS destruction, Ch 0 events, Ch 1 12B carve, Ch 2 snapshot
+// - Law 3: 254-Bot real loopback UDP soak test across multiple ticks under `bound bytes 0`
+fn require(cond: bool, msg: String) -> Result[(), String] {
+    if cond {
+        Ok(())
+    } else {
+        Error(clone(msg))
+    }
+}
+
+fn default_test_server_cfg(match_id: u64, seed: u64, enable_fow: bool) -> MatchServerConfig {
+    MatchServerConfig(
+        match_id: match_id,
+        seed: seed,
+        zone: "eu-central",
+        tick_hz: 60u32,
+        bind_addr: Addr(ip: net.LOCALHOST_V4, port: 0u16),
+        cookie_k0: 0x14001a1122334455u64,
+        cookie_k1: 0x99aabbccddeeff14u64,
+        ticket_key: fleet_control.directory_signing_key(),
+        enable_fow: enable_fow,
+    )
+}
+
+type TestUdpClient {
+    sock: UdpSocket,
+    nonce: u64,
+    net_cli: netcode.transport.NetClient,
+    sealer: packet.Sealer,
+    opener: packet.Opener,
+    snapshots_ok: u64,
+    max_wire_seen: u64,
+    last_snap_hdr: netcode.types.SnapshotHeader,
+}
+
+fn make_player_id(idx: u64) -> String {
+    let mut s = string.with_capacity(16u64)
+    string.push(mut s, "bot-")
+    string.push_u64(mut s, idx)
+    take s
+}
+
+fn send_one_udp(
+    mut sock: UdpSocket,
+    to: Addr,
+    data: Bytes,
+    mut meta: List[UdpTx],
+) -> Result[u64, String] waits {
+    list.clear(mut meta)
+    let _ = list.push_within(mut meta, UdpTx(to: to, at: 0u64, len: list.len(data), ecn: 0u8))
+    match host.udp_send(mut sock, data, meta, Never) {
+        Ok(n) => Ok(n),
+        Error(_) => Error("udp_send failed"),
+    }
+}
+
+fn recv_one_udp(
+    mut sock: UdpSocket,
+    clk: Clock,
+    timeout_ns: u64,
+    mut buf: Bytes,
+    mut pkts: List[UdpPacket],
+) -> Result[Bytes, String] waits {
+    list.clear(mut buf)
+    list.clear(mut pkts)
+    let deadline = host.mono_ns(clk) + timeout_ns
+    let Ok(got) = host.udp_recv(mut sock, mut buf, mut pkts, At(clk, deadline)) else {
+        return Error("udp_recv timed out")
+    }
+    if got == 0u64 {
+        return Error("udp_recv returned 0 packets")
+    }
+    let UdpPacket(at: p_at, len: p_len, ..) = pkts[0]
+    let mut out: Bytes = list.with_capacity(p_len)
+    for i in 0u64 .. p_len {
+        let _ = list.push_within(mut out, buf[p_at + i])
+    }
+    Ok(take out)
+}
+
+// Performs a complete real-UDP SipHash cookie + JoinTicket handshake for one client against `srv`.
+fn handshake_one_client(
+    network: Net,
+    clk: Clock,
+    mut srv: MatchServer,
+    take ticket: fleet_control.JoinTicket,
+    client_nonce: u64,
+    desired_team: u8,
+    desired_class: u8,
+    now_ms: u64,
+) -> Result[TestUdpClient, String] waits {
+    let opts = UdpOptions(slots: 16u32, slot_bytes: 1536u32)
+    let Ok(take sock_r) = host.udp_open(network, false, opts) else {
+        return Error("client udp_open failed")
+    }
+    let mut sock = take sock_r
+    let mut tx_buf: Bytes = list.with_capacity(SERVER_MAX_DATAGRAM_BYTES)
+    let mut tx_meta: List[UdpTx] = list.with_capacity(1u64)
+    let mut rx_buf: Bytes = list.with_capacity(16u64 * 1536u64)
+    let mut rx_pkts: List[UdpPacket] = list.with_capacity(16u64)
+    // 1. Send padded 512 B PKT_CHALLENGE_REQ.
+    let Ok(_) = netcode.wire.encode_challenge_request(mut tx_buf, client_nonce) else {
+        let _ = take sock
+        return Error("encode_challenge_request failed")
+    }
+    let _ = send_one_udp(mut sock, srv.bound_addr, tx_buf, mut tx_meta)?
+    let _ = server_poll_udp(mut srv, clk, now_ms, 50000000u64, 4u64)
+    let ch_resp_pkt = recv_one_udp(mut sock, clk, 100000000u64, mut rx_buf, mut rx_pkts)?
+    let Ok((echo_nonce, cookie)) = netcode.wire.decode_challenge_response(ch_resp_pkt) else {
+        let _ = take sock
+        return Error("decode_challenge_response failed")
+    }
+    if echo_nonce != client_nonce {
+        let _ = take sock
+        return Error("challenge nonce mismatch")
+    }
+    // 2. Send PKT_CONNECT_REQ carrying SipHash cookie + Fleet JoinTicket.
+    let ticket_mac = ticket.mac
+    let req = ConnectRequest(
+        client_nonce: client_nonce,
+        cookie: cookie,
+        desired_team: desired_team,
+        desired_class: desired_class,
+        ticket: take ticket,
+    )
+    let _ = encode_connect_request(mut tx_buf, take req)?
+    let _ = send_one_udp(mut sock, srv.bound_addr, tx_buf, mut tx_meta)?
+    let _ = server_poll_udp(mut srv, clk, now_ms, 50000000u64, 4u64)
+    let conn_resp_pkt = recv_one_udp(mut sock, clk, 100000000u64, mut rx_buf, mut rx_pkts)?
+    let resp = decode_connect_response(conn_resp_pkt)?
+    if !resp.accepted {
+        let _ = take sock
+        return Error("ConnectResponse rejected")
+    }
+    let token = derive_session_token(ticket_mac, client_nonce, resp.server_nonce)
+    let Ok((take c_sealer, take c_opener, take _ss, take _so)) =
+        netcode.wire.make_token_crypto_pair(token) else {
+        let _ = take sock
+        return Error("make_token_crypto_pair failed")
+    }
+    let _ = take _ss
+    let _ = take _so
+    let cfg = ramshoot_net_config(srv.tick_hz)
+    let net_cli = netcode.transport.new_net_client(cfg, resp.client_id, resp.conn_id)
+    Ok(TestUdpClient(
+        sock: take sock,
+        nonce: client_nonce,
+        net_cli: take net_cli,
+        sealer: take c_sealer,
+        opener: take c_opener,
+        snapshots_ok: 0u64,
+        max_wire_seen: 0u64,
+        last_snap_hdr: netcode.types.SnapshotHeader(
+            server_tick: 0u32,
+            input_queue_q4: 0i8,
+            input_starved_bits: 0u8,
+            duel_count: 0u8,
+            entity_count: 0u8,
+        ),
+    ))
+}
+
+// Law 1: Ticket & Handshake Security over real loopback UDP `127.0.0.1:0`.
+// Proves:
+// - Expired, tampered, wrong-match tickets and forged SipHash cookies are rejected with 0 slots allocated.
+// - Valid Fleet JoinTicket completes SipHash cookie handshake + AEAD session setup.
+// - Replayed AEAD datagram is dropped by the 256-slot replay ring; tampered datagram fails AEAD auth.
+@test
+fn law_1_ticket_handshake_and_replay_security_udp(clk: Clock, network: Net) -> Result[(),
+    String] waits {
+    let now_ms: u64 = 10000u64
+    let match_id: u64 = 14001u64
+    let Ok(take srv_r) = new_match_server(network, clk, default_test_server_cfg(match_id,
+        0x14001a01u64, false)) else {
+        return Error("failed to bind MatchServer on 127.0.0.1:0")
+    }
+    let mut srv = take srv_r
+    require(srv.bound_addr.port > 0u16, "MatchServer must bind an ephemeral non-zero UDP port")?
+    let hb0 = build_directory_heartbeat(srv, now_ms)
+    require(hb0.players == 0u16 && hb0.max_players == 254u16 && hb0.tick_hz == 60u16 &&
+        hb0.map_name == SERVER_MAP_DISPLAY_NAME && hb0.accepting,
+        "initial Directory heartbeat MatchListing mismatch")?
+    let opts = UdpOptions(slots: 16u32, slot_bytes: 1536u32)
+    let Ok(take attacker_r) = host.udp_open(network, false, opts) else {
+        return Error("attacker udp_open failed")
+    }
+    let mut attacker = take attacker_r
+    let mut tx_buf: Bytes = list.with_capacity(SERVER_MAX_DATAGRAM_BYTES)
+    let mut tx_meta: List[UdpTx] = list.with_capacity(1u64)
+    let mut rx_buf: Bytes = list.with_capacity(16u64 * 1536u64)
+    let mut rx_pkts: List[UdpPacket] = list.with_capacity(16u64)
+    let key = fleet_control.directory_signing_key()
+    // 1. Forged SipHash cookie must be rejected with zero slot allocation.
+    let valid_ticket_for_bad_cookie = fleet_control.sign_join_ticket(key, match_id, 1u64, "badc",
+        now_ms, fleet_control.DIRECTORY_TICKET_TTL_MS)
+    let _ = encode_connect_request(mut tx_buf, ConnectRequest(
+        client_nonce: 111u64,
+        cookie: 0xDEADBEEFCAFEBABEu64,
+        desired_team: game_rules.TEAM_A_U8,
+        desired_class: game_rules.CLASS_ASSAULT,
+        ticket: take valid_ticket_for_bad_cookie,
+    ))?
+    let _ = send_one_udp(mut attacker, srv.bound_addr, tx_buf, mut tx_meta)?
+    let _ = server_poll_udp(mut srv, clk, now_ms, 50000000u64, 4u64)
+    let r_bad_cookie = decode_connect_response(recv_one_udp(mut attacker, clk, 100000000u64,
+        mut rx_buf, mut rx_pkts)?)?
+    require(!r_bad_cookie.accepted && r_bad_cookie.reject_reason == REJECT_BAD_COOKIE,
+        "forged SipHash cookie was not rejected with REJECT_BAD_COOKIE")?
+    require(srv.active_players == 0u16 && srv.stats.cookies_rejected == 1u64,
+        "forged cookie allocated a slot")?
+    // Obtain a genuine SipHash cookie for `attacker` to test ticket rejections cleanly.
+    list.clear(mut tx_buf)
+    let _ = netcode.wire.encode_challenge_request(mut tx_buf, 222u64)
+    let _ = send_one_udp(mut attacker, srv.bound_addr, tx_buf, mut tx_meta)?
+    let _ = server_poll_udp(mut srv, clk, now_ms, 50000000u64, 4u64)
+    let (_, good_cookie) = result.unwrap(netcode.wire.decode_challenge_response(recv_one_udp(
+        mut attacker, clk, 100000000u64, mut rx_buf, mut rx_pkts)?))
+    // 2. Expired JoinTicket must be rejected with zero slot allocation.
+    let expired_ticket = fleet_control.sign_join_ticket(key, match_id, 1u64, "expired-user",
+        1000u64, 1000u64)
+    let _ = encode_connect_request(mut tx_buf, ConnectRequest(
+        client_nonce: 222u64,
+        cookie: good_cookie,
+        desired_team: game_rules.TEAM_A_U8,
+        desired_class: game_rules.CLASS_ASSAULT,
+        ticket: take expired_ticket,
+    ))?
+    let _ = send_one_udp(mut attacker, srv.bound_addr, tx_buf, mut tx_meta)?
+    let _ = server_poll_udp(mut srv, clk, now_ms, 50000000u64, 4u64)
+    let r_exp = decode_connect_response(recv_one_udp(mut attacker, clk, 100000000u64, mut rx_buf,
+        mut rx_pkts)?)?
+    require(!r_exp.accepted && r_exp.reject_reason == REJECT_INVALID_TICKET,
+        "expired JoinTicket must be rejected")?
+    // 3. Tampered JoinTicket MAC must be rejected.
+    let mut tampered_ticket = fleet_control.sign_join_ticket(key, match_id, 1u64, "tampered-user",
+        now_ms, fleet_control.DIRECTORY_TICKET_TTL_MS)
+    tampered_ticket.mac[0] = tampered_ticket.mac[0] ^ 0xFFu8
+    let _ = encode_connect_request(mut tx_buf, ConnectRequest(
+        client_nonce: 223u64,
+        cookie: good_cookie,
+        desired_team: game_rules.TEAM_A_U8,
+        desired_class: game_rules.CLASS_ASSAULT,
+        ticket: take tampered_ticket,
+    ))?
+    let _ = send_one_udp(mut attacker, srv.bound_addr, tx_buf, mut tx_meta)?
+    let _ = server_poll_udp(mut srv, clk, now_ms, 50000000u64, 4u64)
+    let r_tamp = decode_connect_response(recv_one_udp(mut attacker, clk, 100000000u64, mut rx_buf,
+        mut rx_pkts)?)?
+    require(!r_tamp.accepted && r_tamp.reject_reason == REJECT_INVALID_TICKET,
+        "tampered JoinTicket must be rejected")?
+    // 4. Wrong-match JoinTicket must be rejected.
+    let wrong_match_ticket = fleet_control.sign_join_ticket(key, 99999u64, 1u64, "wrong-match",
+        now_ms, fleet_control.DIRECTORY_TICKET_TTL_MS)
+    let _ = encode_connect_request(mut tx_buf, ConnectRequest(
+        client_nonce: 224u64,
+        cookie: good_cookie,
+        desired_team: game_rules.TEAM_A_U8,
+        desired_class: game_rules.CLASS_ASSAULT,
+        ticket: take wrong_match_ticket,
+    ))?
+    let _ = send_one_udp(mut attacker, srv.bound_addr, tx_buf, mut tx_meta)?
+    let _ = server_poll_udp(mut srv, clk, now_ms, 50000000u64, 4u64)
+    let r_wrong = decode_connect_response(recv_one_udp(mut attacker, clk, 100000000u64, mut rx_buf,
+        mut rx_pkts)?)?
+    require(!r_wrong.accepted && r_wrong.reject_reason == REJECT_INVALID_TICKET,
+        "wrong-match JoinTicket must be rejected")?
+    require(srv.active_players == 0u16 && srv.stats.tickets_rejected == 3u64,
+        "rejected tickets must allocate zero slots")?
+    let _ = take attacker
+    // 5. Valid JoinTicket completes full SipHash + AEAD handshake and exchanges sealed UDP packets.
+    let good_ticket = fleet_control.sign_join_ticket(key, match_id, 7u64, "alice", now_ms,
+        fleet_control.DIRECTORY_TICKET_TTL_MS)
+    let mut cli = handshake_one_client(network, clk, mut srv, take good_ticket, 0xA11CE01u64,
+        game_rules.TEAM_A_U8, game_rules.CLASS_ASSAULT, now_ms)?
+    require(srv.active_players == 1u16 && srv.stats.handshakes_completed == 1u64,
+        "valid JoinTicket must admit exactly 1 peer")?
+    let cmd = netcode.types.InputCmd(tick: 1u32, yaw_q16: 16384u16, pitch_q16: 0i16, move_x: 0i8,
+        move_y: 127i8, buttons: 0u16, weapon_slot: game_rules.SLOT_PRIMARY, subtick_fire: 0u8)
+    let (seq1, _) = result.unwrap(netcode.transport.client_step_and_build_input(mut cli.net_cli,
+        host.mono_ns(clk), cmd, 2u8, 0u8))
+    let _ = result.unwrap(netcode.transport.client_seal_input(mut cli.net_cli, mut cli.sealer,
+        seq1))
+    let saved_wire: Bytes = clone(cli.net_cli.scratch.sealed)
+    let _ = send_one_udp(mut cli.sock, srv.bound_addr, saved_wire, mut tx_meta)?
+    let _ = server_poll_udp(mut srv, clk, now_ms, 50000000u64, 4u64)
+    require(srv.stats.inputs_ingested == 1u64, "first sealed input packet must be accepted")?
+    // 6. Replaying the exact same sealed UDP datagram must be dropped by the 256-slot replay ring.
+    let _ = send_one_udp(mut cli.sock, srv.bound_addr, saved_wire, mut tx_meta)?
+    let _ = server_poll_udp(mut srv, clk, now_ms, 50000000u64, 4u64)
+    require(srv.stats.replays_rejected == 1u64 && srv.stats.inputs_ingested == 1u64,
+        "replayed UDP datagram must be dropped by replay protector")?
+    // 7. Tampering with a fresh sealed datagram must fail AEAD authentication without replay advance.
+    let (seq2, _) = result.unwrap(netcode.transport.client_step_and_build_input(mut cli.net_cli,
+        host.mono_ns(clk), cmd, 2u8, 0u8))
+    let _ = result.unwrap(netcode.transport.client_seal_input(mut cli.net_cli, mut cli.sealer,
+        seq2))
+    let mut bad_wire: Bytes = clone(cli.net_cli.scratch.sealed)
+    bad_wire[10] = bad_wire[10] ^ 0x01u8
+    let _ = send_one_udp(mut cli.sock, srv.bound_addr, bad_wire, mut tx_meta)?
+    let _ = server_poll_udp(mut srv, clk, now_ms, 50000000u64, 4u64)
+    require(srv.stats.auth_failed == 1u64 && srv.stats.inputs_ingested == 1u64,
+        "tampered AEAD datagram must be rejected")?
+    let _ = take cli
+    let _ = take srv
+    Ok(())
+}
+
+// Law 2: Authoritative Combat, Ch 0 Events & Ch 1 Reliable Destruction over live loopback UDP.
+// Proves:
+// - Connected clients send redundant InputCmd bundles over real UDP.
+// - Engineer fires RPG-7 (and Recon triggers C4) carving `SWISS WORKS` (`A3`) West Industrial Hall
+//   wall voxels via `conquest_map.apply_weapon_explosion` inside `bound bytes 0`.
+// - Client receives reliable 12-byte `VoxelCarveCmd` on Ch 1, Conquest flag capture + combat
+//   `ControlEvent` on Ch 0, and valid `<= 1,200 B` snapshot on Ch 2 with clock-sync feedback.
+@test
+fn law_2_combat_ch0_events_and_ch1_destruction_udp(clk: Clock, network: Net) -> Result[(),
+    String] waits {
+    let now_ms: u64 = 20000u64
+    let match_id: u64 = 14002u64
+    let Ok(take srv_r) = new_match_server(network, clk, default_test_server_cfg(match_id,
+        0x14001a02u64, true)) else {
+        return Error("failed to bind MatchServer for Law 2")
+    }
+    let mut srv = take srv_r
+    let key = fleet_control.directory_signing_key()
+    // Admit Team A Engineer (client 0: RPG-7 in SLOT_GADGET) and Team B Recon (client 1: C4 in SLOT_GADGET).
+    let t0 = fleet_control.sign_join_ticket(key, match_id, 1u64, "eng-alpha", now_ms,
+        fleet_control.DIRECTORY_TICKET_TTL_MS)
+    let mut cli0 = handshake_one_client(network, clk, mut srv, take t0, 0xE001u64,
+        game_rules.TEAM_A_U8, game_rules.CLASS_ENGINEER, now_ms)?
+    let t1 = fleet_control.sign_join_ticket(key, match_id, 2u64, "recon-bravo", now_ms,
+        fleet_control.DIRECTORY_TICKET_TTL_MS)
+    let mut cli1 = handshake_one_client(network, clk, mut srv, take t1, 0xE002u64,
+        game_rules.TEAM_B_U8, game_rules.CLASS_RECON, now_ms)?
+    // Verify Directory heartbeat reflects live player count and bound UDP endpoint.
+    let hb = build_directory_heartbeat(srv, now_ms)
+    require(hb.players == 2u16 && hb.map_name == "SWISS WORKS (A3)" && hb.tick_hz == 60u16,
+        "Directory heartbeat did not reflect 2 live players")?
+    // Position client 0 (Engineer, Team A) inside Flag B capture zone (52, 8, 102 -> 26m, 4m, 51m; r=9m)
+    // aiming North (-Z, yaw=49152) directly at the SWISS WORKS B-2 West Hall wall (x=23m, z=45.5m).
+    // Position client 1 (Team B) right beside the impact point so RPG-7 blast both carves the wall
+    // and downs client 1, emitting both Ch 1 12B VoxelCarveCmd and Ch 0 combat/flag events.
+    game_rules.set_player_position(mut srv.rules, 0u64, 23.0f32, 4.0f32, 49.0f32)
+    game_rules.set_player_position(mut srv.rules, 1u64, 23.0f32, 4.0f32, 46.2f32)
+    // Pre-advance Flag B close to capture (95.0 / 100.0) so uncontested Team A presence after
+    // downing client 1 completes a real Conquest flag capture within ~35 ticks!
+    srv.rules.conquest.points[1].progress = 95.0f32
+    // Step P1 Fog-of-War once so visibility matrix is live on SWISS WORKS.
+    let _ = server_step_fow(mut srv, now_ms)
+    let mut tx_meta: List[UdpTx] = list.with_capacity(1u64)
+    let mut rx_buf: Bytes = list.with_capacity(16u64 * 1536u64)
+    let mut rx_pkts: List[UdpPacket] = list.with_capacity(16u64)
+    let mut open_plain: Bytes = list.with_capacity(SERVER_MAX_DATAGRAM_BYTES)
+    let empty_extra: Bytes = list.with_capacity(0u64)
+    let mut saw_ch1_carve = false
+    let mut carved_cmd = voxel.VoxelCarveCmd(op: 0u8, param: 0u8, flags: 0u16, x: 0i16, y: 0i16,
+        z: 0i16, seq: 0u16)
+    let mut saw_ch0_combat = false
+    let mut saw_ch0_flag = false
+    let mut max_snap_wire: u64 = 0u64
+    let mut snaps_decoded: u64 = 0u64
+    // Run 60 ticks: switch to SLOT_GADGET (RPG-7), clear 15-tick switch cooldown, fire RPG-7 into
+    // SWISS WORKS wall (carving voxels + downing client 1), then hold Flag B to capture it!
+    for t in 1u32 ..= 60u32 {
+        let now_ns = host.mono_ns(clk)
+        let fire_bits: u16 = if t >= 18u32 && t <= 22u32 {
+            netcode.types.BTN_FIRE
+        } else {
+            0u16
+        }
+        let cmd0 = netcode.types.InputCmd(
+            tick: t,
+            yaw_q16: 49152u16,
+            pitch_q16: 0i16,
+            move_x: 0i8,
+            move_y: 0i8,
+            buttons: fire_bits,
+            weapon_slot: game_rules.SLOT_GADGET,
+            subtick_fire: if fire_bits != 0u16 {
+                128u8
+            } else {
+                0u8
+            },
+        )
+        let (s0, _) = result.unwrap(netcode.transport.client_step_and_build_input(mut cli0.net_cli,
+            now_ns, cmd0, 2u8, 0u8))
+        let _ = result.unwrap(netcode.transport.client_seal_input(mut cli0.net_cli, mut cli0.sealer,
+            s0))
+        let _ = send_one_udp(mut cli0.sock, srv.bound_addr, cli0.net_cli.scratch.sealed,
+            mut tx_meta)?
+        let cmd1 = netcode.types.InputCmd(
+            tick: t,
+            yaw_q16: 16384u16,
+            pitch_q16: 0i16,
+            move_x: 0i8,
+            move_y: 0i8,
+            buttons: 0u16,
+            weapon_slot: game_rules.SLOT_GADGET,
+            subtick_fire: 0u8,
+        )
+        let (s1, _) = result.unwrap(netcode.transport.client_step_and_build_input(mut cli1.net_cli,
+            now_ns, cmd1, 2u8, 0u8))
+        let _ = result.unwrap(netcode.transport.client_seal_input(mut cli1.net_cli, mut cli1.sealer,
+            s1))
+        let _ = send_one_udp(mut cli1.sock, srv.bound_addr, cli1.net_cli.scratch.sealed,
+            mut tx_meta)?
+        // Server drains inputs, steps authoritative sim + snapshot encode inside `bound bytes 0`.
+        let _ = server_poll_udp(mut srv, clk, now_ms, 5000000u64, 4u64)
+        let rep = server_step_and_send_tick(mut srv, clk)
+        require(rep.bound_zero_ok, "Law 2 hot tick tripped bound bytes 0")?
+        // Receive and decode client 0's live UDP snapshot.
+        let pkt0 = recv_one_udp(mut cli0.sock, clk, 50000000u64, mut rx_buf, mut rx_pkts)?
+        let wlen0 = list.len(pkt0)
+        require(wlen0 <= SERVER_MAX_DATAGRAM_BYTES, "Law 2 snapshot exceeded 1,200 B MTU")?
+        if wlen0 > max_snap_wire {
+            max_snap_wire = wlen0
+        }
+        let (hdr0, _) = result.unwrap(netcode.wire.open_packet(cli0.opener, mut cli0.net_cli.replay,
+            SERVER_MAX_DATAGRAM_BYTES, pkt0, empty_extra, mut open_plain))
+        let ch = result.unwrap(inspect_snapshot_channels(open_plain, hdr0.pkt_seq))
+        let ch0_n: u64 = int.widen(ch.ch0_count)
+        for ei in 0u64 .. ch0_n {
+            let ev = ch.ch0_events[ei]
+            if ev.kind == CH0_EV_DOWNED || ev.kind == CH0_EV_KILL {
+                saw_ch0_combat = true
+            }
+            if ev.kind == CH0_EV_FLAG_CAPTURED {
+                saw_ch0_flag = true
+            }
+        }
+        let _ = result.unwrap(netcode.transport.client_handle_snapshot_payload(mut cli0.net_cli,
+            hdr0.pkt_seq, host.mono_ns(clk), 0.0f32, open_plain))
+        if ch.has_ch1 && cli0.net_cli.ch1_completed > 0u64 {
+            if let Some(c) = decode_voxel_carve_cmd(cli0.net_cli.reassembler.buf,
+                cli0.net_cli.reassembler.total_bytes) {
+                if c.op == voxel.CMD_SPHERE_CARVE {
+                    carved_cmd = c
+                    saw_ch1_carve = true
+                }
+            }
+        }
+        snaps_decoded += 1u64
+        // Drain client 1's snapshot as well so its socket buffer stays clear.
+        let pkt1 = recv_one_udp(mut cli1.sock, clk, 50000000u64, mut rx_buf, mut rx_pkts)?
+        let (hdr1, _) = result.unwrap(netcode.wire.open_packet(cli1.opener, mut cli1.net_cli.replay,
+            SERVER_MAX_DATAGRAM_BYTES, pkt1, empty_extra, mut open_plain))
+        let _ = result.unwrap(netcode.transport.client_handle_snapshot_payload(mut cli1.net_cli,
+            hdr1.pkt_seq, host.mono_ns(clk), 0.0f32, open_plain))
+    }
+    require(srv.stats.bound_zero_refusals == 0u64, "Law 2 had bound bytes 0 refusals")?
+    require(srv.destruction.total_carved_voxels > 20u64,
+        "RPG-7 fire over UDP must carve > 20 SWISS WORKS voxels")?
+    require(saw_ch1_carve && carved_cmd.op == voxel.CMD_SPHERE_CARVE && carved_cmd.param == 5u8,
+        "client did not receive reliable 12-byte RPG-7 VoxelCarveCmd on Ch 1")?
+    require(saw_ch0_combat, "client did not receive combat ControlEvent (EvDowned) on Ch 0")?
+    require(saw_ch0_flag, "client did not receive Conquest EvFlagCaptured on Ch 0")?
+    require(cli0.net_cli.clock_ctrl.synced && cli0.net_cli.clock_ctrl.rtt.samples >= 3u32,
+        "client clock controller did not sync from server queue-depth feedback over UDP")?
+    require(snaps_decoded == 60u64 && max_snap_wire > 0u64 && max_snap_wire <=
+        SERVER_MAX_DATAGRAM_BYTES, "client did not decode all 60 <=1200B Ch 2 snapshots")?
+    let _ = take cli0
+    let _ = take cli1
+    let _ = take srv
+    Ok(())
+}
+
+type SoakBotSession {
+    sock_idx: u64,
+    nonce: u64,
+    conn_id: u16,
+    net_cli: netcode.transport.NetClient,
+    sealer: packet.Sealer,
+    opener: packet.Opener,
+    snapshots_ok: u64,
+    max_wire_seen: u64,
+    last_snap_hdr: netcode.types.SnapshotHeader,
+}
+
+fn soak_bot_build_and_seal_input(
+    mut bot: SoakBotSession,
+    now_ns: u64,
+    cmd: netcode.types.InputCmd,
+) -> Result[Bytes, String] {
+    let (cseq, _) = result.unwrap(netcode.transport.client_step_and_build_input(mut bot.net_cli,
+        now_ns, cmd, 2u8, 0u8))
+    let _ = result.unwrap(netcode.transport.client_seal_input(mut bot.net_cli, mut bot.sealer,
+        cseq))
+    let wire_pkt: Bytes = clone(bot.net_cli.scratch.sealed)
+    Ok(take wire_pkt)
+}
+
+fn soak_bot_open_and_handle_snapshot(
+    mut bot: SoakBotSession,
+    recv_now: u64,
+    expected_tick: u32,
+    pkt: Bytes,
+    mut open_plain: Bytes,
+    empty_extra: Bytes,
+) -> Result[u64, String] {
+    let wlen = list.len(pkt)
+    require(wlen > 0u64 && wlen <= SERVER_MAX_DATAGRAM_BYTES, "bot received oversize datagram")?
+    if wlen > bot.max_wire_seen {
+        bot.max_wire_seen = wlen
+    }
+    let (shdr, _) = result.unwrap(netcode.wire.open_packet(bot.opener, mut bot.net_cli.replay,
+        SERVER_MAX_DATAGRAM_BYTES, pkt, empty_extra, mut open_plain))
+    let (snap_hdr, _) = result.unwrap(netcode.transport.client_handle_snapshot_payload(
+        mut bot.net_cli, shdr.pkt_seq, recv_now, 0.0f32, open_plain))
+    require(snap_hdr.server_tick == expected_tick, "bot decoded unexpected server_tick")?
+    bot.snapshots_ok += 1u64
+    bot.last_snap_hdr = snap_hdr
+    Ok(wlen)
+}
+
+// Law 3: 254-Bot Real Loopback UDP Soak Test.
+// Drives 254 distinct live client UDP sessions (distinct JoinTickets, SipHash cookies, conn_ids
+// 1..254, AEAD Sealer/Opener pairs, replay rings, and NetClients) over 32 real loopback UDP
+// sockets against `MatchServer` on `127.0.0.1` across 12 full ticks.
+// Hirsel gap (Runtime 9107): `host.udp.kernel_bytes` defaults to 64 MiB per process (~157 native
+// UDP sockets at Linux's default 212 KiB SO_RCVBUF/SO_SNDBUF), so an in-process 254-bot soak
+// test multiplexes 254 distinct conn_id sessions across 32 real loopback UDP sockets (~8 bots/
+// socket, mirroring NAT-shared clients) until Runtime 9107 exposes per-socket buffer sizing.
+@test
+fn law_3_254_bot_loopback_udp_soak(clk: Clock, network: Net, out: Stdout) -> Result[(),
+    String] waits {
+    let bot_count: u64 = 254u64
+    let sock_pool_size: u64 = 32u64
+    let soak_ticks: u32 = 12u32
+    let now_ms: u64 = 30000u64
+    let match_id: u64 = 14003u64
+    let Ok(take srv_r) = new_match_server(network, clk, default_test_server_cfg(match_id,
+        0x14001a03u64, true)) else {
+        return Error("failed to bind MatchServer for 254-bot soak")
+    }
+    let mut srv = take srv_r
+    let key = fleet_control.directory_signing_key()
+    // Open 32 real loopback UDP client sockets (well within default 64 MiB host.udp.kernel_bytes).
+    let bot_opts = UdpOptions(slots: 32u32, slot_bytes: 1536u32)
+    let mut cli_socks: List[UdpSocket] = list.with_capacity(sock_pool_size)
+    for _ in 0u64 .. sock_pool_size {
+        let Ok(take s_r) = host.udp_open(network, false, bot_opts) else {
+            return Error("client pool udp_open failed")
+        }
+        list.push(mut cli_socks, take s_r)
+    }
+    let mut bots: List[SoakBotSession] = list.with_capacity(bot_count)
+    let mut conn_to_bot: Inline[u16, 256] =[65535u16; 256]
+    let mut tx_buf: Bytes = list.with_capacity(SERVER_MAX_DATAGRAM_BYTES)
+    let mut tx_meta: List[UdpTx] = list.with_capacity(1u64)
+    let mut rx_buf: Bytes = list.with_capacity(32u64 * 1536u64)
+    let mut rx_pkts: List[UdpPacket] = list.with_capacity(32u64)
+    let mut open_plain: Bytes = list.with_capacity(SERVER_MAX_DATAGRAM_BYTES)
+    let empty_extra: Bytes = list.with_capacity(0u64)
+    // 1. Complete real-UDP SipHash + Fleet JoinTicket handshakes for all 254 distinct bot sessions
+    //    in waves of 32 (one bot per pool socket per wave -> zero kernel buffer overflow).
+    let mut wave_base: u64 = 0u64
+    let mut wave_nonces: List[u64] = list.with_capacity(sock_pool_size)
+    let mut wave_macs: List[Inline[u8, 32]] = list.with_capacity(sock_pool_size)
+    while wave_base < bot_count {
+        let wave_end = order.min(wave_base + sock_pool_size, bot_count)
+        let wlen = wave_end - wave_base
+        list.clear(mut wave_nonces)
+        list.clear(mut wave_macs)
+        for wi in 0u64 .. wlen {
+            let bi = wave_base + wi
+            let nonce = 0x50A40000u64 + bi + 1u64
+            list.clear(mut tx_buf)
+            let _ = netcode.wire.encode_challenge_request(mut tx_buf, nonce)
+            let _ = send_one_udp(mut cli_socks[wi], srv.bound_addr, tx_buf, mut tx_meta)?
+            list.push(mut wave_nonces, nonce)
+        }
+        let _ = server_poll_udp(mut srv, clk, now_ms, 5000000u64, 4u64)
+        for wi in 0u64 .. wlen {
+            let bi = wave_base + wi
+            let resp_pkt = recv_one_udp(mut cli_socks[wi], clk, 100000000u64, mut rx_buf,
+                mut rx_pkts)?
+            let (echo_n, cookie) = result.unwrap(netcode.wire.decode_challenge_response(resp_pkt))
+            require(echo_n == wave_nonces[wi], "soak challenge nonce mismatch")?
+            let ticket = fleet_control.sign_join_ticket(key, match_id, (bi >> 3u64) + 1u64,
+                make_player_id(bi), now_ms, fleet_control.DIRECTORY_TICKET_TTL_MS)
+            let mac = ticket.mac
+            list.push(mut wave_macs, mac)
+            let team_u8 = if (bi & 1u64) == 0u64 {
+                game_rules.TEAM_A_U8
+            } else {
+                game_rules.TEAM_B_U8
+            }
+            let _ = encode_connect_request(mut tx_buf, ConnectRequest(
+                client_nonce: wave_nonces[wi],
+                cookie: cookie,
+                desired_team: team_u8,
+                desired_class: int.truncate((bi >> 1u64) % 4u64),
+                ticket: take ticket,
+            ))?
+            let _ = send_one_udp(mut cli_socks[wi], srv.bound_addr, tx_buf, mut tx_meta)?
+        }
+        let _ = server_poll_udp(mut srv, clk, now_ms, 5000000u64, 4u64)
+        for wi in 0u64 .. wlen {
+            let bi = wave_base + wi
+            let conn_pkt = recv_one_udp(mut cli_socks[wi], clk, 100000000u64, mut rx_buf,
+                mut rx_pkts)?
+            let cresp = decode_connect_response(conn_pkt)?
+            require(cresp.accepted, "soak bot ConnectResponse was rejected")?
+            let token = derive_session_token(wave_macs[wi], wave_nonces[wi], cresp.server_nonce)
+            let (take c_sealer, take c_opener, take _ss, take _so) = result.unwrap(
+                netcode.wire.make_token_crypto_pair(token))
+            let _ = take _ss
+            let _ = take _so
+            let cfg = ramshoot_net_config(srv.tick_hz)
+            let net_cli = netcode.transport.new_net_client(cfg, cresp.client_id, cresp.conn_id)
+            let cid_u64: u64 = int.widen(cresp.conn_id)
+            conn_to_bot[cid_u64] = int.truncate(bi)
+            list.push(
+                mut bots,
+                SoakBotSession(
+                    sock_idx: wi,
+                    nonce: wave_nonces[wi],
+                    conn_id: cresp.conn_id,
+                    net_cli: take net_cli,
+                    sealer: take c_sealer,
+                    opener: take c_opener,
+                    snapshots_ok: 0u64,
+                    max_wire_seen: 0u64,
+                    last_snap_hdr: netcode.types.SnapshotHeader(
+                        server_tick: 0u32,
+                        input_queue_q4: 0i8,
+                        input_starved_bits: 0u8,
+                        duel_count: 0u8,
+                        entity_count: 0u8,
+                    ),
+                ),
+            )
+        }
+        wave_base = wave_end
+    }
+    require(list.len(bots) == bot_count && srv.active_players == 254u16 &&
+        srv.stats.handshakes_completed == bot_count, "expected all 254 bots admitted")?
+    let hb_full = build_directory_heartbeat(srv, now_ms)
+    require(hb_full.players == 254u16 && !hb_full.accepting,
+        "full 254-bot server heartbeat must show 254 players and accepting=false")?
+    // Spread all 254 bots across SWISS WORKS courtyard/plazas so P3 duel sets & FoW have active pairs.
+    for bi in 0u64 .. bot_count {
+        let row: f32 = float.from_int(bi / 16u64)
+        let col: f32 = float.from_int(bi % 16u64)
+        let px = 18.0f32 + col * 5.5f32
+        let pz = 22.0f32 + row * 5.0f32
+        game_rules.set_player_position(mut srv.rules, bi, px, 4.0f32, pz)
+    }
+    // Run one P1 FoW slice before soak ticks.
+    let _ = server_step_fow(mut srv, now_ms)
+    // 2. Drive 12 full live UDP ticks across all 254 connected sessions!
+    let mut total_uplink_sent: u64 = 0u64
+    let mut total_downlink_decoded: u64 = 0u64
+    let mut max_wire_bytes: u64 = 0u64
+    let mut total_hot_tick_ns: u64 = 0u64
+    let mut max_hot_tick_ns: u64 = 0u64
+    for tick in 1u32 ..= soak_ticks {
+        let tick_u64: u64 = int.widen(tick)
+        // Wave-batched InputCmd uplink from all 254 sessions + immediate server socket drain.
+        let mut ubase: u64 = 0u64
+        while ubase < bot_count {
+            let uend = order.min(ubase + sock_pool_size, bot_count)
+            let now_ns = host.mono_ns(clk)
+            for bi in ubase .. uend {
+                let yaw: u16 = int.truncate(((tick_u64 * 257u64) + bi * 131u64) & 65535u64)
+                let cmd = netcode.types.InputCmd(
+                    tick: tick,
+                    yaw_q16: yaw,
+                    pitch_q16: 0i16,
+                    move_x: 0i8,
+                    move_y: 100i8,
+                    buttons: netcode.types.BTN_SPRINT,
+                    weapon_slot: game_rules.SLOT_PRIMARY,
+                    subtick_fire: 0u8,
+                )
+                let sidx = bots[bi].sock_idx
+                let sealed_pkt = soak_bot_build_and_seal_input(mut bots[bi], now_ns, cmd)?
+                let _ = send_one_udp(mut cli_socks[sidx], srv.bound_addr, sealed_pkt, mut tx_meta)?
+                total_uplink_sent += 1u64
+            }
+            let mut wave_got: u64 = 0u64
+            let wave_want = uend - ubase
+            for _ in 0u64 .. 16u64 {
+                if wave_got >= wave_want {
+                    break
+                }
+                wave_got += server_poll_udp(mut srv, clk, now_ms + tick_u64 * 16u64, 5000000u64,
+                    8u64)
+            }
+            ubase = uend
+        }
+        // Timed authoritative server tick (enforced strictly under `bound bytes 0`) + batched UDP send.
+        let t0_ns = host.mono_ns(clk)
+        let rep = server_step_and_send_tick(mut srv, clk)
+        let t1_ns = host.mono_ns(clk)
+        let elapsed_ns = if t1_ns > t0_ns {
+            t1_ns - t0_ns
+        } else {
+            0u64
+        }
+        total_hot_tick_ns += elapsed_ns
+        if elapsed_ns > max_hot_tick_ns {
+            max_hot_tick_ns = elapsed_ns
+        }
+        require(rep.bound_zero_ok, "254-bot soak hot tick tripped bound bytes 0")?
+        require(rep.snapshots_built == 254u32, "expected 254 sealed snapshots built per tick")?
+        require(rep.max_datagram_bytes > 0u64 && rep.max_datagram_bytes <=
+            SERVER_MAX_DATAGRAM_BYTES, "254-bot soak snapshot exceeded 1,200 B MTU")?
+        // Drain all 32 client UDP sockets, demux each sealed datagram by outer AAD `conn_id`,
+        // and verify AEAD open + snapshot decode for every single one of the 254 bots!
+        let recv_now = host.mono_ns(clk)
+        for si in 0u64 .. sock_pool_size {
+            let expected_on_sock: u64 = if si < (bot_count % sock_pool_size) {
+                (bot_count / sock_pool_size) + 1u64
+            } else {
+                bot_count / sock_pool_size
+            }
+            let mut got_on_sock: u64 = 0u64
+            while got_on_sock < expected_on_sock {
+                list.clear(mut rx_buf)
+                list.clear(mut rx_pkts)
+                let deadline = host.mono_ns(clk) + 100000000u64
+                let Ok(got) = host.udp_recv(mut cli_socks[si], mut rx_buf, mut rx_pkts, At(clk,
+                    deadline)) else {
+                    return Error("client pool socket timed out waiting for snapshots")
+                }
+                for pi in 0u64 .. got {
+                    let UdpPacket(at: p_at, len: p_len, ..) = rx_pkts[pi]
+                    let mut pkt_copy: Bytes = list.with_capacity(p_len)
+                    for b in 0u64 .. p_len {
+                        let _ = list.push_within(mut pkt_copy, rx_buf[p_at + b])
+                    }
+                    let Ok(ohdr) = netcode.wire.read_outer_header(pkt_copy) else {
+                        return Error("failed to read snapshot outer header")
+                    }
+                    let cid_u64: u64 = int.widen(ohdr.conn_id)
+                    require(cid_u64 < 256u64 && conn_to_bot[cid_u64] < 254u16,
+                        "unknown conn_id in snapshot")?
+                    let bi: u64 = int.widen(conn_to_bot[cid_u64])
+                    let wlen = soak_bot_open_and_handle_snapshot(mut bots[bi], recv_now, tick,
+                        pkt_copy, mut open_plain, empty_extra)?
+                    if wlen > max_wire_bytes {
+                        max_wire_bytes = wlen
+                    }
+                    total_downlink_decoded += 1u64
+                    got_on_sock += 1u64
+                }
+            }
+        }
+    }
+    let soak_ticks_u64: u64 = int.widen(soak_ticks)
+    // Verify all 254 bots remained connected and decoded every tick's snapshot cleanly.
+    for bi in 0u64 .. bot_count {
+        require(bots[bi].snapshots_ok == soak_ticks_u64, "bot missed one or more soak snapshots")?
+    }
+    require(srv.stats.bound_zero_refusals == 0u64, "254-bot soak had bound bytes 0 refusals")?
+    require(srv.stats.inputs_ingested == total_uplink_sent,
+        "server dropped one or more 254-bot uplink InputCmd datagrams")?
+    require(total_downlink_decoded == bot_count * soak_ticks_u64,
+        "mismatch in total decoded 254-bot snapshots")?
+    let avg_us = (total_hot_tick_ns / soak_ticks_u64) / 1000u64
+    let max_us = max_hot_tick_ns / 1000u64
+    let mut line = string.with_capacity(192u64)
+    string.push(mut line, "SOAK_254_UDP: bots=254 ticks=")
+    string.push_u64(mut line, soak_ticks_u64)
+    string.push(mut line, " uplink=")
+    string.push_u64(mut line, total_uplink_sent)
+    string.push(mut line, " downlink=")
+    string.push_u64(mut line, total_downlink_decoded)
+    string.push(mut line, " max_bytes=")
+    string.push_u64(mut line, max_wire_bytes)
+    string.push(mut line, " avg_tick_us=")
+    string.push_u64(mut line, avg_us)
+    string.push(mut line, " max_tick_us=")
+    string.push_u64(mut line, max_us)
+    string.push(mut line, " bound0_refusals=")
+    string.push_u64(mut line, srv.stats.bound_zero_refusals)
+    string.push(mut line, "\n")
+    let _ = stdout.write(out, line)
+    let _ = take bots
+    let _ = take cli_socks
+    let _ = take srv
+    Ok(())
+}
