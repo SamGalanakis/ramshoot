@@ -234,6 +234,45 @@ fn push_instance_checked(mut sb: SceneBuffers, inst: MeshInstance) -> bool noall
 // ---------------------------------------------------------------------------------------------
 // 1. Faceted Low-Poly Soldiers (up to 254 instances)
 // ---------------------------------------------------------------------------------------------
+fn soldier_instance(e: client_core.RemoteRender, cam_chunk_origin_m: math3d.Vec3) -> MeshInstance {
+    let bp = backplate_number_for_entity(e.entity_id)
+    let yaw_rad = yaw_q16_to_rad(e.yaw_q16)
+    let pitch_rad = pitch_q16_to_rad(e.pitch_q16)
+    let height_scale = if e.life_state == game_rules.LIFE_DOWNED {
+        0.35f32
+    } else if e.stance == game_rules.STANCE_PRONE {
+        0.38f32
+    } else if e.stance == game_rules.STANCE_CROUCH {
+        0.72f32
+    } else {
+        1.0f32
+    }
+    // Network positions are feet. The current mesh sole is at local y=-0.88 m.
+    let rel_pos = math3d.vec3.sub(math3d.vec3.new(e.x, e.y + 0.88f32 * height_scale, e.z),
+        cam_chunk_origin_m)
+    let rot = math3d.quat.from_rotation_y(yaw_rad)
+    let scale = math3d.vec3.new(1.0f32, height_scale, 1.0f32)
+    let model = math3d.mat4.from_trs(rel_pos, rot, scale)
+    let team_stance: u8 = (e.team & 3u8) | ((e.stance & 3u8) << 2u8) | ((e.life_state & 3u8) << 4u8)
+    let flags = if e.life_state == game_rules.LIFE_DOWNED {
+        INST_FLAG_DOWNED
+    } else {
+        INST_FLAG_NONE
+    }
+    let health_f: f32 = float.from_int(e.health)
+    MeshInstance(
+        model: model,
+        primary_rgba: soldier_primary_rgba8(e.team),
+        accent_rgba: soldier_accent_rgba8(e.class_id),
+        mesh_id: soldier_mesh_for_class(e.class_id),
+        glyph_and_flags: pack_glyph_and_flags(bp, e.class_id, team_stance, flags),
+        aux0: pitch_rad,
+        aux1: height_scale,
+        aux2: health_f / 100.0f32,
+        aux3: 0.0f32,
+    )
+}
+
 pub fn scene_pack_soldiers(
     mut sb: SceneBuffers,
     iv: client_core.InterpView,
@@ -252,41 +291,7 @@ pub fn scene_pack_soldiers(
         if e.life_state == game_rules.LIFE_DEAD {
             continue
         }
-        let bp = backplate_number_for_entity(e.entity_id)
-        let yaw_rad = yaw_q16_to_rad(e.yaw_q16)
-        let pitch_rad = pitch_q16_to_rad(e.pitch_q16)
-        let height_scale = if e.life_state == game_rules.LIFE_DOWNED {
-            0.35f32
-        } else if e.stance == game_rules.STANCE_PRONE {
-            0.38f32
-        } else if e.stance == game_rules.STANCE_CROUCH {
-            0.72f32
-        } else {
-            1.0f32
-        }
-        let rel_pos = math3d.vec3.sub(math3d.vec3.new(e.x, e.y, e.z), cam_chunk_origin_m)
-        let rot = math3d.quat.from_rotation_y(yaw_rad)
-        let scale = math3d.vec3.new(0.65f32, 1.80f32 * height_scale, 0.45f32)
-        let model = math3d.mat4.from_trs(rel_pos, rot, scale)
-        let team_stance: u8 = (e.team & 3u8) | ((e.stance & 3u8) << 2u8) | ((e.life_state & 3u8) <<
-            4u8)
-        let flags = if e.life_state == game_rules.LIFE_DOWNED {
-            INST_FLAG_DOWNED
-        } else {
-            INST_FLAG_NONE
-        }
-        let health_f: f32 = float.from_int(e.health)
-        let inst = MeshInstance(
-            model: model,
-            primary_rgba: soldier_primary_rgba8(e.team),
-            accent_rgba: soldier_accent_rgba8(e.class_id),
-            mesh_id: soldier_mesh_for_class(e.class_id),
-            glyph_and_flags: pack_glyph_and_flags(bp, e.class_id, team_stance, flags),
-            aux0: pitch_rad,
-            aux1: height_scale,
-            aux2: health_f / 100.0f32,
-            aux3: 0.0f32,
-        )
+        let inst = soldier_instance(e, cam_chunk_origin_m)
         if push_instance_checked(mut sb, inst) {
             added += 1u32
         }
@@ -563,18 +568,17 @@ fn stencil_code_id(code: conquest_map.StencilCode) -> u32 noalloc {
         StencilB2 => 1u32,
         StencilR17 => 2u32,
         StencilS6 => 3u32,
-        StencilChevron => 4u32,
-        StencilHazardBand => 5u32,
+        StencilWerk4 => 4u32,
+        StencilChevron => 5u32,
+        StencilHazardBand => 6u32,
     }
 }
 
-// 4 x 2 caller-supplied Industrial Works SDF atlas UV tiles (`[u0, v0, u1, v1]` in `[0, 1]`).
+// Eight 128 px tiles across row zero, with half-texel insets (`[u0, v0, u1, v1]` in `[0, 1]`).
 fn stencil_atlas_uv(code_id: u32) -> (f32, f32, f32, f32) noalloc {
-    let col: f32 = float.from_int(code_id & 3u32)
-    let row: f32 = float.from_int((code_id >> 2u32) & 1u32)
-    let u0 = col * 0.25f32
-    let v0 = row * 0.50f32
-    (u0, v0, u0 + 0.25f32, v0 + 0.50f32)
+    let col: f32 = float.from_int(code_id)
+    ((128.0f32 * col + 0.5f32) / 1024.0f32, 0.5f32 / 256.0f32, (128.0f32 * col + 127.5f32) /
+        1024.0f32, 127.5f32 / 256.0f32)
 }
 
 pub fn scene_pack_sdf_decals(
@@ -614,7 +618,13 @@ pub fn scene_pack_sdf_decals(
             1.0f32
         }
         let edge_u = math3d.vec3.scale(u_dir, sc)
-        let edge_v = math3d.vec3.scale(v_dir, sc)
+        let height = match a.code {
+            StencilWerk4 => 2.7f32,
+            StencilA3 => 2.8f32,
+            StencilR17 => sc * 0.375f32,
+            _ => sc,
+        }
+        let edge_v = math3d.vec3.scale(v_dir, height)
         let center_rel = math3d.vec3.sub(a.pos, cam_chunk_origin_m)
         let half_u = math3d.vec3.scale(edge_u, 0.5f32)
         let half_v = math3d.vec3.scale(edge_v, 0.5f32)

@@ -1,15 +1,4 @@
-// Ramshoot — Reverse-Z Late-Latched Camera UBO, Camera-Chunk Integer Subtraction,
-// Direct `ui_im` 24-Byte Vertex Pass-Through, and `hgfx_frame_encode` Binary Command Stream
-// Encoder & Validator.
-//
-// Byte-for-byte aligned with `hirsel.ai/gfx@8f09127` (`docs/layouts.md`):
-//   - `c/hgfx.h`, `c/hgfx_cmd.h`, `c/hgfx_cmd.c`, `cmd.hirsel` (all 18 opcodes, 8-byte aligned)
-//   - `shaders/common.slang` (`CameraUbo` 64 B, `CullUniforms` 128 B, `BlockDesc` 48 B,
-//     `DrawIndexedIndirectArgs` 20 B, `UiVertex` 24 B, `SdfDecal` 80 B)
-//   - `shaders/voxel_cull.slang` (`CullPush` 32 B)
-//   - `shaders/voxel_forward.slang` (`VoxelPush` 40 B with `palette_buf_id` + `voxel_size = 0.5 m`)
-//   - `shaders/mesh_instanced.slang` (`MeshPush` 32 B + 64 B `Instance` + `cmd.draw_mesh_instances`)
-//   - `shaders/ui_im.slang` (`UiPush` 20 B reading `ui_im.DrawList` 24 B vertices directly)
+// World-relative camera, light and bindless draw packets for gfx@7ee17942.
 // ---------------------------------------------------------------------------------------------
 // Exact `c/hgfx.h` & `c/hgfx_cmd.h` Constants
 // ---------------------------------------------------------------------------------------------
@@ -98,15 +87,15 @@ pub const HGFX_TEX_ID_SWAPCHAIN: u32 = 0xFFFFFFFFu32
 
 pub const HGFX_TEX_ID_NONE: u32 = 0xFFFFFFFEu32
 
-// Exact GPU struct byte sizes pinned against `hirsel.ai/gfx@8f09127` (`docs/layouts.md`).
-pub const CAMERA_UBO_BYTES: u64 = 64u64
+// Game camera, cull and indirect-draw wire layouts.
+pub const CAMERA_UBO_BYTES: u64 = 256u64
 
 pub const CULL_UBO_BYTES: u64 = 128u64
 
 pub const DRAW_INDIRECT_ARGS_BYTES: u64 = 20u64
 
 /// Push constant size for the desktop client's voxel graphics pipeline.
-pub const VOXEL_PUSH_BYTES: u64 = 40u64
+pub const VOXEL_PUSH_BYTES: u64 = 32u64
 
 /// Push constant size for the desktop client's instanced mesh pipeline.
 pub const MESH_PUSH_BYTES: u64 = 32u64
@@ -171,7 +160,19 @@ pub type RenderResourceIds: cross {
     pso_voxel_cull: u32,
     pso_voxel_opaque: u32,
     pso_instanced_mesh: u32,
-    pso_sdf_decal: u32,
+    frame_buf_id: u32,
+    sun_blocks_buf_id: u32,
+    occupancy_buf_id: u32,
+    roof_buf_id: u32,
+    sign_masks_buf_id: u32,
+    clouds_buf_id: u32,
+    shadow_tex_id: u32,
+    shadow_depth_id: u32,
+    pso_voxel_sun: u32,
+    pso_mesh_sun: u32,
+    pso_sky: u32,
+    pso_clouds: u32,
+    pso_water: u32,
     pso_ui_im: u32,
 }
 
@@ -202,7 +203,19 @@ pub fn default_resource_ids() -> RenderResourceIds noalloc {
         pso_voxel_cull: 1u32,
         pso_voxel_opaque: 2u32,
         pso_instanced_mesh: 3u32,
-        pso_sdf_decal: 4u32,
+        frame_buf_id: 21u32,
+        sun_blocks_buf_id: 22u32,
+        occupancy_buf_id: 23u32,
+        roof_buf_id: 24u32,
+        sign_masks_buf_id: 25u32,
+        clouds_buf_id: 26u32,
+        shadow_tex_id: 27u32,
+        shadow_depth_id: 28u32,
+        pso_voxel_sun: 29u32,
+        pso_mesh_sun: 30u32,
+        pso_sky: 31u32,
+        pso_clouds: 32u32,
+        pso_water: 33u32,
         pso_ui_im: 5u32,
     )
 }
@@ -226,9 +239,13 @@ pub type FrameEncoderState {
     // Camera-chunk-relative 48-byte `BlockDesc` array for `cs_voxel_cull`.
     block_desc_bytes: Bytes,
     block_count: u32,
-    // Late-latched 64-byte `CameraUbo` (`Inline[f32, 16]` for `hgfx_frame_latch_and_submit`
-    // plus identical 64-byte LE `Bytes` mirror).
-    camera_ubo_f32: Inline[f32, 16],
+    // One 256-byte latch and its little-endian byte mirror.
+    camera_ubo_f32: Inline[f32, 64],
+    frame_bytes: Bytes,
+    sun_blocks: Bytes,
+    scene_time: f32,
+    draw_viewmodel: bool,
+    local_body: Option[client_core.RemoteRender],
     camera_ubo_bytes: Bytes,
     // 128-byte widened-frustum `CullUniforms` matching `shaders/common.slang`.
     cull_ubo_bytes: Bytes,
@@ -257,7 +274,12 @@ pub fn new_frame_encoder(res: RenderResourceIds) -> FrameEncoderState {
         cmd_buf: list.with_capacity(CMD_STREAM_CAP_BYTES),
         block_desc_bytes: list.with_capacity(BLOCK_DESC_CAP_BLOCKS * BLOCK_DESC_BYTES),
         block_count: 0u32,
-        camera_ubo_f32: [0.0f32; 16],
+        camera_ubo_f32: [0.0f32; 64],
+        frame_bytes: list.with_capacity(160u64),
+        sun_blocks: list.with_capacity(BLOCK_DESC_CAP_BLOCKS * BLOCK_DESC_BYTES),
+        scene_time: 0.0f32,
+        draw_viewmodel: true,
+        local_body: None,
         camera_ubo_bytes: take cam_bytes,
         cull_ubo_bytes: take cull_bytes,
         ui_vertex_count: 0u32,
@@ -317,6 +339,10 @@ pub fn compute_reverse_z_view_proj(
     let fwd = math3d.vec3.new(cy * cp, sp, sy * cp)
     let target = math3d.vec3.add(cam_local_m, fwd)
     let view_mat = math3d.mat4.look_at_rh(cam_local_m, target, math3d.vec3.unit_y())
+    math3d.mat4.mul(camera_projection(fov_y_deg, aspect, z_near, z_far), view_mat)
+}
+
+fn camera_projection(fov_y_deg: f32, aspect: f32, z_near: f32, z_far: f32) -> math3d.Mat4 {
     let safe_fov = std.float.clamp_f32(fov_y_deg, 15.0f32, 130.0f32)
     let safe_aspect = if float.gt(aspect, 0.1f32) {
         aspect
@@ -333,46 +359,102 @@ pub fn compute_reverse_z_view_proj(
     } else {
         safe_near + 512.0f32
     }
-    let proj = math3d.mat4.perspective_reversed_z_rh(safe_fov * (math3d.PI / 180.0f32), safe_aspect,
-        safe_near, safe_far)
-    math3d.mat4.mul(proj, view_mat)
+    math3d.mat4.perspective_reversed_z_rh(safe_fov * (math3d.PI / 180.0f32), safe_aspect, safe_near,
+        safe_far)
 }
 
-fn write_camera_ubo_mat4(mut fe: FrameEncoderState, vp: math3d.Mat4) {
-    fe.camera_ubo_f32 = [
-        simd.extract(vp.x, 0),
-        simd.extract(vp.x, 1),
-        simd.extract(vp.x, 2),
-        simd.extract(vp.x, 3),
-        simd.extract(vp.y, 0),
-        simd.extract(vp.y, 1),
-        simd.extract(vp.y, 2),
-        simd.extract(vp.y, 3),
-        simd.extract(vp.z, 0),
-        simd.extract(vp.z, 1),
-        simd.extract(vp.z, 2),
-        simd.extract(vp.z, 3),
-        simd.extract(vp.w, 0),
-        simd.extract(vp.w, 1),
-        simd.extract(vp.w, 2),
-        simd.extract(vp.w, 3),
-    ]
-    list.clear(mut fe.camera_ubo_bytes)
-    for i in 0u64 .. 16u64 {
-        put_f32_le_within(mut fe.camera_ubo_bytes, fe.camera_ubo_f32[i])
+fn put_mat4(mut out: Bytes, m: math3d.Mat4) noalloc {
+    let cols: Inline[Simd[f32, 4], 4] = [m.x, m.y, m.z, m.w]
+    for i in 0u64 .. 4u64 {
+        let c = cols[i]
+        put_f32_le_within(mut out, simd.extract(c, 0))
+        put_f32_le_within(mut out, simd.extract(c, 1))
+        put_f32_le_within(mut out, simd.extract(c, 2))
+        put_f32_le_within(mut out, simd.extract(c, 3))
     }
 }
 
-// A6 Late-Latched Camera Update: overwrites ONLY the 64-byte view UBO (`camera_ubo_f32` and
-// `camera_ubo_bytes`) relative to the frame's fixed `cam_chunk_origin_m`, ready to pass straight
-// into `hgfx_frame_latch_and_submit` without re-encoding a single command byte! (`bound bytes 0`).
+fn put_basis(mut out: Bytes, v: math3d.Vec3, w: f32) noalloc {
+    put_f32_le_within(mut out, v.x)
+    put_f32_le_within(mut out, v.y)
+    put_f32_le_within(mut out, v.z)
+    put_f32_le_within(mut out, w)
+}
+
+fn write_camera(mut fe: FrameEncoderState, yaw: f32, pitch: f32, eye: math3d.Vec3) {
+    let (sy, cy) = std.float.sin_cos_f32(yaw)
+    let (sp, cp) = std.float.sin_cos_f32(std.float.clamp_f32(pitch, -1.55f32, 1.55f32))
+    let forward = math3d.vec3.new(cy * cp, sp, sy * cp)
+    let right = math3d.vec3.new(-sy, 0.0f32, cy)
+    let view_mat = math3d.mat4.look_at_rh(eye, math3d.vec3.add(eye, forward), math3d.vec3.unit_y())
+    let proj = camera_projection(fe.last_fov_y_deg, fe.last_aspect, fe.last_z_near, fe.last_z_far)
+    let vp = math3d.mat4.mul(proj, view_mat)
+    list.clear(mut fe.camera_ubo_bytes)
+    put_mat4(mut fe.camera_ubo_bytes, vp)
+    put_mat4(mut fe.camera_ubo_bytes, option.unwrap(math3d.mat4.inverse(vp)))
+    put_mat4(mut fe.camera_ubo_bytes, proj)
+    put_basis(mut fe.camera_ubo_bytes, right, 0.0f32)
+    put_basis(mut fe.camera_ubo_bytes, math3d.vec3.cross(right, forward), 0.0f32)
+    put_basis(mut fe.camera_ubo_bytes, forward, 0.0f32)
+    put_basis(mut fe.camera_ubo_bytes, eye, 1.0f32)
+    for i in 0u64 .. 64u64 {
+        fe.camera_ubo_f32[i] = float.from_bits32(list.word_le(fe.camera_ubo_bytes, i * 4u64))
+    }
+}
+
 pub fn latch_late_view(mut fe: FrameEncoderState, yaw_rad: f32, pitch_rad: f32,
     pos_m: math3d.Vec3) {
-    let cam_local = math3d.vec3.sub(pos_m, fe.cam_chunk_origin_m)
-    let vp = compute_reverse_z_view_proj(cam_local, yaw_rad, pitch_rad, fe.last_fov_y_deg,
-        fe.last_aspect, fe.last_z_near, fe.last_z_far)
-    write_camera_ubo_mat4(mut fe, vp)
+    let eye = math3d.vec3.sub(pos_m, fe.cam_chunk_origin_m)
+    write_camera(mut fe, yaw_rad, pitch_rad, eye)
     fe.late_latches += 1u64
+}
+
+fn write_frame(mut fe: FrameEncoderState, light: math3d.Vec3, scene: SceneBuffers) {
+    let r = math3d.vec3.normalize(math3d.vec3.cross(math3d.vec3.unit_y(), light))
+    let u = math3d.vec3.cross(light, r)
+    let center = math3d.vec3.new(64.0f32, 44.0f32, 64.0f32)
+    let origin = fe.cam_chunk_origin_m
+    let texel = 224.0f32 / 2048.0f32
+    let rx = float.round(math3d.vec3.dot(center, r) / texel) * texel
+    let uy = float.round(math3d.vec3.dot(center, u) / texel) * texel
+    // All current actor vertices lie in the model-local unit box. The sum of the
+    // transformed half-axis lengths bounds every animated orientation in that box.
+    let mut half_span = 128.0f32
+    let center_rel = math3d.vec3.sub(center, origin)
+    for i in 0u64 .. list.len(scene.instances) {
+        let model = scene.instances[i].model
+        let delta = math3d.vec3.sub(math3d.mat4.transform_point(model, math3d.vec3.zero()),
+            center_rel)
+        let z = float.abs(math3d.vec3.dot(delta, light))
+        let radius = math3d.vec3.length(
+            math3d.mat4.transform_direction(model, math3d.vec3.unit_x())) + math3d.vec3.length(
+            math3d.mat4.transform_direction(model, math3d.vec3.unit_y())) + math3d.vec3.length(
+            math3d.mat4.transform_direction(model, math3d.vec3.unit_z()))
+        if float.gt(z + radius, half_span) && float.le(float.abs(math3d.vec3.dot(delta, r)),
+            112.1f32 + radius) && float.le(float.abs(math3d.vec3.dot(delta, u)), 112.1f32 +
+            radius) {
+            half_span = float.ceil(z + radius)
+        }
+    }
+    let span = 2.0f32 * half_span
+    let m = math3d.mat4.from_cols(
+        math3d.vec4.new(r.x / 112.0f32, u.x / 112.0f32, -light.x / span, 0.0f32),
+        math3d.vec4.new(r.y / 112.0f32, u.y / 112.0f32, -light.y / span, 0.0f32),
+        math3d.vec4.new(r.z / 112.0f32, u.z / 112.0f32, -light.z / span, 0.0f32), math3d.vec4.new(
+        (math3d.vec3.dot(origin, r) - rx) / 112.0f32, (math3d.vec3.dot(origin, u) - uy) / 112.0f32,
+        0.5f32 - math3d.vec3.dot(math3d.vec3.sub(origin, center), light) / span, 1.0f32))
+    list.clear(mut fe.frame_bytes)
+    put_mat4(mut fe.frame_bytes, m)
+    put_basis(mut fe.frame_bytes, origin, fe.scene_time)
+    put_basis(mut fe.frame_bytes, light, span)
+    put_basis(mut fe.frame_bytes, math3d.vec3.new(1.0f32, 0.92f32, 0.78f32), 1.05f32)
+    put_basis(mut fe.frame_bytes, math3d.vec3.new(128.0f32, 1.0f32 / 2048.0f32, 0.5f32), 0.0014f32)
+    let ids: Inline[u32, 8] = [fe.res.shadow_tex_id, 0u32, fe.res.material_lut_buf_id,
+        fe.res.sdf_decal_atlas_tex_id, 0u32, fe.res.occupancy_buf_id, fe.res.roof_buf_id,
+        fe.res.decal_buf_id]
+    for i in 0u64 .. 8u64 {
+        put_u32_le_within(mut fe.frame_bytes, ids[i])
+    }
 }
 
 fn normalize_plane(p: Simd[f32, 4]) -> math3d.Vec4 noalloc {
@@ -794,6 +876,46 @@ fn clamp_scissor_u32(v: f32, hi: u32) -> u32 noalloc {
 // ---------------------------------------------------------------------------------------------
 // Complete Frame Encoder (`bound bytes 0`, Zero Heap Allocations per Frame)
 // ---------------------------------------------------------------------------------------------
+fn depth_band(mut buf: Bytes, w: u16, h: u16, lo: f32, hi: f32) noalloc {
+    let start = list.len(buf)
+    cmd_set_dynamic_state(mut buf, HGFX_DYN_VIEWPORT | HGFX_DYN_SCISSOR | HGFX_DYN_CULL_MODE |
+        HGFX_DYN_DEPTH_BIAS, 0.0f32, 0.0f32, float.from_int(w), float.from_int(h), 0i32, 0i32,
+        int.widen(w), int.widen(h), 0u32, 0.0f32)
+    buf[start + 2u64] = 56u8
+    put_f32_le_within(mut buf, lo)
+    put_f32_le_within(mut buf, hi)
+}
+
+fn bind_game(mut fe: FrameEncoderState, pso: u32, a: u32, b: u32, c: u32, mode: u32) {
+    cmd_bind_graphics(mut fe.cmd_buf, pso)
+    let words: Inline[u32, 8] = [fe.res.camera_ubo_buf_id, fe.res.frame_buf_id, a, b, c, mode,
+        fe.res.linear_sampler_id, 0u32]
+    list.clear(mut fe.push_scratch)
+    for i in 0u64 .. 8u64 {
+        put_u32_le_within(mut fe.push_scratch, words[i])
+    }
+    let _ = cmd_push_const(mut fe.cmd_buf, HGFX_STAGE_VERTEX | HGFX_STAGE_FRAGMENT, 0u8,
+        fe.push_scratch)
+}
+
+fn draw_actors(mut fe: FrameEncoderState, sb: SceneBuffers, pso: u32, mode: u32, soldiers: u32) {
+    let r = fe.res
+    bind_game(mut fe, pso, r.mesh_vertex_buf_id, r.instance_buf_id, 0u32, mode)
+    cmd_bind_index(mut fe.cmd_buf, fe.res.mesh_index_buf_id, 0u64, HGFX_INDEX_U16)
+    if soldiers > 0u32 {
+        cmd_draw_indexed(mut fe.cmd_buf, 96u32, soldiers, 0u32, 0i32, sb.soldier_first)
+    }
+    if sb.vehicle_count > 0u32 {
+        cmd_draw_indexed(mut fe.cmd_buf, 144u32, sb.vehicle_count, 96u32, 0i32, sb.vehicle_first)
+    }
+    if sb.rubble_count > 0u32 {
+        if mode == 0u32 {
+            bind_game(mut fe, pso, r.mesh_vertex_buf_id, r.instance_buf_id, 0u32, 3u32)
+        }
+        cmd_draw_indexed(mut fe.cmd_buf, 36u32, sb.rubble_count, 240u32, 0i32, sb.rubble_first)
+    }
+}
+
 pub fn encode_frame(
     mut fe: FrameEncoderState,
     pool: ChunkPagePool,
@@ -815,21 +937,41 @@ pub fn encode_frame(
     fe.last_z_near = cam.z_near
     fe.last_z_far = cam.z_far
     let cam_local = math3d.vec3.sub(cam.pos_m, fe.cam_chunk_origin_m)
-    let vp = compute_reverse_z_view_proj(cam_local, cam.yaw_rad, cam.pitch_rad, cam.fov_y_deg,
-        cam.aspect, cam.z_near, cam.z_far)
-    write_camera_ubo_mat4(mut fe, vp)
+    write_camera(mut fe, cam.yaw_rad, cam.pitch_rad, cam_local)
+    let light = math3d.vec3.normalize(math3d.vec3.new(0.48f32, 0.78f32, 0.40f32))
+    let (sun_count, overflow) = pool_emit_sun_block_descs_relative(pool, fe.cam_chunk, light,
+        mut fe.sun_blocks)
+    if overflow {
+        return 0u64
+    }
     let wide_deg = cam.fov_y_deg + cam.cull_widen_rad * (180.0f32 / math3d.PI) * 2.0f32
     let wide_vp = compute_reverse_z_view_proj(cam_local, cam.yaw_rad, cam.pitch_rad, wide_deg,
         cam.aspect, cam.z_near, cam.z_far)
     // 2. Build camera-chunk-relative voxel BlockDescs, 64 B instanced meshes & 80 B SDF decals.
     //    `hud_dl.vertices` (24 B/vert) passes straight through to `gfx@8f09127` with zero repack.
-    let block_count = pool_emit_block_descs_relative(pool, fe.cam_chunk, mut fe.block_desc_bytes)
+    let (block_count, camera_overflow) = emit_block_descs(pool, fe.cam_chunk, None,
+        mut fe.block_desc_bytes)
+    if camera_overflow {
+        return 0u64
+    }
     fe.block_count = block_count
     write_cull_uniforms(mut fe, wide_vp, cam_local, block_count)
     scene_begin_frame(mut sb)
     let _ = scene_pack_soldiers(mut sb, iv, fe.cam_chunk_origin_m)
+    let mut sun_soldiers = sb.soldier_count
+    if let Some(body) = fe.local_body {
+        if (int.widen(sun_soldiers) : u64) < MAX_SOLDIER_INSTANCES && body.life_state !=
+            game_rules.LIFE_DEAD {
+            if push_instance_checked(mut sb, soldier_instance(body, fe.cam_chunk_origin_m)) {
+                sun_soldiers += 1u32
+            }
+        }
+    }
     let _ = scene_pack_vehicles_and_rubble(mut sb, iv, fe.cam_chunk_origin_m)
-    let _ = scene_pack_viewmodel(mut sb, wpn, cam_local, cam.yaw_rad, cam.pitch_rad)
+    write_frame(mut fe, light, sb)
+    if fe.draw_viewmodel {
+        let _ = scene_pack_viewmodel(mut sb, wpn, math3d.vec3.zero(), 0.0f32, 0.0f32)
+    }
     let _ = scene_pack_sdf_decals(mut sb, layout, fe.cam_chunk_origin_m)
     scene_finalize_uploads(mut sb)
     fe.ui_vertex_count = hud_dl.vertex_count
@@ -862,7 +1004,18 @@ pub fn encode_frame(
         cmd_dispatch(mut fe.cmd_buf, groups_x, 1u32, 1u32)
         cmd_barrier(mut fe.cmd_buf, HGFX_BARRIER_COMPUTE_TO_DRAW, 0u32, 0u32, 0u32, 0u32)
     }
-    // 3b. Main 3D Forward Render Pass (A5: 4x MSAA memoryless color + reverse-Z D32 depth clear 0.0).
+    cmd_begin_render(mut fe.cmd_buf, r.shadow_tex_id, HGFX_TEX_ID_NONE, r.shadow_depth_id,
+        pack_render_flags(HGFX_LOAD_CLEAR, HGFX_STORE_STORE, HGFX_LOAD_CLEAR, HGFX_STORE_DONT_CARE,
+        1u32), 1.0f32, 1.0f32, 1.0f32, 1.0f32, 1.0f32, 2048u16, 2048u16)
+    depth_band(mut fe.cmd_buf, 2048u16, 2048u16, 0.0f32, 1.0f32)
+    if sun_count > 0u32 {
+        bind_game(mut fe, r.pso_voxel_sun, r.sun_blocks_buf_id, r.quad_pool_buf_id, 0u32, 1u32)
+        cmd_bind_index(mut fe.cmd_buf, r.quad_index_buf_id, 0u64, HGFX_INDEX_U16)
+        cmd_draw_indexed(mut fe.cmd_buf, 6u32, sun_count * 64u32, 0u32, 0i32, 0u32)
+    }
+    draw_actors(mut fe, sb, r.pso_mesh_sun, 1u32, sun_soldiers)
+    cmd_end_render(mut fe.cmd_buf)
+    cmd_barrier(mut fe.cmd_buf, HGFX_BARRIER_RENDER_TO_SAMPLED, 0u32, 0u32, 0u32, 0u32)
     let flags_3d = pack_render_flags(
         HGFX_LOAD_CLEAR,
         HGFX_STORE_RESOLVE,
@@ -885,93 +1038,30 @@ pub fn encode_frame(
         render_w,
         render_h,
     )
-    cmd_set_dynamic_state(
-        mut fe.cmd_buf,
-        HGFX_DYN_VIEWPORT | HGFX_DYN_SCISSOR | HGFX_DYN_CULL_MODE,
-        0.0f32,
-        0.0f32,
-        rw_f,
-        rh_f,
-        0i32,
-        0i32,
-        rw_u32,
-        rh_u32,
-        0u32,
-        0.0f32,
-    )
-    // Pass 1: P4 Paged Single Instanced Voxel Draw (`voxel_forward.slang`, `VoxelPush` 40 B:
-    // caller Industrial Works `palette_buf_id` @ 32 + `voxel_size = 0.5 m` @ 36).
-    let sun_x = 0.45f32
-    let sun_y = 0.80f32
-    let sun_z = 0.39f32
-    let ambient = 0.38f32
+    depth_band(mut fe.cmd_buf, render_w, render_h, 0.0f32, 0.009f32)
+    bind_game(mut fe, r.pso_sky, 0u32, 0u32, 0u32, 0u32)
+    cmd_bind_index(mut fe.cmd_buf, r.quad_index_buf_id, 0u64, HGFX_INDEX_U16)
+    cmd_draw_indexed(mut fe.cmd_buf, 3u32, 1u32, 0u32, 0i32, 0u32)
+    bind_game(mut fe, r.pso_clouds, r.clouds_buf_id, r.mesh_vertex_buf_id, 0u32, 0u32)
+    cmd_bind_index(mut fe.cmd_buf, r.mesh_index_buf_id, 0u64, HGFX_INDEX_U16)
+    cmd_draw_indexed(mut fe.cmd_buf, 36u32, 128u32, 240u32, 0i32, 0u32)
+    depth_band(mut fe.cmd_buf, render_w, render_h, 0.01f32, 0.88f32)
+    cmd_bind_index(mut fe.cmd_buf, r.quad_index_buf_id, 0u64, HGFX_INDEX_U16)
     if block_count > 0u32 {
-        cmd_bind_graphics(mut fe.cmd_buf, r.pso_voxel_opaque)
-        list.clear(mut fe.push_scratch)
-        put_u32_le_within(mut fe.push_scratch, r.visible_buf_id)
-        put_u32_le_within(mut fe.push_scratch, r.quad_pool_buf_id)
-        put_u32_le_within(mut fe.push_scratch, r.camera_ubo_buf_id)
-        put_u32_le_within(mut fe.push_scratch, r.camera_ubo_offset)
-        put_f32_le_within(mut fe.push_scratch, sun_x)
-        put_f32_le_within(mut fe.push_scratch, sun_y)
-        put_f32_le_within(mut fe.push_scratch, sun_z)
-        put_f32_le_within(mut fe.push_scratch, ambient)
-        put_u32_le_within(mut fe.push_scratch, r.material_lut_buf_id)
-        put_f32_le_within(mut fe.push_scratch, conquest_map.VOXEL_SIZE_M)
-        let _ = cmd_push_const(
-            mut fe.cmd_buf,
-            HGFX_STAGE_VERTEX | HGFX_STAGE_FRAGMENT,
-            0u8,
-            fe.push_scratch,
-        )
-        cmd_bind_index(mut fe.cmd_buf, r.quad_index_buf_id, 0u64, HGFX_INDEX_U16)
+        bind_game(mut fe, r.pso_voxel_opaque, r.visible_buf_id, r.quad_pool_buf_id,
+            r.sign_masks_buf_id, 0u32)
         cmd_draw_indexed_indirect(mut fe.cmd_buf, r.indirect_buf_id, 0u64, 1u32, 20u32)
     }
-    // Pass 2: Instanced Soldiers (up to 254), Vehicles, Box3D Rubble (up to 64), and Viewmodel
-    // emitted via `gfx@8f09127`'s `cmd_draw_mesh_instances` (`shaders/mesh_instanced.slang`).
-    if sb.soldier_count > 0u32 {
-        // Faceted low-poly soldier mesh slice (96 u16 indices = 192 B @ offset 0).
-        cmd_draw_mesh_instances(mut fe.cmd_buf, r.pso_instanced_mesh, r.mesh_vertex_buf_id,
-            r.instance_buf_id, r.camera_ubo_buf_id, r.camera_ubo_offset, r.mesh_index_buf_id, 0u64,
-            HGFX_INDEX_U16, 96u32, sb.soldier_count, sb.soldier_first, sun_x, sun_y, sun_z, ambient)
-    }
-    if sb.vehicle_count > 0u32 {
-        // Faceted vehicle mesh slice (144 u16 indices @ byte offset 192).
-        cmd_draw_mesh_instances(mut fe.cmd_buf, r.pso_instanced_mesh, r.mesh_vertex_buf_id,
-            r.instance_buf_id, r.camera_ubo_buf_id, r.camera_ubo_offset, r.mesh_index_buf_id,
-            192u64, HGFX_INDEX_U16, 144u32, sb.vehicle_count, sb.vehicle_first, sun_x, sun_y, sun_z,
-            ambient)
-    }
-    if sb.rubble_count > 0u32 {
-        // Box3D unit cube (36 u16 indices @ byte offset 480).
-        cmd_draw_mesh_instances(mut fe.cmd_buf, r.pso_instanced_mesh, r.mesh_vertex_buf_id,
-            r.instance_buf_id, r.camera_ubo_buf_id, r.camera_ubo_offset, r.mesh_index_buf_id,
-            480u64, HGFX_INDEX_U16, 36u32, sb.rubble_count, sb.rubble_first, sun_x, sun_y, sun_z,
-            ambient)
-    }
+    draw_actors(mut fe, sb, r.pso_instanced_mesh, 0u32, sb.soldier_count)
+    bind_game(mut fe, r.pso_water, 0u32, 0u32, 0u32, 0u32)
+    cmd_bind_index(mut fe.cmd_buf, r.quad_index_buf_id, 0u64, HGFX_INDEX_U16)
+    cmd_draw_indexed(mut fe.cmd_buf, 6u32, 1u32, 0u32, 0i32, 0u32)
     if sb.viewmodel_count > 0u32 {
-        // First-person weapon viewmodel (72 u16 indices @ byte offset 552).
-        cmd_draw_mesh_instances(mut fe.cmd_buf, r.pso_instanced_mesh, r.mesh_vertex_buf_id,
-            r.instance_buf_id, r.camera_ubo_buf_id, r.camera_ubo_offset, r.mesh_index_buf_id,
-            552u64, HGFX_INDEX_U16, 72u32, sb.viewmodel_count, sb.viewmodel_first, sun_x, sun_y,
-            sun_z, ambient)
-    }
-    // Pass 3: Projected SDF Stencil Decals (`HGFX_OP_DRAW_SDF_DECALS`, over memoryless depth).
-    if sb.decal_count > 0u32 {
-        cmd_draw_sdf_decals(
-            mut fe.cmd_buf,
-            r.pso_sdf_decal,
-            r.decal_buf_id,
-            r.sdf_decal_atlas_tex_id,
-            r.camera_ubo_buf_id,
-            r.camera_ubo_offset,
-            r.quad_index_buf_id,
-            0u32,
-            sb.decal_count,
-            1.0f32,
-            2.0f32,
-            r.linear_sampler_id,
-        )
+        depth_band(mut fe.cmd_buf, render_w, render_h, 0.90f32, 1.0f32)
+        bind_game(mut fe, r.pso_instanced_mesh, r.mesh_vertex_buf_id, r.instance_buf_id, 0u32, 2u32)
+        cmd_bind_index(mut fe.cmd_buf, r.mesh_index_buf_id, 0u64, HGFX_INDEX_U16)
+        cmd_draw_indexed(mut fe.cmd_buf, 72u32, sb.viewmodel_count, 276u32, 0i32,
+            sb.viewmodel_first)
     }
     cmd_end_render(mut fe.cmd_buf)
     // 3c. 2D `client_hud` `ui_im` Overlay Pass (`shaders/ui_im.slang`, `UiPush` 32 B).
@@ -1140,7 +1230,15 @@ pub fn validate_hgfx_stream(stream: Bytes) -> Result[StreamValidation, u32] noal
             in_render = true
             render_passes += 1u32
         } else if op == HGFX_OP_SET_DYNAMIC_STATE {
-            if sz != 48u64 {
+            if sz == 56u64 {
+                let mask: u32 = list.word_le(stream, pos + 4u64)
+                let lo = float.from_bits32(list.word_le(stream, pos + 48u64))
+                let hi = float.from_bits32(list.word_le(stream, pos + 52u64))
+                if mask & HGFX_DYN_VIEWPORT == 0u32 || !(float.ge(lo, 0.0f32) && float.le(lo, hi) &&
+                    float.le(hi, 1.0f32)) {
+                    return Error(VALIDATE_ERR_BAD_PKT_SIZE)
+                }
+            } else if sz != 48u64 {
                 return Error(VALIDATE_ERR_BAD_PKT_SIZE)
             }
         } else if op == HGFX_OP_BIND_INDEX {

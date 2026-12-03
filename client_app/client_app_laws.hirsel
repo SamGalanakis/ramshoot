@@ -10,26 +10,15 @@ fn require(ok: bool, message: String) -> Result[(), String] {
 }
 
 fn law_options() -> Options {
-    Options(remote: None, bots: 8u16, frames: Some(60u64), headless: true, null_audio: true)
-}
-
-fn read_pixels(mut gpu: Gpu, mut rgba: Bytes) -> Result[(), String] waits {
-    gfx_result(gfx.wait_idle(mut gpu.ctx))?
-    let Some(readback) = view gpu.targets.readback else {
-        return Error("the frame has no readback buffer")
-    }
-    gfx_result(gfx.download_u8(mut gpu.ctx, readback, 0u64, mut rgba))
+    Options(remote: None, bots: 8u16, frames: Some(60u64), headless: true, null_audio: true,
+        capture_dir: None)
 }
 
 fn render_readback(mut gpu: Gpu, pool: client_render.ChunkPagePool, cam: client_render.CameraParams,
     session: client_core.ClientSession, dl: ui_im.DrawList, clk: Clock, mut rgba: Bytes) -> Result[
     (), String] waits {
-    let now = host.mono_ns(clk)
-    require(gfx_result(gpu_begin(mut gpu, clk))?, "headless frame did not begin")?
-    gfx_result(gpu_encode(mut gpu, pool, cam, session.iv, session.predictor.current.weapon,
-        session.replica.map.layout, dl))?
-    gfx_result(gpu_submit(mut gpu, clk, cam.yaw_rad, cam.pitch_rad, cam.pos_m, now))?
-    read_pixels(mut gpu, mut rgba)
+    capture_frame(mut gpu, pool, cam, session.iv, session.predictor.current.weapon,
+        session.replica.map.layout, dl, clk, mut rgba)
 }
 
 @test
@@ -44,7 +33,7 @@ fn law_headless_render_swiss_works_and_hud(graphics: Foreign[gfx.Gfx], network: 
     seed_pages(mut pool, game.session.replica.map)?
     let mut gpu = gfx_result(new_gpu(graphics, LAW_WIDTH, LAW_HEIGHT, true, true, pool))?
     require(gpu.surface.backend_id == gfx.BACKEND_VULKAN, "test requires native headless Vulkan")?
-    gfx_result(gpu_upload_pages(mut gpu, pool))?
+    gfx_result(gpu_upload_pages(mut gpu, mut pool))?
     let mut hud = client_hud.new_hud_renderer()
     let map = game.session.replica.map.layout
     let cam = client_render.CameraParams(pos_m: math3d.vec3.new(12.0f32, 13.0f32, 60.0f32),
@@ -66,12 +55,12 @@ fn law_headless_render_swiss_works_and_hud(graphics: Foreign[gfx.Gfx], network: 
     for p in 0u64 .. w * h {
         let i = p * 4u64
         let rgba: u32 = list.word_le(world, i)
-        if rgba == client_render.pack_gfx_rgba8(216u8, 228u8, 238u8, 255u8) {
-            sky += 1u64
-        }
         let r = world[i]
         let g = world[i + 1u64]
         let b = world[i + 2u64]
+        if p / w < h / 2u64 && r > 80u8 && b > g && g > r && b - r > 15u8 {
+            sky += 1u64
+        }
         if r > g && g > b && r > 64u8 && b > 24u8 {
             warm += 1u64
         }
@@ -122,7 +111,7 @@ fn law_headless_live_udp_solo_60_frames(graphics: Foreign[gfx.Gfx], playback: Fo
         client_render.MAX_CHUNKS_TRACKED)
     seed_pages(mut pool, game.session.replica.map)?
     let mut gpu = gfx_result(new_gpu(graphics, LAW_WIDTH, LAW_HEIGHT, true, false, pool))?
-    gfx_result(gpu_upload_pages(mut gpu, pool))?
+    gfx_result(gpu_upload_pages(mut gpu, mut pool))?
     let initial_pages = gpu.uploaded_pages
     let initial_meshes = pool.total_remeshes
     let mut hud = client_hud.new_hud_renderer()
@@ -205,4 +194,138 @@ fn law_headless_live_udp_solo_60_frames(graphics: Foreign[gfx.Gfx], playback: Fo
     close_audio(take audio)
     close_match(take game)
     Ok(())
+}
+
+// A suspended half-metre cube casts onto the point the camera sees at screen center.
+// Its model is above the camera frustum. Only the light pass can darken this patch.
+@test
+fn law_world_shadow_and_stationary_output(graphics: Foreign[gfx.Gfx], clk: Clock, out: Stdout) ->
+    Result[(), String] waits {
+    let map = conquest_map.generate_riverfront_map(MAP_SEED)
+    let mut pool = client_render.new_chunk_page_pool(client_render.DEFAULT_PAGE_CAPACITY,
+        client_render.MAX_CHUNKS_TRACKED)
+    seed_pages(mut pool, map)?
+    let mut gpu = gfx_result(new_gpu(graphics, LAW_WIDTH, LAW_HEIGHT, true, true, pool))?
+    gfx_result(gpu_upload_pages(mut gpu, mut pool))?
+    gpu.encoder.draw_viewmodel = false
+    let hud = client_hud.new_hud_renderer()
+    let mut iv = client_core.new_interp_view()
+    let predictor = client_core.new_weapon_predictor(game_rules.CLASS_ENGINEER, 60u32)
+    let weapon = client_core.weapon_predictor_row(predictor)
+    let cam = client_render.CameraParams(pos_m: math3d.vec3.new(5.0f32, 7.0f32, 36.0f32),
+        yaw_rad: 0.0f32, pitch_rad: -math3d.PI / 4.0f32, fov_y_deg: 68.0f32, aspect: 16.0f32 /
+        9.0f32, z_near: 0.1f32, z_far: 256.0f32, cull_widen_rad: 0.10f32)
+    let mut rgba = client_audio.alloc_zero_bytes(640u64 * 360u64 * 4u64)
+    let mut lit: Bytes = list.new()
+    let mut shadow_sum = 0u64
+    let mut lit_sum = 0u64
+    iv.rubble[0].x = 8.0f32 + 6.0f32 * 0.48f32 / 0.78f32
+    iv.rubble[0].y = 10.0f32
+    iv.rubble[0].z = 36.0f32 + 6.0f32 * 0.40f32 / 0.78f32
+    iv.rubble[0].rotation = math3d.quat.identity()
+    iv.rubble[0].material = conquest_map.MAT_CONCRETE
+    for frame in 0u32 .. 3u32 {
+        iv.rubble[0].live = frame == 1u32
+        iv.rubble_count = if frame == 1u32 {
+            1u8
+        } else {
+            0u8
+        }
+        capture_frame(mut gpu, pool, cam, iv, weapon, map.layout, hud.ctx.draw_list, clk, mut rgba)?
+        let mut green = 0u64
+        for y in 177u64 .. 184u64 {
+            for x in 317u64 .. 324u64 {
+                green += int.widen(rgba[(y * 640u64 + x) * 4u64 + 1u64])
+            }
+        }
+        if frame == 0u32 {
+            lit_sum = green
+            list.append(mut lit, rgba)
+        } else if frame == 1u32 {
+            shadow_sum = green
+        } else {
+            require(lit == rgba, "removing the caster must restore every paused output pixel")?
+        }
+    }
+    let mut line = string.with_capacity(100u64)
+    string.push(mut line, "receiver green, lit / occluded (49 pixels): ")
+    string.push_u64(mut line, lit_sum)
+    string.push(mut line, " / ")
+    string.push_u64(mut line, shadow_sum)
+    string.push(mut line, "\n")
+    let _ = stdout.write(out, line)
+    require(lit_sum > 49u64 * 70u64 && shadow_sum * 4u64 < lit_sum * 3u64 && shadow_sum > 49u64 *
+        16u64, "an offscreen caster must block sun while preserving indirect light")
+}
+
+// Exercise the painted bridge and water on the same captured frames. The glyph ROI
+// straddles both paint and steel. Changing wave phase leaves that entire sign fixed.
+@test
+fn law_rivet_glints_move_and_paint_leaves_with_steel(graphics: Foreign[gfx.Gfx], clk: Clock) ->
+    Result[(), String] waits {
+    let mut map = conquest_map.generate_riverfront_map(MAP_SEED ^ 2u64)
+    let mut pool = client_render.new_chunk_page_pool(client_render.DEFAULT_PAGE_CAPACITY,
+        client_render.MAX_CHUNKS_TRACKED)
+    seed_pages(mut pool, map)?
+    let mut gpu = gfx_result(new_gpu(graphics, LAW_WIDTH, LAW_HEIGHT, true, true, pool))?
+    gfx_result(gpu_upload_pages(mut gpu, mut pool))?
+    gpu.encoder.draw_viewmodel = false
+    let hud = client_hud.new_hud_renderer()
+    let iv = client_core.new_interp_view()
+    let predictor = client_core.new_weapon_predictor(game_rules.CLASS_ENGINEER, 60u32)
+    let weapon = client_core.weapon_predictor_row(predictor)
+    let (cam, _) = hero_camera(1u32)
+    let mut before = client_audio.alloc_zero_bytes(640u64 * 360u64 * 4u64)
+    let mut after = client_audio.alloc_zero_bytes(list.len(before))
+    gpu.encoder.scene_time = 2.0f32
+    capture_frame(mut gpu, pool, cam, iv, weapon, map.layout, hud.ctx.draw_list, clk, mut before)?
+    gpu.encoder.scene_time += 0.125f32
+    capture_frame(mut gpu, pool, cam, iv, weapon, map.layout, hud.ctx.draw_list, clk, mut after)?
+    let mut changed_water = 0u32
+    for y in 326u64 .. 356u64 {
+        for x in 248u64 .. 448u64 {
+            let at = (y * 640u64 + x) * 4u64
+            let a: i32 = int.widen(before[at])
+            let b: i32 = int.widen(after[at])
+            if a > b + 8i32 || b > a + 8i32 {
+                changed_water += 1u32
+            }
+        }
+    }
+    require(changed_water > 600u32, "wave phase should move high-contrast water highlights")?
+    let mut ink = 0u32
+    for y in 62u64 .. 73u64 {
+        for x in 250u64 .. 287u64 {
+            let at = (y * 640u64 + x) * 4u64
+            require((list.word_le(before, at) : u32) == (list.word_le(after, at) : u32),
+                "moving ripples changed the bridge")?
+            if before[at + 1u64] > 95u8 {
+                ink += 1u32
+            }
+        }
+    }
+    require(ink > 30u32 && ink < 370u32,
+        "expected both cream paint and red steel in the bridge ROI")?
+    let cut = voxel.carve_box(mut map.world, 115i32, 21i32, 116i32, 119i32, 25i32, 127i32)
+    require(cut > 0u32, "bridge carve must hit its sign support")?
+    let _ = client_render.pool_begin_frame(mut pool)
+    require(client_render.pool_mesh_chunk(mut pool, map.world,
+        voxel.ChunkCoord(x: 3i32, y: 0i32, z: 3i32), map.mats, false),
+        "carved bridge did not remesh")?
+    require(!client_render.pool_l0_is_solid(pool, 116i32, 23i32, 121i32) &&
+        client_render.pool_roof_height(pool, 116i32, 121i32) < 22u8,
+        "cosmetic roof and L0 must reflect the missing steel")?
+    gfx_result(gpu_upload_pages(mut gpu, mut pool))?
+    capture_frame(mut gpu, pool, cam, iv, weapon, map.layout, hud.ctx.draw_list, clk, mut after)?
+    let mut removed = 0u32
+    for y in 62u64 .. 73u64 {
+        for x in 250u64 .. 287u64 {
+            let at = (y * 640u64 + x) * 4u64
+            if before[at + 1u64] > 95u8 && (list.word_le(before, at) : u32) != (list.word_le(after,
+                at) : u32) {
+                removed += 1u32
+            }
+        }
+    }
+    require(removed * 10u32 >= ink * 9u32, "paint remained after its supporting steel was carved")
 }

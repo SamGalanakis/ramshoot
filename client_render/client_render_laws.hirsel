@@ -420,29 +420,64 @@ fn law_2_full_254p_scene_60_frames_zero_alloc_and_late_latch(out: Stdout) -> Res
         let Ok(sv) = validate_hgfx_stream(fe.cmd_buf) else {
             return Error("encoded frame failed hgfx_cmd_decode validation")
         }
-        require(sv.render_passes == 2u32, "frame must emit 3D forward pass + 2D HUD overlay pass")?
+        require(sv.render_passes == 3u32, "frame must emit the sun, world and HUD passes")?
         let mut offset = 0u64
         let mut saw_resolve = false
+        let mut saw_sun = false
+        let mut published = false
+        let mut bands = 0u32
+        let mut paint_bound = false
+        let mut last_pso = 0u32
         while offset < cmd_len {
             let opcode: u16 = list.word_le(fe.cmd_buf, offset)
             let size: u16 = list.word_le(fe.cmd_buf, offset + 2u64)
             if opcode == HGFX_OP_BEGIN_RENDER {
                 let color_tex: u32 = list.word_le(fe.cmd_buf, offset + 4u64)
                 let resolve_tex: u32 = list.word_le(fe.cmd_buf, offset + 8u64)
-                if saw_resolve {
+                if !saw_sun {
+                    require(color_tex == resources.shadow_tex_id && resolve_tex ==
+                        HGFX_TEX_ID_NONE && (list.word_le(fe.cmd_buf, offset + 12u64) : u32) ==
+                        resources.shadow_depth_id,
+                        "first pass must render sun depth into the sampled shadow map")?
+                    saw_sun = true
+                } else if saw_resolve {
                     require(color_tex == offscreen_tex_id && resolve_tex == HGFX_TEX_ID_NONE,
                         "HUD must draw directly into the offscreen resolve target")?
                 } else {
-                    require(color_tex == resources.msaa_color_tex_id && resolve_tex ==
+                    require(published && color_tex == resources.msaa_color_tex_id && resolve_tex ==
                         offscreen_tex_id, "3D pass must resolve into the offscreen target")?
                     saw_resolve = true
                 }
             }
+            if opcode == HGFX_OP_BARRIER && (list.word_le(fe.cmd_buf, offset + 4u64) : u32) ==
+                HGFX_BARRIER_RENDER_TO_SAMPLED {
+                published = saw_sun && !saw_resolve
+            }
+            if opcode == HGFX_OP_SET_DYNAMIC_STATE && size == 56u16 {
+                let lo: u32 = list.word_le(fe.cmd_buf, offset + 48u64)
+                let hi: u32 = list.word_le(fe.cmd_buf, offset + 52u64)
+                let expected_lo: Inline[f32, 4] = [0.0f32, 0.0f32, 0.01f32, 0.90f32]
+                let expected_hi: Inline[f32, 4] = [1.0f32, 0.009f32, 0.88f32, 1.0f32]
+                let i: u64 = int.widen(bands)
+                require(i < 4u64 && lo == float.to_bits32(expected_lo[i]) && hi == float.to_bits32(
+                    expected_hi[i]),
+                    "sun, cloud, world and viewmodel viewport bands must be ordered and disjoint")?
+                bands += 1u32
+            }
+            if opcode == HGFX_OP_BIND_GRAPHICS {
+                last_pso = list.word_le(fe.cmd_buf, offset + 4u64)
+            }
+            if opcode == HGFX_OP_PUSH_CONST && last_pso == resources.pso_voxel_opaque {
+                paint_bound = size == 40u16 && (list.word_le(fe.cmd_buf, offset + 24u64) : u32) ==
+                    resources.sign_masks_buf_id
+            }
             offset += int.widen(size)
         }
+        require(bands == 4u32, "expected four viewport depth ranges")?
         require(sv.dispatches == 1u32 && sv.draws_indirect == 1u32,
             "frame must emit P4 compute cull dispatch + paged indirect voxel draw")?
-        require(sv.sdf_decal_draws == 1u32 && sv.sdf_decals_total == 16u32,
+        require(sv.sdf_decal_draws == 0u32 && paint_bound && sb.decal_count == 16u32 &&
+            (list.word_le(fe.frame_bytes, 156u64) : u32) == resources.decal_buf_id,
             "frame must emit all 16 SWISS WORKS / RIVET FIELD SDF stencil decals")?
         require(sv.draws_indexed >= 5u32,
             "frame must emit instanced draws (soldiers/vehicles/rubble/viewmodel) + HUD draws")?
@@ -503,7 +538,7 @@ fn law_2_full_254p_scene_60_frames_zero_alloc_and_late_latch(out: Stdout) -> Res
             for di in 0u64 .. list.len(sb.decals) {
                 require(decal_is_finite(sb.decals[di]), "SDF decal has NaN/Inf")?
             }
-            for ci in 0u64 .. 16u64 {
+            for ci in 0u64 .. 64u64 {
                 require(std.float.is_finite_f32(fe.camera_ubo_f32[ci]), "camera UBO has NaN/Inf")?
             }
         }
@@ -796,7 +831,7 @@ fn law_3_determinism_and_hgfx_abi_byte_layout_pin() -> Result[(), String] {
     let _ = encode_frame(mut fe_a, pool_a, mut sb_a, cam, iv_a, wpn_a, map_a.layout,
         hud_ra.ctx.draw_list, 1920u16, 1080u16)
     require(list.len(fe_a.camera_ubo_bytes) == CAMERA_UBO_BYTES,
-        "CameraUbo must be exactly 64 bytes")?
+        "CameraUbo must be exactly 256 bytes")?
     require(list.len(fe_a.cull_ubo_bytes) == CULL_UBO_BYTES,
         "CullUniforms must be exactly 128 bytes")?
     let blk_cnt64: u64 = int.widen(fe_a.block_count)

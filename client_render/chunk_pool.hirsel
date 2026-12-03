@@ -42,6 +42,30 @@ pub const MATERIAL_LUT_ENTRIES: u64 = 16u64
 
 pub const MATERIAL_LUT_ENTRY_WORDS: u64 = 1u64
 
+pub const MATERIAL_LUT_ENTRY_BYTES: u64 = 16u64
+
+pub const MATERIAL_LUT_BYTES: u64 = 256u64
+
+// Client-only 512 KiB dense L0 occupancy mirror (8x2x8 = 128 chunks x 1024 u32 words)
+// and 64 KiB packed roof heights (256x256 xz columns, 1 byte per column = highest solid y + 1).
+pub const OCC_L0_CHUNKS: u64 = 128u64
+
+pub const OCC_L0_WORDS: u64 = 131072u64
+
+pub const OCC_L0_BYTES: u64 = 524288u64
+
+pub const ROOF_HEIGHTS_BYTES: u64 = 65536u64
+
+pub const ROOF_COLS_COUNT: u64 = 64u64
+
+pub const MAT_FLAG_CONCRETE: u32 = 1u32
+
+pub const MAT_FLAG_BRICK: u32 = 2u32
+
+pub const MAT_FLAG_STEEL: u32 = 4u32
+
+pub const MAT_FLAG_GROUND: u32 = 8u32
+
 pub const INVALID_PAGE: u32 = 0xFFFFFFFFu32
 
 // ---------------------------------------------------------------------------------------------
@@ -142,9 +166,10 @@ pub type MaterialLut {
     // Baked 4-level voxel AO curve matching `common.slang` (`0.25 + 0.25 * ao_val`).
     ao_curve: Inline[f32, 4],
     cool_shadow_rgb: math3d.Vec3,
-    // Packed 16 x 1 = 16 u32 RGBA8 words (64 bytes, `material_id * 4`) matching `gfx@8f09127`
-    // `VoxelPush.palette_buf_id` (`docs/layouts.md#voxel-push`).
+    // Packed 16 x 1 = 16 u32 RGBA8 words (64 bytes, `material_id * 4`).
     gpu_words: List[u32],
+    // Packed 16 x 16 B = 256 B `MaterialEntry16` table (base_rgba8, bounce_rgba8, roughness, flags).
+    gpu_palette_bytes: Bytes,
 }
 
 fn srgb_u8_to_f32(v: u32) -> f32 noalloc {
@@ -179,25 +204,48 @@ fn material_roughness(mat: u8) -> f32 noalloc {
     }
 }
 
+fn material_family_flags(mat: u8) -> u32 noalloc {
+    if mat == conquest_map.MAT_CONCRETE {
+        MAT_FLAG_CONCRETE
+    } else if mat == conquest_map.MAT_BRICK {
+        MAT_FLAG_BRICK
+    } else if mat == conquest_map.MAT_STEEL || mat == conquest_map.MAT_SIGNAL_RED_STEEL || mat ==
+        conquest_map.MAT_COBALT_WALKWAY {
+        MAT_FLAG_STEEL
+    } else if mat == conquest_map.MAT_GROUND || mat == conquest_map.MAT_ASPHALT {
+        MAT_FLAG_GROUND
+    } else {
+        0u32
+    }
+}
+
 pub fn build_industrial_works_material_lut() -> MaterialLut {
     // Cool Nordic daylight shadow tint contrasting sunlit WarmConcrete.
     let cool_shadow = math3d.vec3.new(0.68f32, 0.75f32, 0.88f32)
+    let bounce_rgba8 = pack_gfx_rgba8(107u8, 92u8, 77u8, 255u8)
     let mut entries: Inline[MaterialLutEntry, 16] = [make_lut_entry(gfx_warm_concrete(),
         cool_shadow, 0.85f32); 16]
     let mut gpu_words: List[u32] = list.with_capacity(MATERIAL_LUT_ENTRIES *
         MATERIAL_LUT_ENTRY_WORDS)
+    let mut gpu_palette_bytes: Bytes = list.with_capacity(MATERIAL_LUT_BYTES)
     for i in 0u64 .. MATERIAL_LUT_ENTRIES {
         let mat: u8 = int.truncate(i)
         let rgba8 = material_gfx_rgba8(mat)
-        let e = make_lut_entry(rgba8, cool_shadow, material_roughness(mat))
+        let rough = material_roughness(mat)
+        let e = make_lut_entry(rgba8, cool_shadow, rough)
         entries[i] = e
         list.push(mut gpu_words, rgba8)
+        put_u32_le_within(mut gpu_palette_bytes, rgba8)
+        put_u32_le_within(mut gpu_palette_bytes, bounce_rgba8)
+        put_f32_le_within(mut gpu_palette_bytes, rough)
+        put_u32_le_within(mut gpu_palette_bytes, material_family_flags(mat))
     }
     MaterialLut(
         entries: entries,
         ao_curve: [0.25f32, 0.50f32, 0.75f32, 1.00f32],
         cool_shadow_rgb: cool_shadow,
         gpu_words: take gpu_words,
+        gpu_palette_bytes: take gpu_palette_bytes,
     )
 }
 
@@ -265,6 +313,13 @@ pub type ChunkPagePool {
     quad4_spans: List[PageUploadSpan],
     // Industrial Works material LUT.
     material_lut: MaterialLut,
+    // Client-only 512 KiB dense L0 occupancy mirror + 64 KiB packed roof heights (zero-alloc sync).
+    occ_l0_words: List[u32],
+    roof_heights: Bytes,
+    dirty_occ_chunks: Inline[bool, 128],
+    dirty_roof_cols: Inline[bool, 64],
+    cosmetic_dirty: bool,
+    upload_roof_cols: Inline[bool, 64],
 }
 
 fn empty_chunk_pool_slot() -> ChunkPoolSlot noalloc {
@@ -310,6 +365,10 @@ pub fn new_chunk_page_pool(page_capacity: u32, max_chunks: u64) -> ChunkPagePool
     // Preallocate staging words for up to `MAX_UPLOAD_SPANS_PER_FRAME` pages per frame.
     let upload_words_cap = MAX_UPLOAD_SPANS_PER_FRAME * WORDS_PER_PAGE
     let quad4_words_cap = MAX_UPLOAD_SPANS_PER_FRAME * QUADS_PER_PAGE
+    let mut occ_l0_words: List[u32] = list.with_capacity(OCC_L0_WORDS)
+    list.fill(mut occ_l0_words, OCC_L0_WORDS, 0u32)
+    let mut roof_heights: Bytes = list.with_capacity(ROOF_HEIGHTS_BYTES)
+    list.fill(mut roof_heights, ROOF_HEIGHTS_BYTES, 0u8)
     ChunkPagePool(
         page_capacity: cap,
         max_chunks: chunks_cap,
@@ -333,6 +392,12 @@ pub fn new_chunk_page_pool(page_capacity: u32, max_chunks: u64) -> ChunkPagePool
         upload_spans: list.with_capacity(MAX_UPLOAD_SPANS_PER_FRAME),
         quad4_spans: list.with_capacity(MAX_UPLOAD_SPANS_PER_FRAME),
         material_lut: build_industrial_works_material_lut(),
+        occ_l0_words: take occ_l0_words,
+        roof_heights: take roof_heights,
+        dirty_occ_chunks: [false; 128],
+        dirty_roof_cols: [false; 64],
+        cosmetic_dirty: false,
+        upload_roof_cols: [false; 64],
     )
 }
 
@@ -412,10 +477,141 @@ fn pool_slot_index(w: voxel.World, coord: voxel.ChunkCoord, max_chunks: u64) -> 
     None
 }
 
+// Updates the client-only 512 KiB L0 occupancy mirror for `coord` (zero-alloc) and marks its
+// 32x32 vertical column block dirty for deduplicated roof-height rebuild.
+fn pool_sync_chunk_l0(mut pool: ChunkPagePool, w: voxel.World, coord: voxel.ChunkCoord,
+    slot_idx: u64) noalloc {
+    if coord.x < 0i32 || coord.x >= conquest_map.MAP_CHUNKS_X || coord.y < 0i32 || coord.y >=
+        conquest_map.MAP_CHUNKS_Y || coord.z < 0i32 || coord.z >= conquest_map.MAP_CHUNKS_Z {
+        return
+    }
+    let cx: u64 = int.widen((int.truncate(coord.x) : u32))
+    let cy: u64 = int.widen((int.truncate(coord.y) : u32))
+    let cz: u64 = int.widen((int.truncate(coord.z) : u32))
+    let chunk_idx = cx + 8u64 * (cy + 2u64 * cz)
+    let dst_base = chunk_idx * voxel.CHUNK_COLS
+    let c = view w.chunks[slot_idx]
+    if c.homogeneous_mat != voxel.HOMO_MIXED {
+        let fill_word: u32 = if c.homogeneous_mat == voxel.HOMO_AIR {
+            0u32
+        } else {
+            0xFFFFFFFFu32
+        }
+        for col in 0u64 .. voxel.CHUNK_COLS {
+            pool.occ_l0_words[dst_base + col] = fill_word
+        }
+    } else {
+        for col in 0u64 .. voxel.CHUNK_COLS {
+            pool.occ_l0_words[dst_base + col] = c.occ_l0[col]
+        }
+    }
+    pool.dirty_occ_chunks[chunk_idx] = true
+    pool.dirty_roof_cols[cz * 8u64 + cx] = true
+    pool.cosmetic_dirty = true
+}
+
+// Rebuilds 32x32 column roof heights (highest solid y + 1, 0 for air) across both vertical chunks
+// for every dirty (cx, cz) chunk column (deduplicated, strictly `noalloc` / `bound bytes 0`).
+pub fn pool_rebuild_dirty_roofs(mut pool: ChunkPagePool) noalloc {
+    for cz in 0u64 .. 8u64 {
+        for cx in 0u64 .. 8u64 {
+            let col_idx = cz * 8u64 + cx
+            if !pool.dirty_roof_cols[col_idx] {
+                continue
+            }
+            pool.upload_roof_cols[col_idx] = true
+            pool.dirty_roof_cols[col_idx] = false
+            let c0_base = (cx + 8u64 * (0u64 + 2u64 * cz)) * voxel.CHUNK_COLS
+            let c1_base = (cx + 8u64 * (1u64 + 2u64 * cz)) * voxel.CHUNK_COLS
+            let wx0 = cx * 32u64
+            let wz0 = cz * 32u64
+            for lx in 0u64 .. 32u64 {
+                let wx = wx0 + lx
+                let mut rem: u32 = 0xFFFFFFFFu32
+                // Scan top chunk (cy = 1, y = 63 down to 32).
+                let mut ly: u64 = 32u64
+                while ly > 0u64 && rem != 0u32 {
+                    ly -= 1u64
+                    let bits = pool.occ_l0_words[c1_base + ((ly << 5u64) | lx)]
+                    let mut hit = bits & rem
+                    if hit != 0u32 {
+                        let h_val: u8 = int.truncate(33u64 + ly)
+                        rem &= ~hit
+                        while hit != 0u32 {
+                            let lz: u64 = int.widen(int.trailing_zeros(hit))
+                            pool.roof_heights[(wz0 + lz) * 256u64 + wx] = h_val
+                            hit &= hit - 1u32
+                        }
+                    }
+                }
+                // Scan bottom chunk (cy = 0, y = 31 down to 0).
+                ly = 32u64
+                while ly > 0u64 && rem != 0u32 {
+                    ly -= 1u64
+                    let bits = pool.occ_l0_words[c0_base + ((ly << 5u64) | lx)]
+                    let mut hit = bits & rem
+                    if hit != 0u32 {
+                        let h_val: u8 = int.truncate(1u64 + ly)
+                        rem &= ~hit
+                        while hit != 0u32 {
+                            let lz: u64 = int.widen(int.trailing_zeros(hit))
+                            pool.roof_heights[(wz0 + lz) * 256u64 + wx] = h_val
+                            hit &= hit - 1u32
+                        }
+                    }
+                }
+                // Any remaining bits in this x-column are completely open air (roof height = 0).
+                while rem != 0u32 {
+                    let lz: u64 = int.widen(int.trailing_zeros(rem))
+                    pool.roof_heights[(wz0 + lz) * 256u64 + wx] = 0u8
+                    rem &= rem - 1u32
+                }
+            }
+        }
+    }
+}
+
+pub fn pool_clear_cosmetic_dirty(mut pool: ChunkPagePool) noalloc {
+    for i in 0u64 .. OCC_L0_CHUNKS {
+        pool.dirty_occ_chunks[i] = false
+    }
+    pool.upload_roof_cols = [false; 64]
+    pool.cosmetic_dirty = false
+}
+
+pub fn pool_l0_is_solid(pool: ChunkPagePool, wx: i32, wy: i32, wz: i32) -> bool noalloc {
+    if wx < 0i32 || wx >= conquest_map.MAP_SIZE_X || wy < 0i32 || wy >= conquest_map.MAP_SIZE_Y ||
+        wz < 0i32 || wz >= conquest_map.MAP_SIZE_Z {
+        return false
+    }
+    let ux: u64 = int.widen((int.truncate(wx) : u32))
+    let uy: u64 = int.widen((int.truncate(wy) : u32))
+    let uz: u64 = int.widen((int.truncate(wz) : u32))
+    let cx = ux >> 5u64
+    let cy = uy >> 5u64
+    let cz = uz >> 5u64
+    let lx = ux & 31u64
+    let ly = uy & 31u64
+    let lz: u32 = int.truncate(uz & 31u64)
+    let chunk_idx = cx + 8u64 * (cy + 2u64 * cz)
+    let word = pool.occ_l0_words[(chunk_idx << 10u64) | (ly << 5u64) | lx]
+    ((word >> lz) & 1u32) != 0u32
+}
+
+pub fn pool_roof_height(pool: ChunkPagePool, wx: i32, wz: i32) -> u8 noalloc {
+    if wx < 0i32 || wx >= conquest_map.MAP_SIZE_X || wz < 0i32 || wz >= conquest_map.MAP_SIZE_Z {
+        return 0u8
+    }
+    let ux: u64 = int.widen((int.truncate(wx) : u32))
+    let uz: u64 = int.widen((int.truncate(wz) : u32))
+    pool.roof_heights[uz * 256u64 + ux]
+}
+
 // Meshes `coord` with `hirsel.ai/voxel`'s binary greedy mesher (`Quad8` + optional `Quad4`)
 // strictly inside `bound bytes 0`, retires any prior pages into the 3-frame retire ring,
-// allocates fresh 4 KiB pages from the O(1) free-stack, and appends `hgfx_upload_u32` spans.
-pub fn pool_mesh_chunk(
+// allocates fresh 4 KiB pages from the O(1) free-stack, syncs the client L0 occupancy mirror,
+// and appends `hgfx_upload_u32` spans.
+fn pool_mesh_chunk_core(
     mut pool: ChunkPagePool,
     w: voxel.World,
     coord: voxel.ChunkCoord,
@@ -425,6 +621,8 @@ pub fn pool_mesh_chunk(
     let Some(slot_idx) = pool_slot_index(w, coord, pool.max_chunks) else {
         return false
     }
+    // 0. Keep client-only 512 KiB L0 occupancy mirror at the exact same revision as remeshed pages.
+    pool_sync_chunk_l0(mut pool, w, coord, slot_idx)
     // 1. Run binary greedy mesher strictly inside preallocated scratch & output (`bound bytes 0`).
     voxel.mesh_world_chunk(w, coord, mats, emit_quad4, mut pool.mesher_scratch, mut pool.mesh_out)
     pool.total_remeshes += 1u64
@@ -533,6 +731,20 @@ pub fn pool_mesh_chunk(
     true
 }
 
+pub fn pool_mesh_chunk(
+    mut pool: ChunkPagePool,
+    w: voxel.World,
+    coord: voxel.ChunkCoord,
+    mats: voxel.MaterialTable,
+    emit_quad4: bool,
+) -> bool {
+    let ok = pool_mesh_chunk_core(mut pool, w, coord, mats, emit_quad4)
+    if ok {
+        pool_rebuild_dirty_roofs(mut pool)
+    }
+    ok
+}
+
 // Meshes every chunk currently present in `w` into the 4 KiB page pool.
 pub fn pool_mesh_all_world_chunks(
     mut pool: ChunkPagePool,
@@ -544,10 +756,11 @@ pub fn pool_mesh_all_world_chunks(
     let mut meshed: u32 = 0u32
     for i in 0u64 .. n {
         let coord = w.coords[i]
-        if pool_mesh_chunk(mut pool, w, coord, mats, emit_quad4) {
+        if pool_mesh_chunk_core(mut pool, w, coord, mats, emit_quad4) {
             meshed += 1u32
         }
     }
+    pool_rebuild_dirty_roofs(mut pool)
     meshed
 }
 
@@ -565,9 +778,12 @@ pub fn pool_drain_destruction_dirty(
         let Some(coord) = conquest_map.pop_dirty_chunk(mut d) else {
             break
         }
-        if pool_mesh_chunk(mut pool, w, coord, mats, emit_quad4) {
+        if pool_mesh_chunk_core(mut pool, w, coord, mats, emit_quad4) {
             remeshed += 1u32
         }
+    }
+    if remeshed > 0u32 {
+        pool_rebuild_dirty_roofs(mut pool)
     }
     remeshed
 }
@@ -584,9 +800,12 @@ pub fn pool_drain_replica_dirty(
         let Some(coord) = client_core.replica_pop_dirty_chunk(mut replica) else {
             break
         }
-        if pool_mesh_chunk(mut pool, replica.map.world, coord, replica.map.mats, emit_quad4) {
+        if pool_mesh_chunk_core(mut pool, replica.map.world, coord, replica.map.mats, emit_quad4) {
             remeshed += 1u32
         }
+    }
+    if remeshed > 0u32 {
+        pool_rebuild_dirty_roofs(mut pool)
     }
     remeshed
 }
@@ -617,11 +836,18 @@ fn put_f32_le_within(mut out: Bytes, v: f32) noalloc {
     put_u32_le_within(mut out, float.to_bits32(v))
 }
 
-pub fn pool_emit_block_descs_relative(
+pub fn pool_emit_block_descs_relative(pool: ChunkPagePool, cam_chunk: voxel.ChunkCoord,
+    mut out_bytes: Bytes) -> u32 {
+    let (count, _) = emit_block_descs(pool, cam_chunk, None, mut out_bytes)
+    count
+}
+
+fn emit_block_descs(
     pool: ChunkPagePool,
     cam_chunk: voxel.ChunkCoord,
+    sun: Option[math3d.Vec3],
     mut out_bytes: Bytes,
-) -> u32 {
+) -> (u32, bool) {
     list.clear(mut out_bytes)
     let mut blocks: u32 = 0u32
     let n_chunks = list.len(pool.chunks)
@@ -644,6 +870,11 @@ pub fn pool_emit_block_descs_relative(
         // Emit 1..64 quad blocks per face bucket so GPU backface culling in `cs_voxel_cull` works
         // per face direction while honoring 4 KiB page boundaries.
         for dir in 0u64 .. 6u64 {
+            if let Some(light) = sun {
+                if !dir_faces_sun(dir, light) {
+                    continue
+                }
+            }
             let f_count = slot.face_count[dir]
             if f_count == 0u32 {
                 continue
@@ -666,7 +897,7 @@ pub fn pool_emit_block_descs_relative(
             let mut local_off: u32 = 0u32
             while local_off < f_count {
                 if list.len(out_bytes) + BLOCK_DESC_BYTES > list.capacity(out_bytes) {
-                    return blocks
+                    return (blocks, true)
                 }
                 let chunk_q_idx = f_begin + local_off
                 let page_slot: u64 = int.widen(chunk_q_idx / 512u32)
@@ -704,7 +935,34 @@ pub fn pool_emit_block_descs_relative(
             }
         }
     }
-    blocks
+    (blocks, false)
+}
+
+fn dir_faces_sun(dir: u64, sun_dir: math3d.Vec3) -> bool noalloc {
+    if dir == 0u64 {
+        float.gt(sun_dir.y, 0.0f32)
+    } else if dir == 1u64 {
+        float.lt(sun_dir.y, 0.0f32)
+    } else if dir == 2u64 {
+        float.gt(sun_dir.x, 0.0f32)
+    } else if dir == 3u64 {
+        float.lt(sun_dir.x, 0.0f32)
+    } else if dir == 4u64 {
+        float.gt(sun_dir.z, 0.0f32)
+    } else {
+        float.lt(sun_dir.z, 0.0f32)
+    }
+}
+
+// Emits camera-independent sun-facing 48-byte `BlockDesc`s from ALL resident chunks so offscreen
+// buildings still cast shadows into the 2048^2 directional sun map. Returns `(count, overflowed)`.
+pub fn pool_emit_sun_block_descs_relative(
+    pool: ChunkPagePool,
+    cam_chunk: voxel.ChunkCoord,
+    sun_dir: math3d.Vec3,
+    mut out_bytes: Bytes,
+) -> (u32, bool) {
+    emit_block_descs(pool, cam_chunk, Some(sun_dir), mut out_bytes)
 }
 
 // ---------------------------------------------------------------------------------------------
