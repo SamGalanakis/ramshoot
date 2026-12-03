@@ -18,6 +18,8 @@ pub type Demo {
     hits: u32,
     blasts: u32,
     cooldown: Inline[u16, 2],
+    rounds: Inline[u16, 2],
+    reload_ticks: u16,
     rocket: bool,
     rocket_pos: math3d.Vec3,
     rocket_vel: math3d.Vec3,
@@ -74,10 +76,10 @@ pub fn init() -> Demo {
         rubble: take rubble, vehicle_inputs: list.new(), destruction: take destruction,
         fx: new_effects(), time: 0.0, eye: 1.55, ads: 0.0, recoil: 0.0,
         weapon: game_rules.WPN_ASSAULT_RIFLE, shots: 0, hits: 0, blasts: 0, cooldown: [0u16; 2],
-        rocket: false, rocket_pos: math3d.vec3.zero(), rocket_vel: math3d.vec3.zero(),
-        flight_ticks: 0, chip: voxel.VoxelCoord(x: -1, y: -1, z: -1), chip_count: 0,
-        collapsing: false, impact_pos: math3d.vec3.zero(), down_until: [0.0f32; 4],
-        health: [100.0f32; 4], bot_pos: [math3d.vec3.zero(); 4])
+        rounds: [30u16, 1u16], reload_ticks: 0, rocket: false, rocket_pos: math3d.vec3.zero(),
+        rocket_vel: math3d.vec3.zero(), flight_ticks: 0, chip: voxel.VoxelCoord(x: -1, y: -1,
+        z: -1), chip_count: 0, collapsing: false, impact_pos: math3d.vec3.zero(),
+        down_until: [0.0f32; 4], health: [100.0f32; 4], bot_pos: [math3d.vec3.zero(); 4])
 }
 
 pub fn mesh(mut d: Demo, x: i32, y: i32, z: i32) -> Bytes {
@@ -101,7 +103,9 @@ pub type Player: codec {
     rocket: u32,
     dirty: u32,
     time: f32,
-    tilt: f32
+    tilt: f32,
+    rounds: u32,
+    reload_ticks: u32
 }
 
 fn axis(keys: u32, positive: u32, negative: u32) -> i8 noalloc {
@@ -305,6 +309,9 @@ pub fn advance(mut d: Demo, dt: f32, keys: u32, yaw: f32, pitch: f32, mode: u32)
     } else {
         game_rules.WPN_ASSAULT_RIFLE
     }
+    if d.weapon != weapon {
+        d.reload_ticks = 0u16
+    }
     d.weapon = weapon
     for i in 0u64 .. 2u64 {
         if d.cooldown[i] > 0u16 {
@@ -331,13 +338,30 @@ pub fn advance(mut d: Demo, dt: f32, keys: u32, yaw: f32, pitch: f32, mode: u32)
             _ => 0.98f32
         }
         d.eye += (eye - d.eye) * 0.25f32
-        d.ads += ((if keys & 512u32 != 0u32 {
+        let spec = game_rules.weapon_spec(weapon)
+        if d.reload_ticks > 0u16 {
+            d.reload_ticks -= 1u16
+            if d.reload_ticks == 0u16 {
+                d.rounds[slot] = spec.mag_size
+            }
+        } else if d.rounds[slot] == 0u16 || (keys & 1024u32 != 0u32 && d.rounds[slot] <
+            spec.mag_size) {
+            let duration = if d.rounds[slot] == 0u16 {
+                spec.empty_reload_s
+            } else {
+                spec.tactical_reload_s
+            }
+            d.reload_ticks = game_rules.seconds_to_ticks(duration, 60)
+        }
+        d.ads += ((if keys & 512u32 != 0u32 && d.reload_ticks == 0u16 {
             1.0f32
         } else {
             0.0f32
         }) - d.ads) * 0.24f32
         d.recoil *= 0.83f32
-        if keys & 128u32 != 0u32 && d.cooldown[slot] == 0u16 && (slot == 0u64 || !d.rocket) {
+        if keys & 128u32 != 0u32 && d.reload_ticks == 0u16 && d.rounds[slot] > 0u16 &&
+            d.cooldown[slot] == 0u16 && (slot == 0u64 || !d.rocket) {
+            d.rounds[slot] -= 1u16
             d.shots += 1u32
             d.cooldown[slot] = game_rules.weapon_fire_interval_ticks(weapon, 60)
             let (sy, cy) = std.float.sin_cos_f32(yaw)
@@ -421,7 +445,12 @@ pub fn player(d: Demo) -> Player {
         1u32
     } else {
         0u32
-    }, dirty: int.widen(d.destruction.dirty_count), time: d.time, tilt: d.recoil)
+    }, dirty: int.widen(d.destruction.dirty_count), time: d.time, tilt: d.recoil, rounds: int.widen(
+        d.rounds[if d.weapon == game_rules.WPN_RPG7 {
+        1u64
+    } else {
+        0u64
+    }]), reload_ticks: int.widen(d.reload_ticks))
 }
 
 pub type DirtyMeshes: codec {
@@ -572,7 +601,9 @@ pub type Scene: codec {
     recoil: f32,
     speed: f32,
     bots: List[Bot],
-    pieces: List[Piece]
+    pieces: List[Piece],
+    reload_ticks: u16,
+    tactical: bool
 }
 
 pub fn scene(d: Demo, walk: u32) -> Scene {
@@ -600,5 +631,10 @@ pub fn scene(d: Demo, walk: u32) -> Scene {
     }
     Scene(time: d.time, walk: walk, weapon: int.widen(d.weapon), shots: d.shots, ads: d.ads,
         recoil: d.recoil, speed: math3d.vec3.length(d.player.velocity), bots: take bots,
-        pieces: take pieces)
+        pieces: take pieces, reload_ticks: d.reload_ticks, tactical: d.rounds[if d.weapon ==
+        game_rules.WPN_RPG7 {
+        1u64
+    } else {
+        0u64
+    }] > 0u16)
 }

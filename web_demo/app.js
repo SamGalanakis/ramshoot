@@ -212,7 +212,7 @@ function formation(geometry, pose) {
   }
 }
 
-function districtAudio(wasm) {
+function districtAudio() {
   let context,
     master,
     enabled = false,
@@ -221,7 +221,15 @@ function districtAudio(wasm) {
     unlocked = false;
   const bank = new Map();
   function label() {
-    el('audio').textContent = enabled ? 'Mute' : 'Audio on';
+    const button = el('audio');
+    button.title = enabled ? 'Mute sound' : 'Enable sound';
+    button.setAttribute('aria-label', button.title);
+    button
+      .querySelector('path')
+      .setAttribute(
+        'd',
+        'M3 9h4l5-4v14l-5-4H3z ' + (enabled ? 'M15 8q5 4 0 8m3-11q8 7 0 14' : 'M16 9l5 6m0-6-5 6'),
+      );
     el('audio').setAttribute('aria-pressed', String(enabled));
   }
   async function enable() {
@@ -267,10 +275,9 @@ function districtAudio(wasm) {
     } else enable();
   };
   return {
-    async prepare() {
+    async prepare(sounds) {
       if (!window.AudioBuffer) return;
-      for (let index = 0; index < 5; index++) {
-        const bytes = wasm.call('sound', [index], [0]);
+      for (const [index, bytes] of sounds.entries()) {
         const samples = new Float32Array(bytes.buffer, 4);
         const buffer = new AudioBuffer({
           numberOfChannels: 2,
@@ -307,7 +314,10 @@ async function exhibit() {
     walk = el('walk'),
     reset = el('reset');
   const gpu = renderer(canvas);
-  const rigs = await engine('/demo/rigs.wasm');
+  let canvasSize = canvas.getBoundingClientRect();
+  new ResizeObserver(([entry]) => {
+    canvasSize = entry.contentRect;
+  }).observe(canvas);
   let worker,
     pending,
     solveStarted,
@@ -316,7 +326,7 @@ async function exhibit() {
   const rays = [];
   const isoEye = [165, 102, 197],
     isoF = unit(sub([64, 4, 64], isoEye));
-  const audio = districtAudio(rigs);
+  const audio = districtAudio();
   let walkMode = false,
     blend = 0,
     keys = 0,
@@ -343,8 +353,71 @@ async function exhibit() {
     hits = 0,
     blasts = 0,
     drag,
-    locked = false;
+    locked = false,
+    lockRequest = 0,
+    reloadQueued = false,
+    previousReload = 0;
+  let touchAim = false;
+  function syncSight() {
+    stage.dataset.aim =
+      walkMode &&
+      document.hasFocus() &&
+      (document.pointerLockElement === canvas ||
+        touchAim ||
+        (stage.dataset.pending !== 'true' &&
+          canvas.matches(':hover') &&
+          document.activeElement === canvas));
+  }
+  function requestAim() {
+    if (locked || stage.dataset.pending === 'true' || !canvas.requestPointerLock) return;
+    const generation = ++lockRequest;
+    stage.dataset.pending = 'true';
+    syncSight();
+    try {
+      canvas.requestPointerLock()?.catch(() => {
+        if (generation === lockRequest) endRequest();
+      });
+    } catch {
+      endRequest();
+    }
+  }
+  function endRequest() {
+    stage.dataset.pending = 'false';
+    syncSight();
+  }
+  function leave() {
+    mode(false);
+    if (document.fullscreenElement === stage) document.exitFullscreen().catch(() => {});
+  }
+  const full = el('full');
+  full.disabled = !document.fullscreenEnabled;
+  full.onclick = async () => {
+    try {
+      if (document.fullscreenElement === stage) await document.exitFullscreen();
+      else await stage.requestFullscreen();
+    } catch {
+      /* The embedding page can deny fullscreen. */
+    }
+  };
+  document.addEventListener('fullscreenchange', () => {
+    const active = document.fullscreenElement === stage;
+    full.setAttribute('aria-pressed', String(active));
+    full.title = active ? 'Exit fullscreen (F)' : 'Fullscreen (F)';
+    full.setAttribute('aria-label', full.title);
+    if (!active) mode(false);
+  });
+  el('ammo').onclick = () => {
+    if (walkMode) reloadQueued = true;
+  };
+  canvas.addEventListener('pointerenter', syncSight);
+  canvas.addEventListener('pointerleave', syncSight);
+  canvas.addEventListener('focus', syncSight);
+  canvas.addEventListener('blur', () => {
+    touchAim = false;
+    syncSight();
+  });
   function selectWeapon(id) {
+    if (weapon !== id) reloadQueued = false;
     weapon = id;
     el('ar').setAttribute('aria-pressed', String(id === 1));
     el('rpg').setAttribute('aria-pressed', String(id === 2));
@@ -363,11 +436,14 @@ async function exhibit() {
     node.className = 'pin';
     node.dataset.key = key;
     node.textContent = key;
-    stage.append(node);
+    el('viewport').append(node);
     return { node, pos };
   });
   function mode(value) {
     walkMode = value;
+    ++lockRequest;
+    touchAim = reloadQueued = false;
+    endRequest();
     firing = tap = ads = false;
     drag = null;
     if (!value && document.pointerLockElement === canvas) document.exitPointerLock();
@@ -376,11 +452,18 @@ async function exhibit() {
     jumpQueued = false;
     physicsSeconds = 0;
     stage.dataset.walk = value;
-    walk.textContent = value ? 'Return to model (Esc)' : 'Walk around (WASD)';
-    el('projection').textContent = value ? 'Soldier view' : 'Isometric projection';
-    el('hint').textContent = value
-      ? 'Shift sprint · C crouch · Space jump · RMB aim'
-      : '⊹  Click to blast';
+    const touch = matchMedia('(pointer: coarse)').matches;
+    if (value) {
+      walk.textContent = touch ? 'Return to model' : 'Return to model (Esc)';
+      el('projection').textContent = 'Soldier view';
+      el('hint').textContent = touch
+        ? 'Drag to look · Tap to fire · Tap ammo to reload'
+        : 'WASD move · Shift sprint · C crouch · Space jump · LMB fire · RMB aim · R reload';
+    } else {
+      walk.textContent = touch ? 'Walk around' : 'Walk around (WASD)';
+      el('projection').textContent = 'Isometric projection';
+      el('hint').textContent = touch ? 'Tap to blast' : 'Click to blast';
+    }
     if (value) canvas.focus({ preventScroll: true });
   }
   async function init(first) {
@@ -390,7 +473,6 @@ async function exhibit() {
     loading.textContent = 'Assembling district…';
     if (!first) {
       worker.terminate();
-      rigs.close();
       mode(false);
     }
     pending = false;
@@ -402,9 +484,8 @@ async function exhibit() {
       worker.onerror = (event) => reject(Error(event.message));
       worker.onmessage = ({ data }) => resolve(data);
     });
-    worker.postMessage({ init: true });
-    rigs.call('init_rigs');
-    const [district] = await Promise.all([initial, first && audio.prepare()]);
+    worker.postMessage({ init: true, assets: first });
+    const district = await initial;
     worker.onerror = (event) => {
       busy = true;
       failure(Error(event.message));
@@ -414,16 +495,16 @@ async function exhibit() {
       if (!data.more) singleStep = performance.now() - solveStarted > 1000 / 60;
     };
     if (first) {
-      const data = rigs.call('geometry');
-      gpu.geometry(data);
-      formation(data, rigs.call('actors', district.scene));
+      gpu.geometry(district.geometry);
+      formation(district.geometry, district.pose);
+      await audio.prepare(district.sounds);
     }
     for (const [id, bytes] of district.meshes) gpu.chunk(id, bytes.subarray(4));
     player = [46.75, 4.05, 40];
     yaw = Math.PI;
     pitch = -0.045;
     blend = 0;
-    shots = hits = blasts = t = tilt = hitUntil = 0;
+    shots = hits = blasts = t = tilt = hitUntil = previousReload = 0;
     el('hits').value = el('carved').value = '0';
     Object.assign(stage.dataset, {
       hits: '0',
@@ -448,7 +529,7 @@ async function exhibit() {
       physicsSeconds = Math.min(0.12, physicsSeconds + dt);
       if (snapshots.length) {
         const snapshot = snapshots.shift();
-        const { states, meshes, scene, effects, weapon: firedWeapon } = snapshot;
+        const { states, meshes, pose, effects, weapon: firedWeapon } = snapshot;
         const lastBlasts = blasts;
         pending = snapshot.more;
         for (const bytes of states) {
@@ -458,6 +539,21 @@ async function exhibit() {
           eyeHeight = f[3];
           tilt = f[14];
           t = f[13];
+          if (walkMode && firedWeapon === weapon) {
+            const remaining = u[16];
+            const ammo = el('ammo');
+            const label = remaining ? 'RELOADING…' : u[15] + ' / ' + (weapon === 1 ? 30 : 1);
+            if (ammo.textContent !== label) {
+              ammo.textContent = label;
+              ammo.dataset.loading = String(remaining > 0);
+              ammo.setAttribute(
+                'aria-label',
+                remaining ? 'Reloading' : 'Reload (R), ' + label + ' rounds',
+              );
+            }
+            if (remaining > previousReload) audio.play(5);
+            previousReload = remaining;
+          }
           if (u[6] > shots) audio.play(firedWeapon === 1 ? 0 : 1);
           if (u[7] > hits) {
             hitUntil = t + 0.2;
@@ -487,12 +583,8 @@ async function exhibit() {
           if (el('carved').value !== String(u[9])) el('carved').value = u[9];
         }
         for (const [id, bytes] of meshes) gpu.chunk(id, bytes.subarray(4));
-        if (scene)
-          gpu.patrol(
-            rigs.call('actors', scene),
-            now,
-            !walkMode && !meshes.length && blasts === lastBlasts && blasts > 0,
-          );
+        if (pose)
+          gpu.patrol(pose, now, !walkMode && !meshes.length && blasts === lastBlasts && blasts > 0);
         if (effects) gpu.effects(effects);
       }
       if (!pending && physicsSeconds >= 1 / 60) {
@@ -501,7 +593,7 @@ async function exhibit() {
         physicsSeconds -= steps / 60;
         const input =
           (keys & ~16) | (firing ? 128 : 0) | (weapon === 2 ? 256 : 0) | (ads ? 512 : 0);
-        const once = (jumpQueued ? 16 : 0) | (tap ? 128 : 0);
+        const once = (reloadQueued ? 1024 : 0) | (jumpQueued ? 16 : 0) | (tap ? 128 : 0);
         solveStarted = performance.now();
         worker.postMessage({
           steps,
@@ -513,7 +605,7 @@ async function exhibit() {
           weapon,
           rays: rays.splice(0),
         });
-        jumpQueued = tap = false;
+        jumpQueued = tap = reloadQueued = false;
         pending = true;
       }
       el('sight').classList.toggle('hit', t < hitUntil);
@@ -536,9 +628,11 @@ async function exhibit() {
         windowFrames = 0;
         windowSeconds = 0;
       }
-      const ratio = Math.min(devicePixelRatio || 1, 1.65) * (moving ? movingScale : 1),
-        w = Math.max(1, Math.round(canvas.clientWidth * ratio)),
-        h = Math.max(1, Math.round(canvas.clientHeight * ratio));
+      const dpr = devicePixelRatio || 1;
+      const density = document.fullscreenElement === stage ? dpr : Math.min(dpr, 1.65);
+      const ratio = density * (moving ? movingScale : 1),
+        w = Math.max(1, Math.round(canvasSize.width * ratio)),
+        h = Math.max(1, Math.round(canvasSize.height * ratio));
       if (canvas.width !== w || canvas.height !== h) {
         canvas.width = w;
         canvas.height = h;
@@ -573,9 +667,16 @@ async function exhibit() {
     }
     requestAnimationFrame(frame);
   }
-  walk.onclick = () => {
+  walk.onclick = (event) => {
     audio.gesture();
-    mode(!walkMode);
+    if (walkMode) leave();
+    else {
+      mode(true);
+      if (event.pointerType === 'touch' || matchMedia('(pointer: coarse)').matches) {
+        touchAim = true;
+        syncSight();
+      } else requestAim();
+    }
   };
   reset.onclick = () => {
     if (!busy) init(false).catch(failure);
@@ -600,20 +701,24 @@ async function exhibit() {
     ShiftLeft: 32,
     ShiftRight: 32,
     KeyC: 64,
-    ControlLeft: 64,
-    ControlRight: 64,
   };
   window.addEventListener('keydown', (e) => {
     if (
       busy ||
-      (e.ctrlKey && !walkMode) ||
+      e.ctrlKey ||
       e.altKey ||
       e.metaKey ||
-      e.target.matches('input,textarea')
+      e.target.isContentEditable ||
+      e.target.closest?.('input, textarea, select, [role=textbox]')
     )
       return;
+    if (e.code === 'KeyF') {
+      const bounds = stage.getBoundingClientRect();
+      if (!e.repeat && bounds.bottom > 0 && bounds.top < innerHeight) full.click();
+      return;
+    }
     if (e.code === 'Escape') {
-      mode(false);
+      leave();
       return;
     }
     if (walkMode && (e.code === 'Digit1' || e.code === 'Digit2')) {
@@ -621,14 +726,14 @@ async function exhibit() {
       return;
     }
     if (e.code === 'KeyR') {
-      if (!e.repeat) reset.click();
+      if (walkMode && !e.repeat) reloadQueued = true;
       return;
     }
     const bit = controls[e.code];
     if (
       !bit ||
       (!walkMode &&
-        (bit === 16 ||
+        (bit > 8 ||
           stage.getBoundingClientRect().bottom < 0 ||
           stage.getBoundingClientRect().top > innerHeight))
     )
@@ -637,15 +742,14 @@ async function exhibit() {
     if (!walkMode) {
       audio.gesture();
       mode(true);
+      requestAim();
     }
     if (bit === 16 && !(keys & bit)) jumpQueued = true;
     keys |= bit;
   });
   window.addEventListener('keyup', (e) => (keys &= ~(controls[e.code] || 0)));
   window.addEventListener('blur', () => {
-    keys = 0;
-    firing = tap = ads = false;
-    drag = null;
+    if (walkMode) leave();
   });
   function blast(px, py) {
     const rect = canvas.getBoundingClientRect(),
@@ -681,9 +785,13 @@ async function exhibit() {
   }
   document.addEventListener('pointerlockchange', () => {
     const active = document.pointerLockElement === canvas;
-    if (locked && !active && walkMode) mode(false);
+    const lost = locked && !active;
     locked = active;
+    if (active && !walkMode) document.exitPointerLock();
+    if (lost && walkMode) leave();
+    endRequest();
   });
+  document.addEventListener('pointerlockerror', endRequest);
   document.addEventListener('mousemove', (e) => {
     if (locked && walkMode) look(e.movementX, e.movementY);
   });
@@ -700,11 +808,10 @@ async function exhibit() {
     if (!locked) canvas.setPointerCapture(e.pointerId);
     if (walkMode) {
       tap = firing = true;
-      if (!locked && e.pointerType === 'mouse') {
-        try {
-          canvas.requestPointerLock?.()?.catch(() => {});
-        } catch {}
-      }
+      canvas.focus({ preventScroll: true });
+      touchAim = e.pointerType !== 'mouse';
+      if (!touchAim) requestAim();
+      syncSight();
     }
   };
   canvas.onpointermove = (e) => {

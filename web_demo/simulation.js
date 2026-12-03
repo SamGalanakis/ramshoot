@@ -1,4 +1,4 @@
-let wasm;
+let wasm, rigs;
 const dt = 1 / 60;
 let lastPose = -1,
   flying = false,
@@ -38,18 +38,34 @@ function takeMeshes(limit) {
 
 function publish(states, meshes, scene, effects, weapon, more) {
   const buffers = states.map((s) => s.buffer).concat(meshes.map((m) => m[1].buffer));
-  if (scene) buffers.push(scene.buffer);
+  const pose = scene && rigs.call('actors', scene);
+  if (pose) buffers.push(pose.buffer);
   if (effects) buffers.push(effects.buffer);
-  self.postMessage({ states, meshes, scene, effects, weapon, more }, buffers);
+  self.postMessage({ states, meshes, pose, effects, weapon, more }, buffers);
 }
 
 async function simulate(data) {
   if (data.init) {
-    wasm = await engine('/demo/ramshoot_demo.wasm');
+    [wasm, rigs] = await Promise.all([
+      engine('/demo/ramshoot_demo.wasm'),
+      engine('/demo/rigs.wasm'),
+    ]);
+    rigs.call('init_rigs');
     wasm.call('init');
     const meshes = Array.from({ length: 128 }, (_, id) => mesh(id));
-    const scene = wasm.call('scene', [0], [0]);
-    self.postMessage({ meshes, scene }, [scene.buffer, ...meshes.map((m) => m[1].buffer)]);
+    const buffers = meshes.map((m) => m[1].buffer);
+    const assets = {};
+    if (data.assets) {
+      assets.geometry = rigs.call('geometry');
+      assets.pose = rigs.call('actors', wasm.call('scene', [0], [0]));
+      assets.sounds = Array.from({ length: 6 }, (_, i) => rigs.call('sound', [i], [0]));
+      buffers.push(
+        assets.geometry.buffer,
+        assets.pose.buffer,
+        ...assets.sounds.map((s) => s.buffer),
+      );
+    }
+    self.postMessage({ meshes, ...assets }, buffers);
     return;
   }
   rays.push(...data.rays);

@@ -6,6 +6,7 @@ pub fn render_cue(index: u32) -> Bytes {
         1u32 => Gunshot(RocketLauncher),
         2u32 => Explosion(RocketBlast),
         3u32 => Collapse(80u64),
+        5u32 => Reload(AssaultRifle, MagIn),
         _ => Chime(ChimeHitMarker),
     }
     voice.gain = 0.8

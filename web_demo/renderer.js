@@ -56,8 +56,10 @@ function renderer(canvas) {
     }
     return result;
   }
-  const quads = program(quadVertex),
+  const depthPass = program(depthVertex, depthFragment),
+    quads = program(quadVertex),
     actor = program(actorVertex),
+    viewmodel = program(actorVertex, heldFragment),
     plane = program(planeVertex),
     sprite = program(spriteVertex, spriteFragment);
   const spriteVAO = gl.createVertexArray(),
@@ -124,7 +126,82 @@ function renderer(canvas) {
     gl.disable(gl.BLEND);
     gl.depthMask(true);
   }
+  const sky = program(skyVertex, skyFragment),
+    clouds = program(cloudVertex, cloudFragment);
+  const cloudVAO = gl.createVertexArray();
+  gl.bindVertexArray(cloudVAO);
+  gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer());
+  const boxes = [];
+  let seed = 1337;
+  function random(limit) {
+    seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+    return (seed >>> 8) % limit;
+  }
+  for (let cluster = 0; cluster < 32; cluster++) {
+    const x = random(1024),
+      z = random(1024),
+      y = 110 + random(55);
+    const width = 40 + random(34),
+      depth = 22 + random(20);
+    const tower = 4 + random(10),
+      side = random(2) ? 1 : -1;
+    const block = (dx, dy, dz, w, h, d) =>
+      boxes.push(x + dx, y + dy, z + dz, w / 2, h / 2, d / 2, x, z);
+    // Stagger the underside as well as the crown: from street level the
+    // lower silhouette carries most of the shape of a cumulus bank.
+    block(0, 0, 0, width, 8, depth);
+    block(width * 0.36, 1, depth * 0.21, width * 0.58, 9, depth * 0.86);
+    block(-width * 0.38, -1, -depth * 0.24, width * 0.4, 6, depth * 0.68);
+    block(side * width * 0.19, -3, depth * 0.19, width * 0.45, 7, depth * 0.58);
+    block(-width * 0.14, 7, depth * 0.04, width * 0.65, 16, depth * 0.84);
+    block(side * width * 0.14, 12 + tower / 2, 0, width * 0.37, tower, depth * 0.58);
+  }
+  gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(boxes), gl.STATIC_DRAW);
+  for (const [loc, count, offset] of [
+    [0, 3, 0],
+    [1, 3, 12],
+    [2, 2, 24],
+  ]) {
+    gl.enableVertexAttribArray(loc);
+    gl.vertexAttribPointer(loc, count, gl.FLOAT, false, 32, offset);
+    gl.vertexAttribDivisor(loc, 1);
+  }
+  gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer());
+  gl.bufferData(
+    gl.ARRAY_BUFFER,
+    Float32Array.from({ length: 36 }, (_, i) => i),
+    gl.STATIC_DRAW,
+  );
+  gl.enableVertexAttribArray(3);
+  gl.vertexAttribPointer(3, 1, gl.FLOAT, false, 4, 0);
+  gl.bindVertexArray(null);
   const sun = camera([-56, 146, 140], unit([120, -140, -76]), 1, 91, 0);
+  const sunlight = scale(sun.forward, -1);
+  const reduceMotion = matchMedia('(prefers-reduced-motion: reduce)');
+  function drawSky(cam) {
+    const immersion = Math.min(1, cam.perspective / 0.65);
+    gl.useProgram(sky.prog);
+    gl.uniform3fv(sky.forward, cam.forward);
+    gl.uniform3fv(sky.horizontal, scale(cam.right, cam.perspective * cam.aspect));
+    gl.uniform3fv(sky.vertical, scale(cam.up, cam.perspective));
+    gl.uniform3fv(sky.sunlight, sunlight);
+    gl.uniform1f(sky.immersion, immersion);
+    gl.depthMask(false);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+    gl.depthMask(true);
+  }
+  function drawClouds(cam, time) {
+    gl.useProgram(clouds.prog);
+    gl.uniform3fv(clouds.eye, cam.eye);
+    gl.uniform3fv(clouds.sunlight, sunlight);
+    gl.uniform1f(clouds.seconds, reduceMotion.matches ? 0 : time);
+    gl.uniform1f(clouds.immersion, cam.perspective / 0.65);
+    gl.uniformMatrix4fv(clouds.vp, false, cam.matrix);
+    gl.bindVertexArray(cloudVAO);
+    gl.drawArraysInstanced(gl.TRIANGLES, 0, 36, boxes.length / 8);
+    gl.bindVertexArray(null);
+  }
+
   const shadow = gl.createTexture();
   gl.bindTexture(gl.TEXTURE_2D, shadow);
   gl.texStorage2D(gl.TEXTURE_2D, 1, gl.DEPTH_COMPONENT24, 1536, 1536);
@@ -317,12 +394,13 @@ function renderer(canvas) {
     instanceView = new DataView(bytes.buffer, instances.byteOffset, n);
     joints = new Float32Array(bytes.buffer, bytes.byteOffset + 8 + n, v.getUint32(4 + n, true) / 4);
   }
-  function setup(p, cam, depth, time) {
+  function setup(p, cam, time) {
     gl.useProgram(p.prog);
     gl.uniformMatrix4fv(p.vp, false, cam.matrix);
     gl.uniformMatrix4fv(p.sunVP, false, sun.matrix);
     gl.uniform3fv(p.eye, cam.eye);
-    gl.uniform1i(p.depthOnly, depth);
+    gl.uniform3fv(p.sunlight, sunlight);
+    gl.uniform1f(p.immersion, cam.perspective / 0.65);
     gl.uniform1f(p.seconds, time);
     gl.uniform4fv(p.flash, light);
     gl.uniform1f(p.flashPower, lightPower);
@@ -330,7 +408,10 @@ function renderer(canvas) {
     gl.uniform1i(p.lettering, 1);
   }
   function drawQuads(cam, depth, t) {
-    setup(quads, cam, depth, t);
+    if (depth) {
+      gl.useProgram(depthPass.prog);
+      gl.uniformMatrix4fv(depthPass.vp, false, cam.matrix);
+    } else setup(quads, cam, t);
     gl.enable(gl.CULL_FACE);
     visible.length = 0;
     for (const c of chunks.values()) {
@@ -369,8 +450,9 @@ function renderer(canvas) {
   }
   function drawActors(cam, t, held) {
     if (!instances) return;
-    setup(actor, cam, false, t);
-    gl.uniform1i(actor.held, held);
+    const meshProgram = held ? viewmodel : actor;
+    setup(meshProgram, cam, t);
+    gl.uniform1i(meshProgram.held, held);
     gl.bindVertexArray(actorVAO);
     const v = instanceView;
     const poseBlend = Math.min(1, (performance.now() - poseAt) / poseInterval);
@@ -400,19 +482,19 @@ function renderer(canvas) {
         r[8] = r[1] * r[6] - r[2] * r[5];
         r[9] = r[2] * r[4] - r[0] * r[6];
         r[10] = r[0] * r[5] - r[1] * r[4];
-        gl.uniform4fv(actor.root, r);
-      } else gl.uniform4fv(actor.root, rootRows, start, 12);
+        gl.uniform4fv(meshProgram.root, r);
+      } else gl.uniform4fv(meshProgram.root, rootRows, start, 12);
       const base = v.getUint32(i + 68, true) * 12,
         count = v.getUint32(i + 76, true) * 12;
-      gl.uniform4fv(actor.joint, joints, base, count);
+      gl.uniform4fv(meshProgram.joint, joints, base, count);
       gl.uniform3f(
-        actor.primary,
+        meshProgram.primary,
         instances[i + 48] / 255,
         instances[i + 49] / 255,
         instances[i + 50] / 255,
       );
       gl.uniform3f(
-        actor.accent,
+        meshProgram.accent,
         instances[i + 52] / 255,
         instances[i + 53] / 255,
         instances[i + 54] / 255,
@@ -423,13 +505,34 @@ function renderer(canvas) {
   }
   // Cache the static color and depth together. Water and moving rigs still
   // depth-test against the same surface between mouse or destruction events.
-  const target = () => ({
+  const restore = program(cacheVertex, cacheFragment);
+  const still = {
     fb: gl.createFramebuffer(),
-    color: gl.createRenderbuffer(),
-    depth: gl.createRenderbuffer(),
-  });
-  const still = target(),
-    animated = target();
+    color: gl.createTexture(),
+    depth: gl.createTexture(),
+  };
+  gl.useProgram(restore.prog);
+  gl.activeTexture(gl.TEXTURE2);
+  gl.bindTexture(gl.TEXTURE_2D, still.color);
+  gl.uniform1i(restore.terrainColor, 2);
+  gl.activeTexture(gl.TEXTURE0);
+  const clipped = [quads, plane, actor, clouds, sprite];
+  for (const p of clipped) {
+    gl.useProgram(p.prog);
+    gl.uniform1i(p.terrainDepth, 3);
+  }
+  let clipping = false;
+  function clipToTerrain(enabled) {
+    if (clipping === enabled) return;
+    clipping = enabled;
+    gl.activeTexture(gl.TEXTURE3);
+    gl.bindTexture(gl.TEXTURE_2D, enabled ? still.depth : null);
+    gl.activeTexture(gl.TEXTURE0);
+    for (const p of clipped) {
+      gl.useProgram(p.prog);
+      gl.uniform1i(p.useTerrainDepth, enabled);
+    }
+  }
   let flashChanged = false,
     cachedLight;
   function lightBounds(cam, source) {
@@ -471,16 +574,22 @@ function renderer(canvas) {
     if (width !== canvas.width || height !== canvas.height) {
       width = canvas.width;
       height = canvas.height;
-      for (const { fb, color, depth } of [still, animated]) {
-        gl.bindFramebuffer(gl.FRAMEBUFFER, fb);
-        for (const [buffer, format, attachment] of [
-          [color, gl.RGBA8, gl.COLOR_ATTACHMENT0],
-          [depth, gl.DEPTH_COMPONENT24, gl.DEPTH_ATTACHMENT],
-        ]) {
-          gl.bindRenderbuffer(gl.RENDERBUFFER, buffer);
-          gl.renderbufferStorage(gl.RENDERBUFFER, format, width, height);
-          gl.framebufferRenderbuffer(gl.FRAMEBUFFER, attachment, gl.RENDERBUFFER, buffer);
-        }
+      gl.bindFramebuffer(gl.FRAMEBUFFER, still.fb);
+      for (const [texture, format, type, data, attachment] of [
+        [still.color, gl.RGBA8, gl.RGBA, gl.UNSIGNED_BYTE, gl.COLOR_ATTACHMENT0],
+        [
+          still.depth,
+          gl.DEPTH_COMPONENT24,
+          gl.DEPTH_COMPONENT,
+          gl.UNSIGNED_INT,
+          gl.DEPTH_ATTACHMENT,
+        ],
+      ]) {
+        gl.bindTexture(gl.TEXTURE_2D, texture);
+        gl.texImage2D(gl.TEXTURE_2D, 0, format, width, height, 0, type, data, null);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+        gl.framebufferTexture2D(gl.FRAMEBUFFER, attachment, gl.TEXTURE_2D, texture, 0);
       }
       previous = null;
     }
@@ -491,6 +600,7 @@ function renderer(canvas) {
       !previous ||
       (previous !== cam.matrix && cam.matrix.some((v, i) => previous[i] !== v));
     if (redraw || flashChanged) {
+      clipToTerrain(false);
       // Only repaint the old and new light footprints on a stationary model.
       const partial = !redraw && !cam.perspective;
       if (partial) {
@@ -504,38 +614,36 @@ function renderer(canvas) {
       // A moving camera needs every surface this frame. Render straight
       // into the back buffer to avoid copying two full-size attachments.
       gl.bindFramebuffer(gl.FRAMEBUFFER, moving ? null : still.fb);
-      gl.clearColor(244 / 255, 240 / 255, 232 / 255, 1);
+      gl.clearColor(248 / 255, 241 / 255, 229 / 255, 1);
       gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
       drawQuads(cam, false, time);
       gl.bindVertexArray(null);
-      setup(plane, cam, false, time);
+      setup(plane, cam, time);
       gl.uniform1i(plane.water, 0);
       gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+      if (cam.perspective > 0) drawSky(cam);
       if (partial) gl.disable(gl.SCISSOR_TEST);
       cachedLight = lightPower ? light : null;
       flashChanged = false;
       previous = moving ? null : cam.matrix;
     }
     if (!moving) {
-      gl.bindFramebuffer(gl.READ_FRAMEBUFFER, still.fb);
-      gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, animated.fb);
-      gl.blitFramebuffer(
-        0,
-        0,
-        width,
-        height,
-        0,
-        0,
-        width,
-        height,
-        gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT,
-        gl.NEAREST,
-      );
+      gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+      // Moving fragments consult the retained terrain depth at their own
+      // pixels. Only the cached color needs to cover the full viewport.
+      clipToTerrain(true);
+      gl.clear(gl.DEPTH_BUFFER_BIT);
+      gl.useProgram(restore.prog);
+      gl.disable(gl.DEPTH_TEST);
+      gl.bindVertexArray(null);
+      gl.drawArrays(gl.TRIANGLES, 0, 3);
+      gl.enable(gl.DEPTH_TEST);
     }
     gl.bindVertexArray(null);
-    setup(plane, cam, false, time);
+    setup(plane, cam, time);
     gl.uniform1i(plane.water, 1);
     gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+    if (cam.perspective > 0) drawClouds(cam, time);
     drawActors(cam, time, false);
     drawSprites(cam);
     if (cam.perspective > 0.63) {
@@ -543,10 +651,6 @@ function renderer(canvas) {
       drawActors(camera([0, 0, 0], [0, 0, -1], cam.aspect, 0, 0.65), time, true);
       gl.depthRange(0, 1);
     }
-    if (moving) return;
-    gl.bindFramebuffer(gl.READ_FRAMEBUFFER, animated.fb);
-    gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, null);
-    gl.blitFramebuffer(0, 0, width, height, 0, 0, width, height, gl.COLOR_BUFFER_BIT, gl.NEAREST);
   }
   // Compile the instanced sprite pipeline during loading, before the first rocket.
   const warmup = new Uint32Array(11);

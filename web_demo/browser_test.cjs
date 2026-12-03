@@ -42,15 +42,23 @@ function instrument() {
     if (name === 'scene') {
       const t = v.getFloat32(0, true),
         n = v.getUint32(28, true);
+      proof.ads = v.getFloat32(16, true);
+      const previousDown = proof.down;
       proof.down = Array.from({ length: n }, (_, i) => v.getUint32(48 + i * 20, true)).reduce(
         (a, b) => a + b,
         0,
       );
+      if (!previousDown && proof.down) proof.downAt = t;
+      if (previousDown && !proof.down) proof.respawnAt = t;
       const off = 32 + n * 20,
         count = v.getUint32(off, true);
       if (count > 0 && proof.poses.length < 1500) {
-        const pose = Array.from({ length: 10 }, (_, i) => v.getFloat32(off + 4 + i * 4, true));
-        proof.poses.push([t, ...pose]);
+        // A blast can leave the first fragment supported. Track every body's
+        // translation, velocity and rotation in the same fixed-step snapshots.
+        const pieces = Array.from({ length: count }, (_, piece) =>
+          Array.from({ length: 10 }, (_, i) => v.getFloat32(off + 4 + piece * 44 + i * 4, true)),
+        );
+        proof.poses.push({ t, pieces });
       }
     }
     if (name === 'effects') {
@@ -62,46 +70,29 @@ function instrument() {
   window.Worker = class extends Worker {
     constructor(...args) {
       super(...args);
-      this.addEventListener('message', ({ data }) => {
+      this.addEventListener('message', (event) => {
+        const { data } = event;
+        if (data.proofScene) {
+          observe('scene', new DataView(data.proofScene.buffer));
+          event.stopImmediatePropagation();
+          return;
+        }
+        if (data.sounds) {
+          data.sounds.forEach((bytes, cue) => {
+            const floats = new Float32Array(bytes.buffer, 4);
+            proof.sounds.push({
+              cue,
+              frames: floats.length / 2,
+              peak: floats.reduce((a, x) => Math.max(a, Math.abs(x)), 0),
+            });
+          });
+        }
         if (!data.states) observe('init');
         for (const bytes of data.states || []) observe('player', new DataView(bytes.buffer));
         if (data.scene) observe('scene', new DataView(data.scene.buffer));
         if (data.effects) observe('effects', new DataView(data.effects.buffer));
       });
     }
-  };
-  const instantiate = WebAssembly.instantiateStreaming.bind(WebAssembly);
-  WebAssembly.instantiateStreaming = async (...args) => {
-    const { module, instance } = await instantiate(...args);
-    const entries = JSON.parse(
-      new TextDecoder().decode(WebAssembly.Module.customSections(module, 'hirsel.compute.v2')[0]),
-    ).descriptor.entries;
-    const names = new Map(entries.map((row) => [row.id, row.path.at(-1)]));
-    const e = instance.exports,
-      exports = { ...e };
-    let name, cue;
-    exports.hc_begin = (id, ...args) => {
-      name = names.get(id);
-      return e.hc_begin(id, ...args);
-    };
-    exports.hc_run = () => {
-      const ctl = new Uint32Array(e.memory.buffer, e.hc_control(), 10);
-      if (name === 'sound') cue = new DataView(e.memory.buffer, ctl[2], 4).getUint32(0, true);
-      const status = e.hc_run();
-      if (status) return status;
-      const v = new DataView(e.memory.buffer, ctl[4], ctl[5]);
-      observe(name, v);
-      if (name === 'sound') {
-        const floats = new Float32Array(e.memory.buffer, ctl[4] + 4, (ctl[5] - 4) / 4);
-        proof.sounds.push({
-          cue,
-          frames: floats.length / 2,
-          peak: floats.reduce((a, x) => Math.max(a, Math.abs(x)), 0),
-        });
-      }
-      return status;
-    };
-    return { module, instance: { exports } };
   };
   const raf = window.requestAnimationFrame.bind(window);
   window.requestAnimationFrame = (cb) =>
@@ -409,7 +400,7 @@ async function profileBlasts(page, url, directory) {
   );
   console.log(JSON.stringify({ worst, maxima, meshes, glError }));
   assert.ok(
-    worst.cpu <= Number(process.env.MAX_BLAST_CPU_MS || 33.4),
+    worst.cpu <= Math.min(10, Number(process.env.MAX_BLAST_CPU_MS || 10)),
     'worst blast frame CPU ' + worst.cpu,
   );
   assert.ok(maxima.interval < 100, 'blast presentation interval ' + maxima.interval);
@@ -430,6 +421,14 @@ async function verify(page, url, directory) {
   });
   const canvas = page.locator('#model');
   await page.addInitScript(instrument);
+  await page.context().route('**/demo/simulation.js', async (route) => {
+    const response = await route.fetch();
+    const script = (await response.text()).replace(
+      '  const pose = scene &&',
+      '  if (scene) self.postMessage({proofScene: scene});\n  const pose = scene &&',
+    );
+    await route.fulfill({ response, body: script });
+  });
   await page.goto(url);
   await page.waitForFunction(() => document.getElementById('stage').dataset.ready === 'true');
   await page.waitForFunction(() => document.getElementById('wake').dataset.online === 'true');
@@ -471,7 +470,7 @@ async function verify(page, url, directory) {
   assert.ok(changedPixels > 5, 'The warehouse roof must change at the hit point');
   const removedFromRoof = Number((await state()).carved);
   const reset = async () => {
-    await page.keyboard.press('r');
+    await page.locator('#reset').click();
     await page.waitForFunction(
       () =>
         !document.querySelector('#reset').disabled &&
@@ -518,7 +517,11 @@ async function verify(page, url, directory) {
   const box = await canvas.boundingBox(),
     cx = box.x + box.width / 2,
     cy = box.y + box.height / 2;
-  await page.mouse.move(cx, cy);
+  await page.waitForFunction(() => document.pointerLockElement);
+  await page.mouse.down({ button: 'right' });
+  await wait(() => proof.ads > 0.95);
+  await page.mouse.up({ button: 'right' });
+  await wait(() => proof.ads < 0.05);
   await page.evaluate(() => (window.proof.freeze = 'ar'));
   await page.mouse.down();
   await wait(() => !!window.proof.held);
@@ -532,9 +535,9 @@ async function verify(page, url, directory) {
   assert.ok(Math.abs(roundsPerSecond - 12) < 0.1, '720 RPM production AR');
   const ar = await state();
   assert.ok(+ar.hits >= 3 && +ar.shots >= 3);
-  const downAt = +ar.seconds;
+
   await wait(() => window.proof.down === 0);
-  const respawnSeconds = +(await state()).seconds - downAt;
+  const respawnSeconds = await page.evaluate(() => proof.respawnAt - proof.downAt);
   assert.ok(respawnSeconds > 2.7 && respawnSeconds < 3.15);
   await page.keyboard.down('a');
   await wait(() => Number(document.querySelector('#stage').dataset.position.split(',')[0]) < 43.85);
@@ -562,7 +565,9 @@ async function verify(page, url, directory) {
   await page.keyboard.press('2');
   // Level the downward spawn view so the blast opens the wall at capsule
   // height. A low hit also digs a pit whose lip can catch the capsule.
-  await page.mouse.move(cx, cy - 15);
+  await page.evaluate(() =>
+    document.dispatchEvent(new MouseEvent('mousemove', { movementY: -15 })),
+  );
   await page.evaluate(() => {
     window.proof.poses = [];
     window.proof.flight = 0;
@@ -580,13 +585,17 @@ async function verify(page, url, directory) {
     flight: window.proof.flight,
   }));
   assert.ok(motion.flight > 0 && +rpg.rubble > 0 && +rpg.rubble <= 64 && +rpg.carved >= 40);
-  const first = motion.poses[0];
+  const first = motion.poses[0].pieces;
   assert.ok(
     motion.poses.some(
-      (p) =>
-        Math.abs(p[2] - first[2]) > 0.01 &&
-        Math.abs(p[5] - first[5]) > 0.1 &&
-        p.slice(7, 11).some((q, i) => Math.abs(q - first[7 + i]) > 0.0001),
+      ({ pieces }) =>
+        pieces.length === first.length &&
+        pieces.some(
+          (p, i) =>
+            Math.abs(p[1] - first[i][1]) > 0.01 &&
+            Math.abs(p[4] - first[i][4]) > 0.1 &&
+            p.slice(6, 10).some((q, j) => Math.abs(q - first[i][6 + j]) > 0.0001),
+        ),
     ),
     'rubble translates, accelerates and rotates',
   );
@@ -596,7 +605,7 @@ async function verify(page, url, directory) {
   const walkingFps = await frameRate(page);
   await page.keyboard.up('w');
   const sounds = await page.evaluate(() => window.proof.sounds);
-  assert.deepEqual([...new Set(sounds.map((s) => s.cue))].sort(), [0, 1, 2, 3, 4]);
+  assert.deepEqual([...new Set(sounds.map((s) => s.cue))].sort(), [0, 1, 2, 3, 4, 5]);
   const playedFrames = await page.evaluate(() => proof.played);
   assert.ok(sounds.every((s) => s.frames > 0 && s.peak > 0.001 && playedFrames.includes(s.frames)));
   assert.ok(
@@ -605,7 +614,7 @@ async function verify(page, url, directory) {
   );
   await page.keyboard.press('Escape');
   assert.equal((await state()).walk, 'false');
-  await page.keyboard.press('r');
+  await page.locator('#reset').click();
   await page.waitForFunction(
     () =>
       !document.getElementById('reset').disabled &&
@@ -615,20 +624,28 @@ async function verify(page, url, directory) {
   assert.equal(await page.locator('#audio').getAttribute('aria-pressed'), 'false');
   await page.locator('#audio').click();
   assert.equal(await page.locator('#audio').getAttribute('aria-pressed'), 'true');
-  await page.locator('#walk').click();
-  await seconds(0.9);
   // Browsers and embedded frames may decline pointer lock. Turn left with a
   // drag, then keep firing at the newly sighted wall until a bullet chip opens.
   await canvas.evaluate((node) => {
     node.requestPointerLock = () => Promise.reject(new Error('unavailable'));
   });
+  await page.locator('#walk').click();
+  await seconds(0.9);
   await page.mouse.move(cx, cy);
+  await wait(
+    () =>
+      document.querySelector('#sight').getClientRects().length === 1 &&
+      getComputedStyle(document.querySelector('#model')).cursor === 'none',
+  );
   await page.mouse.down();
   await page.mouse.move(cx - 75, cy, { steps: 5 });
   await wait(() => Number(document.querySelector('#stage').dataset.carved) > 0);
   await page.mouse.up();
   const chipped = +(await state()).carved;
   assert.ok(chipped > 0 && chipped < 25);
+  await page.locator('#audio').hover();
+  await wait(() => document.querySelector('#sight').getClientRects().length === 0);
+  assert.notEqual(await page.locator('#audio').evaluate((n) => getComputedStyle(n).cursor), 'none');
   assert.equal(await page.evaluate(() => document.pointerLockElement), null);
   await reset();
   await page.locator('#walk').click();
@@ -700,8 +717,264 @@ async function verify(page, url, directory) {
   );
 }
 
+async function verifyPlayground(page, url, directory) {
+  const errors = [];
+  page.on('pageerror', (e) => errors.push(e.message));
+  page.on('console', (m) => {
+    if (m.type() === 'error') errors.push(m.text());
+  });
+  await page.goto(url);
+  const stage = page.locator('#stage'),
+    canvas = page.locator('#model');
+  await page.waitForFunction(() => document.querySelector('#stage').dataset.ready);
+  await page.waitForFunction(() => document.querySelector('#wake').dataset.online === 'true');
+  await page.screenshot({ path: path.join(directory, 'after-desktop.png'), fullPage: true });
+  const mobile = await page
+    .context()
+    .browser()
+    .newPage({
+      viewport: { width: 390, height: 844 },
+      hasTouch: true,
+      deviceScaleFactor: 2,
+      isMobile: true,
+    });
+  mobile.on('pageerror', (e) => errors.push(e.message));
+  mobile.on('console', (m) => {
+    if (m.type() === 'error') errors.push(m.text());
+  });
+  await mobile.goto(url);
+  await mobile.waitForFunction(
+    () =>
+      document.querySelector('#stage').dataset.ready &&
+      document.querySelector('#wake').dataset.online === 'true',
+  );
+  await mobile.screenshot({
+    path: path.join(directory, 'after-mobile.png'),
+    fullPage: true,
+    scale: 'css',
+  });
+  assert.ok(await mobile.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+  await mobile.locator('#walk').tap();
+  assert.ok(await mobile.locator('#touchpad').isVisible());
+  assert.equal(await mobile.locator('#sight').isVisible(), true);
+  await mobile.locator('#walk').tap();
+  assert.equal(await mobile.locator('#sight').isVisible(), false);
+  await mobile.locator('#full').tap();
+  await mobile.waitForFunction(() => {
+    const canvas = document.querySelector('#model');
+    return (
+      document.fullscreenElement &&
+      canvas.width === innerWidth * devicePixelRatio &&
+      canvas.height === innerHeight * devicePixelRatio
+    );
+  });
+  await mobile.locator('#full').tap();
+  await mobile.waitForFunction(() => !document.fullscreenElement);
+  await mobile.close();
+  const checkpoint = async (label, locked, aiming, walking) => {
+    const result = await page.evaluate(() => {
+      const canvas = document.querySelector('#model'),
+        stage = document.querySelector('#stage');
+      return {
+        locked: document.pointerLockElement === canvas,
+        visible: [...stage.querySelectorAll('#sight')].filter((n) => n.getClientRects().length)
+          .length,
+        walk: stage.dataset.walk === 'true',
+        cursor: getComputedStyle(canvas).cursor,
+      };
+    });
+    assert.deepEqual(
+      result,
+      { locked, visible: Number(aiming), walk: walking, cursor: walking ? 'none' : 'crosshair' },
+      label,
+    );
+  };
+  async function utilities() {
+    const rect = await canvas.boundingBox();
+    for (const id of ['audio', 'full', 'reset']) {
+      const button = page.locator('#' + id),
+        b = await button.boundingBox();
+      assert.ok(
+        b.x > rect.x + rect.width / 2 &&
+          b.x + b.width <= rect.x + rect.width &&
+          b.y >= rect.y &&
+          b.y + b.height < rect.y + rect.height / 2,
+        id + ' top right',
+      );
+      assert.ok(await button.getAttribute('title'));
+    }
+  }
+  await utilities();
+  await checkpoint('model', false, false, false);
+  const audio = page.locator('#audio');
+  await audio.click();
+  assert.equal(await audio.getAttribute('aria-pressed'), 'true');
+  await audio.click();
+  assert.equal(await audio.getAttribute('aria-pressed'), 'false');
+  const pin = await page.locator('[data-key="A3"]').boundingBox();
+  await page.mouse.click(pin.x + pin.width / 2, pin.y + pin.height + 16);
+  await page.waitForFunction(() => +document.querySelector('#stage').dataset.carved > 0);
+  // Sample the handoff within the join gesture, before Chromium grants the real lock.
+  await canvas.evaluate((canvas) => {
+    const lock = canvas.requestPointerLock.bind(canvas);
+    canvas.requestPointerLock = function () {
+      window.joinCursor = getComputedStyle(document.querySelector('#walk')).cursor;
+      window.joinSights = document.querySelector('#sight').getClientRects().length;
+      return lock();
+    };
+  });
+  const join = async () => {
+    await page.locator('#walk').click();
+    await page.waitForFunction(
+      () =>
+        document.pointerLockElement === document.querySelector('#model') &&
+        document.querySelector('#stage').dataset.pending === 'false',
+    );
+    await checkpoint('locked', true, true, true);
+  };
+  await join();
+  assert.deepEqual(await page.evaluate(() => [window.joinCursor, window.joinSights]), ['none', 0]);
+  const ammo = page.locator('#ammo');
+  await page.waitForFunction(() => document.querySelector('#ammo').textContent === '30 / 30');
+  await page.mouse.down();
+  await page.mouse.up();
+  await page.waitForFunction(() => document.querySelector('#ammo').textContent === '29 / 30');
+  const carved = await stage.getAttribute('data-carved');
+  // Dispatch cancelable shortcut events without instructing the browser to navigate away.
+  await page.evaluate(() => {
+    const canvas = document.querySelector('#model');
+    for (const flag of ['ctrlKey', 'metaKey', 'altKey']) {
+      if (
+        !canvas.dispatchEvent(
+          new KeyboardEvent('keydown', {
+            code: 'KeyR',
+            [flag]: true,
+            bubbles: true,
+            cancelable: true,
+          }),
+        )
+      )
+        throw Error(flag + '+R was consumed');
+    }
+    const input = document.createElement('input');
+    document.body.append(input);
+    input.focus();
+    input.dispatchEvent(new KeyboardEvent('keydown', { code: 'KeyR', bubbles: true }));
+    input.remove();
+    canvas.focus();
+  });
+  await page.waitForFunction(
+    (t) => +document.querySelector('#stage').dataset.seconds > t + 0.15,
+    +(await stage.getAttribute('data-seconds')),
+  );
+  assert.equal(await ammo.textContent(), '29 / 30');
+  await page.keyboard.press('r');
+  await page.waitForFunction(() => document.querySelector('#ammo').textContent === 'RELOADING…');
+  await page.mouse.down();
+  await page.mouse.up();
+  await page.waitForFunction(() => document.querySelector('#ammo').textContent === '30 / 30');
+  assert.equal(await stage.getAttribute('data-shots'), '1');
+  assert.equal(await stage.getAttribute('data-carved'), carved);
+  await page.keyboard.press('2');
+  await page.waitForFunction(() => document.querySelector('#ammo').textContent === '1 / 1');
+  await page.mouse.down();
+  await page.mouse.up();
+  await page.waitForFunction(() => document.querySelector('#ammo').textContent === 'RELOADING…');
+  await page.waitForFunction(() => document.querySelector('#ammo').textContent === '1 / 1');
+  assert.equal(await stage.getAttribute('data-shots'), '2');
+  await page.keyboard.press('1');
+  await page.evaluate(() =>
+    document.dispatchEvent(new MouseEvent('mousemove', { movementX: 650, movementY: -100 })),
+  );
+  await page.waitForFunction(() => document.querySelector('#ammo').textContent === '30 / 30');
+  await page.screenshot({ path: path.join(directory, 'after-walk-sky.png') });
+  await page.keyboard.press('f');
+  await page.waitForFunction(
+    () =>
+      document.fullscreenElement === document.querySelector('#stage') &&
+      document.querySelector('#model').width === innerWidth &&
+      document.querySelector('#model').height === innerHeight,
+  );
+  await checkpoint('fullscreen', true, true, true);
+  await utilities();
+  const fullscreenFps = await frameRate(page);
+  assert.ok(fullscreenFps >= 55, 'fullscreen presentation rate: ' + fullscreenFps);
+  const screenshot = await page.screenshot({ path: path.join(directory, 'after-fullscreen.png') });
+  const sky = await page.evaluate(async (data) => {
+    const img = new Image();
+    img.src = 'data:image/png;base64,' + data;
+    await img.decode();
+    const c = document.createElement('canvas');
+    c.width = img.width;
+    c.height = img.height;
+    const ctx = c.getContext('2d');
+    ctx.drawImage(img, 0, 0);
+    const pixels = ctx.getImageData(0, 0, c.width, c.height).data;
+    const at = (x, y) =>
+      Array.from(pixels.subarray(4 * (y * c.width + x), 4 * (y * c.width + x) + 3));
+    const sample = (x, y) => at(Math.floor(x * c.width), Math.floor(y * c.height));
+    let cloud = 0,
+      clear = 0;
+    for (let y = Math.floor(0.08 * c.height); y < 0.34 * c.height; y += 4)
+      for (let x = Math.floor(0.05 * c.width); x < 0.95 * c.width; x += 4) {
+        const [r, g, b] = at(x, y);
+        if (r > 150 && g > 160 && b > 160 && b - r < 55) cloud++;
+        if (b - r > 90 && g > r + 35) clear++;
+      }
+    return { upper: sample(0.5, 0.12), horizon: sample(0.5, 0.65), cloud, clear };
+  }, screenshot.toString('base64'));
+  assert.ok(
+    sky.upper[2] > sky.upper[0] + 95 &&
+      sky.horizon[0] > sky.upper[0] + 75 &&
+      sky.horizon[2] > 200 &&
+      sky.cloud > 100 &&
+      sky.clear > 500,
+    JSON.stringify(sky),
+  );
+  await page.keyboard.press('Escape');
+  await page.waitForFunction(() => !document.fullscreenElement && !document.pointerLockElement);
+  await checkpoint('Escape', false, false, false);
+  await page.locator('#full').click();
+  await page.waitForFunction(() => document.fullscreenElement);
+  await join();
+  await page.evaluate(() => document.exitPointerLock());
+  await page.waitForFunction(() => !document.fullscreenElement && !document.pointerLockElement);
+  await checkpoint('browser unlock first', false, false, false);
+  await page.locator('#full').click();
+  await join();
+  await page.evaluate(() => document.exitFullscreen());
+  await page.waitForFunction(() => !document.fullscreenElement && !document.pointerLockElement);
+  await checkpoint('browser fullscreen exit first', false, false, false);
+  await join();
+  await page.mouse.down();
+  await page.waitForFunction(() => document.querySelector('#ammo').textContent === 'RELOADING…');
+  await page.mouse.up();
+  await page.waitForFunction(() => document.querySelector('#ammo').textContent === '30 / 30');
+  assert.equal(await stage.getAttribute('data-shots'), '32');
+  await page.evaluate(() => window.dispatchEvent(new Event('blur')));
+  await page.waitForFunction(() => !document.pointerLockElement);
+  await checkpoint('blur', false, false, false);
+  await page.locator('#reset').click();
+  await page.waitForFunction(
+    () =>
+      !document.querySelector('#reset').disabled &&
+      document.querySelector('#stage').dataset.carved === '0',
+  );
+  assert.equal(await canvas.evaluate((c) => c.getContext('webgl2').getError()), 0);
+  assert.deepEqual(errors, []);
+  console.log(
+    JSON.stringify({
+      fullscreenFps,
+      sky,
+      reload: 'AR manual and empty, RPG empty',
+      cursor: 'join, lock, blur, both exit orders',
+      errors,
+    }),
+  );
+}
+
 (async () => {
-  const [url = 'http://127.0.0.1:8080', directory = '/tmp/ramshoot-web-14013b'] =
+  const [url = 'http://127.0.0.1:8080', directory = '/tmp/ramshoot-web-14015'] =
     process.argv.slice(2);
   await fs.mkdir(directory, { recursive: true });
   const browser = await chromium.launch({
@@ -715,7 +988,11 @@ async function verify(page, url, directory) {
     await profileBlasts(profilePage, url, directory);
     await profilePage.close();
     if (process.env.PROFILE_ONLY) return;
-    await verify(await browser.newPage({ viewport: { width: 1440, height: 900 } }), url, directory);
+    const viewport = { width: 1440, height: 900 };
+    const playground = await browser.newPage({ viewport });
+    await verifyPlayground(playground, url, directory);
+    await playground.close();
+    await verify(await browser.newPage({ viewport }), url, directory);
   } finally {
     await browser.close();
   }

@@ -154,7 +154,7 @@ def embed():
             output.append(f"    append_release_link(mut html, base, {asset})")
     output.extend(["    string.into_bytes(take html)", "}"])
     javascript = b"\n".join((HERE / name).read_bytes() for name in
-                             ["engine.js", "shaders.js", "renderer.js", "app.js"])
+                             ["shaders.js", "renderer.js", "app.js"])
     for name, data in [("web_script", javascript), ("web_wasm", (HERE / "ramshoot_demo.wasm").read_bytes())]:
         output.extend(["", f"fn {name}() -> Bytes {{", f"    {hirsel_blob(data)}", "}"])
     output.extend(["", "fn web_brand_assets() -> List[BrandAsset] {", "    ["])
