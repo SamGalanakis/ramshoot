@@ -1,4 +1,4 @@
-const STATUS_CONNECTIONS: u64 = 16u64
+const STATUS_CONNECTIONS: u64 = 256u64
 
 type BrandAsset: shareable + send {
     name: String,
@@ -23,6 +23,9 @@ type StatusState: send {
     identity: Arc[StatusIdentity],
     activity: Sender[()],
     lobby: Sender[LobbyCall],
+    arena: ArenaService,
+    arena_room: Latest[String],
+    arena_origin: std.http_origin.OriginPolicy,
     clock: Clock,
     random: Random,
 }
@@ -42,6 +45,8 @@ type StatusHttp {
     activity: Receiver[()],
     job: Task[()],
     lobby: Task[()],
+    arena: Task[()],
+    arena_summary: Latest[ArenaSummary],
 }
 
 fn ready_reply() -> Result[std.http.Outcome, std.http.HandlerError] {
@@ -167,6 +172,41 @@ fn status_route(_req: std.http.Request, _scratch: Region, mut _body: std.http.Re
     json_reply(200u16, take json)
 }
 
+fn arena_summary_route(_req: std.http.Request, _scratch: Region, mut _body: std.http.Responder,
+    state: StatusState) -> Result[std.http.Outcome, std.http.HandlerError] {
+    let summary = latest.read(state.arena.summary)
+    let mut reply = std.http.response(200u16, clone(summary.json), false)?
+    std.http.content_type(mut reply, ApplicationJson)?
+    std.http.header(mut reply, b"Cache-Control", b"no-store")?
+    Ok(Reply(take reply))
+}
+
+fn arena_upgrade_route(req: std.http.Request, _scratch: Region, mut _body: std.http.Responder,
+    state: StatusState) -> Result[std.http.Outcome, std.http.HandlerError] {
+    let mut requested = string.new()
+    if let Error(_) = std.http.query_param(req, mut requested, "room") {
+        return json_reply(400u16, "{\"error\":\"invalid_room\"}")
+    }
+    let Some(take room) = arena_code(requested) else {
+        return json_reply(400u16, "{\"error\":\"invalid_room\"}")
+    }
+    let outcome = std.http.websocket_upgrade(req, state.arena_origin, None, ARENA_SESSION_BYTES,
+        Context(0u64))?
+    // The supervisor retrieves the validated code from the originating connection.
+    if let Upgrade(_) = view outcome {
+        latest.publish(state.arena_room, arc.new(take room))
+    }
+    Ok(take outcome)
+}
+
+fn status_request_done(_state: StatusState, _end: std.http.RequestEnd) noalloc {}
+
+fn arena_room_needs_retirement(_room: Latest[String]) -> bool noalloc {
+    false
+}
+
+fn arena_room_retire(take _room: Latest[String]) noalloc {}
+
 fn serve_status(take job: StatusJob) waits {
     let StatusJob(listener: take listener, clock, tasks, errors, routes: take routes,
         state: take state) = take job
@@ -176,16 +216,35 @@ fn serve_status(take job: StatusJob) waits {
     cfg.sockets_max = STATUS_CONNECTIONS
     cfg.conns_max = STATUS_CONNECTIONS
     cfg.http_max = STATUS_CONNECTIONS
+    cfg.upgrades_max = STATUS_CONNECTIONS
     cfg.ip_sockets_max = STATUS_CONNECTIONS
+    cfg.state_max = 256u64
     cfg.body_max = LOBBY_BODY_MAX
     cfg.body_inline = LOBBY_BODY_MAX
-    let make_state: scoped[view] fn() -> StatusState = fn() -> StatusState {
-        StatusState(snapshot: latest.handle(state.snapshot), identity: arc.share(state.identity),
-            activity: channel.sender(state.activity), lobby: channel.sender(state.lobby),
+    let plan: scoped[view] fn() -> std.http.ConnectionPlan[StatusState, Latest[String]] = fn() ->
+        std.http.ConnectionPlan[StatusState, Latest[String]] {
+        let room = latest.new(arc.new(string.new()))
+        let connection = StatusState(snapshot: latest.handle(state.snapshot),
+            identity: arc.share(state.identity), activity: channel.sender(state.activity),
+            lobby: channel.sender(state.lobby), arena: ArenaService(
+            inbox: channel.sender(state.arena.inbox), summary: latest.handle(state.arena.summary)),
+            arena_room: latest.handle(room), arena_origin: clone(state.arena_origin),
             clock: state.clock, random: state.random)
+        std.http.ConnectionPlan(state: take connection, retire: Some(take room))
     }
-    if let Error(_) = std.http.serve_with_factory(take listeners, clock, tasks, errors, take cfg,
-        take routes, 0u64, make_state, None) {
+    let session: scoped[view] fn(u64, Option[Latest[String]]) -> Option[std.upgrade.Session[
+        ArenaSession]] = fn(_key: u64, room: Option[Latest[String]]) -> Option[std.upgrade.Session[
+        ArenaSession]] {
+        let Some(code) = view room else {
+            return None
+        }
+        Some(std.upgrade.Session(
+            state: ArenaSession(code: latest.read(code), inbox: channel.sender(state.arena.inbox)),
+            run: arena_socket))
+    }
+    if let Error(_) = std.http.serve_with_connection_plan(take listeners, clock, tasks, errors,
+        take cfg, take routes, 256u64, plan, status_request_done, arena_room_needs_retirement,
+        arena_room_retire, session, None) {
         print_error(errors, "status HTTP listener stopped")
     }
 }
@@ -204,6 +263,11 @@ fn start_status_http(network: Net, clk: Clock, rnd: Random, tasks: Tasks, err: S
     result.unwrap(std.router.add(mut builder, "GET", "/demo/{name}", std.router.raw(brand_route)))
     result.unwrap(std.router.add(mut builder, "GET", "/icons/{name}", std.router.raw(brand_route)))
     result.unwrap(std.router.add(mut builder, "GET", "/favicon.ico", std.router.raw(brand_route)))
+    result.unwrap(
+        std.router.add(mut builder, "GET", "/api/v1/arena", std.router.raw(arena_summary_route)))
+    let mut upgrade = std.router.raw(arena_upgrade_route)
+    upgrade.upgrade_bytes = Some(ARENA_SESSION_BYTES)
+    result.unwrap(std.router.add(mut builder, "GET", "/ws/arena", take upgrade))
     for method in ["GET", "POST"] {
         result.unwrap(
             std.router.add(mut builder, method, "/api/v1/{path...}", std.router.raw(lobby_route)))
@@ -220,16 +284,23 @@ fn start_status_http(network: Net, clk: Clock, rnd: Random, tasks: Tasks, err: S
         match_id: opts.match_id, poster: arc.new(build_poster(opts.release_base_url)),
         script: arc.new(web_script()), wasm: arc.new(web_wasm()), brand: web_brand_assets()))
     let (take activity_tx, take activity_rx): (Sender[()], Receiver[()]) = channel.new(1u64)
+    let (take arena, take hub) = start_arena(clk, tasks, activity_tx)
+    let summary = latest.handle(arena.summary)
+    let arena_origin = result.unwrap(
+        std.http_origin.origin_policy(["https://ramshoot.hirsel.ai"], false))
     let state = StatusState(snapshot: latest.handle(snapshot), identity: take identity,
-        activity: take activity_tx, lobby: take calls, clock: clk, random: rnd)
-    let job = task.spawn(tasks, bytes 16777216u64, StatusJob(listener: take listener, clock: clk,
+        activity: take activity_tx, lobby: take calls, arena: take arena,
+        arena_room: latest.new(arc.new(string.new())), arena_origin: take arena_origin, clock: clk,
+        random: rnd)
+    let job = task.spawn(tasks, bytes 201326592u64, StatusJob(listener: take listener, clock: clk,
         tasks: tasks, errors: err, routes: take routes, state: take state), serve_status)
     Ok(StatusHttp(addr: local_addr, snapshot: take snapshot, activity: take activity_rx,
-        job: take job, lobby: take worker))
+        job: take job, lobby: take worker, arena: take hub, arena_summary: take summary))
 }
 
 fn stop_status_http(take http: StatusHttp) waits {
-    let StatusHttp(job: take job, lobby: take lobby, ..) = take http
+    let StatusHttp(job: take job, lobby: take lobby, arena: take arena, ..) = take http
     let _ = std.task.cancel_join(take job)
     let _ = std.task.cancel_join(take lobby)
+    let _ = std.task.cancel_join(take arena)
 }

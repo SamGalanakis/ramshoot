@@ -1,0 +1,911 @@
+const MAX_PLAYERS_PER_ROOM: u64 = 30u64
+
+const MAX_ROOMS: u64 = 32u64
+
+const ARENA_BLASTS: u64 = 256u64
+
+const ARENA_TICK_NS: u64 = 50000000u64
+
+const ARENA_READ_POLL_NS: u64 = 10000000u64
+
+const ARENA_SECOND_NS: u64 = 1000000000u64
+
+const ARENA_OUTBOX: u64 = 128u64
+
+const ARENA_FRAME_NS: u64 = 8333333u64
+
+const ARENA_FRAME_BURST: u64 = 16u64
+
+const ARENA_SESSION_BYTES: u64 = 262144u64
+
+type ArenaPose: send {
+    m: u64,
+    x: f64,
+    y: f64,
+    z: f64,
+    yaw: f64,
+    pitch: f64,
+    st: u64,
+    sp: u64,
+    w: u64,
+    rl: u64,
+}
+
+type ArenaFire: send {
+    w: u64,
+    ox: f64,
+    oy: f64,
+    oz: f64,
+    dx: f64,
+    dy: f64,
+    dz: f64
+}
+
+type ArenaBlast: send {
+    vx: u64,
+    vy: u64,
+    vz: u64,
+    r: u64,
+    w: u64
+}
+
+type ArenaInput: send =
+    State(ArenaPose)
+    | Fire(ArenaFire)
+    | Blast(ArenaBlast)
+    | Hit(u64, u64)
+    | Reset
+
+// The serial distinguishes a recycled slot from any queued messages for its previous owner.
+type ArenaSeat: send {
+    room: u64,
+    id: u64,
+    serial: u64
+}
+
+type ArenaMember: send {
+    serial: u64,
+    team: u64,
+    pose: ArenaPose,
+    hits: u64,
+    respawn_at: u64,
+    blasts_at: Inline[Option[u64], 5],
+    next_blast: u64,
+    out: Sender[Arc[Bytes]],
+}
+
+type ArenaRoom: send {
+    code: String,
+    members: List[Option[ArenaMember]],
+    online: u64,
+    blasts: List[ArenaBlast],
+    next_blast: u64,
+}
+
+type ArenaHub {
+    rooms: List[Option[ArenaRoom]],
+    serial: u64,
+}
+
+fn arena_hub() -> ArenaHub {
+    let mut rooms: List[Option[ArenaRoom]] = list.with_capacity(MAX_ROOMS)
+    for _ in 0u64 .. MAX_ROOMS {
+        list.push(mut rooms, None)
+    }
+    ArenaHub(rooms: take rooms, serial: 0u64)
+}
+
+fn arena_code(input: String) -> Option[String] {
+    if string.byte_len(input) > 16u64 {
+        return None
+    }
+    let mut code: Bytes = list.with_capacity(string.byte_len(input))
+    for ch in string.as_bytes(input) {
+        let upper = if ch >= b'a' && ch <= b'z' {
+            ch - 32u8
+        } else {
+            ch
+        }
+        if !(upper >= b'A' && upper <= b'Z' || int.is_ascii_digit(upper) || upper == b'_' ||
+            upper == b'-') {
+            return None
+        }
+        list.push(mut code, upper)
+    }
+    Some(result.unwrap(string.from_utf8(take code)))
+}
+
+fn arena_public_code(number: u64) -> String {
+    let mut code = string.from("ARENA-")
+    if number < 10u64 {
+        string.push(mut code, "0")
+    }
+    string.push_u64(mut code, number)
+    take code
+}
+
+fn arena_find(hub: ArenaHub, code: String) -> Option[u64] {
+    for i in 0u64 .. MAX_ROOMS {
+        if let Some(room) = view hub.rooms[i] {
+            if room.code == code {
+                return Some(i)
+            }
+        }
+    }
+    None
+}
+
+fn arena_room_slot(hub: ArenaHub, requested: String) -> Option[(u64, String)] {
+    let mut vacant: Option[u64] = None
+    for i in 0u64 .. MAX_ROOMS {
+        if let None = view hub.rooms[i] {
+            vacant = Some(i)
+            break
+        }
+    }
+    if requested != "" {
+        if let Some(i) = arena_find(hub, requested) {
+            return Some((i, string.from(requested)))
+        }
+        if let Some(i) = vacant {
+            return Some((i, string.from(requested)))
+        }
+        return None
+    }
+    for n in 1u64 .. MAX_ROOMS + 1u64 {
+        let code = arena_public_code(n)
+        if let Some(i) = arena_find(hub, code) {
+            if let Some(room) = view hub.rooms[i] {
+                if room.online < MAX_PLAYERS_PER_ROOM {
+                    return Some((i, take code))
+                }
+            }
+        } else if let Some(i) = vacant {
+            return Some((i, take code))
+        }
+    }
+    None
+}
+
+fn arena_spawn(team: u64, id: u64) -> ArenaPose noalloc {
+    // Riverfront HQ aprons, with the four stock spawn columns on each bank.
+    let x: Inline[f64, 4] = [48.0, 58.0, 70.0, 80.0]
+    ArenaPose(m: 0u64, x: x[((id - 1u64) / 2u64) % 4u64], y: 4.05, z: if team == 0u64 {
+        7.0
+    } else {
+        121.0
+    }, yaw: if team == 0u64 {
+        0.0
+    } else {
+        3.141592653589793
+    }, pitch: 0.0, st: 0u64, sp: 0u64, w: 0u64, rl: 0u64)
+}
+
+fn arena_join(mut hub: ArenaHub, requested: String, take out: Sender[Arc[Bytes]]) -> Result[
+    ArenaSeat, String] {
+    let Some((i, take code)) = arena_room_slot(hub, requested) else {
+        return Error("full")
+    }
+    let fresh = match hub.rooms[i] {
+        None => true,
+        Some(_) => false
+    }
+    if fresh {
+        let mut members: List[Option[ArenaMember]] = list.with_capacity(MAX_PLAYERS_PER_ROOM)
+        for _ in 0u64 .. MAX_PLAYERS_PER_ROOM {
+            list.push(mut members, None)
+        }
+        hub.rooms[i] = Some(ArenaRoom(code: take code, members: take members, online: 0u64,
+            blasts: list.new(), next_blast: 0u64))
+    }
+    hub.serial += 1u64
+    if let Some(mut room) = hub.rooms[i] {
+        return arena_claim(mut room, i, hub.serial, take out)
+    }
+    Error("busy")
+}
+
+fn arena_claim(mut room: ArenaRoom, i: u64, serial: u64, take out: Sender[Arc[Bytes]]) -> Result[
+    ArenaSeat, String] {
+    if room.online == MAX_PLAYERS_PER_ROOM {
+        return Error("full")
+    }
+    let mut blue = 0u64
+    let mut red = 0u64
+    let mut slot = MAX_PLAYERS_PER_ROOM
+    for j in 0u64 .. MAX_PLAYERS_PER_ROOM {
+        if let Some(player) = view room.members[j] {
+            if player.team == 0u64 {
+                blue += 1u64
+            } else {
+                red += 1u64
+            }
+        } else if slot == MAX_PLAYERS_PER_ROOM {
+            slot = j
+        }
+    }
+    let team = if blue <= red {
+        0u64
+    } else {
+        1u64
+    }
+    room.online += 1u64
+    room.members[slot] = Some(ArenaMember(serial: serial, team: team, pose: arena_spawn(team, slot +
+        1u64), hits: 0u64, respawn_at: 0u64, blasts_at: [None; 5], next_blast: 0u64, out: take out))
+    Ok(ArenaSeat(room: i, id: slot + 1u64, serial: serial))
+}
+
+fn arena_drop_member(mut room: ArenaRoom, slot: u64) {
+    room.members[slot] = None
+    room.online -= 1u64
+}
+
+fn arena_leave(mut hub: ArenaHub, seat: ArenaSeat) {
+    let mut empty = false
+    if let Some(mut room) = hub.rooms[seat.room] {
+        let slot = seat.id - 1u64
+        let remove = match room.members[slot] {
+            Some(member) => member.serial == seat.serial,
+            None => false,
+        }
+        if remove {
+            arena_drop_member(mut room, slot)
+        }
+        empty = room.online == 0u64
+    }
+    if empty {
+        hub.rooms[seat.room] = None
+    }
+}
+
+fn arena_remember(mut room: ArenaRoom, blast: ArenaBlast) {
+    if list.len(room.blasts) < ARENA_BLASTS {
+        list.push(mut room.blasts, blast)
+    } else {
+        room.blasts[room.next_blast] = blast
+    }
+    room.next_blast = (room.next_blast + 1u64) % ARENA_BLASTS
+}
+
+fn arena_float(fields: LobbyFields, key: String) -> Result[f64, fleet_control.SquadError] {
+    required_field(fields, key, std.json.read_f64)
+}
+
+fn arena_number(fields: LobbyFields, key: String, lo: u64, hi: u64) -> Result[u64,
+    fleet_control.SquadError] {
+    let n = required_field(fields, key, std.json.read_u64)?
+    if n < lo || n > hi {
+        return Error(InvalidArg)
+    }
+    Ok(n)
+}
+
+fn arena_parse(source: String) -> Result[ArenaInput, fleet_control.SquadError] {
+    let fields = lobby_fields(source) ?=> |_| InvalidArg
+    let tag = required_field(fields, "t", read_json_string)?
+    match tag {
+        "state" => Ok(State(ArenaPose(m: arena_number(fields, "m", 0u64, 1u64)?,
+            x: float.clamp(arena_float(fields, "x")?, 0.0, 128.0),
+            y: float.clamp(arena_float(fields, "y")?, -4.0, 96.0),
+            z: float.clamp(arena_float(fields, "z")?, 0.0, 128.0), yaw: arena_float(fields, "yaw")?,
+            pitch: arena_float(fields, "pitch")?, st: arena_number(fields, "st", 0u64, 2u64)?,
+            sp: arena_number(fields, "sp", 0u64, 1u64)?, w: arena_number(fields, "w", 0u64, 1u64)?,
+            rl: arena_number(fields, "rl", 0u64, 1u64)?))),
+        "fire" => Ok(Fire(ArenaFire(w: arena_number(fields, "w", 0u64, 1u64)?,
+            ox: arena_float(fields, "ox")?, oy: arena_float(fields, "oy")?,
+            oz: arena_float(fields, "oz")?, dx: arena_float(fields, "dx")?,
+            dy: arena_float(fields, "dy")?, dz: arena_float(fields, "dz")?))),
+        "blast" => Ok(Blast(ArenaBlast(vx: arena_number(fields, "vx", 0u64, 255u64)?,
+            vy: arena_number(fields, "vy", 0u64, 127u64)?,
+            vz: arena_number(fields, "vz", 0u64, 255u64)?, r: arena_number(fields, "r", 1u64,
+            5u64)?, w: arena_number(fields, "w", 0u64, 1u64)?))),
+        "hit" => Ok(Hit(arena_number(fields, "target", 1u64, MAX_PLAYERS_PER_ROOM)?,
+            arena_number(fields, "w", 0u64, 1u64)?)),
+        "reset" => Ok(Reset),
+        _ => Error(InvalidArg),
+    }
+}
+
+fn arena_json_float(mut out: String, key: String, n: f64) {
+    std.json.push_quoted(mut out, key)
+    string.push(mut out, ":")
+    std.float.push_json_f64(mut out, n)
+}
+
+fn arena_blast_fields(mut out: String, b: ArenaBlast) {
+    json_number(mut out, "vx", b.vx)
+    string.push(mut out, ",")
+    json_number(mut out, "vy", b.vy)
+    string.push(mut out, ",")
+    json_number(mut out, "vz", b.vz)
+    string.push(mut out, ",")
+    json_number(mut out, "r", b.r)
+    string.push(mut out, ",")
+    json_number(mut out, "w", b.w)
+}
+
+fn arena_player_json(mut out: String, id: u64, player: ArenaMember) {
+    string.push(mut out, "{")
+    json_number(mut out, "id", id)
+    string.push(mut out, ",")
+    json_number(mut out, "team", player.team)
+    string.push(mut out, ",")
+    json_number(mut out, "cls", (id - 1u64) % 4u64)
+    string.push(mut out, ",")
+    json_number(mut out, "m", player.pose.m)
+    string.push(mut out, ",")
+    arena_json_float(mut out, "x", player.pose.x)
+    string.push(mut out, ",")
+    arena_json_float(mut out, "y", player.pose.y)
+    string.push(mut out, ",")
+    arena_json_float(mut out, "z", player.pose.z)
+    string.push(mut out, ",")
+    arena_json_float(mut out, "yaw", player.pose.yaw)
+    string.push(mut out, ",")
+    arena_json_float(mut out, "pitch", player.pose.pitch)
+    string.push(mut out, ",")
+    json_number(mut out, "st", player.pose.st)
+    string.push(mut out, ",")
+    json_number(mut out, "sp", player.pose.sp)
+    string.push(mut out, ",")
+    json_number(mut out, "w", player.pose.w)
+    string.push(mut out, ",")
+    json_number(mut out, "rl", player.pose.rl)
+    string.push(mut out, ",")
+    json_number(mut out, "alive", if player.respawn_at == 0u64 {
+        1u64
+    } else {
+        0u64
+    })
+    string.push(mut out, ",")
+    json_number(mut out, "hits", player.hits)
+    string.push(mut out, "}")
+}
+
+fn arena_snapshot(room: ArenaRoom, welcome: Option[u64]) -> Arc[Bytes] {
+    let mut out = string.with_capacity(128u64 + room.online * 176u64 + if let Some(_) = welcome {
+        list.len(room.blasts) * 44u64
+    } else {
+        0u64
+    })
+    if let Some(id) = welcome {
+        if let Some(player) = view room.members[id - 1u64] {
+            string.push(mut out, "{\"t\":\"welcome\",")
+            json_number(mut out, "id", id)
+            string.push(mut out, ",")
+            json_number(mut out, "team", player.team)
+            string.push(mut out, ",")
+            json_number(mut out, "cls", (id - 1u64) % 4u64)
+        }
+    } else {
+        string.push(mut out, "{\"t\":\"snap\"")
+    }
+    string.push(mut out, ",")
+    json_text(mut out, "room", room.code)
+    string.push(mut out, ",")
+    json_number(mut out, "online", room.online)
+    string.push(mut out, ",")
+    json_number(mut out, "cap", MAX_PLAYERS_PER_ROOM)
+    string.push(mut out, ",\"players\":[")
+    let mut comma = false
+    for i in 0u64 .. MAX_PLAYERS_PER_ROOM {
+        if let Some(player) = view room.members[i] {
+            if comma {
+                string.push(mut out, ",")
+            }
+            arena_player_json(mut out, i + 1u64, player)
+            comma = true
+        }
+    }
+    string.push(mut out, "]")
+    if let Some(_) = welcome {
+        string.push(mut out, ",\"blasts\":[")
+        let n = list.len(room.blasts)
+        let first = if n == ARENA_BLASTS {
+            room.next_blast
+        } else {
+            0u64
+        }
+        for i in 0u64 .. n {
+            if i != 0u64 {
+                string.push(mut out, ",")
+            }
+            string.push(mut out, "{")
+            arena_blast_fields(mut out, room.blasts[(first + i) % ARENA_BLASTS])
+            string.push(mut out, "}")
+        }
+        string.push(mut out, "]")
+    }
+    string.push(mut out, "}")
+    arc.new(string.into_bytes(take out))
+}
+
+// The room actor never waits on a peer. A full or abandoned outbox evicts that member.
+fn arena_fanout(mut room: ArenaRoom, except: u64, take data: Arc[Bytes]) {
+    for i in 0u64 .. MAX_PLAYERS_PER_ROOM {
+        if i + 1u64 == except {
+            continue
+        }
+        let sent = match room.members[i] {
+            Some(player) => match channel.try_send(player.out, arc.share(data)) {
+                Ok(()) => true,
+                Error(_) => false,
+            },
+            None => true,
+        }
+        if !sent {
+            arena_drop_member(mut room, i)
+        }
+    }
+}
+
+fn arena_event(tag: String, id: u64) -> String {
+    let mut out = string.from("{")
+    json_text(mut out, "t", tag)
+    string.push(mut out, ",")
+    json_number(mut out, "id", id)
+    take out
+}
+
+fn arena_relay(mut room: ArenaRoom, except: u64, take json: String) {
+    let mut out = take json
+    string.push(mut out, "}")
+    arena_fanout(mut room, except, arc.new(string.into_bytes(take out)))
+}
+
+fn arena_living(room: ArenaRoom, id: u64) -> bool noalloc {
+    match room.members[id - 1u64] {
+        Some(player) => player.respawn_at == 0u64,
+        None => false,
+    }
+}
+
+fn arena_hit(mut room: ArenaRoom, id: u64, target: u64, w: u64, now: u64) {
+    if target == id || !arena_living(room, target) || !arena_living(room, id) {
+        return
+    }
+    if let Some(mut victim) = room.members[target - 1u64] {
+        victim.respawn_at = now + 3u64 * ARENA_SECOND_NS
+    }
+    let mut hits = 0u64
+    if let Some(mut attacker) = room.members[id - 1u64] {
+        attacker.hits = int.saturating_add(attacker.hits, 1u64)
+        hits = attacker.hits
+    }
+    let mut out = string.from("{\"t\":\"hit\",")
+    json_number(mut out, "attacker", id)
+    string.push(mut out, ",")
+    json_number(mut out, "target", target)
+    string.push(mut out, ",")
+    json_number(mut out, "w", w)
+    string.push(mut out, ",")
+    json_number(mut out, "hits", hits)
+    arena_relay(mut room, 0u64, take out)
+}
+
+fn arena_input(mut room: ArenaRoom, seat: ArenaSeat, take command: ArenaInput, now: u64) {
+    let slot = seat.id - 1u64
+    let current = match room.members[slot] {
+        Some(player) => player.serial == seat.serial,
+        None => false,
+    }
+    if !current {
+        return
+    }
+    match take command {
+        State(pose) => {
+            if let Some(mut player) = room.members[slot] {
+                if player.respawn_at == 0u64 {
+                    player.pose = pose
+                }
+            }
+        },
+        Fire(f) => {
+            let mut out = arena_event("fire", seat.id)
+            string.push(mut out, ",")
+            json_number(mut out, "w", f.w)
+            string.push(mut out, ",")
+            arena_json_float(mut out, "ox", f.ox)
+            string.push(mut out, ",")
+            arena_json_float(mut out, "oy", f.oy)
+            string.push(mut out, ",")
+            arena_json_float(mut out, "oz", f.oz)
+            string.push(mut out, ",")
+            arena_json_float(mut out, "dx", f.dx)
+            string.push(mut out, ",")
+            arena_json_float(mut out, "dy", f.dy)
+            string.push(mut out, ",")
+            arena_json_float(mut out, "dz", f.dz)
+            arena_relay(mut room, seat.id, take out)
+        },
+        Blast(blast) => {
+            if let Some(mut player) = room.members[slot] {
+                if let Some(at) = player.blasts_at[player.next_blast] {
+                    if now - at < ARENA_SECOND_NS {
+                        return
+                    }
+                }
+                player.blasts_at[player.next_blast] = Some(now)
+                player.next_blast = (player.next_blast + 1u64) % 5u64
+            }
+            arena_remember(mut room, blast)
+            let mut out = arena_event("blast", seat.id)
+            string.push(mut out, ",")
+            arena_blast_fields(mut out, blast)
+            arena_relay(mut room, seat.id, take out)
+        },
+        Hit(target, w) => arena_hit(mut room, seat.id, target, w, now),
+        Reset => if room.online == 1u64 {
+            list.clear(mut room.blasts)
+            room.next_blast = 0u64
+            arena_relay(mut room, 0u64, arena_event("reset", seat.id))
+        },
+    }
+}
+
+type ArenaSummary: shareable + send {
+    total_online: u64,
+    json: Bytes,
+}
+
+type ArenaRequest: send =
+    ArenaJoin(Arc[String], Sender[Arc[Bytes]], Sender[Result[ArenaSeat, String]])
+    | ArenaCommand(ArenaSeat, ArenaInput)
+    | ArenaLeave(ArenaSeat)
+
+type ArenaService: send {
+    inbox: Sender[ArenaRequest],
+    summary: Latest[ArenaSummary],
+}
+
+type ArenaJob: send {
+    requests: Receiver[ArenaRequest],
+    summary: Latest[ArenaSummary],
+    activity: Sender[()],
+    clock: Clock,
+}
+
+fn arena_summary(hub: ArenaHub) -> ArenaSummary {
+    let mut out = string.with_capacity(128u64)
+    let mut total_online = 0u64
+    string.push(mut out, "{")
+    json_number(mut out, "cap", MAX_PLAYERS_PER_ROOM)
+    string.push(mut out, ",\"rooms\":[")
+    for row in hub.rooms {
+        if let Some(room) = view row {
+            if total_online != 0u64 {
+                string.push(mut out, ",")
+            }
+            let mut active = 0u64
+            for slot in room.members {
+                if let Some(member) = view slot {
+                    active += member.pose.m
+                }
+            }
+            total_online += room.online
+            string.push(mut out, "{")
+            json_text(mut out, "room", room.code)
+            string.push(mut out, ",")
+            json_number(mut out, "online", room.online)
+            string.push(mut out, ",")
+            json_number(mut out, "active", active)
+            string.push(mut out, ",")
+            json_number(mut out, "blasts", list.len(room.blasts))
+            string.push(mut out, "}")
+        }
+    }
+    string.push(mut out, "],")
+    json_number(mut out, "total_online", total_online)
+    string.push(mut out, "}")
+    ArenaSummary(total_online, json: string.into_bytes(take out))
+}
+
+fn arena_admit(mut hub: ArenaHub, requested: String, take out: Sender[Arc[Bytes]], reply: Sender[
+    Result[ArenaSeat, String]]) {
+    let seat = match arena_join(mut hub, requested, take out) {
+        Ok(seat) => seat,
+        Error(take reason) => {
+            let _ = channel.try_send(reply, Error(take reason))
+            return
+        },
+    }
+    if let Some(room) = view hub.rooms[seat.room] {
+        if let Some(member) = view room.members[seat.id - 1u64] {
+            if let Ok(()) = channel.try_send(member.out, arena_snapshot(room, Some(seat.id))) {
+                if let Ok(()) = channel.try_send(reply, Ok(seat)) {
+                    return
+                }
+            }
+        }
+    }
+    arena_leave(mut hub, seat)
+}
+
+fn arena_active(hub: ArenaHub) -> bool noalloc {
+    for row in hub.rooms {
+        if let Some(_) = view row {
+            return true
+        }
+    }
+    false
+}
+
+fn arena_tick(mut hub: ArenaHub, now: u64) {
+    for i in 0u64 .. MAX_ROOMS {
+        let mut empty = false
+        if let Some(mut room) = hub.rooms[i] {
+            for j in 0u64 .. MAX_PLAYERS_PER_ROOM {
+                if let Some(mut member) = room.members[j] {
+                    if member.respawn_at != 0u64 && now >= member.respawn_at {
+                        let mode = member.pose.m
+                        member.pose = arena_spawn(member.team, j + 1u64)
+                        member.pose.m = mode
+                        member.respawn_at = 0u64
+                    }
+                }
+            }
+            let snap = arena_snapshot(room, None)
+            arena_fanout(mut room, 0u64, take snap)
+            empty = room.online == 0u64
+        }
+        if empty {
+            hub.rooms[i] = None
+        }
+    }
+}
+
+fn arena_publish(hub: ArenaHub, job: ArenaJob) {
+    let summary = arena_summary(hub)
+    if summary.total_online != 0u64 {
+        let _ = channel.try_send(job.activity, ())
+    }
+    latest.publish(job.summary, arc.new(take summary))
+}
+
+fn arena_serve(take job: ArenaJob) waits {
+    let mut hub = arena_hub()
+    let mut next = host.mono_ns(job.clock)
+    loop {
+        let now = host.mono_ns(job.clock)
+        if now >= next {
+            arena_tick(mut hub, now)
+            if arena_active(hub) || latest.read(job.summary).total_online != 0u64 {
+                arena_publish(hub, job)
+            }
+            next = now + ARENA_TICK_NS
+        }
+        let deadline = if arena_active(hub) {
+            At(job.clock, next)
+        } else {
+            Never
+        }
+        match channel.receive_until(job.requests, deadline) {
+            Ok(ArenaJoin(code, take out, reply)) => {
+                arena_admit(mut hub, code, take out, reply)
+                arena_publish(hub, job)
+            },
+            Ok(ArenaLeave(seat)) => {
+                arena_leave(mut hub, seat)
+                arena_publish(hub, job)
+            },
+            Ok(ArenaCommand(seat, take command)) => {
+                let mut empty = false
+                if let Some(mut room) = hub.rooms[seat.room] {
+                    arena_input(mut room, seat, take command, host.mono_ns(job.clock))
+                    empty = room.online == 0u64
+                }
+                if empty {
+                    hub.rooms[seat.room] = None
+                    arena_publish(hub, job)
+                }
+            },
+            Error(Empty) => {},
+            Error(_) => return,
+        }
+    }
+}
+
+fn start_arena(clk: Clock, tasks: Tasks, activity: Sender[()]) -> (ArenaService, Task[()]) {
+    let (inbox, requests): (Sender[ArenaRequest], Receiver[ArenaRequest]) = channel.new(1024u64)
+    let summary = latest.new(arc.new(
+        ArenaSummary(total_online: 0u64, json: b"{\"cap\":30,\"total_online\":0,\"rooms\":[]}")))
+    let job = task.spawn(tasks, bytes 16777216u64, ArenaJob(requests: take requests,
+        summary: latest.handle(summary), activity: channel.sender(activity), clock: clk),
+        arena_serve)
+    (ArenaService(inbox: take inbox, summary: take summary), take job)
+}
+
+type ArenaSession: send {
+    code: Arc[String],
+    inbox: Sender[ArenaRequest],
+}
+
+type ArenaFrames {
+    encoder: std.websocket.ServerEncoder,
+    frame: Bytes,
+    clock: Clock,
+}
+
+fn arena_write(mut s: std.upgrade.Socket, mut wire: ArenaFrames, opcode: u8, data: Bytes) ->
+    bool waits {
+    list.clear(mut wire.frame)
+    if let Error(_) = std.websocket.encode_server(mut wire.encoder, mut wire.frame, true, opcode,
+        data) {
+        return false
+    }
+    let end = host.mono_ns(wire.clock) + ARENA_SECOND_NS
+    let mut at = 0u64
+    let len = list.len(wire.frame)
+    while at < len {
+        let Ok(n) = std.upgrade.write(mut s, list.slice(wire.frame, at, len), At(wire.clock,
+            end)) else {
+            return false
+        }
+        if n == 0u64 {
+            return false
+        }
+        at += n
+    }
+    true
+}
+
+fn arena_close(mut s: std.upgrade.Socket, mut wire: ArenaFrames, code: u16) waits {
+    let data: Bytes = [int.truncate(code >> 8u16), int.truncate(code)]
+    let _ = arena_write(mut s, mut wire, 8u8, data)
+}
+
+fn arena_control(mut s: std.upgrade.Socket, mut wire: ArenaFrames, opcode: u8,
+    control: std.websocket.Control) -> bool waits {
+    let mut data: Bytes = list.with_capacity(control.len)
+    std.websocket.control(control, mut data)
+    arena_write(mut s, mut wire, opcode, data)
+}
+
+fn arena_exchange(mut socket: std.upgrade.Socket, mut wire: ArenaFrames, seat: ArenaSeat,
+    inbox: Sender[ArenaRequest], rx: Receiver[Arc[Bytes]]) waits {
+    let clk = wire.clock
+    let mut input: Bytes = list.with_capacity(8192u64)
+    let mut decoder = std.websocket.decoder(Server, 4096u64)
+    let mut cursor = 0u64
+    let mut message_at = 0u64
+    let mut ping_at = host.mono_ns(clk) + 30u64 * ARENA_SECOND_NS
+    let mut probing = false
+    let mut frame_due = 0u64
+    loop {
+        for _ in 0u64 .. ARENA_OUTBOX {
+            match channel.try_receive(rx) {
+                Ok(data) => if !arena_write(mut socket, mut wire, 1u8, data) {
+                    return
+                },
+                Error(Empty) => break,
+                Error(_) => {
+                    arena_close(mut socket, mut wire, 1013u16)
+                    return
+                },
+            }
+        }
+        let now = host.mono_ns(clk)
+        if message_at != 0u64 && now >= message_at {
+            arena_close(mut socket, mut wire, 1008u16)
+            return
+        }
+        if now >= ping_at {
+            if probing {
+                arena_close(mut socket, mut wire, 1001u16)
+                return
+            }
+            if !arena_write(mut socket, mut wire, 9u8, b"") {
+                return
+            }
+            probing = true
+            ping_at = now + 30u64 * ARENA_SECOND_NS
+        }
+        // The upgraded socket owns both halves. Bound the read wait so relays
+        // queued by the hub can reach an otherwise idle peer between snapshots.
+        if cursor == list.len(input) {
+            list.clear(mut input)
+            cursor = 0u64
+            match std.upgrade.read(mut socket, mut input, At(clk, now + ARENA_READ_POLL_NS)) {
+                Ok(0u64) => return,
+                Ok(_) => {},
+                Error(TimedOut) => continue,
+                Error(_) => return,
+            }
+        }
+        let before = std.websocket.frame_count(decoder)
+        let event = std.websocket.next(mut decoder, input, mut cursor)
+        if std.websocket.frame_count(decoder) != before {
+            frame_due = order.max(now, frame_due) + ARENA_FRAME_NS
+            if frame_due - now > ARENA_FRAME_BURST * ARENA_FRAME_NS {
+                arena_close(mut socket, mut wire, 1008u16)
+                return
+            }
+        }
+        if std.websocket.incomplete(decoder) {
+            if message_at == 0u64 {
+                message_at = now + 10u64 * ARENA_SECOND_NS
+            }
+        } else {
+            message_at = 0u64
+        }
+        if let Need = view event {
+            continue
+        }
+        ping_at = now + 30u64 * ARENA_SECOND_NS
+        probing = false
+        match take event {
+            Text(take data) => {
+                let Ok(take source) = string.from_utf8(take data) else {
+                    continue
+                }
+                let decoded = bound bytes 98304u64 {
+                    arena_parse(source)
+                }
+                if let Ok(Ok(take command)) = take decoded {
+                    if let Error(_) = channel.try_send(inbox, ArenaCommand(seat, take command)) {
+                        arena_close(mut socket, mut wire, 1013u16)
+                        return
+                    }
+                }
+            },
+            Ping(control) => if !arena_control(mut socket, mut wire, 10u8, control) {
+                return
+            },
+            Pong(_) => {},
+            Closed(control) => {
+                let _ = arena_control(mut socket, mut wire, 8u8, control)
+                return
+            },
+            Reject(code) => {
+                arena_close(mut socket, mut wire, code)
+                return
+            },
+            Message(_) => {
+                arena_close(mut socket, mut wire, 1003u16)
+                return
+            },
+            Ended => return,
+            Need => {},
+        }
+    }
+}
+
+fn arena_socket(take opening: std.upgrade.Taken, take session: ArenaSession) waits {
+    let started: Result[std.upgrade.Started[()], std.upgrade.StartError] = std.upgrade.start(
+        take opening)
+    let Ok(std.upgrade.Started(socket: take promoted_socket, clock: clk, ..)) = take started else {
+        return
+    }
+    let mut socket = take promoted_socket
+    if !std.upgrade.established(mut socket) {
+        return
+    }
+    let (tx, rx): (Sender[Arc[Bytes]], Receiver[Arc[Bytes]]) = channel.new(ARENA_OUTBOX)
+    let (reply, answer): (Sender[Result[ArenaSeat, String]], Receiver[Result[ArenaSeat, String]]) =
+        channel.new(1u64)
+    let sent = channel.try_send(session.inbox,
+        ArenaJoin(arc.share(session.code), take tx, take reply))
+    let admitted: Result[ArenaSeat, String] = if let Ok(()) = sent {
+        match channel.receive_until(answer, At(clk, host.mono_ns(clk) + ARENA_SECOND_NS)) {
+            Ok(take result) => take result,
+            Error(_) => Error("busy"),
+        }
+    } else {
+        Error("busy")
+    }
+    let mut wire = ArenaFrames(encoder: std.websocket.server_encoder(32768u64), frame: list.new(),
+        clock: clk)
+    match take admitted {
+        Ok(seat) => {
+            arena_exchange(mut socket, mut wire, seat, session.inbox, rx)
+            let _ = channel.try_send(session.inbox, ArenaLeave(seat))
+        },
+        Error(reason) => {
+            let mut out = string.from("{\"t\":\"error\",")
+            json_text(mut out, "error", reason)
+            string.push(mut out, "}")
+            let _ = arena_write(mut socket, mut wire, 1u8, string.as_bytes(out))
+            arena_close(mut socket, mut wire, 1013u16)
+        },
+    }
+}
