@@ -1,0 +1,255 @@
+fn law_poster_vertices(draw: ui_im.DrawList, width: f32, height: f32) {
+    assert(draw.vertex_count > 0u32 && draw.index_count > 0u32 && draw.command_count > 0u32)
+    assert(list.len(draw.vertices) == (int.widen(draw.vertex_count) : u64) * ui_im.VERTEX_STRIDE)
+    assert(list.len(draw.indices) == (int.widen(draw.index_count) : u64) * ui_im.INDEX_STRIDE)
+    assert(list.len(draw.commands) == (int.widen(draw.command_count) : u64) * ui_im.COMMAND_STRIDE)
+    for i in 0u64 .. int.widen(draw.vertex_count) {
+        let at = i * ui_im.VERTEX_STRIDE
+        let x = float.from_bits32(list.word_le(draw.vertices, at))
+        let y = float.from_bits32(list.word_le(draw.vertices, at + 4u64))
+        assert(float.ge(x, 0.0f32) && float.le(x, width))
+        assert(float.ge(y, 0.0f32) && float.le(y, height))
+    }
+    for i in 0u64 .. int.widen(draw.index_count) {
+        let index: u32 = list.word_le(draw.indices, i * ui_im.INDEX_STRIDE)
+        assert(index < draw.vertex_count)
+    }
+    for i in 0u64 .. int.widen(draw.command_count) {
+        let at = i * ui_im.COMMAND_STRIDE
+        let start: u32 = list.word_le(draw.commands, at)
+        let count: u32 = list.word_le(draw.commands, at + 4u64)
+        let texture: u32 = list.word_le(draw.commands, at + 8u64)
+        assert(count > 0u32 && start + count <= draw.index_count)
+        assert(texture == ui_im.TEXTURE_SOLID || texture == ui_im.TEXTURE_BITMAP_FONT)
+        let x = float.from_bits32(list.word_le(draw.commands, at + 16u64))
+        let y = float.from_bits32(list.word_le(draw.commands, at + 20u64))
+        let w = float.from_bits32(list.word_le(draw.commands, at + 24u64))
+        let h = float.from_bits32(list.word_le(draw.commands, at + 28u64))
+        assert(float.ge(x, 0.0f32) && float.le(x + w, width))
+        assert(float.ge(y, 0.0f32) && float.le(y + h, height))
+    }
+}
+
+fn law_poster_click(x: f32, y: f32) -> ui_im.InputState {
+    let mut input = ui_im.empty_input()
+    input.pointer = math3d.Vec2(x: x, y: y)
+    input.pointer_pressed = true
+    input.pointer_down = true
+    take input
+}
+
+const LAW_LOBBY_DIRECTORY: String =
+    "{\"servers\":[{\"name\":\"RAMSHOOT OFFICIAL #1\",\"status\":\"online\",\"match_id\":1,\"map\":\"SWISS WORKS\",\"region\":\"fra\",\"udp_endpoint\":\"127.0.0.1:27015\",\"udp_ipv4\":\"127.0.0.1\",\"tick_hz\":120,\"players\":64,\"max_players\":254,\"accepting\":true}]}"
+
+@test
+fn law_poster_overlay_uses_zero_bytes_and_handles_input() -> Result[(), String] {
+    let mut ui = new_lobby_overlay()
+    let mut model = empty_lobby_model()
+    model.servers = lobby_decode_servers(LAW_LOBBY_DIRECTORY)?
+    model.servers[0u64].rtt_ms = Some(7u64)
+    let keys = empty_lobby_keys()
+    let screens: Inline[LobbyScreen, 6] = [Lobby(QuickPlay), Lobby(Servers), Lobby(Squad), Waking(
+        1240u64, StartingServer), DeploySelect(initial_deploy_choice()), Pause(
+        default_mixer_volumes())]
+    for screen in screens {
+        let mut active = screen
+        for (w, h) in [(640.0f32, 360.0f32), (1920.0f32, 1080.0f32), (1366.0f32, 768.0f32)] {
+            let input = ui_im.empty_input()
+            let Ok(LobbyIdle) = (bound bytes 0 {
+                poster_frame(mut ui, mut active, model, input, keys, w, h)
+            }) else {
+                return Error("POSTER render failed its zero-byte frame budget")
+            }
+            law_poster_vertices(ui.ctx.draw_list, w, h)
+        }
+    }
+    let mut active: LobbyScreen = Lobby(QuickPlay)
+    let JoinLiveMatch = render_overlay(mut ui, mut active, model,
+        law_poster_click(100.0f32, 419.0f32), keys, 960.0f32, 540.0f32) else {
+        return Error("Quick Play click should join the live match")
+    }
+    let mut tab = keys
+    tab.tab_servers = true
+    let OpenTab(Servers) = render_overlay(mut ui, mut active, model, ui_im.empty_input(), tab,
+        960.0f32, 540.0f32) else {
+        return Error("Tab shortcut should open the server directory")
+    }
+    active = Lobby(Servers)
+    let JoinListedMatch(1u64) = render_overlay(mut ui, mut active, model,
+        law_poster_click(801.0f32, 219.0f32), keys, 960.0f32, 540.0f32) else {
+        return Error("Directory JOIN must include the match ID")
+    }
+    active = Lobby(Squad)
+    let mut typing = law_poster_click(112.0f32, 348.0f32)
+    typing.text_input = b"wrk-4a9"
+    typing.key_enter = true
+    let JoinByCode(code) = render_overlay(mut ui, mut active, model, typing, keys, 960.0f32,
+        540.0f32) else {
+        return Error("Squad invite field should submit when Enter is pressed")
+    }
+    assert(invite_input_text(code) == "WRK-4A9")
+    let mut escape = ui_im.empty_input()
+    escape.key_escape = true
+    active = Waking(1240u64, StartingServer)
+    let CancelWake = render_overlay(mut ui, mut active, model, escape, keys, 960.0f32,
+        540.0f32) else {
+        return Error("Escape must cancel server wake")
+    }
+    active = DeploySelect(initial_deploy_choice())
+    let _ = render_overlay(mut ui, mut active, model, law_poster_click(794.0f32, 268.0f32), keys,
+        960.0f32, 540.0f32)
+    let _ = render_overlay(mut ui, mut active, model, law_poster_click(704.0f32, 311.0f32), keys,
+        960.0f32, 540.0f32)
+    let mut deploy = keys
+    deploy.space = true
+    let SubmitLoadout(request) = render_overlay(mut ui, mut active, model, ui_im.empty_input(),
+        deploy, 960.0f32, 540.0f32) else {
+        return Error("Space must submit the selected deploy loadout")
+    }
+    assert(request.class_id == game_rules.CLASS_RECON && request.primary_weapon_id ==
+        game_rules.WPN_DMR && request.spawn_kind == server.SPAWN_HQ)
+    let mut wire: Bytes = list.with_capacity(server.LOADOUT_WIRE_BYTES)
+    assert(server.encode_loadout_request(mut wire, request))
+    let Some(decoded) = server.decode_loadout_request(wire) else {
+        return Error("Server failed to decode the overlay's deploy request")
+    }
+    assert(decoded.primary_weapon_id == game_rules.WPN_DMR)
+    active = Playing
+    assert(lobby_pointer_locked(active))
+    let PauseMatch = render_overlay(mut ui, mut active, model, escape, keys, 960.0f32,
+        540.0f32) else {
+        return Error("Escape must pause a playing client")
+    }
+    active = Pause(default_mixer_volumes())
+    assert(!lobby_pointer_locked(active))
+    let SetMixerVolumes(volumes) = render_overlay(mut ui, mut active, model,
+        law_poster_click(503.0f32, 192.0f32), keys, 960.0f32, 540.0f32) else {
+        return Error("Pause slider click must emit a mixer setting")
+    }
+    assert(volumes.master == 50u8)
+    let ResumeMatch = render_overlay(mut ui, mut active, model, escape, keys, 960.0f32,
+        540.0f32) else {
+        return Error("Escape must resume a paused client")
+    }
+    Ok(())
+}
+
+@test
+fn law_audio_bridge_routes_gunshot_and_blast_without_allocating(audio: Foreign[miniaudio.Audio],
+    opus: Foreign[opus_dnn.Opus], network: Net, clock: Clock, random: Random, tasks: Tasks) ->
+    Result[(), String] waits {
+    let mut game = open_match(network, clock, random, tasks, law_options())?
+    let Ok(take engine) = client_audio.create_audio_engine(audio, true) else {
+        return Error("Could not create null audio device")
+    }
+    let Ok(take voip) = client_audio.create_voip_pipeline(opus) else {
+        return Error("Could not open voice decoders")
+    }
+    let mut bridge = new_audio_bridge(take engine, take voip)
+    let Ok(()) = client_audio.engine_start(mut bridge.engine) else {
+        return Error("Could not start null audio device")
+    }
+    let listener = math3d.vec3.new(0.0f32, 90.0f32, 0.0f32)
+    let camera = client_render.CameraParams(pos_m: listener, yaw_rad: 0.0f32, pitch_rad: 0.0f32,
+        fov_y_deg: 70.0f32, aspect: 16.0f32 / 9.0f32, z_near: 0.1f32, z_far: 256.0f32,
+        cull_widen_rad: 0.20f32)
+    game.session.audio.slots[0u64] = Some(EvLocalShot(game_rules.WPN_ASSAULT_RIFLE, listener))
+    game.session.audio.slots[1u64] = Some(EvExplosion(game_rules.WPN_RPG7, listener, 8.0f32))
+    game.session.audio.count = 2u64
+    tick_audio_bridge(mut bridge, mut game.session, camera, MatchMusic, default_mixer_volumes(),
+        host.mono_ns(clock), 600u64)?
+    assert(float.gt(bridge.combat_heat, 0.35f32) && game.session.audio.count == 0u64)
+    let rms = client_audio.stereo_rms(bridge.output, client_audio.AUDIO_BLOCK_FRAMES)
+    assert(float.gt(rms, 0.0001) && float.lt(rms, 1.0))
+    assert(float.lt(bridge.engine.hdr.music_gain, 1.0))
+    for i in 0u64 .. (2u64 * client_audio.AUDIO_BLOCK_FRAMES) {
+        let sample = client_audio.read_f32_le(bridge.output, i)
+        assert(float.le(float.abs(sample), 0.985f32))
+    }
+    close_audio_bridge(take bridge)
+    close_match(take game)
+    Ok(())
+}
+
+type LobbyPingFixture: send {
+    socket: UdpSocket,
+    clock: Clock,
+}
+
+fn law_lobby_ping_reply(take fixture: LobbyPingFixture) -> bool waits {
+    let LobbyPingFixture(socket: take socket, clock: clock) = take fixture
+    let mut sock = take socket
+    let mut recv: Bytes = list.with_capacity(6144u64)
+    let mut packets: List[UdpPacket] = list.with_capacity(4u64)
+    let until = At(clock, host.mono_ns(clock) + 2000000000u64)
+    let Ok(1u64) = host.udp_recv(mut sock, mut recv, mut packets, until) else {
+        return false
+    }
+    let UdpPacket(peer: peer, at: at, len: len, ..) = packets[0u64]
+    if len != 16u64 {
+        return false
+    }
+    let raw: Bytes = clone(list.slice(recv, at, at + len))
+    let Some(stamp) = server.decode_ping_request(raw) else {
+        return false
+    }
+    let mut tx: Bytes = list.with_capacity(server.PING_WIRE_BYTES)
+    if !server.encode_ping_response(mut tx,
+        server.PingResponse(accepting: true, echo_ts_us: stamp, players: 64u16, tick_hz: 120u16)) {
+        return false
+    }
+    let sends: List[UdpTx] = [UdpTx(to: peer, at: 0u64, len: 16u64, ecn: 0u8, dscp: 0u8)]
+    match host.udp_send(mut sock, tx, sends, until) {
+        Ok(1u64) => true,
+        _ => false,
+    }
+}
+
+@test
+fn law_lobby_wire_decodes_two_tickets_and_measures_udp_rtt(network: Net, clock: Clock,
+    tasks: Tasks) -> Result[(), String] waits {
+    let rows = lobby_decode_servers(LAW_LOBBY_DIRECTORY)?
+    assert(list.len(rows) == 1u64 && rows[0u64].match_id == 1u64 && rows[0u64].rtt_ms == None)
+    assert(lobby_code("wrk4a9")? == "WRK-4A9")
+    if let Ok(_) = lobby_code("wrk1a9") {
+        return Error("Ambiguous invite code passed validation")
+    }
+    let player_ids: Inline[String, 2] = ["alpha", "bravo"]
+    let signer = b"lobby-client-test-key"
+    for id in player_ids {
+        let signed = fleet_control.sign_join_ticket(signer, 1u64, 975u64, id, 10000u64, 30000u64)
+        let mut mac_hex = string.new()
+        let mut raw: Bytes = list.with_capacity(32u64)
+        for b in signed.mac {
+            list.push(mut raw, b)
+        }
+        std.hex.encode(mut mac_hex, raw)
+        let mut body = string.from(
+            "{\"match_id\":1,\"squad_id\":975,\"team\":2,\"class_id\":0,\"weapon_id\":0,\"tick_hz\":120,\"udp_ipv4\":\"127.0.0.1\",\"udp_endpoint\":\"localhost:27015\",\"issued_ms\":10000,\"expires_ms\":40000,\"player_id\":\"")
+        string.push(mut body, id)
+        string.push(mut body, "\",\"mac_hex\":\"")
+        string.push(mut body, mac_hex)
+        string.push(mut body, "\"}")
+        let ticket = lobby_decode_ticket(lobby_object(body)?)?
+        assert(ticket.ticket.player_id == id && ticket.ticket.squad_id == 975u64 && ticket.team ==
+            2u8)
+        assert(fleet_control.verify_join_ticket(signer, clone(ticket.ticket), 1u64, 12000u64))
+    }
+    let opts = UdpOptions(slots: 4u32, slot_bytes: 1536u32, recv_bytes: 4096u32,
+        send_bytes: 4096u32)
+    let Ok((take socket, local)) = host.udp_bind(network,
+        Addr(ip: rows[0u64].address.ip, port: 0u16), opts) else {
+        return Error("Could not bind the lobby UDP fixture")
+    }
+    let task_handle = task.spawn(tasks, bytes 1048576u64,
+        LobbyPingFixture(socket: take socket, clock: clock), law_lobby_ping_reply)
+    let response = lobby_udp_ping(network, clock, local)
+    let Ok(true) = task.join(take task_handle) else {
+        return Error("UDP fixture failed")
+    }
+    let Some((rtt, pong)) = response else {
+        return Error("No 16-byte lobby ping response")
+    }
+    assert(rtt <= 500u64 && pong.accepting && pong.players == 64u16 && pong.tick_hz == 120u16)
+    Ok(())
+}
