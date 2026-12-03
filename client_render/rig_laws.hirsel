@@ -1,0 +1,799 @@
+type LawRigVertex: cross {
+    pos: math3d.Vec3,
+    normal: math3d.Vec3,
+    tag: u32,
+    uv: u32,
+}
+
+fn law_rig_vec(raw: Bytes, at: u64) -> math3d.Vec3 noalloc {
+    math3d.vec3.new(float.from_bits32(list.word_le(raw, at)),
+        float.from_bits32(list.word_le(raw, at + 4u64)), float.from_bits32(list.word_le(raw, at +
+        8u64)))
+}
+
+fn law_rig_vertex(raw: Bytes, index: u64) -> LawRigVertex noalloc {
+    let at = index * 32u64
+    LawRigVertex(pos: law_rig_vec(raw, at), normal: law_rig_vec(raw, at + 12u64),
+        tag: list.word_le(raw, at + 24u64), uv: list.word_le(raw, at + 28u64))
+}
+
+fn law_rig_index(raw: Bytes, at: u64) -> u64 noalloc {
+    let index: u16 = list.word_le(raw, at * 2u64)
+    int.widen(index)
+}
+
+fn law_near(a: f32, e: f32) -> bool noalloc {
+    float.lt(float.abs(a - e), 0.00001f32)
+}
+
+fn law_pose_point(pose: PoseJoint, vertex: math3d.Vec3) -> math3d.Vec3 noalloc {
+    let r = pose.rows
+    math3d.vec3.new(
+        r[0] * vertex.x + r[1] * vertex.y + r[2] * vertex.z + r[3],
+        r[4] * vertex.x + r[5] * vertex.y + r[6] * vertex.z + r[7],
+        r[8] * vertex.x + r[9] * vertex.y + r[10] * vertex.z + r[11],
+    )
+}
+
+fn law_rig_catalog() -> Result[RigCatalog, String] {
+    match build_rig_catalog() {
+        Ok(take catalog) => Ok(take catalog),
+        Error(err) => {
+            let mut msg = string.new()
+            string.push(mut msg, match err.cause {
+                InvalidRigJoint => "invalid joint",
+                InvalidRigProfile => "invalid profile",
+                InvalidRigFace => "invalid face",
+                RigVertexOverflow => "vertex overflow",
+                RigIndexOverflow => "index overflow",
+                RigTriangleOverflow => "triangle overflow",
+            })
+            string.push(mut msg, " for rig model ")
+            string.push_u64(mut msg, int.widen(err.mesh_id))
+            Error(take msg)
+        },
+    }
+}
+
+fn law_rig_root(mesh_id: u32, entity: u32, is_self: bool, base: Option[u32]) -> RigRoot noalloc {
+    let tx: f32 = float.from_int(entity)
+    RigRoot(actor: ActorInstance(
+        root: PoseJoint(rows: [1.0f32, 0.0f32, 0.0f32, tx, 0.0f32, 1.0f32, 0.0f32, 4.0f32, 0.0f32,
+            0.0f32, 1.0f32, -2.0f32]),
+        primary_rgba: 0x11223344u32,
+        accent_rgba: 0x55667788u32,
+        emissive_rgba: 0x99aabbccu32,
+        glyph_class_team_stance_flags: pack_glyph_and_flags(rig_backplate_glyph(entity),
+            int.narrow(mesh_id), 0x51u8, 0x82u32),
+        mesh_id: mesh_id,
+        pose_base: 99999u32,
+        entity_id: entity,
+        joint_count: 11111u32,
+        aux0: 0.25f32,
+        aux1: 0.5f32,
+        aux2: 0.75f32,
+        aux3: 1.0f32,
+    ), animation_base: base, is_self: is_self)
+}
+
+type LawSilhouette {
+    front: Inline[u32, 24],
+    side: Inline[u32, 24],
+}
+
+fn law_edge(ax: f32, ay: f32, bx: f32, by: f32, x: f32, y: f32) -> f32 noalloc {
+    (bx - ax) * (y - ay) - (by - ay) * (x - ax)
+}
+
+fn law_pixel_at(x: f32) -> u64 noalloc {
+    let result: Result[u64, FloatError] = float.to_int(std.float.clamp_f32(x, 0.0f32, 24.0f32))
+    let Ok(value) = result else {
+        assert(false)
+        return 0u64
+    }
+    value
+}
+
+fn law_raster_triangle(mut mask: Inline[u32, 24], a: math3d.Vec3, b: math3d.Vec3, c: math3d.Vec3) {
+    let area = law_edge(a.x, a.y, b.x, b.y, c.x, c.y)
+    if float.eq(area, 0.0f32) {
+        return ()
+    }
+    let how = if float.gt(area, 0.0f32) {
+        1.0f32
+    } else {
+        -1.0f32
+    }
+    let lo = math3d.vec3.min(a, math3d.vec3.min(b, c))
+    let hi = math3d.vec3.max(a, math3d.vec3.max(b, c))
+    let y0 = law_pixel_at(float.floor(lo.y))
+    let y1 = law_pixel_at(float.ceil(hi.y))
+    let x0 = law_pixel_at(float.floor(lo.x))
+    let x1 = law_pixel_at(float.ceil(hi.x))
+    for j in y0 .. y1 {
+        let y = (float.from_int(j) : f32) + 0.5f32
+        for i in x0 .. x1 {
+            let x = (float.from_int(i) : f32) + 0.5f32
+            if float.ge(how * law_edge(a.x, a.y, b.x, b.y, x, y), 0.0f32) && float.ge(how *
+                law_edge(b.x, b.y, c.x, c.y, x, y), 0.0f32) && float.ge(
+                how * law_edge(c.x, c.y, a.x, a.y, x, y), 0.0f32) {
+                mask[j] |= 1u32 << int.narrow(i)
+            }
+        }
+    }
+}
+
+fn law_project(bbox: RigAabb, p: math3d.Vec3) -> math3d.Vec3 noalloc {
+    let d = math3d.vec3.sub(p, bbox.min)
+    let e = math3d.vec3.sub(bbox.max, bbox.min)
+    math3d.vec3.new(d.x * 24.0f32 / e.x, d.y * 24.0f32 / e.y, d.z * 24.0f32 / e.z)
+}
+
+fn law_side(p: math3d.Vec3) -> math3d.Vec3 noalloc {
+    math3d.vec3.new(p.z, p.y, p.x)
+}
+
+fn law_equal_point(a: math3d.Vec3, b: math3d.Vec3) -> bool noalloc {
+    float.eq(a.x, b.x) && float.eq(a.y, b.y) && float.eq(a.z, b.z)
+}
+
+fn law_same_mask(a: LawSilhouette, b: LawSilhouette) -> bool noalloc {
+    for row in 0u64 .. 24u64 {
+        if a.front[row] != b.front[row] || a.side[row] != b.side[row] {
+            return false
+        }
+    }
+    true
+}
+
+fn law_model_geometry(catalog: RigCatalog, model: RigModel, frame: RigFrame) -> Result[
+    LawSilhouette, String] {
+    let vertex_data = rig_vertex_bytes(catalog)
+    let index_data = rig_index_bytes(catalog)
+    let first: u64 = int.widen(model.first_vertex)
+    let count: u64 = int.widen(model.vertex_count)
+    let mut points: List[math3d.Vec3] = list.with_capacity(count)
+    let mut low = math3d.vec3.zero()
+    let mut high = math3d.vec3.zero()
+    let mut patch_verts = 0u64
+    let mut treads = 0u64
+    let mut muzzle_verts = 0u64
+    for v in 0u64 .. count {
+        let vertex = law_rig_vertex(vertex_data, first + v)
+        let joint_id = vertex.tag & 255u32
+        let swatch = (vertex.tag >> 8u32) & 255u32
+        let role = (vertex.tag >> 16u32) & 255u32
+        require(vertex.tag >> 24u32 == 0u32 && joint_id < model.joint_count && swatch <= 7u32 &&
+            role <= 3u32, "invalid GPU vertex tag")?
+        require(rig_vec_finite(vertex.pos) && rig_vec_finite(vertex.normal) && law_near(
+            math3d.vec3.dot(vertex.normal, vertex.normal), 1.0f32), "invalid unit normal")?
+        let Some(pose) = unpack_pose_joint(rig_pose_bytes(frame), (int.widen(joint_id) : u64) *
+            48u64) else {
+            return Error("rest pose is missing a joint")
+        }
+        let world = law_pose_point(pose, vertex.pos)
+        if v == 0u64 {
+            low = world
+            high = world
+        } else {
+            low = math3d.vec3.min(low, world)
+            high = math3d.vec3.max(high, world)
+        }
+        list.push(mut points, world)
+        if role == 1u32 {
+            require(joint_id == 3u32 && swatch == 2u32 && law_near(vertex.normal.z, 1.0f32),
+                "pack numbers must be on the outward ink face of the pack")?
+            patch_verts += 1u64
+        } else if role == 2u32 {
+            require(model.mesh_id == RIG_TANK && swatch == 5u32, "tread material leaked")?
+            treads += 1u64
+        } else if role == 3u32 {
+            require(law_near(vertex.normal.z, -1.0f32), "muzzle core is facing inward")?
+            muzzle_verts += 1u64
+        }
+    }
+    require(
+        law_equal_point(low, model.local_aabb.min) && law_equal_point(high, model.local_aabb.max),
+        "catalog AABB differs from exact transformed vertex extrema")?
+    if model.mesh_id <= RIG_RECON {
+        require(patch_verts == 4u64 && law_near(low.y, 0.0f32) && law_near(high.y, 1.80f32),
+            "soldier must stand flush on the floor with exactly one numbered quad")?
+    }
+    if model.mesh_id == RIG_TANK {
+        require(treads > 0u64, "tank treads have no role tag")?
+    }
+    if (model.mesh_id >= RIG_ASSAULT_RIFLE && model.mesh_id <= RIG_RPG7) || model.mesh_id ==
+        RIG_TANK || model.mesh_id == RIG_HELI {
+        require(muzzle_verts > 0u64, "missing muzzle core faces")?
+    } else {
+        require(muzzle_verts == 0u64, "unexpected muzzle core faces")?
+    }
+    let mut shape = LawSilhouette(front: [0u32; 24], side: [0u32; 24])
+    let index_begin: u64 = int.widen(model.first_index)
+    let tris = (int.widen(model.index_count) : u64) / 3u64
+    for tri in 0u64 .. tris {
+        let slot = index_begin + tri * 3u64
+        let a = law_rig_index(index_data, slot)
+        let b = law_rig_index(index_data, slot + 1u64)
+        let c = law_rig_index(index_data, slot + 2u64)
+        require(a >= first && a < first + count && b >= first && b < first + count && c >= first &&
+            c < first + count, "absolute index escapes its model vertex range")?
+        let va = law_rig_vertex(vertex_data, a)
+        let vb = law_rig_vertex(vertex_data, b)
+        let vc = law_rig_vertex(vertex_data, c)
+        let normal = math3d.vec3.cross(math3d.vec3.sub(vb.pos, va.pos),
+            math3d.vec3.sub(vc.pos, va.pos))
+        let area = math3d.vec3.length(normal)
+        require(float.gt(area, 0.0f32) && std.float.is_finite_f32(area) && float.gt(
+            math3d.vec3.dot(normal, va.normal), area * 0.999f32) && law_equal_point(va.normal,
+            vb.normal) && law_equal_point(va.normal, vc.normal) && va.tag == vb.tag && vb.tag ==
+            vc.tag, "degenerate triangle, winding or split face")?
+        let pa = law_project(model.local_aabb, points[a - first])
+        let pb = law_project(model.local_aabb, points[b - first])
+        let pc = law_project(model.local_aabb, points[c - first])
+        law_raster_triangle(mut shape.front, pa, pb, pc)
+        law_raster_triangle(mut shape.side, law_side(pa), law_side(pb), law_side(pc))
+    }
+    Ok(take shape)
+}
+
+fn law_rest_socket(frame: RigFrame, socket_value: RigSocket) -> Result[math3d.Vec3, String] {
+    let Some(pose) = unpack_pose_joint(rig_pose_bytes(frame),
+        (int.widen(socket_value.joint_id) : u64) * 48u64) else {
+        return Error("socket refers to a missing joint")
+    }
+    Ok(law_pose_point(pose, socket_value.point))
+}
+
+fn law_held_sockets(model: RigModel, frame: RigFrame) -> Result[(), String] {
+    let Some(right) = model.sockets.right_grip else {
+        return Error("missing right grip")
+    }
+    let Some(left) = model.sockets.left_grip else {
+        return Error("missing left grip")
+    }
+    let rp = law_rest_socket(frame, right)?
+    let lp = law_rest_socket(frame, left)?
+    require(float.gt(rp.x, lp.x) && rig_vec_finite(rp) && rig_vec_finite(lp),
+        "hold sockets are coincident or inverted")?
+    if model.mesh_id >= RIG_GRENADE {
+        require(is_none_socket(model.sockets.rear_sight) && is_none_socket(
+            model.sockets.front_post) && is_none_socket(model.sockets.muzzle),
+            "non-firearm gadget exposes a firearm socket")?
+        return Ok(())
+    }
+    let Some(rear) = model.sockets.rear_sight else {
+        return Error("missing rear sight")
+    }
+    let Some(front) = model.sockets.front_post else {
+        return Error("missing front post")
+    }
+    let Some(muzzle) = model.sockets.muzzle else {
+        return Error("missing muzzle")
+    }
+    let r = law_rest_socket(frame, rear)?
+    let f = law_rest_socket(frame, front)?
+    let m = law_rest_socket(frame, muzzle)?
+    require(law_near(r.x, f.x) && law_near(r.y, f.y) && float.gt(r.z, f.z) && float.gt(f.z, m.z),
+        "ADS sockets must lie on a forward ray with the muzzle ahead")?
+    require(law_near(m.z, model.local_aabb.min.z), "muzzle socket is not at the forward tip")
+}
+
+fn is_none_socket(s: Option[RigSocket]) -> bool noalloc {
+    match s {
+        None => true,
+        Some(_) => false
+    }
+}
+
+@test
+fn law_rig_catalog_geometry_and_silhouettes(out: Stdout) -> Result[(), String] {
+    let catalog = law_rig_catalog()?
+    let vtotal = list.len(rig_vertex_bytes(catalog)) / 32u64
+    let itotal = list.len(rig_index_bytes(catalog)) / 2u64
+    require(vtotal < 65535u64 && itotal < 131072u64 && list.len(catalog.models) == 17u64,
+        "catalog does not fit the two GPU buffers")?
+    let mut prior_shapes: List[LawSilhouette] = list.with_capacity(17u64)
+    let mut next_vert = 0u32
+    let mut next_index = 0u32
+    let mut next_joint = 0u32
+    let mut frame = new_rig_frame()
+    let motion: List[JointMotion] = []
+    for i in 0u64 .. 17u64 {
+        let mesh_id: u32 = int.narrow(i)
+        let Some(model) = rig_model(catalog, mesh_id) else {
+            return Error("missing rig model")
+        }
+        require(model.mesh_id == mesh_id && model.first_vertex == next_vert && model.first_index ==
+            next_index && model.first_joint == next_joint, "model slices overlap or leave gaps")?
+        let max_tri = if i < 4u64 {
+            640u32
+        } else if i < 13u64 {
+            800u32
+        } else {
+            1800u32
+        }
+        let num_joints = if i < 13u64 {
+            16u32
+        } else if i < 16u64 {
+            12u32
+        } else {
+            1u32
+        }
+        require(model.index_count > 0u32 && model.index_count % 3u32 == 0u32 && model.index_count /
+            3u32 <= max_tri && model.joint_count == num_joints,
+            "model exceeded its budget or changed joint layout")?
+        for j in 0u32 .. num_joints {
+            let Some(spec) = rig_joint(catalog, mesh_id, int.narrow(j)) else {
+                return Error("missing joint definition")
+            }
+            require((j == 0u32 && spec.parent == 255u8) || (j > 0u32 && (int.widen(
+                spec.parent) : u32) < j), "joint order points forward")?
+        }
+        let roots: List[RigRoot] = [law_rig_root(mesh_id, 10u32, false, None)]
+        if let Error(_) = pack_rig_frame(mut frame, catalog, roots, motion) {
+            return Error("could not construct model rest pose")
+        }
+        let shape = law_model_geometry(catalog, model, frame)?
+        for j in 0u64 .. i {
+            let earlier = catalog.models[j]
+            require(!law_equal_point(model.local_aabb.min, earlier.local_aabb.min) ||
+                !law_equal_point(model.local_aabb.max, earlier.local_aabb.max),
+                "two models share an AABB")?
+            require(!law_same_mask(shape, prior_shapes[j]), "two normalized silhouettes coincide")?
+        }
+        list.push(mut prior_shapes, take shape)
+        if i >= 4u64 && i < 13u64 {
+            law_held_sockets(model, frame)?
+        }
+        next_vert += model.vertex_count
+        next_index += model.index_count
+        next_joint += model.joint_count
+    }
+    require((int.widen(next_vert) : u64) == vtotal && (int.widen(next_index) : u64) == itotal &&
+        (int.widen(next_joint) : u64) == list.len(catalog.joints), "unclaimed catalog data")?
+    let mut msg = string.new()
+    string.push(mut msg, "17 models, ")
+    string.push_u64(mut msg, vtotal)
+    string.push(mut msg, " vertices, ")
+    string.push_u64(mut msg, itotal / 3u64)
+    string.push(mut msg, " triangles\n")
+    let _ = stdout.write(out, msg)
+    Ok(())
+}
+
+@test
+fn law_rig_backplate_glyphs_and_uv() -> Result[(), String] {
+    let ids: Inline[u32, 5] = [0u32, 6u32, 11u32, 98u32, 99u32]
+    let glyphs: Inline[u8, 5] = [1u8, 7u8, 12u8, 99u8, 1u8]
+    for i in 0u64 .. 5u64 {
+        let n = rig_backplate_glyph(ids[i])
+        let word = pack_glyph_and_flags(n, 0x21u8, 0x43u8, 0x65u32)
+        require(n == glyphs[i] && word == 0x65432100u32 + int.widen(glyphs[i]),
+            "one-based two-digit glyph or packed flag bytes changed")?
+    }
+    let catalog = law_rig_catalog()?
+    let vertices = rig_vertex_bytes(catalog)
+    for i in 0u64 .. 4u64 {
+        let model = catalog.models[i]
+        let first: u64 = int.widen(model.first_vertex)
+        let count: u64 = int.widen(model.vertex_count)
+        let mut corners = 0u32
+        for j in first .. (first + count) {
+            let v = law_rig_vertex(vertices, j)
+            if (v.tag >> 16u32) & 255u32 == 1u32 {
+                // In rear view, local +X is right and local +Y is up. A 180° yaw reverses X
+                // in world space with the UV attached to the same corner. A UV mirror would
+                // reverse the tens/units placement on that corner before and after the yaw.
+                let right = float.gt(v.pos.x, 0.0f32)
+                let lower = float.lt(v.pos.y, 0.0f32)
+                let u = if right {
+                    0xffffu32
+                } else {
+                    0u32
+                }
+                let vv = if lower {
+                    0xffff0000u32
+                } else {
+                    0u32
+                }
+                require(v.uv == (u | vv), "rear number UV is mirrored or upside-down")?
+                let yaw = math3d.quat.from_rotation_y(3.14159265359f32)
+                let turned = math3d.quat.rotate_vec3(yaw, v.pos)
+                require(float.lt(turned.x, 0.0f32) == right && float.lt(turned.y, 0.0f32) ==
+                    lower && float.lt(turned.z, 0.0f32), "rotated rear patch lost its orientation")?
+                let corner = (if right {
+                    1u32
+                } else {
+                    0u32
+                }) + (if lower {
+                    2u32
+                } else {
+                    0u32
+                })
+                corners |= 1u32 << corner
+            }
+        }
+        require(corners == 15u32, "rear patch does not expose all four UV corners")?
+    }
+    Ok(())
+}
+
+@test
+fn law_rig_builder_clamps_and_rejects_bad_profiles() -> Result[(), String] {
+    let mut b = new_rig_builder()
+    begin_rig(mut b)
+    if let Error(InvalidRigJoint) = joint(mut b, 0u8, math3d.vec3.zero(),
+        math3d.quat.identity()) {} else {
+        return Error("root accepted a parent that was not built")
+    }
+    let Ok(root) = rig_pivot(mut b, 255u8, math3d.vec3.zero()) else {
+        return Error("could not add root")
+    }
+    let low = math3d.vec3.new(-0.2f32, -0.5f32, -1.0f32)
+    let high = math3d.vec3.new(0.2f32, 0.5f32, 1.0f32)
+    let same_x = math3d.vec3.new(-0.2f32, 0.5f32, 1.0f32)
+    if let Error(InvalidRigProfile) = prism(mut b, root, low, same_x, 0.0f32, 0.0f32, RigZ,
+        SWATCH_PRIMARY, FACE_ORDINARY) {} else {
+        return Error("zero-width prism was accepted")
+    }
+    require(list.len(b.vertices) == 0u64 && list.len(b.indices) == 0u64,
+        "malformed prism changed the catalog")?
+    if let Error(_) = prism(mut b, root, low, high, 0.0f32, 0.0f32, RigZ, SWATCH_PRIMARY,
+        FACE_ORDINARY) {
+        return Error("four-sided prism failed")
+    }
+    require(list.len(b.vertices) == 24u64 * 32u64 && list.len(b.indices) == 36u64 * 2u64,
+        "zero inset or cut emitted coincident faces")?
+    if let Error(_) = prism(mut b, root, low, high, 9.0f32, 9.0f32, RigZ, SWATCH_PRIMARY,
+        FACE_ORDINARY) {
+        return Error("clamped octagon emitted a degenerate triangle")
+    }
+    require(list.len(b.indices) == (36u64 + 180u64) * 2u64 && law_equal_point(b.low, low) &&
+        law_equal_point(b.high, high), "eight-sided bevel topology or extents changed")
+}
+
+fn law_f32_bits_eq(a: f32, b: f32) -> bool noalloc {
+    float.to_bits32(a) == float.to_bits32(b)
+}
+
+@test
+fn law_rig_instance_and_pose_byte_roundtrip() -> Result[(), String] {
+    require(ACTOR_INSTANCE_BYTES == 96u64 && POSE_JOINT_BYTES == 48u64 && MAX_RIG_ROOTS == 327u64 &&
+        MAX_RIG_POSE_JOINTS == 4177u64 && MAX_RIG_ACTOR_BYTES == 31392u64 && MAX_RIG_POSE_BYTES ==
+        200496u64, "rig GPU table size constants mismatch spec")?
+    // 1. Exact 48 B PoseJoint byte layout & sentinel round-trip at non-zero offset.
+    let mut pose_buf: Bytes = list.with_capacity(144u64)
+    list.fill(mut pose_buf, 144u64, 0u8)
+    let pose_in = PoseJoint(rows: [
+        1.125f32,
+        -2.25f32,
+        3.375f32,
+        -4.5f32,
+        5.625f32,
+        -6.75f32,
+        7.875f32,
+        -8.25f32,
+        9.125f32,
+        -10.5f32,
+        11.75f32,
+        -12.875f32,
+    ])
+    let pose_off = 48u64
+    let Ok(()) = pack_pose_joint(mut pose_buf, pose_off, pose_in) else {
+        return Error("pack_pose_joint failed within bounds")
+    }
+    for lane in 0u64 .. 12u64 {
+        let raw_bits: u32 = list.word_le(pose_buf, pose_off + lane * 4u64)
+        require(raw_bits == float.to_bits32(pose_in.rows[lane]),
+            "PoseJoint raw LE float offset mismatch")?
+    }
+    let Some(pose_out) = unpack_pose_joint(pose_buf, pose_off) else {
+        return Error("unpack_pose_joint failed within bounds")
+    }
+    for lane in 0u64 .. 12u64 {
+        require(law_f32_bits_eq(pose_out.rows[lane], pose_in.rows[lane]),
+            "PoseJoint round-trip lane mismatch")?
+    }
+    if let Error(RigByteOverflow) = pack_pose_joint(mut pose_buf, 100u64, pose_in) {} else {
+        return Error("pack_pose_joint did not reject trailing overflow")
+    }
+    if let None = unpack_pose_joint(pose_buf, 100u64) {} else {
+        return Error("unpack_pose_joint did not reject trailing overflow")
+    }
+    // 2. Exact 96 B ActorInstance byte layout & every-field sentinel round-trip.
+    let mut inst_buf: Bytes = list.with_capacity(192u64)
+    list.fill(mut inst_buf, 192u64, 0u8)
+    let glyph_word = pack_glyph_and_flags(rig_backplate_glyph(11u32), 0x2Au8, 0x5Bu8, 0xC3u32)
+    let actor_in = ActorInstance(
+        root: pose_in,
+        primary_rgba: 0x10203040u32,
+        accent_rgba: 0x50607080u32,
+        emissive_rgba: 0x90A0B0C0u32,
+        glyph_class_team_stance_flags: glyph_word,
+        mesh_id: RIG_TANK,
+        pose_base: 3917u32,
+        entity_id: 0x00123456u32,
+        joint_count: 12u32,
+        aux0: -0.3125f32,
+        aux1: 0.6875f32,
+        aux2: 0.9375f32,
+        aux3: -13.5f32,
+    )
+    let inst_off = 96u64
+    let Ok(()) = pack_actor_instance(mut inst_buf, inst_off, actor_in) else {
+        return Error("pack_actor_instance failed within bounds")
+    }
+    for lane in 0u64 .. 12u64 {
+        let raw_bits: u32 = list.word_le(inst_buf, inst_off + lane * 4u64)
+        require(raw_bits == float.to_bits32(actor_in.root.rows[lane]),
+            "ActorInstance affine row offset mismatch")?
+    }
+    let w48: u32 = list.word_le(inst_buf, inst_off + 48u64)
+    let w52: u32 = list.word_le(inst_buf, inst_off + 52u64)
+    let w56: u32 = list.word_le(inst_buf, inst_off + 56u64)
+    let w60: u32 = list.word_le(inst_buf, inst_off + 60u64)
+    let w64: u32 = list.word_le(inst_buf, inst_off + 64u64)
+    let w68: u32 = list.word_le(inst_buf, inst_off + 68u64)
+    let w72: u32 = list.word_le(inst_buf, inst_off + 72u64)
+    let w76: u32 = list.word_le(inst_buf, inst_off + 76u64)
+    let w80: u32 = list.word_le(inst_buf, inst_off + 80u64)
+    let w84: u32 = list.word_le(inst_buf, inst_off + 84u64)
+    let w88: u32 = list.word_le(inst_buf, inst_off + 88u64)
+    let w92: u32 = list.word_le(inst_buf, inst_off + 92u64)
+    require(w48 == 0x10203040u32 && w52 == 0x50607080u32 && w56 == 0x90A0B0C0u32 && w60 ==
+        glyph_word && (w60 & 0xFFu32) == 12u32 && ((w60 >> 8u32) & 0xFFu32) == 0x2Au32 && ((w60 >>
+        16u32) & 0xFFu32) == 0x5Bu32 && ((w60 >> 24u32) & 0xFFu32) == 0xC3u32 && w64 == RIG_TANK &&
+        w68 == 3917u32 && w72 == 0x00123456u32 && w76 == 12u32 && w80 == float.to_bits32(
+        -0.3125f32) && w84 == float.to_bits32(0.6875f32) && w88 == float.to_bits32(0.9375f32) &&
+        w92 == float.to_bits32(-13.5f32), "ActorInstance 96 B field offsets mismatch spec")?
+    let Some(actor_out) = unpack_actor_instance(inst_buf, inst_off) else {
+        return Error("unpack_actor_instance failed within bounds")
+    }
+    for lane in 0u64 .. 12u64 {
+        require(law_f32_bits_eq(actor_out.root.rows[lane], actor_in.root.rows[lane]),
+            "ActorInstance root round-trip mismatch")?
+    }
+    require(actor_out.primary_rgba == actor_in.primary_rgba && actor_out.accent_rgba ==
+        actor_in.accent_rgba && actor_out.emissive_rgba == actor_in.emissive_rgba &&
+        actor_out.glyph_class_team_stance_flags == actor_in.glyph_class_team_stance_flags &&
+        actor_out.mesh_id == actor_in.mesh_id && actor_out.pose_base == actor_in.pose_base &&
+        actor_out.entity_id == actor_in.entity_id && actor_out.joint_count ==
+        actor_in.joint_count && law_f32_bits_eq(actor_out.aux0, actor_in.aux0) && law_f32_bits_eq(
+        actor_out.aux1, actor_in.aux1) && law_f32_bits_eq(actor_out.aux2, actor_in.aux2) &&
+        law_f32_bits_eq(actor_out.aux3, actor_in.aux3), "ActorInstance round-trip field mismatch")?
+    if let Error(RigByteOverflow) = pack_actor_instance(mut inst_buf, 100u64, actor_in) {} else {
+        return Error("pack_actor_instance did not reject trailing overflow")
+    }
+    if let None = unpack_actor_instance(inst_buf, 100u64) {} else {
+        return Error("unpack_actor_instance did not reject trailing overflow")
+    }
+    Ok(())
+}
+
+@test
+fn law_rig_frame_max_327_roots_4177_joints_zero_alloc(out: Stdout) -> Result[(), String] {
+    let catalog = law_rig_catalog()?
+    let mut frame = new_rig_frame()
+    let mut roots: List[RigRoot] = list.with_capacity(MAX_RIG_ROOTS)
+    let mut motion: List[JointMotion] = list.with_capacity(MAX_RIG_POSE_JOINTS)
+    // Pre-fill motion table:
+    //   [0..12)  animated Tank (turret yaw +pi/2, pitch 0, barrel recoil +0.18 m along local +Z)
+    //   [12..28) animated LMG held viewmodel (magazine slide 0.12 m, action slide 0.04 m)
+    for j in 0u64 .. 12u64 {
+        let mut jm = rest_joint_motion()
+        if j == 1u64 {
+            jm.rotation = math3d.quat.from_rotation_y(1.57079632679f32)
+        } else if j == 3u64 {
+            jm.slide = 0.18f32
+        }
+        list.push(mut motion, jm)
+    }
+    for j in 0u64 .. 16u64 {
+        let mut jm = rest_joint_motion()
+        if j == 3u64 {
+            jm.slide = 0.12f32
+        } else if j == 12u64 {
+            jm.slide = 0.04f32
+        }
+        list.push(mut motion, jm)
+    }
+    // Build exact maxima roster (327 roots, 4,177 joints) in intentionally interleaved order:
+    //   - 254 soldiers across all 4 classes (entity IDs 100..353), with entity 177 (Medic) marked self.
+    //   - 8 vehicles (3 Jeep, 3 Tank, 2 Heli; entity IDs 400..407), Tank #1 uses animated motion [0..12).
+    //   - 64 rubble cubes (entity IDs 500..563) sharing 1 identity pose joint at slot 0.
+    //   - 1 held viewmodel (RIG_LMG, entity ID 600) using animated motion [12..28).
+    let self_entity = 177u32
+    let self_mesh = RIG_MEDIC
+    for i in 0u64 .. 64u64 {
+        let rub_id: u32 = 500u32 + int.narrow(i)
+        list.push(mut roots, law_rig_root(RIG_RUBBLE, rub_id, false, None))
+        for k in 0u64 .. 4u64 {
+            let s_idx = i * 4u64 + k
+            if s_idx < 254u64 {
+                let ent: u32 = 100u32 + int.narrow(s_idx)
+                let cls: u32 = int.narrow(s_idx % 4u64)
+                let is_self = ent == self_entity
+                list.push(mut roots, law_rig_root(cls, ent, is_self, None))
+            }
+        }
+        if i < 8u64 {
+            let veh_id: u32 = 400u32 + int.narrow(i)
+            let vmesh = if i < 3u64 {
+                RIG_JEEP
+            } else if i < 6u64 {
+                RIG_TANK
+            } else {
+                RIG_HELI
+            }
+            let anim = if i == 3u64 {
+                Some(0u32)
+            } else {
+                None
+            }
+            list.push(mut roots, law_rig_root(vmesh, veh_id, false, anim))
+        }
+        if i == 32u64 {
+            list.push(mut roots, law_rig_root(RIG_LMG, 600u32, false, Some(12u32)))
+        }
+    }
+    require(list.len(roots) == MAX_RIG_ROOTS, "maxima test must assemble exactly 327 roots")?
+    // Run 4 consecutive frames strictly inside `bound bytes 0` with 0 refusals.
+    let mut refusals = 0u64
+    for pass in 0u64 .. 4u64 {
+        let _ = pass
+        let res = bound bytes 0 {
+            pack_rig_frame(mut frame, catalog, roots, motion)
+        }
+        match res {
+            Ok(Ok(())) => {},
+            Ok(Error(_)) => {
+                return Error("pack_rig_frame returned typed error at 327/4177 maxima")
+            },
+            Error(_) => {
+                refusals += 1u64
+            },
+        }
+    }
+    require(refusals == 0u64, "327-root / 4,177-joint pack refused under bound bytes 0")?
+    {
+        let ibytes = rig_instance_bytes(frame)
+        let pbytes = rig_pose_bytes(frame)
+        require(list.len(ibytes) == MAX_RIG_ACTOR_BYTES && list.len(ibytes) == 31392u64,
+            "packed instance buffer must be exactly 31,392 B (327 x 96)")?
+        require(list.len(pbytes) == MAX_RIG_POSE_BYTES && list.len(pbytes) == 200496u64,
+            "packed pose buffer must be exactly 200,496 B (4,177 x 48)")?
+        // Verify shared identity joint at pose slot 0 for rubble.
+        let Some(id_pose) = unpack_pose_joint(pbytes, 0u64) else {
+            return Error("missing shared rubble identity pose at slot 0")
+        }
+        require(law_near(id_pose.rows[0], 1.0f32) && law_near(id_pose.rows[5], 1.0f32) && law_near(
+            id_pose.rows[10], 1.0f32) && law_near(id_pose.rows[3], 0.0f32) && law_near(
+            id_pose.rows[7], 0.0f32) && law_near(id_pose.rows[11], 0.0f32),
+            "shared rubble pose slot 0 must be identity")?
+        // Verify draw spans, contiguous buckets, stable entity order, self-last camera trim, and pose refs.
+        let mut expected_start = 0u32
+        let mut total_bucketed = 0u32
+        let mut verified_tank_recoil = false
+        for k in 0u64 .. RIG_MODEL_COUNT {
+            let mesh_id: u32 = int.narrow(k)
+            let Some(model) = rig_model(catalog, mesh_id) else {
+                return Error("missing catalog model during bucket verification")
+            }
+            let Some(span) = rig_draw_span(frame, mesh_id) else {
+                return Error("missing draw span for valid mesh_id")
+            }
+            require(span.first_index == model.first_index && span.index_count ==
+                model.index_count && span.bucket_start == expected_start,
+                "draw span index range or bucket start mismatch")?
+            let expect_self = mesh_id == self_mesh
+            require(span.self_last == expect_self, "self_last flag mismatch on draw span")?
+            let cam_count = rig_camera_bucket_count(span)
+            if expect_self {
+                require(cam_count + 1u32 == span.bucket_count,
+                    "camera draw must shorten self soldier bucket by exactly 1")?
+            } else {
+                require(cam_count == span.bucket_count,
+                    "non-self buckets must keep identical sun and camera counts")?
+            }
+            let mut prev_entity = 0u32
+            let mut has_prev = false
+            for bi in 0u32 .. span.bucket_count {
+                let slot: u64 = int.widen(span.bucket_start + bi)
+                let Some(inst) = unpack_actor_instance(ibytes, slot * ACTOR_INSTANCE_BYTES) else {
+                    return Error("failed to unpack bucketed actor instance")
+                }
+                require(inst.mesh_id == mesh_id && inst.joint_count == model.joint_count,
+                    "bucketed instance mesh_id or joint_count mismatch")?
+                if mesh_id == RIG_RUBBLE {
+                    require(inst.pose_base == 0u32, "rubble instances must share pose_base 0")?
+                } else {
+                    let p_base: u64 = int.widen(inst.pose_base)
+                    let p_cnt: u64 = int.widen(inst.joint_count)
+                    require(inst.pose_base >= 1u32 && p_base + p_cnt <= MAX_RIG_POSE_JOINTS,
+                        "actor pose_base out of bounds")?
+                }
+                let is_last = bi + 1u32 == span.bucket_count
+                if expect_self && is_last {
+                    require(inst.entity_id == self_entity,
+                        "local soldier must sit in the final row of its class bucket")?
+                } else {
+                    if has_prev {
+                        require(inst.entity_id > prev_entity,
+                            "counting sort broke stable entity order within bucket")?
+                    }
+                    prev_entity = inst.entity_id
+                    has_prev = true
+                }
+                // Verify Tank #1 (entity 403) animated turret +90° yaw & +0.18 m barrel recoil slide.
+                if inst.entity_id == 403u32 {
+                    let p_base: u64 = int.widen(inst.pose_base)
+                    let recoil_off = (p_base + 3u64) * POSE_JOINT_BYTES
+                    let Some(recoil_pose) = unpack_pose_joint(pbytes, recoil_off) else {
+                        return Error("missing animated tank recoil pose")
+                    }
+                    // Turret pivot (0, 0.53, 0.23), pitch pivot (0, 0.35, -1.02) in turret space,
+                    // recoil slides +0.18 along turret local +Z -> net turret-space z = -0.84.
+                    // After +90° yaw about Y: (x', y', z') = (z, y, -x) = (-0.84, 0.35, 0) + (0, 0.53, 0.23).
+                    let tip = law_pose_point(recoil_pose, math3d.vec3.zero())
+                    require(law_near(tip.x, -0.84f32) && law_near(tip.y, 0.88f32) && law_near(tip.z,
+                        0.23f32), "animated tank turret yaw + barrel recoil slide pose mismatch")?
+                    verified_tank_recoil = true
+                }
+            }
+            expected_start += span.bucket_count
+            total_bucketed += span.bucket_count
+        }
+        require(total_bucketed == 327u32 && verified_tank_recoil,
+            "bucket total must equal 327 and animated tank recoil must be verified")?
+    }
+    // Verify typed overflow & invalid-input rejections return errors without allocating.
+    let mut too_many: List[RigRoot] = clone(roots)
+    list.push(mut too_many, law_rig_root(RIG_RUBBLE, 900u32, false, None))
+    let err_many = bound bytes 0 {
+        pack_rig_frame(mut frame, catalog, too_many, motion)
+    }
+    if let Ok(Error(RigRootOverflow)) = err_many {} else {
+        return Error("328 roots must fail with RigRootOverflow")
+    }
+    let bad_self: List[RigRoot] = [
+        law_rig_root(RIG_ASSAULT, 1u32, true, None),
+        law_rig_root(RIG_MEDIC, 2u32, true, None),
+    ]
+    let err_self = bound bytes 0 {
+        pack_rig_frame(mut frame, catalog, bad_self, motion)
+    }
+    if let Ok(Error(InvalidRigSelf)) = err_self {} else {
+        return Error("duplicate self must fail with InvalidRigSelf")
+    }
+    let bad_model: List[RigRoot] = [law_rig_root(17u32, 1u32, false, None)]
+    let err_model = bound bytes 0 {
+        pack_rig_frame(mut frame, catalog, bad_model, motion)
+    }
+    if let Ok(Error(UnknownRigModel(17u32))) = err_model {} else {
+        return Error("unknown mesh_id 17 must fail with UnknownRigModel")
+    }
+    let mut bad_motion: List[JointMotion] = list.with_capacity(12u64)
+    for j in 0u64 .. 12u64 {
+        let mut jm = rest_joint_motion()
+        if j == 0u64 {
+            jm.slide = 0.25f32
+        }
+        list.push(mut bad_motion, jm)
+    }
+    let bad_slide_roots: List[RigRoot] = [law_rig_root(RIG_TANK, 1u32, false, Some(0u32))]
+    let err_slide = bound bytes 0 {
+        pack_rig_frame(mut frame, catalog, bad_slide_roots, bad_motion)
+    }
+    if let Ok(Error(InvalidRigMotion)) = err_slide {} else {
+        return Error("slide on non-sliding joint must fail with InvalidRigMotion")
+    }
+    let mut msg = string.new()
+    string.push(mut msg, "327 roots (")
+    string.push_u64(mut msg, list.len(rig_instance_bytes(frame)))
+    string.push(mut msg, " B), 4177 joints (")
+    string.push_u64(mut msg, list.len(rig_pose_bytes(frame)))
+    string.push(mut msg, " B), 0 refusals\n")
+    let _ = stdout.write(out, msg)
+    Ok(())
+}

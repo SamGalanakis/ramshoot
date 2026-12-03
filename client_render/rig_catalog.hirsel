@@ -1,0 +1,1147 @@
+pub const RIG_MODEL_COUNT: u64 = 17u64
+
+pub const RIG_ASSAULT: u32 = 0u32
+
+pub const RIG_MEDIC: u32 = 1u32
+
+pub const RIG_ENGINEER: u32 = 2u32
+
+pub const RIG_RECON: u32 = 3u32
+
+pub const RIG_ASSAULT_RIFLE: u32 = 4u32
+
+pub const RIG_SMG: u32 = 5u32
+
+pub const RIG_LMG: u32 = 6u32
+
+pub const RIG_SNIPER: u32 = 7u32
+
+pub const RIG_DMR: u32 = 8u32
+
+pub const RIG_SIDEARM: u32 = 9u32
+
+pub const RIG_RPG7: u32 = 10u32
+
+pub const RIG_GRENADE: u32 = 11u32
+
+pub const RIG_C4: u32 = 12u32
+
+pub const RIG_JEEP: u32 = 13u32
+
+pub const RIG_TANK: u32 = 14u32
+
+pub const RIG_HELI: u32 = 15u32
+
+pub const RIG_RUBBLE: u32 = 16u32
+
+pub type RigAabb: cross {
+    min: math3d.Vec3,
+    max: math3d.Vec3,
+}
+
+pub type RigSocket: cross {
+    joint_id: u8,
+    point: math3d.Vec3,
+}
+
+pub type RigSockets: cross {
+    rear_sight: Option[RigSocket],
+    front_post: Option[RigSocket],
+    muzzle: Option[RigSocket],
+    right_grip: Option[RigSocket],
+    left_grip: Option[RigSocket],
+}
+
+pub type RigModel: cross {
+    mesh_id: u32,
+    first_vertex: u32,
+    vertex_count: u32,
+    first_index: u32,
+    index_count: u32,
+    first_joint: u32,
+    joint_count: u32,
+    local_aabb: RigAabb,
+    sockets: RigSockets,
+}
+
+pub opaque type RigCatalog {
+    vertex_bytes: FrozenBytes,
+    index_bytes: FrozenBytes,
+    models: List[RigModel],
+    joints: List[RigJoint],
+}
+
+pub fn rig_soldier_model(class_id: u8) -> Option[u32] noalloc {
+    match class_id {
+        _ if class_id == game_rules.CLASS_ASSAULT => Some(RIG_ASSAULT),
+        _ if class_id == game_rules.CLASS_MEDIC => Some(RIG_MEDIC),
+        _ if class_id == game_rules.CLASS_ENGINEER => Some(RIG_ENGINEER),
+        _ if class_id == game_rules.CLASS_RECON => Some(RIG_RECON),
+        _ => None,
+    }
+}
+
+pub fn rig_held_model(weapon_id: u8) -> Option[u32] noalloc {
+    match weapon_id {
+        _ if weapon_id == game_rules.WPN_ASSAULT_RIFLE => Some(RIG_ASSAULT_RIFLE),
+        _ if weapon_id == game_rules.WPN_SMG => Some(RIG_SMG),
+        _ if weapon_id == game_rules.WPN_LMG => Some(RIG_LMG),
+        _ if weapon_id == game_rules.WPN_SNIPER_RIFLE => Some(RIG_SNIPER),
+        _ if weapon_id == game_rules.WPN_DMR => Some(RIG_DMR),
+        _ if weapon_id == game_rules.WPN_SIDEARM => Some(RIG_SIDEARM),
+        _ if weapon_id == game_rules.WPN_RPG7 => Some(RIG_RPG7),
+        _ if weapon_id == game_rules.WPN_FRAG_GRENADE => Some(RIG_GRENADE),
+        _ if weapon_id == game_rules.WPN_C4_CHARGE => Some(RIG_C4),
+        _ => None,
+    }
+}
+
+pub fn rig_vehicle_model(kind: conquest_map.VehicleKind) -> u32 noalloc {
+    match kind {
+        Jeep => RIG_JEEP,
+        Tank => RIG_TANK,
+        Heli => RIG_HELI,
+    }
+}
+
+pub fn rig_model(catalog: RigCatalog, mesh_id: u32) -> Option[RigModel] noalloc {
+    let i: u64 = int.widen(mesh_id)
+    if i >= list.len(catalog.models) {
+        None
+    } else {
+        Some(catalog.models[i])
+    }
+}
+
+pub fn rig_vertex_bytes(catalog: RigCatalog) -> View[Bytes] in catalog noalloc {
+    bytebuf.as_bytes(catalog.vertex_bytes)
+}
+
+pub fn rig_index_bytes(catalog: RigCatalog) -> View[Bytes] in catalog noalloc {
+    bytebuf.as_bytes(catalog.index_bytes)
+}
+
+pub fn rig_joint(catalog: RigCatalog, mesh_id: u32, joint_id: u8) -> Option[RigJoint] noalloc {
+    let Some(model) = rig_model(catalog, mesh_id) else {
+        return None
+    }
+    let slot: u32 = int.widen(joint_id)
+    if slot >= model.joint_count {
+        None
+    } else {
+        Some(catalog.joints[int.widen(model.first_joint + slot)])
+    }
+}
+
+pub fn rig_backplate_glyph(entity_id: u32) -> u8 noalloc {
+    int.narrow(entity_id % 99u32 + 1u32)
+}
+
+fn no_rig_sockets() -> RigSockets noalloc {
+    RigSockets(rear_sight: None, front_post: None, muzzle: None, right_grip: None, left_grip: None)
+}
+
+fn finish_rig(b: RigBuilder, mesh_id: u32, tri_cap: u64, sockets: RigSockets) -> Result[RigModel,
+    RigBuildError] noalloc {
+    let vertices = list.len(b.vertices) / RIG_VERTEX_BYTES - b.first_vertex
+    let indices = list.len(b.indices) / 2u64 - b.first_index
+    if vertices == 0u64 || indices == 0u64 || indices / 3u64 > tri_cap {
+        return Error(RigTriangleOverflow)
+    }
+    Ok(RigModel(mesh_id: mesh_id, first_vertex: int.narrow(b.first_vertex),
+        vertex_count: int.narrow(vertices), first_index: int.narrow(b.first_index),
+        index_count: int.narrow(indices), first_joint: int.narrow(b.first_joint),
+        joint_count: int.narrow(list.len(b.joints) - b.first_joint),
+        local_aabb: RigAabb(min: b.low, max: b.high), sockets: sockets))
+}
+
+fn point(x: f32, y: f32, z: f32) -> math3d.Vec3 noalloc {
+    math3d.vec3.new(x, y, z)
+}
+
+fn rig_pivot(mut b: RigBuilder, parent: u8, at: math3d.Vec3) -> Result[u8, RigBuildError] {
+    joint(mut b, parent, at, math3d.quat.identity())
+}
+
+fn block(mut b: RigBuilder, part: u8, lo: math3d.Vec3, hi: math3d.Vec3, cut: f32, swatch: u8) ->
+    Result[(), RigBuildError] {
+    prism(mut b, part, lo, hi, cut, 0.0f32, RigY, swatch, FACE_ORDINARY)
+}
+
+fn trim(mut b: RigBuilder, part: u8, lo: math3d.Vec3, hi: math3d.Vec3, swatch: u8) -> Result[(),
+    RigBuildError] {
+    block(mut b, part, lo, hi, 0.0f32, swatch)
+}
+
+fn round_end(center: math3d.Vec3, radius_u: f32, radius_v: f32) -> RingEnd noalloc {
+    RingEnd(center: center, radius_u: radius_u, radius_v: radius_v)
+}
+
+fn tube(mut b: RigBuilder, part: u8, start: math3d.Vec3, end: math3d.Vec3, radius: f32,
+    axis: RigAxis, sides: u64, swatch: u8) -> Result[(), RigBuildError] {
+    cylinder_ring(mut b, part, round_end(start, radius, radius), round_end(end, radius, radius),
+        axis, sides, swatch, FACE_ORDINARY)
+}
+
+// Soldier local coordinates use +Y up, -Z forward and +Z for the pack.
+// Joint order is pelvis/chest/head/pack, then arm/forearm/hand/thigh/shin/boot per side.
+fn soldier_limbs(mut b: RigBuilder, class_id: u32, pelvis: u8, chest: u8, side: f32) -> Result[(),
+    RigBuildError] {
+    let shoulder = if class_id == RIG_RECON {
+        0.209f32
+    } else {
+        0.235f32
+    }
+    let arm = joint(mut b, chest, point(side * shoulder, 0.21f32, 0.0f32),
+        math3d.quat.from_rotation_z(side * 0.23f32))?
+    let forearm = rig_pivot(mut b, arm, point(0.0f32, -0.30f32, 0.0f32))?
+    let hand = rig_pivot(mut b, forearm, point(0.0f32, -0.27f32, 0.0f32))?
+    let thigh = rig_pivot(mut b, pelvis, point(side * 0.112f32, -0.01f32, 0.0f32))?
+    let shin = rig_pivot(mut b, thigh, point(0.0f32, -0.44f32, 0.0f32))?
+    let boot = rig_pivot(mut b, shin, point(0.0f32, -0.37f32, 0.0f32))?
+    let sleeve = if class_id == RIG_RECON {
+        SWATCH_PRIMARY
+    } else {
+        SWATCH_CREAM
+    }
+    let trousers = if class_id >= RIG_ENGINEER {
+        SWATCH_PRIMARY
+    } else {
+        SWATCH_CREAM
+    }
+    let glove = if class_id == RIG_ASSAULT {
+        SWATCH_INK
+    } else {
+        SWATCH_SKIN
+    }
+    block(mut b, arm, point(-0.070f32, -0.307f32, -0.064f32), point(0.070f32, 0.036f32, 0.064f32),
+        0.017f32, sleeve)?
+    trim(mut b, forearm, point(-0.049f32, -0.272f32, -0.046f32), point(0.049f32, 0.012f32,
+        0.046f32), SWATCH_CREAM)?
+    trim(mut b, hand, point(-0.045f32, -0.096f32, -0.036f32), point(0.045f32, 0.014f32, 0.031f32),
+        glove)?
+    block(mut b, thigh, point(-0.093f32, -0.451f32, -0.078f32), point(0.093f32, 0.021f32, 0.079f32),
+        0.018f32, trousers)?
+    block(mut b, shin, point(-0.076f32, -0.400f32, -0.067f32), point(0.076f32, 0.025f32, 0.069f32),
+        0.012f32, trousers)?
+    block(mut b, boot, point(-0.085f32, -0.09f32, -0.139f32), point(0.085f32, 0.101f32, 0.079f32),
+        0.020f32, SWATCH_INK)?
+    trim(mut b, arm, point(-0.072f32, -0.118f32, -0.066f32), point(0.072f32, -0.075f32, 0.066f32),
+        if class_id == RIG_RECON {
+        SWATCH_ACCENT
+    } else {
+        SWATCH_PRIMARY
+    })?
+    if class_id == RIG_ASSAULT {
+        block(mut b, arm, point(-0.100f32, -0.110f32, -0.085f32),
+            point(0.100f32, 0.056f32, 0.087f32), 0.032f32, SWATCH_PRIMARY)?
+        trim(mut b, shin, point(-0.067f32, -0.073f32, -0.091f32),
+            point(0.067f32, 0.033f32, -0.064f32), SWATCH_PRIMARY)?
+    }
+    if class_id == RIG_MEDIC {
+        trim(mut b, thigh, point(-0.105f32, -0.225f32, -0.101f32),
+            point(0.105f32, 0.061f32, 0.104f32), SWATCH_CREAM)?
+    }
+    Ok(())
+}
+
+fn soldier_head(mut b: RigBuilder, class_id: u32, head: u8) -> Result[(), RigBuildError] {
+    block(mut b, head, point(-0.110f32, -0.021f32, -0.115f32), point(0.110f32, 0.232f32, 0.098f32),
+        0.030f32, SWATCH_SKIN)?
+    match class_id {
+        _ if class_id == RIG_ASSAULT => {
+            cylinder_ring(mut b, head,
+                round_end(point(0.0f32, 0.150f32, 0.010f32), 0.133f32, 0.126f32),
+                round_end(point(0.0f32, 0.320f32, 0.018f32), 0.083f32, 0.079f32), RigY, 8u64,
+                SWATCH_PRIMARY, FACE_ORDINARY)?
+            trim(mut b, head, point(-0.114f32, 0.138f32, -0.139f32),
+                point(0.114f32, 0.181f32, -0.105f32), SWATCH_INK)
+        },
+        _ if class_id == RIG_MEDIC => {
+            block(mut b, head, point(-0.114f32, 0.193f32, -0.107f32),
+                point(0.114f32, 0.320f32, 0.109f32), 0.025f32, SWATCH_CREAM)?
+            trim(mut b, head, point(-0.108f32, 0.186f32, -0.160f32),
+                point(0.108f32, 0.211f32, -0.079f32), SWATCH_CREAM)
+        },
+        _ if class_id == RIG_ENGINEER => {
+            cylinder_ring(mut b, head,
+                round_end(point(0.0f32, 0.196f32, 0.010f32), 0.121f32, 0.129f32),
+                round_end(point(0.0f32, 0.303f32, 0.010f32), 0.083f32, 0.089f32), RigY, 8u64,
+                SWATCH_ACCENT, FACE_ORDINARY)?
+            block(mut b, head, point(-0.158f32, 0.170f32, -0.176f32),
+                point(0.158f32, 0.201f32, 0.139f32), 0.041f32, SWATCH_ACCENT)?
+            trim(mut b, head, point(-0.021f32, 0.286f32, -0.075f32),
+                point(0.021f32, 0.320f32, 0.088f32), SWATCH_ACCENT)
+        },
+        _ => {
+            block(mut b, head, point(-0.108f32, 0.179f32, -0.096f32),
+                point(0.108f32, 0.320f32, 0.109f32), 0.043f32, SWATCH_CREAM)?
+            cylinder_ring(mut b, head,
+                round_end(point(0.0f32, 0.152f32, -0.005f32), 0.168f32, 0.169f32),
+                round_end(point(0.0f32, 0.183f32, 0.001f32), 0.135f32, 0.141f32), RigY, 8u64,
+                SWATCH_CREAM, FACE_ORDINARY)
+        },
+    }
+}
+
+fn soldier_pack(mut b: RigBuilder, class_id: u32, pack: u8) -> Result[(), RigBuildError] {
+    let (width, bottom, top, back) = match class_id {
+        _ if class_id == RIG_ASSAULT => (0.137f32, -0.175f32, 0.228f32, 0.146f32),
+        _ if class_id == RIG_MEDIC => (0.144f32, -0.236f32, 0.218f32, 0.174f32),
+        _ if class_id == RIG_ENGINEER => (0.191f32, -0.199f32, 0.150f32, 0.184f32),
+        _ => (0.136f32, -0.228f32, 0.213f32, 0.201f32),
+    }
+    prism(mut b, pack, point(-width, bottom, -0.045f32), point(width, top, back), 0.043f32,
+        0.019f32, RigZ, SWATCH_INK, FACE_ORDINARY)?
+    // +Z is the exposed rectangular patch. U grows right and V grows down when seen from behind.
+    prism(mut b, pack, point(-width * 0.66f32, -0.115f32, back - 0.006f32),
+        point(width * 0.66f32, 0.101f32, back + 0.001f32), 0.0f32, 0.0f32, RigZ, SWATCH_INK,
+        FACE_REAR_NUMBER_PATCH)?
+    match class_id {
+        _ if class_id == RIG_MEDIC => {
+            for i in 0u64 .. 2u64 {
+                let x = if i == 0u64 {
+                    -0.160f32
+                } else {
+                    0.160f32
+                }
+                trim(mut b, pack, point(x - 0.035f32, -0.203f32, 0.034f32),
+                    point(x + 0.035f32, -0.028f32, 0.143f32), SWATCH_INK)?
+            }
+        },
+        _ if class_id == RIG_ENGINEER => {
+            block(mut b, pack, point(0.158f32, -0.243f32, 0.019f32),
+                point(0.240f32, -0.022f32, 0.151f32), 0.018f32, SWATCH_STEEL)?
+        },
+        _ if class_id == RIG_RECON => {
+            tube(mut b, pack, point(-0.106f32, 0.171f32, 0.091f32),
+                point(-0.171f32, 0.469f32, 0.102f32), 0.012f32, RigY, 6u64, SWATCH_INK)?
+        },
+        _ => {},
+    }
+    Ok(())
+}
+
+fn build_soldier(mut b: RigBuilder, class_id: u32) -> Result[(), RigBuildError] {
+    let pelvis = rig_pivot(mut b, RIG_NO_PARENT, point(0.0f32, 0.91f32, 0.0f32))?
+    let chest = rig_pivot(mut b, pelvis, point(0.0f32, 0.29f32, 0.0f32))?
+    let head = rig_pivot(mut b, chest, point(0.0f32, 0.28f32, 0.0f32))?
+    let pack = rig_pivot(mut b, chest, point(0.0f32, 0.12f32, 0.20f32))?
+    let body = if class_id >= RIG_ENGINEER {
+        SWATCH_PRIMARY
+    } else {
+        SWATCH_CREAM
+    }
+    let half_width = if class_id == RIG_RECON {
+        0.183f32
+    } else {
+        0.220f32
+    }
+    block(mut b, pelvis, point(-0.199f32, -0.045f32, -0.115f32), point(0.199f32, 0.139f32,
+        0.117f32), 0.029f32, body)?
+    cylinder_ring(mut b, chest, round_end(point(0.0f32, -0.240f32, 0.004f32), 0.111f32, half_width *
+        0.82f32), round_end(point(0.0f32, 0.245f32, 0.008f32), 0.147f32, half_width), RigY, 8u64,
+        body, FACE_ORDINARY)?
+    trim(mut b, pelvis, point(-0.205f32, 0.064f32, -0.126f32), point(0.205f32, 0.115f32, 0.126f32),
+        SWATCH_INK)?
+    match class_id {
+        _ if class_id == RIG_ASSAULT => {
+            block(mut b, chest, point(-0.171f32, -0.166f32, -0.183f32),
+                point(0.171f32, 0.180f32, -0.078f32), 0.026f32, SWATCH_PRIMARY)?
+        },
+        _ if class_id == RIG_MEDIC => {
+            for i in 0u64 .. 2u64 {
+                let x = if i == 0u64 {
+                    -0.123f32
+                } else {
+                    0.123f32
+                }
+                trim(mut b, chest, point(x - 0.023f32, -0.154f32, -0.155f32),
+                    point(x + 0.023f32, 0.206f32, -0.087f32), SWATCH_ACCENT)?
+            }
+            trim(mut b, chest, point(-0.159f32, -0.092f32, -0.161f32),
+                point(0.159f32, -0.051f32, -0.114f32), SWATCH_ACCENT)?
+        },
+        _ if class_id == RIG_ENGINEER => {
+            trim(mut b, chest, point(-0.153f32, -0.185f32, -0.172f32),
+                point(0.153f32, 0.137f32, -0.094f32), SWATCH_PRIMARY)?
+            trim(mut b, pelvis, point(-0.261f32, -0.063f32, -0.067f32),
+                point(-0.161f32, 0.120f32, 0.101f32), SWATCH_INK)?
+        },
+        _ => {
+            trim(mut b, pelvis, point(-0.184f32, -0.154f32, -0.094f32),
+                point(0.184f32, 0.027f32, 0.100f32), SWATCH_PRIMARY)?
+        },
+    }
+    soldier_head(mut b, class_id, head)?
+    soldier_pack(mut b, class_id, pack)?
+    soldier_limbs(mut b, class_id, pelvis, chest, -1.0f32)?
+    soldier_limbs(mut b, class_id, pelvis, chest, 1.0f32)
+}
+
+fn joint_origin(b: RigBuilder, part: u8) -> math3d.Vec3 noalloc {
+    math3d.mat4.transform_point(b.rest[int.widen(part)], math3d.vec3.zero())
+}
+
+// The held and vehicle pivots have aligned rest axes. Author their sub-parts in the same model
+// coordinates so the joins can be read directly, then translate each part into its joint space.
+fn mounted_prism(mut b: RigBuilder, part: u8, lo: math3d.Vec3, hi: math3d.Vec3, cut: f32,
+    inset: f32, axis: RigAxis, swatch: u8, role: u8) -> Result[(), RigBuildError] {
+    let origin = joint_origin(b, part)
+    prism(mut b, part, math3d.vec3.sub(lo, origin), math3d.vec3.sub(hi, origin), cut, inset, axis,
+        swatch, role)
+}
+
+fn mounted_block(mut b: RigBuilder, part: u8, lo: math3d.Vec3, hi: math3d.Vec3, cut: f32,
+    swatch: u8) -> Result[(), RigBuildError] {
+    mounted_prism(mut b, part, lo, hi, cut, 0.0f32, RigY, swatch, FACE_ORDINARY)
+}
+
+fn mounted_profile(mut b: RigBuilder, part: u8, lo: RingEnd, hi: RingEnd, axis: RigAxis, sides: u64,
+    swatch: u8, role: u8) -> Result[(), RigBuildError] {
+    let origin = joint_origin(b, part)
+    cylinder_ring(mut b, part,
+        round_end(math3d.vec3.sub(lo.center, origin), lo.radius_u, lo.radius_v),
+        round_end(math3d.vec3.sub(hi.center, origin), hi.radius_u, hi.radius_v), axis, sides,
+        swatch, role)
+}
+
+fn mounted_tube(mut b: RigBuilder, part: u8, start: math3d.Vec3, end: math3d.Vec3, radius: f32,
+    axis: RigAxis, sides: u64, swatch: u8) -> Result[(), RigBuildError] {
+    let origin = joint_origin(b, part)
+    tube(mut b, part, math3d.vec3.sub(start, origin), math3d.vec3.sub(end, origin), radius, axis,
+        sides, swatch)
+}
+
+type FirearmProfile: cross {
+    muzzle: f32,
+    butt: f32,
+    receiver_front: f32,
+    width: f32,
+    floor: f32,
+    roof: f32,
+    fore_end: f32,
+    grip_z: f32,
+    support_z: f32,
+    sight_y: f32,
+    barrel_radius: f32,
+}
+
+fn firearm_profile(mesh_id: u32) -> FirearmProfile noalloc {
+    let (muzzle, butt, receiver_front, width, floor, roof, fore_end, grip_z, support_z, sight_y,
+        radius) = match mesh_id {
+        _ if mesh_id == RIG_ASSAULT_RIFLE => (-0.60f32, 0.16f32, -0.226f32, 0.038f32, -0.038f32,
+            0.065f32, -0.463f32, 0.030f32, -0.330f32, 0.116f32, 0.012f32),
+        _ if mesh_id == RIG_SMG => (-0.34f32, 0.16f32, -0.156f32, 0.034f32, -0.039f32, 0.055f32,
+            -0.278f32, 0.025f32, -0.228f32, 0.086f32, 0.012f32),
+        _ if mesh_id == RIG_LMG => (-0.76f32, 0.18f32, -0.306f32, 0.056f32, -0.071f32, 0.078f32,
+            -0.573f32, 0.033f32, -0.462f32, 0.147f32, 0.018f32),
+        _ if mesh_id == RIG_SNIPER => (-0.86f32, 0.18f32, -0.243f32, 0.040f32, -0.041f32, 0.053f32,
+            -0.555f32, 0.035f32, -0.407f32, 0.128f32, 0.013f32),
+        _ if mesh_id == RIG_DMR => (-0.71f32, 0.17f32, -0.205f32, 0.033f32, -0.033f32, 0.058f32,
+            -0.488f32, 0.032f32, -0.360f32, 0.113f32, 0.012f32),
+        _ => (-0.16f32, 0.07f32, -0.148f32, 0.019f32, 0.015f32, 0.061f32, -0.148f32, 0.038f32,
+            0.004f32, 0.080f32, 0.009f32),
+    }
+    FirearmProfile(muzzle: muzzle, butt: butt, receiver_front: receiver_front, width: width,
+        floor: floor, roof: roof, fore_end: fore_end, grip_z: grip_z, support_z: support_z,
+        sight_y: sight_y, barrel_radius: radius)
+}
+
+type HeldJoints: cross {
+    body: u8,
+    barrel: u8,
+    fore_end: u8,
+    magazine: u8,
+    stock: u8,
+    rear_sight: u8,
+    front_post: u8,
+    muzzle: u8,
+    right_sleeve: u8,
+    right_hand: u8,
+    left_sleeve: u8,
+    left_hand: u8,
+    action: u8,
+    trigger: u8,
+    left_attachment: u8,
+    right_attachment: u8,
+}
+
+fn held_joints(mut b: RigBuilder, muzzle: math3d.Vec3, rear: math3d.Vec3, front: math3d.Vec3,
+    right: math3d.Vec3, left: math3d.Vec3, mag_z: f32, mag_angle: f32, stock_z: f32) -> Result[
+    HeldJoints, RigBuildError] {
+    let zero = math3d.vec3.zero()
+    let identity = math3d.quat.identity()
+    let body = rig_pivot(mut b, RIG_NO_PARENT, zero)?
+    let barrel = rig_pivot(mut b, body, point(0.0f32, muzzle.y, muzzle.z * 0.25f32))?
+    let fore_end = rig_pivot(mut b, body, point(0.0f32, 0.0f32, front.z))?
+    let magazine = joint_with_slide(mut b, body, point(0.0f32, -0.041f32, mag_z),
+        math3d.quat.from_rotation_x(mag_angle), point(0.0f32, -1.0f32, 0.0f32))?
+    let stock = rig_pivot(mut b, body, point(0.0f32, 0.0f32, stock_z))?
+    let rear_sight = rig_pivot(mut b, body, rear)?
+    let barrel_origin = joint_origin(b, barrel)
+    let front_post = rig_pivot(mut b, barrel, math3d.vec3.sub(front, barrel_origin))?
+    let muzzle_id = rig_pivot(mut b, barrel, math3d.vec3.sub(muzzle, barrel_origin))?
+    let right_sleeve = rig_pivot(mut b, body,
+        math3d.vec3.add(right, point(0.027f32, -0.049f32, 0.040f32)))?
+    let right_sleeve_origin = joint_origin(b, right_sleeve)
+    let right_hand = rig_pivot(mut b, right_sleeve, math3d.vec3.sub(right, right_sleeve_origin))?
+    let left_sleeve = rig_pivot(mut b, body,
+        math3d.vec3.add(left, point(-0.027f32, -0.047f32, 0.052f32)))?
+    let left_sleeve_origin = joint_origin(b, left_sleeve)
+    let left_hand = rig_pivot(mut b, left_sleeve, math3d.vec3.sub(left, left_sleeve_origin))?
+    let action = joint_with_slide(mut b, body, point(0.0f32, 0.055f32, -0.052f32), identity,
+        math3d.vec3.unit_z())?
+    let trigger = rig_pivot(mut b, body, point(0.0f32, -0.031f32, right.z - 0.027f32))?
+    let left_attachment = rig_pivot(mut b, fore_end, point(-0.034f32, -0.034f32, 0.074f32))?
+    let right_attachment = rig_pivot(mut b, fore_end, point(0.034f32, -0.034f32, 0.074f32))?
+    Ok(HeldJoints(body: body, barrel: barrel, fore_end: fore_end, magazine: magazine, stock: stock,
+        rear_sight: rear_sight, front_post: front_post, muzzle: muzzle_id,
+        right_sleeve: right_sleeve, right_hand: right_hand, left_sleeve: left_sleeve,
+        left_hand: left_hand, action: action, trigger: trigger, left_attachment: left_attachment,
+        right_attachment: right_attachment))
+}
+
+fn socket(part: u8) -> Option[RigSocket] noalloc {
+    Some(RigSocket(joint_id: part, point: math3d.vec3.zero()))
+}
+
+fn held_sockets(parts: HeldJoints, sights: bool) -> RigSockets noalloc {
+    RigSockets(
+        rear_sight: if sights {
+            socket(parts.rear_sight)
+        } else {
+            None
+        },
+        front_post: if sights {
+            socket(parts.front_post)
+        } else {
+            None
+        },
+        muzzle: if sights {
+            socket(parts.muzzle)
+        } else {
+            None
+        },
+        right_grip: socket(parts.right_hand),
+        left_grip: socket(parts.left_hand),
+    )
+}
+
+fn held_hands(mut b: RigBuilder, parts: HeldJoints) -> Result[(), RigBuildError] {
+    for i in 0u64 .. 2u64 {
+        let (hand, sleeve, side) = if i == 0u64 {
+            (parts.right_hand, parts.right_sleeve, 1.0f32)
+        } else {
+            (parts.left_hand, parts.left_sleeve, -1.0f32)
+        }
+        block(mut b, hand, point(-0.035f32, -0.037f32, -0.043f32),
+            point(0.035f32, 0.042f32, 0.038f32), 0.013f32, SWATCH_SKIN)?
+        block(mut b, sleeve, point(-0.067f32 + side * 0.012f32, -0.082f32, -0.038f32),
+            point(0.067f32 + side * 0.012f32, 0.025f32, 0.149f32), 0.019f32, SWATCH_CREAM)?
+    }
+    Ok(())
+}
+
+fn firearm_stock(mut b: RigBuilder, mesh_id: u32, parts: HeldJoints, p: FirearmProfile) -> Result[
+    (), RigBuildError] {
+    if mesh_id == RIG_SMG {
+        for i in 0u64 .. 2u64 {
+            let y = if i == 0u64 {
+                -0.035f32
+            } else {
+                0.029f32
+            }
+            mounted_block(mut b, parts.stock, point(-0.017f32, y, 0.045f32), point(0.017f32, y +
+                0.014f32, p.butt), 0.0f32, SWATCH_INK)?
+        }
+        mounted_block(mut b, parts.stock, point(-0.020f32, -0.032f32, p.butt - 0.016f32),
+            point(0.020f32, 0.042f32, p.butt), 0.0f32, SWATCH_INK)?
+    } else if mesh_id != RIG_SIDEARM {
+        let depth_below = if mesh_id == RIG_SNIPER || mesh_id == RIG_LMG {
+            0.079f32
+        } else {
+            0.051f32
+        }
+        mounted_prism(mut b, parts.stock, point(-p.width * 0.75f32, -depth_below, 0.049f32),
+            point(p.width * 0.75f32, 0.044f32, p.butt), 0.011f32, 0.009f32, RigZ, SWATCH_INK,
+            FACE_ORDINARY)?
+        if mesh_id == RIG_SNIPER {
+            mounted_block(mut b, parts.stock, point(-0.026f32, 0.039f32, 0.073f32),
+                point(0.026f32, 0.063f32, 0.163f32), 0.006f32, SWATCH_RUBBER)?
+        }
+    }
+    mounted_prism(mut b, parts.body, point(-0.025f32, -0.153f32, p.grip_z - 0.025f32),
+        point(0.025f32, 0.003f32, p.grip_z + 0.029f32), 0.009f32, 0.0f32, RigY, SWATCH_RUBBER,
+        FACE_ORDINARY)
+}
+
+fn firearm_sights(mut b: RigBuilder, mesh_id: u32, parts: HeldJoints, p: FirearmProfile) -> Result[
+    (), RigBuildError] {
+    let base = p.roof - p.sight_y
+    for i in 0u64 .. 2u64 {
+        let sign = if i == 0u64 {
+            -1.0f32
+        } else {
+            1.0f32
+        }
+        let x = sign * p.width * 0.62f32
+        trim(mut b, parts.rear_sight, point(x - 0.005f32, base, -0.009f32),
+            point(x + 0.005f32, 0.004f32, 0.009f32), SWATCH_INK)?
+    }
+    if mesh_id == RIG_ASSAULT_RIFLE || mesh_id == RIG_LMG {
+        trim(mut b, parts.rear_sight, point(-p.width * 0.76f32, -0.013f32, -0.011f32),
+            point(p.width * 0.76f32, 0.004f32, 0.011f32), SWATCH_INK)?
+    }
+    if mesh_id == RIG_ASSAULT_RIFLE {
+        cylinder_ring(mut b, parts.front_post,
+            round_end(point(0.0f32, base - 0.024f32, 0.0f32), 0.018f32, 0.026f32),
+            round_end(point(0.0f32, 0.0f32, 0.0f32), 0.003f32, 0.004f32), RigY, 6u64, SWATCH_INK,
+            FACE_ORDINARY)?
+    } else {
+        trim(mut b, parts.front_post, point(-0.009f32, base - 0.006f32, -0.008f32),
+            point(0.009f32, 0.0f32, 0.008f32), if mesh_id == RIG_SIDEARM {
+            SWATCH_CREAM
+        } else {
+            SWATCH_STEEL
+        })?
+    }
+    if mesh_id == RIG_SNIPER || mesh_id == RIG_DMR {
+        let optic_front = if mesh_id == RIG_SNIPER {
+            -0.310f32
+        } else {
+            -0.191f32
+        }
+        let optic_back = if mesh_id == RIG_SNIPER {
+            0.033f32
+        } else {
+            -0.036f32
+        }
+        let rad = if mesh_id == RIG_SNIPER {
+            0.028f32
+        } else {
+            0.019f32
+        }
+        mounted_tube(mut b, parts.rear_sight, point(0.0f32, p.sight_y, optic_front),
+            point(0.0f32, p.sight_y, optic_back), rad, RigZ, 8u64, SWATCH_INK)?
+        let rings = if mesh_id == RIG_SNIPER {
+            2u64
+        } else {
+            1u64
+        }
+        for i in 0u64 .. rings {
+            let z = if i == 0u64 {
+                -0.157f32
+            } else {
+                -0.061f32
+            }
+            mounted_tube(mut b, parts.rear_sight, point(0.0f32, p.sight_y, z - 0.009f32),
+                point(0.0f32, p.sight_y, z + 0.009f32), rad + 0.006f32, RigZ, 8u64, SWATCH_STEEL)?
+            mounted_block(mut b, parts.rear_sight, point(-0.016f32, p.roof - 0.004f32, z -
+                0.010f32), point(0.016f32, p.sight_y, z + 0.010f32), 0.0f32, SWATCH_INK)?
+        }
+    }
+    Ok(())
+}
+
+fn firearm_feed(mut b: RigBuilder, mesh_id: u32, parts: HeldJoints) -> Result[(), RigBuildError] {
+    if mesh_id == RIG_SIDEARM {
+        trim(mut b, parts.magazine, point(-0.024f32, -0.124f32, -0.025f32),
+            point(0.024f32, -0.106f32, 0.033f32), SWATCH_STEEL)?
+    } else {
+        let (width, depth_below, depth) = match mesh_id {
+            _ if mesh_id == RIG_LMG => (0.057f32, 0.162f32, 0.064f32),
+            _ if mesh_id == RIG_SNIPER => (0.027f32, 0.056f32, 0.036f32),
+            _ if mesh_id == RIG_DMR => (0.027f32, 0.085f32, 0.045f32),
+            _ if mesh_id == RIG_SMG => (0.020f32, 0.134f32, 0.030f32),
+            _ => (0.028f32, 0.155f32, 0.042f32),
+        }
+        block(mut b, parts.magazine, point(-width, -depth_below, -depth),
+            point(width, 0.015f32, depth), 0.006f32, SWATCH_INK)?
+        trim(mut b, parts.magazine, point(width - 0.002f32, -depth_below + 0.009f32, -depth *
+            0.54f32), point(width + 0.002f32, -0.025f32, 0.002f32), SWATCH_ACCENT)?
+    }
+    if mesh_id == RIG_LMG {
+        for i in 0u64 .. 6u64 {
+            let f: f32 = float.from_int(i)
+            let z = -0.093f32 + f * 0.024f32
+            mounted_tube(mut b, parts.action, point(0.050f32, -0.016f32, z),
+                point(0.084f32, -0.018f32, z), 0.009f32, RigX, 6u64, SWATCH_ACCENT)?
+        }
+        mounted_block(mut b, parts.action, point(-0.047f32, 0.072f32, -0.271f32),
+            point(0.047f32, 0.089f32, -0.092f32), 0.009f32, SWATCH_STEEL)?
+    }
+    Ok(())
+}
+
+fn build_firearm(mut b: RigBuilder, mesh_id: u32) -> Result[RigSockets, RigBuildError] {
+    let p = firearm_profile(mesh_id)
+    let pistol = mesh_id == RIG_SIDEARM
+    let bore_y = if pistol {
+        0.037f32
+    } else {
+        0.019f32
+    }
+    let muzzle = point(0.0f32, bore_y, p.muzzle)
+    let sight = if mesh_id == RIG_SNIPER || mesh_id == RIG_DMR {
+        p.muzzle + 0.075f32
+    } else {
+        p.fore_end + 0.018f32
+    }
+    let right = point(if pistol {
+        0.015f32
+    } else {
+        0.016f32
+    }, -0.090f32, p.grip_z)
+    let left = point(if pistol {
+        -0.023f32
+    } else {
+        -0.016f32
+    }, if pistol {
+        -0.095f32
+    } else {
+        -0.048f32
+    }, p.support_z)
+    let mag_z = if pistol {
+        p.grip_z
+    } else {
+        -0.114f32
+    }
+    let parts = held_joints(mut b, muzzle, point(0.0f32, p.sight_y, 0.028f32),
+        point(0.0f32, p.sight_y, sight), right, left, mag_z, if mesh_id == RIG_ASSAULT_RIFLE {
+        -0.26f32
+    } else {
+        0.0f32
+    }, p.butt)?
+    mounted_prism(mut b, if pistol {
+        parts.action
+    } else {
+        parts.body
+    }, point(-p.width, p.floor, p.receiver_front), point(p.width, p.roof, if pistol {
+        p.butt
+    } else {
+        0.080f32
+    }), 0.008f32, if pistol {
+        0.007f32
+    } else {
+        0.0f32
+    }, RigZ, SWATCH_INK, FACE_ORDINARY)?
+    let barrel_end = if pistol {
+        p.receiver_front + 0.010f32
+    } else {
+        p.receiver_front + 0.060f32
+    }
+    mounted_tube(mut b, parts.barrel, point(0.0f32, bore_y, p.muzzle + 0.005f32),
+        point(0.0f32, bore_y, barrel_end), p.barrel_radius, RigZ, 8u64, SWATCH_STEEL)?
+    let muzzle_radius = p.barrel_radius * 1.25f32
+    let muzzle_depth = if pistol {
+        0.007f32
+    } else {
+        0.036f32
+    }
+    cylinder_ring(mut b, parts.muzzle,
+        round_end(point(0.0f32, 0.0f32, 0.001f32), muzzle_radius, muzzle_radius),
+        round_end(point(0.0f32, 0.0f32, muzzle_depth), muzzle_radius, muzzle_radius), RigZ, 8u64,
+        SWATCH_INK, FACE_ORDINARY)?
+    let core_radius = muzzle_radius * 0.60f32
+    mounted_profile(mut b, parts.muzzle, round_end(muzzle, core_radius, core_radius),
+        round_end(point(0.0f32, bore_y, p.muzzle + 0.002f32), core_radius, core_radius), RigZ, 6u64,
+        SWATCH_EMISSIVE, FACE_MUZZLE_CORE)?
+    if !pistol {
+        mounted_prism(mut b, parts.fore_end,
+            point(-p.width * 0.83f32, p.floor * 0.58f32, p.fore_end),
+            point(p.width * 0.83f32, p.roof * 0.84f32, p.receiver_front + 0.008f32), 0.008f32,
+            0.005f32, RigZ, SWATCH_INK, FACE_ORDINARY)?
+        mounted_block(mut b, parts.fore_end, point(p.width * 0.82f32, 0.029f32, p.fore_end +
+            0.019f32), point(p.width * 0.88f32, 0.040f32, p.receiver_front - 0.012f32), 0.0f32,
+            SWATCH_ACCENT)?
+    }
+    if mesh_id == RIG_SNIPER {
+        for i in 0u64 .. 2u64 {
+            let (part, side) = if i == 0u64 {
+                (parts.left_attachment, -1.0f32)
+            } else {
+                (parts.right_attachment, 1.0f32)
+            }
+            mounted_tube(mut b, part, point(side * 0.084f32, -0.123f32, -0.528f32), point(side *
+                0.022f32, -0.011f32, -0.472f32), 0.009f32, RigY, 6u64, SWATCH_STEEL)?
+        }
+    }
+    firearm_stock(mut b, mesh_id, parts, p)?
+    firearm_sights(mut b, mesh_id, parts, p)?
+    firearm_feed(mut b, mesh_id, parts)?
+    trim(mut b, parts.trigger, point(-0.009f32, -0.025f32, -0.009f32),
+        point(0.009f32, 0.023f32, 0.008f32), SWATCH_STEEL)?
+    held_hands(mut b, parts)?
+    Ok(held_sockets(parts, true))
+}
+
+fn build_gadget(mut b: RigBuilder, mesh_id: u32) -> Result[RigSockets, RigBuildError] {
+    let launcher = mesh_id == RIG_RPG7
+    let (muzzle, rear, front, right, left) = if launcher {
+        (point(0.0f32, 0.024f32, -0.569f32), point(0.0f32, 0.130f32, 0.044f32), point(0.0f32,
+            0.130f32, -0.298f32), point(0.020f32, -0.089f32, 0.036f32), point(-0.028f32, -0.061f32,
+            -0.207f32))
+    } else {
+        (point(0.0f32, 0.0f32, -0.101f32), math3d.vec3.zero(), math3d.vec3.zero(), point(0.052f32,
+            -0.067f32, 0.053f32), point(-0.052f32, -0.068f32, 0.058f32))
+    }
+    let parts = held_joints(mut b, muzzle, rear, front, right, left, -0.05f32, 0.0f32, 0.10f32)?
+    if launcher {
+        mounted_tube(mut b, parts.barrel, point(0.0f32, 0.024f32, -0.337f32),
+            point(0.0f32, 0.024f32, 0.266f32), 0.044f32, RigZ, 8u64, SWATCH_INK)?
+        mounted_tube(mut b, parts.fore_end, point(0.0f32, 0.024f32, -0.006f32),
+            point(0.0f32, 0.024f32, 0.246f32), 0.051f32, RigZ, 8u64, SWATCH_PRIMARY)?
+        mounted_tube(mut b, parts.stock, point(0.0f32, 0.024f32, 0.244f32),
+            point(0.0f32, 0.024f32, 0.281f32), 0.057f32, RigZ, 8u64, SWATCH_STEEL)?
+        mounted_profile(mut b, parts.muzzle, round_end(muzzle, 0.008f32, 0.008f32),
+            round_end(point(0.0f32, 0.024f32, -0.429f32), 0.072f32, 0.072f32), RigZ, 8u64,
+            SWATCH_INK, FACE_MUZZLE_CORE)?
+        mounted_profile(mut b, parts.muzzle,
+            round_end(point(0.0f32, 0.024f32, -0.429f32), 0.072f32, 0.072f32),
+            round_end(point(0.0f32, 0.024f32, -0.299f32), 0.040f32, 0.040f32), RigZ, 8u64,
+            SWATCH_PRIMARY, FACE_ORDINARY)?
+        trim(mut b, parts.rear_sight, point(-0.015f32, -0.066f32, -0.012f32),
+            point(0.015f32, 0.001f32, 0.012f32), SWATCH_STEEL)?
+        trim(mut b, parts.front_post, point(-0.006f32, -0.069f32, -0.006f32),
+            point(0.006f32, 0.001f32, 0.006f32), SWATCH_STEEL)?
+        mounted_block(mut b, parts.trigger, point(-0.029f32, -0.129f32, 0.015f32),
+            point(0.029f32, 0.002f32, 0.072f32), 0.007f32, SWATCH_RUBBER)?
+    } else if mesh_id == RIG_GRENADE {
+        cylinder_ring(mut b, parts.body,
+            round_end(point(0.0f32, -0.051f32, -0.030f32), 0.044f32, 0.041f32),
+            round_end(point(0.0f32, 0.038f32, -0.030f32), 0.060f32, 0.056f32), RigY, 8u64,
+            SWATCH_PRIMARY, FACE_ORDINARY)?
+        cylinder_ring(mut b, parts.body,
+            round_end(point(0.0f32, 0.037f32, -0.030f32), 0.060f32, 0.056f32),
+            round_end(point(0.0f32, 0.072f32, -0.030f32), 0.041f32, 0.039f32), RigY, 8u64,
+            SWATCH_PRIMARY, FACE_ORDINARY)?
+        mounted_block(mut b, parts.action, point(-0.018f32, 0.066f32, -0.072f32),
+            point(0.022f32, 0.086f32, 0.029f32), 0.005f32, SWATCH_STEEL)?
+        mounted_block(mut b, parts.action, point(-0.013f32, -0.004f32, 0.026f32),
+            point(0.014f32, 0.084f32, 0.039f32), 0.0f32, SWATCH_STEEL)?
+    } else {
+        block(mut b, parts.body, point(-0.103f32, -0.047f32, -0.123f32),
+            point(0.103f32, 0.052f32, 0.029f32), 0.015f32, SWATCH_CREAM)?
+        for i in 0u64 .. 2u64 {
+            let x = if i == 0u64 {
+                -0.068f32
+            } else {
+                0.068f32
+            }
+            trim(mut b, parts.body, point(x - 0.014f32, -0.049f32, -0.124f32),
+                point(x + 0.014f32, 0.054f32, 0.031f32), SWATCH_INK)?
+        }
+        mounted_block(mut b, parts.action, point(-0.042f32, 0.051f32, -0.101f32),
+            point(0.044f32, 0.076f32, -0.048f32), 0.007f32, SWATCH_INK)?
+        mounted_block(mut b, parts.action, point(-0.024f32, 0.074f32, -0.095f32),
+            point(0.026f32, 0.078f32, -0.069f32), 0.0f32, SWATCH_EMISSIVE)?
+    }
+    held_hands(mut b, parts)?
+    Ok(held_sockets(parts, launcher))
+}
+
+fn jeep_wheel(mut b: RigBuilder, part: u8, side: f32) -> Result[(), RigBuildError] {
+    tube(mut b, part, point(-0.141f32, 0.0f32, 0.0f32), point(0.141f32, 0.0f32, 0.0f32), 0.39f32,
+        RigX, 12u64, SWATCH_RUBBER)?
+    let outer = side * 0.155f32
+    let inner = side * 0.128f32
+    let lo = if float.lt(outer, inner) {
+        outer
+    } else {
+        inner
+    }
+    let hi = if float.gt(outer, inner) {
+        outer
+    } else {
+        inner
+    }
+    tube(mut b, part, point(lo, 0.0f32, 0.0f32), point(hi, 0.0f32, 0.0f32), 0.232f32, RigX, 8u64,
+        SWATCH_STEEL)
+}
+
+fn build_jeep(mut b: RigBuilder) -> Result[(), RigBuildError] {
+    let zero = math3d.vec3.zero()
+    let root = rig_pivot(mut b, RIG_NO_PARENT, zero)?
+    let left_steer = rig_pivot(mut b, root, point(-0.85f32, -0.25f32, -1.28f32))?
+    let right_steer = rig_pivot(mut b, root, point(0.85f32, -0.25f32, -1.28f32))?
+    let front_left = rig_pivot(mut b, left_steer, zero)?
+    let front_right = rig_pivot(mut b, right_steer, zero)?
+    let rear_left = rig_pivot(mut b, root, point(-0.85f32, -0.25f32, 1.28f32))?
+    let rear_right = rig_pivot(mut b, root, point(0.85f32, -0.25f32, 1.28f32))?
+    let spare = rig_pivot(mut b, root, point(0.15f32, 0.24f32, 1.88f32))?
+    let roof = rig_pivot(mut b, root, point(0.0f32, 0.92f32, 0.97f32))?
+    let windshield = rig_pivot(mut b, root, point(0.0f32, 0.43f32, -0.49f32))?
+    let bumper = rig_pivot(mut b, root, point(0.0f32, -0.24f32, -1.92f32))?
+    let seats = rig_pivot(mut b, root, point(0.0f32, 0.25f32, 0.19f32))?
+    prism(mut b, root, point(-0.95f32, -0.45f32, -1.93f32), point(0.95f32, 0.18f32, 1.93f32),
+        0.165f32, 0.095f32, RigY, SWATCH_PRIMARY, FACE_ORDINARY)?
+    block(mut b, root, point(-0.76f32, 0.16f32, -1.86f32), point(0.76f32, 0.45f32, -0.46f32),
+        0.11f32, SWATCH_PRIMARY)?
+    trim(mut b, root, point(-0.54f32, 0.31f32, -1.57f32), point(0.54f32, 0.47f32, -0.53f32),
+        SWATCH_PRIMARY)?
+    mounted_prism(mut b, bumper, point(-0.94f32, -0.31f32, -2.0f32),
+        point(0.94f32, -0.12f32, -1.76f32), 0.045f32, 0.0f32, RigZ, SWATCH_ACCENT, FACE_ORDINARY)?
+    mounted_block(mut b, bumper, point(-0.90f32, -0.31f32, 1.79f32),
+        point(0.90f32, -0.16f32, 2.0f32), 0.075f32, SWATCH_ACCENT)?
+    for i in 0u64 .. 2u64 {
+        let side = if i == 0u64 {
+            -1.0f32
+        } else {
+            1.0f32
+        }
+        let (front_wheel, rear_wheel) = if i == 0u64 {
+            (front_left, rear_left)
+        } else {
+            (front_right, rear_right)
+        }
+        let x = side * 0.695f32
+        jeep_wheel(mut b, front_wheel, side)?
+        jeep_wheel(mut b, rear_wheel, side)?
+        trim(mut b, root, point(x - 0.122f32, 0.050f32, -1.912f32),
+            point(x + 0.122f32, 0.245f32, -1.862f32), SWATCH_CREAM)?
+        mounted_tube(mut b, windshield, point(x, 0.354f32, -0.54f32), point(x, 1.035f32, -0.37f32),
+            0.047f32, RigY, 6u64, SWATCH_PRIMARY)?
+        mounted_tube(mut b, roof, point(x, 0.08f32, 1.57f32), point(x, 1.038f32, 1.49f32), 0.041f32,
+            RigY, 6u64, SWATCH_ACCENT)?
+        mounted_block(mut b, seats, point(side * 0.31f32 - 0.19f32, 0.17f32, 0.12f32), point(side *
+            0.31f32 + 0.19f32, 0.65f32, 0.33f32), 0.06f32, SWATCH_INK)?
+    }
+    for i in 0u64 .. 5u64 {
+        let j: f32 = float.from_int(i)
+        let x = -0.31f32 + j * 0.155f32
+        trim(mut b, root, point(x - 0.024f32, 0.057f32, -1.888f32),
+            point(x + 0.024f32, 0.287f32, -1.847f32), SWATCH_INK)?
+    }
+    mounted_block(mut b, windshield, point(-0.745f32, 0.985f32, -0.435f32),
+        point(0.745f32, 1.057f32, -0.325f32), 0.025f32, SWATCH_PRIMARY)?
+    mounted_prism(mut b, roof, point(-0.782f32, 0.992f32, -0.414f32),
+        point(0.782f32, 1.112f32, 1.68f32), 0.105f32, 0.025f32, RigY, SWATCH_CREAM, FACE_ORDINARY)?
+    mounted_block(mut b, roof, point(-0.757f32, 0.26f32, 1.53f32),
+        point(0.757f32, 1.043f32, 1.65f32), 0.071f32, SWATCH_CREAM)?
+    tube(mut b, spare, point(0.0f32, 0.0f32, -0.064f32), point(0.0f32, 0.0f32, 0.206f32), 0.34f32,
+        RigZ, 12u64, SWATCH_RUBBER)?
+    tube(mut b, spare, point(0.0f32, 0.0f32, 0.192f32), point(0.0f32, 0.0f32, 0.221f32), 0.22f32,
+        RigZ, 8u64, SWATCH_STEEL)
+}
+
+fn tank_track(mut b: RigBuilder, track: u8, skirt: u8, side: f32) -> Result[(), RigBuildError] {
+    let x = side * 1.39f32
+    mounted_prism(mut b, track, point(x - 0.31f32, -0.60f32, -3.04f32),
+        point(x + 0.31f32, 0.043f32, 3.04f32), 0.253f32, 0.032f32, RigX, SWATCH_RUBBER,
+        FACE_TREAD_PATTERN)?
+    for i in 0u64 .. 6u64 {
+        let j: f32 = float.from_int(i)
+        let z = -2.40f32 + 0.96f32 * j
+        let outer = x + side * 0.334f32
+        let inner = x + side * 0.294f32
+        let lo = if float.lt(outer, inner) {
+            outer
+        } else {
+            inner
+        }
+        let hi = if float.gt(outer, inner) {
+            outer
+        } else {
+            inner
+        }
+        mounted_tube(mut b, track, point(lo, -0.314f32, z), point(hi, -0.314f32, z), 0.241f32, RigX,
+            8u64, SWATCH_STEEL)?
+    }
+    mounted_prism(mut b, skirt, point(x - 0.31f32, -0.14f32, -2.98f32),
+        point(x + 0.31f32, 0.268f32, 2.98f32), 0.118f32, 0.014f32, RigX, SWATCH_ACCENT,
+        FACE_ORDINARY)
+}
+
+fn build_tank(mut b: RigBuilder) -> Result[(), RigBuildError] {
+    let zero = math3d.vec3.zero()
+    let root = rig_pivot(mut b, RIG_NO_PARENT, zero)?
+    let turret = rig_pivot(mut b, root, point(0.0f32, 0.53f32, 0.23f32))?
+    let pitch = rig_pivot(mut b, turret, point(0.0f32, 0.35f32, -1.02f32))?
+    let recoil = joint_with_slide(mut b, pitch, zero, math3d.quat.identity(), math3d.vec3.unit_z())?
+    let left_track = rig_pivot(mut b, root, point(-1.39f32, -0.314f32, 0.0f32))?
+    let right_track = rig_pivot(mut b, root, point(1.39f32, -0.314f32, 0.0f32))?
+    let left_skirt = rig_pivot(mut b, root, point(-1.51f32, 0.0f32, 0.0f32))?
+    let right_skirt = rig_pivot(mut b, root, point(1.51f32, 0.0f32, 0.0f32))?
+    let hatch = rig_pivot(mut b, turret, point(-0.36f32, 0.70f32, 0.39f32))?
+    let cupola = rig_pivot(mut b, turret, point(0.40f32, 0.63f32, 0.33f32))?
+    let left_cheek = rig_pivot(mut b, turret, point(-0.80f32, 0.32f32, -0.43f32))?
+    let right_cheek = rig_pivot(mut b, turret, point(0.80f32, 0.32f32, -0.43f32))?
+    prism(mut b, root, point(-1.70f32, -0.47f32, -3.20f32), point(1.70f32, 0.60f32, 3.20f32),
+        0.35f32, 0.21f32, RigY, SWATCH_CREAM, FACE_ORDINARY)?
+    tank_track(mut b, left_track, left_skirt, -1.0f32)?
+    tank_track(mut b, right_track, right_skirt, 1.0f32)?
+    mounted_prism(mut b, turret, point(-0.99f32, 0.57f32, -1.19f32),
+        point(0.99f32, 1.22f32, 1.56f32), 0.28f32, 0.15f32, RigY, SWATCH_CREAM, FACE_ORDINARY)?
+    mounted_block(mut b, left_cheek, point(-1.095f32, 0.69f32, -1.018f32),
+        point(-0.64f32, 1.084f32, 0.79f32), 0.106f32, SWATCH_CREAM)?
+    mounted_block(mut b, right_cheek, point(0.64f32, 0.69f32, -1.018f32),
+        point(1.095f32, 1.084f32, 0.79f32), 0.106f32, SWATCH_CREAM)?
+    mounted_prism(mut b, pitch, point(-0.31f32, 0.67f32, -1.26f32),
+        point(0.31f32, 1.10f32, -0.70f32), 0.083f32, 0.024f32, RigZ, SWATCH_CREAM, FACE_ORDINARY)?
+    mounted_tube(mut b, recoil, point(0.0f32, 0.88f32, -3.98f32), point(0.0f32, 0.88f32, -0.89f32),
+        0.105f32, RigZ, 8u64, SWATCH_STEEL)?
+    mounted_tube(mut b, recoil, point(0.0f32, 0.88f32, -2.13f32), point(0.0f32, 0.88f32, -1.10f32),
+        0.165f32, RigZ, 8u64, SWATCH_CREAM)?
+    mounted_tube(mut b, recoil, point(0.0f32, 0.88f32, -4.18f32), point(0.0f32, 0.88f32, -3.90f32),
+        0.146f32, RigZ, 8u64, SWATCH_STEEL)?
+    let muzzle = point(0.0f32, 0.88f32, -4.181f32)
+    mounted_profile(mut b, recoil, round_end(muzzle, 0.071f32, 0.071f32),
+        round_end(point(0.0f32, 0.88f32, -4.179f32), 0.071f32, 0.071f32), RigZ, 8u64,
+        SWATCH_EMISSIVE, FACE_MUZZLE_CORE)?
+    mounted_block(mut b, hatch, point(-0.65f32, 1.195f32, 0.21f32),
+        point(-0.067f32, 1.263f32, 0.86f32), 0.09f32, SWATCH_STEEL)?
+    mounted_tube(mut b, cupola, point(0.40f32, 1.177f32, 0.65f32), point(0.40f32, 1.321f32,
+        0.65f32), 0.194f32, RigY, 8u64, SWATCH_CREAM)
+}
+
+fn heli_skid_and_pod(mut b: RigBuilder, skid: u8, pod: u8, gun: u8, side: f32) -> Result[(),
+    RigBuildError] {
+    let x = side * 1.02f32
+    mounted_prism(mut b, skid, point(x - 0.078f32, -1.005f32, -2.24f32),
+        point(x + 0.078f32, -0.875f32, 1.45f32), 0.042f32, 0.0f32, RigZ, SWATCH_STEEL,
+        FACE_ORDINARY)?
+    for i in 0u64 .. 2u64 {
+        let z = if i == 0u64 {
+            -1.43f32
+        } else {
+            0.91f32
+        }
+        mounted_tube(mut b, skid, point(x, -0.92f32, z), point(side * 0.62f32, -0.35f32, z +
+            0.13f32), 0.077f32, RigY, 6u64, SWATCH_CREAM)?
+    }
+    let pod_x = side * 1.46f32
+    let x0 = if float.lt(side, 0.0f32) {
+        -1.61f32
+    } else {
+        0.72f32
+    }
+    let x1 = if float.lt(side, 0.0f32) {
+        -0.72f32
+    } else {
+        1.61f32
+    }
+    mounted_prism(mut b, pod, point(x0, -0.156f32, -0.98f32), point(x1, -0.011f32, 0.44f32),
+        0.122f32, 0.0f32, RigY, SWATCH_CREAM, FACE_ORDINARY)?
+    mounted_tube(mut b, pod, point(pod_x, -0.36f32, -1.01f32), point(pod_x, -0.36f32, 0.19f32),
+        0.228f32, RigZ, 8u64, SWATCH_INK)?
+    for i in 0u64 .. 3u64 {
+        let j: f32 = float.from_int(i)
+        let (s, c) = std.float.sin_cos_f32(j * 2.0943951f32 + 0.5235988f32)
+        let tip = point(pod_x + c * 0.126f32, -0.36f32 + s * 0.126f32, -1.018f32)
+        let back = point(tip.x, tip.y, -0.985f32)
+        mounted_profile(mut b, gun, round_end(tip, 0.048f32, 0.048f32),
+            round_end(back, 0.048f32, 0.048f32), RigZ, 6u64, SWATCH_PRIMARY, FACE_MUZZLE_CORE)?
+    }
+    Ok(())
+}
+
+fn build_heli(mut b: RigBuilder) -> Result[(), RigBuildError] {
+    let root = rig_pivot(mut b, RIG_NO_PARENT, math3d.vec3.zero())?
+    let mast = rig_pivot(mut b, root, point(0.0f32, 0.78f32, 0.03f32))?
+    let rotor = rig_pivot(mut b, mast, point(0.0f32, 0.46f32, 0.0f32))?
+    let tail = rig_pivot(mut b, root, point(0.0f32, 0.18f32, 1.08f32))?
+    let tail_rotor = rig_pivot(mut b, tail, point(0.062f32, 0.52f32, 2.14f32))?
+    let left_pod = rig_pivot(mut b, root, point(-1.46f32, -0.36f32, -0.34f32))?
+    let right_pod = rig_pivot(mut b, root, point(1.46f32, -0.36f32, -0.34f32))?
+    let left_skid = rig_pivot(mut b, root, point(-1.02f32, -0.92f32, 0.0f32))?
+    let right_skid = rig_pivot(mut b, root, point(1.02f32, -0.92f32, 0.0f32))?
+    let canopy = rig_pivot(mut b, root, point(0.0f32, 0.53f32, -1.22f32))?
+    let left_gun = rig_pivot(mut b, left_pod, point(0.0f32, 0.0f32, -0.66f32))?
+    let right_gun = rig_pivot(mut b, right_pod, point(0.0f32, 0.0f32, -0.66f32))?
+    cylinder_ring(mut b, root, round_end(point(0.0f32, -0.19f32, -3.50f32), 0.35f32, 0.175f32),
+        round_end(point(0.0f32, 0.01f32, -0.72f32), 1.30f32, 0.65f32), RigZ, 8u64, SWATCH_CREAM,
+        FACE_ORDINARY)?
+    prism(mut b, root, point(-1.30f32, -0.64f32, -0.80f32), point(1.30f32, 0.84f32, 1.27f32),
+        0.26f32, 0.09f32, RigZ, SWATCH_CREAM, FACE_ORDINARY)?
+    mounted_profile(mut b, canopy, round_end(point(0.0f32, 0.024f32, -2.76f32), 0.332f32, 0.117f32),
+        round_end(point(0.0f32, 0.55f32, -0.72f32), 0.84f32, 0.389f32), RigZ, 8u64, SWATCH_ACCENT,
+        FACE_ORDINARY)?
+    mounted_prism(mut b, canopy, point(-0.030f32, 0.542f32, -1.14f32),
+        point(0.030f32, 0.877f32, -0.63f32), 0.0f32, 0.0f32, RigY, SWATCH_CREAM, FACE_ORDINARY)?
+    mounted_profile(mut b, tail, round_end(point(0.0f32, 0.22f32, 0.88f32), 0.581f32, 0.333f32),
+        round_end(point(0.0f32, 0.335f32, 3.50f32), 0.143f32, 0.086f32), RigZ, 8u64, SWATCH_CREAM,
+        FACE_ORDINARY)?
+    mounted_profile(mut b, tail, round_end(point(0.0f32, 0.12f32, 2.93f32), 0.085f32, 0.259f32),
+        round_end(point(0.0f32, 0.98f32, 3.34f32), 0.045f32, 0.142f32), RigY, 6u64, SWATCH_PRIMARY,
+        FACE_ORDINARY)?
+    mounted_block(mut b, tail, point(-0.59f32, 0.288f32, 2.49f32), point(0.59f32, 0.374f32,
+        3.08f32), 0.05f32, SWATCH_CREAM)?
+    tube(mut b, tail_rotor, point(-0.03f32, 0.0f32, 0.0f32), point(0.107f32, 0.0f32, 0.0f32),
+        0.089f32, RigX, 8u64, SWATCH_STEEL)?
+    trim(mut b, tail_rotor, point(0.068f32, -0.239f32, -0.047f32),
+        point(0.105f32, 0.239f32, 0.047f32), SWATCH_INK)?
+    tube(mut b, mast, point(0.0f32, -0.052f32, 0.0f32), point(0.0f32, 0.463f32, 0.0f32), 0.12f32,
+        RigY, 8u64, SWATCH_STEEL)?
+    tube(mut b, rotor, point(0.0f32, -0.049f32, 0.0f32), point(0.0f32, 0.108f32, 0.0f32), 0.249f32,
+        RigY, 8u64, SWATCH_INK)?
+    for i in 0u64 .. 2u64 {
+        let x0 = if i == 0u64 {
+            -3.81f32
+        } else {
+            0.11f32
+        }
+        let x1 = if i == 0u64 {
+            -0.11f32
+        } else {
+            3.81f32
+        }
+        prism(mut b, rotor, point(x0, -0.027f32, -0.158f32), point(x1, 0.028f32, 0.153f32),
+            0.011f32, 0.019f32, RigX, SWATCH_INK, FACE_ORDINARY)?
+    }
+    heli_skid_and_pod(mut b, left_skid, left_pod, left_gun, -1.0f32)?
+    heli_skid_and_pod(mut b, right_skid, right_pod, right_gun, 1.0f32)
+}
+
+fn build_rubble(mut b: RigBuilder) -> Result[(), RigBuildError] {
+    let root = rig_pivot(mut b, RIG_NO_PARENT, math3d.vec3.zero())?
+    prism(mut b, root, point(-0.25f32, -0.25f32, -0.25f32), point(0.25f32, 0.25f32, 0.25f32),
+        0.063f32, 0.037f32, RigY, SWATCH_PRIMARY, FACE_ORDINARY)?
+    block(mut b, root, point(0.204f32, -0.101f32, 0.202f32), point(0.237f32, 0.069f32, 0.239f32),
+        0.014f32, SWATCH_ACCENT)?
+    block(mut b, root, point(-0.234f32, 0.222f32, -0.134f32), point(-0.165f32, 0.247f32, 0.033f32),
+        0.021f32, SWATCH_CREAM)?
+    block(mut b, root, point(-0.231f32, -0.109f32, -0.237f32), point(-0.191f32, 0.044f32,
+        -0.199f32), 0.015f32, SWATCH_INK)
+}
+
+pub type RigCatalogError: cross {
+    mesh_id: u32,
+    cause: RigBuildError,
+}
+
+fn build_rig_model(mut b: RigBuilder, mesh_id: u32) -> Result[RigModel, RigBuildError] {
+    begin_rig(mut b)
+    let (tri_cap, sockets) = if mesh_id <= RIG_RECON {
+        build_soldier(mut b, mesh_id)?
+        (640u64, no_rig_sockets())
+    } else if mesh_id <= RIG_SIDEARM {
+        (800u64, build_firearm(mut b, mesh_id)?)
+    } else if mesh_id <= RIG_C4 {
+        (800u64, build_gadget(mut b, mesh_id)?)
+    } else {
+        match mesh_id {
+            _ if mesh_id == RIG_JEEP => build_jeep(mut b)?,
+            _ if mesh_id == RIG_TANK => build_tank(mut b)?,
+            _ if mesh_id == RIG_HELI => build_heli(mut b)?,
+            _ => build_rubble(mut b)?,
+        }
+        (1800u64, no_rig_sockets())
+    }
+    finish_rig(b, mesh_id, tri_cap, sockets)
+}
+
+pub fn build_rig_catalog() -> Result[RigCatalog, RigCatalogError] {
+    let mut b = new_rig_builder()
+    let mut models: List[RigModel] = list.with_capacity(RIG_MODEL_COUNT)
+    for slot in 0u64 .. RIG_MODEL_COUNT {
+        let mesh_id: u32 = int.narrow(slot)
+        match build_rig_model(mut b, mesh_id) {
+            Ok(model) => list.push(mut models, model),
+            Error(cause) => return Error(RigCatalogError(mesh_id: mesh_id, cause: cause)),
+        }
+    }
+    let RigBuilder(vertices: take vertices, indices: take indices, joints: take joints, ..) = take b
+    Ok(RigCatalog(vertex_bytes: bytebuf.freeze(take vertices),
+        index_bytes: bytebuf.freeze(take indices), models: take models, joints: take joints))
+}

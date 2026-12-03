@@ -1,0 +1,402 @@
+pub const RIG_VERTEX_BYTES: u64 = 32u64
+
+pub const MAX_RIG_VERTICES: u64 = 65535u64
+
+pub const MAX_RIG_INDICES: u64 = 131072u64
+
+pub const SWATCH_PRIMARY: u8 = 0u8
+
+pub const SWATCH_ACCENT: u8 = 1u8
+
+pub const SWATCH_INK: u8 = 2u8
+
+pub const SWATCH_CREAM: u8 = 3u8
+
+pub const SWATCH_SKIN: u8 = 4u8
+
+pub const SWATCH_RUBBER: u8 = 5u8
+
+pub const SWATCH_STEEL: u8 = 6u8
+
+pub const SWATCH_EMISSIVE: u8 = 7u8
+
+pub const FACE_ORDINARY: u8 = 0u8
+
+pub const FACE_REAR_NUMBER_PATCH: u8 = 1u8
+
+pub const FACE_TREAD_PATTERN: u8 = 2u8
+
+pub const FACE_MUZZLE_CORE: u8 = 3u8
+
+pub const RIG_NO_PARENT: u8 = 255u8
+
+pub type RigBuildError: cross =
+    InvalidRigJoint
+    | InvalidRigProfile
+    | InvalidRigFace
+    | RigVertexOverflow
+    | RigIndexOverflow
+    | RigTriangleOverflow
+
+pub type RigJoint: cross {
+    parent: u8,
+    pivot: math3d.Vec3,
+    rest_rot: math3d.Quat,
+    slide_axis: math3d.Vec3,
+}
+
+type RigAxis: key + cross = RigX | RigY | RigZ
+
+type Ring {
+    points: Inline[math3d.Vec3, 12],
+    count: u64,
+}
+
+type RingEnd: cross {
+    center: math3d.Vec3,
+    radius_u: f32,
+    radius_v: f32,
+}
+
+type RigBuilder {
+    vertices: Bytes,
+    indices: Bytes,
+    joints: List[RigJoint],
+    first_joint: u64,
+    first_vertex: u64,
+    first_index: u64,
+    rest: Inline[math3d.Mat4, 16],
+    low: math3d.Vec3,
+    high: math3d.Vec3,
+}
+
+fn new_rig_builder() -> RigBuilder {
+    RigBuilder(
+        vertices: list.with_capacity(16384u64 * RIG_VERTEX_BYTES),
+        indices: list.with_capacity(24576u64 * 2u64),
+        joints: list.with_capacity(245u64),
+        first_joint: 0u64,
+        first_vertex: 0u64,
+        first_index: 0u64,
+        rest: [math3d.mat4.identity(); 16],
+        low: math3d.vec3.zero(),
+        high: math3d.vec3.zero(),
+    )
+}
+
+fn begin_rig(mut b: RigBuilder) noalloc {
+    b.first_joint = list.len(b.joints)
+    b.first_vertex = list.len(b.vertices) / RIG_VERTEX_BYTES
+    b.first_index = list.len(b.indices) / 2u64
+}
+
+fn rig_vec_finite(v: math3d.Vec3) -> bool noalloc {
+    std.float.is_finite_f32(v.x) && std.float.is_finite_f32(v.y) && std.float.is_finite_f32(v.z)
+}
+
+fn rig_rotation_valid(q: math3d.Quat) -> bool noalloc {
+    let len2 = q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w
+    float.lt(float.abs(len2 - 1.0f32), 0.0001f32)
+}
+
+fn joint_with_slide(mut b: RigBuilder, parent: u8, pivot: math3d.Vec3, rest_rot: math3d.Quat,
+    slide_axis: math3d.Vec3) -> Result[u8, RigBuildError] {
+    let slot = list.len(b.joints) - b.first_joint
+    let p: u64 = int.widen(parent)
+    if slot >= 16u64 || (slot == 0u64 && parent != RIG_NO_PARENT) || (slot > 0u64 && p >= slot) ||
+        !rig_vec_finite(pivot) || !rig_rotation_valid(rest_rot) {
+        return Error(InvalidRigJoint)
+    }
+    let slide_len2 = math3d.vec3.dot(slide_axis, slide_axis)
+    if !float.eq(slide_len2, 0.0f32) && !(float.lt(float.abs(slide_len2 - 1.0f32), 0.0001f32)) {
+        return Error(InvalidRigJoint)
+    }
+    let local = math3d.mat4.from_trs(pivot, rest_rot, math3d.vec3.one())
+    b.rest[slot] = if slot == 0u64 {
+        local
+    } else {
+        math3d.mat4.mul(b.rest[p], local)
+    }
+    list.push(mut b.joints,
+        RigJoint(parent: parent, pivot: pivot, rest_rot: rest_rot, slide_axis: slide_axis))
+    Ok(int.narrow(slot))
+}
+
+fn joint(mut b: RigBuilder, parent: u8, pivot: math3d.Vec3, rest_rot: math3d.Quat) -> Result[u8,
+    RigBuildError] {
+    joint_with_slide(mut b, parent, pivot, rest_rot, math3d.vec3.zero())
+}
+
+// The profile coordinates (u, v, axial) are right handed on each axis.
+fn to_profile(p: math3d.Vec3, axis: RigAxis) -> math3d.Vec3 noalloc {
+    match axis {
+        RigX => math3d.vec3.new(p.y, p.z, p.x),
+        RigY => math3d.vec3.new(p.z, p.x, p.y),
+        RigZ => p,
+    }
+}
+
+fn from_profile(p: math3d.Vec3, axis: RigAxis) -> math3d.Vec3 noalloc {
+    match axis {
+        RigX => math3d.vec3.new(p.z, p.x, p.y),
+        RigY => math3d.vec3.new(p.y, p.z, p.x),
+        RigZ => p,
+    }
+}
+
+fn unorm16(x: f32) -> u32 noalloc {
+    let value: Result[u32, FloatError] = float.to_int(
+        float.round(std.float.clamp_f32(x, 0.0f32, 1.0f32) * 65535.0f32))
+    let Ok(bits) = value else {
+        assert(false)
+        return 0u32
+    }
+    bits
+}
+
+fn rig_uv(u: f32, v: f32) -> u32 noalloc {
+    unorm16(u) | (unorm16(v) << 16u32)
+}
+
+fn triangle_cross(a: math3d.Vec3, b: math3d.Vec3, c: math3d.Vec3) -> math3d.Vec3 noalloc {
+    math3d.vec3.cross(math3d.vec3.sub(b, a), math3d.vec3.sub(c, a))
+}
+
+fn emit_face(mut b: RigBuilder, joint_id: u8, swatch: u8, role: u8, face: Ring, uv: Inline[u32,
+    12]) -> Result[(), RigBuildError] {
+    let first = list.len(b.vertices) / RIG_VERTEX_BYTES
+    if first + face.count > MAX_RIG_VERTICES {
+        return Error(RigVertexOverflow)
+    }
+    if list.len(b.indices) / 2u64 + 3u64 * (face.count - 2u64) > MAX_RIG_INDICES {
+        return Error(RigIndexOverflow)
+    }
+    let joint_slot: u64 = int.widen(joint_id)
+    if joint_slot >= list.len(b.joints) - b.first_joint {
+        return Error(InvalidRigJoint)
+    }
+    let cross = triangle_cross(face.points[0], face.points[1], face.points[2])
+    let len = math3d.vec3.length(cross)
+    if !(float.gt(len, 0.0f32)) || !std.float.is_finite_f32(len) {
+        return Error(InvalidRigFace)
+    }
+    let normal = math3d.vec3.scale(cross, 1.0f32 / len)
+    if !rig_vec_finite(normal) {
+        return Error(InvalidRigFace)
+    }
+    for i in 1u64 .. (face.count - 1u64) {
+        let area = triangle_cross(face.points[0], face.points[i], face.points[i + 1u64])
+        if !(float.gt(math3d.vec3.dot(normal, area), 0.0f32)) || !rig_vec_finite(area) {
+            return Error(InvalidRigFace)
+        }
+    }
+    let tag = (int.widen(joint_id) : u32) | ((int.widen(swatch) : u32) << 8u32) | ((int.widen(
+        role) : u32) << 16u32)
+    let rest = b.rest[joint_slot]
+    for i in 0u64 .. face.count {
+        let p = face.points[i]
+        let actor = math3d.mat4.transform_point(rest, p)
+        if !rig_vec_finite(actor) {
+            return Error(InvalidRigFace)
+        }
+        if first + i == b.first_vertex {
+            b.low = actor
+            b.high = actor
+        } else {
+            b.low = math3d.vec3.min(b.low, actor)
+            b.high = math3d.vec3.max(b.high, actor)
+        }
+        list.put_word_le(mut b.vertices, float.to_bits32(p.x))
+        list.put_word_le(mut b.vertices, float.to_bits32(p.y))
+        list.put_word_le(mut b.vertices, float.to_bits32(p.z))
+        list.put_word_le(mut b.vertices, float.to_bits32(normal.x))
+        list.put_word_le(mut b.vertices, float.to_bits32(normal.y))
+        list.put_word_le(mut b.vertices, float.to_bits32(normal.z))
+        list.put_word_le(mut b.vertices, tag)
+        list.put_word_le(mut b.vertices, uv[i])
+    }
+    for i in 1u64 .. (face.count - 1u64) {
+        list.put_word_le(mut b.indices, (int.narrow(first) : u16))
+        list.put_word_le(mut b.indices, (int.narrow(first + i) : u16))
+        list.put_word_le(mut b.indices, (int.narrow(first + i + 1u64) : u16))
+    }
+    Ok(())
+}
+
+fn cap_role(role: u8, high: bool) -> u8 noalloc {
+    if (high && role == FACE_REAR_NUMBER_PATCH) || (!high && role == FACE_MUZZLE_CORE) || role ==
+        FACE_TREAD_PATTERN {
+        role
+    } else {
+        FACE_ORDINARY
+    }
+}
+
+fn emit_cap(mut b: RigBuilder, joint_id: u8, ring: Ring, axis: RigAxis, high: bool, swatch: u8,
+    role: u8) -> Result[(), RigBuildError] {
+    let p = to_profile(ring.points[0], axis)
+    let mut lo = p
+    let mut hi = p
+    for i in 1u64 .. ring.count {
+        let q = to_profile(ring.points[i], axis)
+        lo = math3d.vec3.min(lo, q)
+        hi = math3d.vec3.max(hi, q)
+    }
+    let mut face = Ring(points: [p; 12], count: ring.count)
+    let mut uv: Inline[u32, 12] = [0u32; 12]
+    for i in 0u64 .. ring.count {
+        let j = if high {
+            i
+        } else {
+            ring.count - 1u64 - i
+        }
+        face.points[i] = ring.points[j]
+        let q = to_profile(ring.points[j], axis)
+        let u = if high {
+            q.x - lo.x
+        } else {
+            hi.x - q.x
+        }
+        uv[i] = rig_uv(u / (hi.x - lo.x), (hi.y - q.y) / (hi.y - lo.y))
+    }
+    emit_face(mut b, joint_id, swatch, cap_role(role, high), face, uv)
+}
+
+fn stitch_rings(mut b: RigBuilder, joint_id: u8, low: Ring, high: Ring, swatch: u8, role: u8) ->
+    Result[(), RigBuildError] {
+    let side_role = if role == FACE_TREAD_PATTERN {
+        role
+    } else {
+        FACE_ORDINARY
+    }
+    for i in 0u64 .. low.count {
+        let j = (i + 1u64) % low.count
+        let a = low.points[i]
+        let c = high.points[j]
+        let d = high.points[i]
+        let next = low.points[j]
+        let n0 = triangle_cross(a, next, c)
+        let n1 = triangle_cross(a, c, d)
+        let alignment = math3d.vec3.dot(n0, n1)
+        let area_product = math3d.vec3.dot(n0, n0) * math3d.vec3.dot(n1, n1)
+        let mut face = Ring(points: [a; 12], count: 4u64)
+        face.points[1] = next
+        face.points[2] = c
+        face.points[3] = d
+        let mut uv: Inline[u32, 12] = [0u32; 12]
+        uv[0] = 0xffff0000u32
+        uv[1] = 0xffffffffu32
+        uv[2] = 0x0000ffffu32
+        // Unequally tapered profiles can make a twisted quad. Give each triangle its own normal.
+        if float.gt(alignment, 0.0f32) && float.ge(alignment * alignment, area_product *
+            0.999999f32) {
+            emit_face(mut b, joint_id, swatch, side_role, face, uv)?
+        } else {
+            face.count = 3u64
+            emit_face(mut b, joint_id, swatch, side_role, face, uv)?
+            face.points[1] = c
+            face.points[2] = d
+            uv[1] = uv[2]
+            uv[2] = 0u32
+            emit_face(mut b, joint_id, swatch, side_role, face, uv)?
+        }
+    }
+    Ok(())
+}
+
+fn rectangular_ring(lo: math3d.Vec3, hi: math3d.Vec3, at: f32, cut: f32, axis: RigAxis) ->
+    Ring noalloc {
+    let p = math3d.vec3.new(lo.x + cut, lo.y, at)
+    let mut r = Ring(points: [p; 12], count: 4u64)
+    if float.eq(cut, 0.0f32) {
+        r.points[1] = math3d.vec3.new(hi.x, lo.y, at)
+        r.points[2] = math3d.vec3.new(hi.x, hi.y, at)
+        r.points[3] = math3d.vec3.new(lo.x, hi.y, at)
+    } else {
+        r.count = 8u64
+        r.points[1] = math3d.vec3.new(hi.x - cut, lo.y, at)
+        r.points[2] = math3d.vec3.new(hi.x, lo.y + cut, at)
+        r.points[3] = math3d.vec3.new(hi.x, hi.y - cut, at)
+        r.points[4] = math3d.vec3.new(hi.x - cut, hi.y, at)
+        r.points[5] = math3d.vec3.new(lo.x + cut, hi.y, at)
+        r.points[6] = math3d.vec3.new(lo.x, hi.y - cut, at)
+        r.points[7] = math3d.vec3.new(lo.x, lo.y + cut, at)
+    }
+    for i in 0u64 .. r.count {
+        r.points[i] = from_profile(r.points[i], axis)
+    }
+    r
+}
+
+fn prism(mut b: RigBuilder, joint_id: u8, low: math3d.Vec3, high: math3d.Vec3, corner_cut: f32,
+    cap_inset: f32, axis: RigAxis, swatch: u8, role: u8) -> Result[(), RigBuildError] {
+    let lo = to_profile(low, axis)
+    let hi = to_profile(high, axis)
+    let span = math3d.vec3.sub(hi, lo)
+    if !rig_vec_finite(lo) || !rig_vec_finite(hi) || !(float.gt(span.x, 0.0f32) && float.gt(span.y,
+        0.0f32) && float.gt(span.z, 0.0f32)) || !std.float.is_finite_f32(corner_cut) ||
+        !std.float.is_finite_f32(cap_inset) || float.lt(corner_cut, 0.0f32) || float.lt(cap_inset,
+        0.0f32) || swatch > SWATCH_EMISSIVE || role > FACE_MUZZLE_CORE || ((role ==
+        FACE_REAR_NUMBER_PATCH || role == FACE_MUZZLE_CORE) && axis != RigZ) {
+        return Error(InvalidRigProfile)
+    }
+    let width = if float.lt(span.x, span.y) {
+        span.x
+    } else {
+        span.y
+    }
+    let depth = if float.lt(width, span.z) {
+        width
+    } else {
+        span.z
+    }
+    let cut = std.float.clamp_f32(corner_cut, 0.0f32, width * 0.49f32)
+    let inset = std.float.clamp_f32(cap_inset, 0.0f32, depth * 0.49f32)
+    let low_shoulder = rectangular_ring(lo, hi, lo.z + inset, cut, axis)
+    let high_shoulder = rectangular_ring(lo, hi, hi.z - inset, cut, axis)
+    let mut bottom = low_shoulder
+    let mut top = high_shoulder
+    if float.gt(inset, 0.0f32) {
+        let scale = 1.0f32 - 2.0f32 * inset / width
+        let mid = math3d.vec3.lerp(lo, hi, 0.5f32)
+        let inner_lo = math3d.vec3.lerp(mid, lo, scale)
+        let inner_hi = math3d.vec3.lerp(mid, hi, scale)
+        bottom = rectangular_ring(inner_lo, inner_hi, lo.z, cut * scale, axis)
+        top = rectangular_ring(inner_lo, inner_hi, hi.z, cut * scale, axis)
+        stitch_rings(mut b, joint_id, bottom, low_shoulder, swatch, role)?
+        stitch_rings(mut b, joint_id, high_shoulder, top, swatch, role)?
+    }
+    stitch_rings(mut b, joint_id, low_shoulder, high_shoulder, swatch, role)?
+    emit_cap(mut b, joint_id, bottom, axis, false, swatch, role)?
+    emit_cap(mut b, joint_id, top, axis, true, swatch, role)
+}
+
+fn regular_ring(end: RingEnd, axis: RigAxis, sides: u64) -> Ring noalloc {
+    let center = to_profile(end.center, axis)
+    let mut r = Ring(points: [center; 12], count: sides)
+    for i in 0u64 .. sides {
+        let f: f32 = float.from_int(i)
+        let n: f32 = float.from_int(sides)
+        let (s, c) = std.float.sin_cos_f32(6.28318530718f32 * f / n)
+        let p = math3d.vec3.new(center.x + end.radius_u * c, center.y + end.radius_v * s, center.z)
+        r.points[i] = from_profile(p, axis)
+    }
+    r
+}
+
+fn cylinder_ring(mut b: RigBuilder, joint_id: u8, lo: RingEnd, hi: RingEnd, axis: RigAxis,
+    sides: u64, swatch: u8, role: u8) -> Result[(), RigBuildError] {
+    if (sides != 6u64 && sides != 8u64 && sides != 12u64) || !rig_vec_finite(lo.center) ||
+        !rig_vec_finite(hi.center) || !(float.gt(to_profile(hi.center, axis).z,
+        to_profile(lo.center, axis).z)) || !(float.gt(lo.radius_u, 0.0f32) && float.gt(lo.radius_v,
+        0.0f32) && float.gt(hi.radius_u, 0.0f32) && float.gt(hi.radius_v, 0.0f32)) || swatch >
+        SWATCH_EMISSIVE || role > FACE_MUZZLE_CORE || ((role == FACE_REAR_NUMBER_PATCH || role ==
+        FACE_MUZZLE_CORE) && axis != RigZ) {
+        return Error(InvalidRigProfile)
+    }
+    let a = regular_ring(lo, axis, sides)
+    let z = regular_ring(hi, axis, sides)
+    stitch_rings(mut b, joint_id, a, z, swatch, role)?
+    emit_cap(mut b, joint_id, a, axis, false, swatch, role)?
+    emit_cap(mut b, joint_id, z, axis, true, swatch, role)
+}

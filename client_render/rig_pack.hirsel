@@ -1,0 +1,386 @@
+pub const ACTOR_INSTANCE_BYTES: u64 = 96u64
+
+pub const POSE_JOINT_BYTES: u64 = 48u64
+
+pub const MAX_RIG_ROOTS: u64 = 327u64
+
+pub const MAX_RIG_POSE_JOINTS: u64 = 4177u64
+
+pub const MAX_RIG_ACTOR_BYTES: u64 = MAX_RIG_ROOTS * ACTOR_INSTANCE_BYTES
+
+pub const MAX_RIG_POSE_BYTES: u64 = MAX_RIG_POSE_JOINTS * POSE_JOINT_BYTES
+
+pub type PoseJoint: cross {
+    rows: Inline[f32, 12],
+}
+
+pub type ActorInstance: cross {
+    root: PoseJoint,
+    primary_rgba: u32,
+    accent_rgba: u32,
+    emissive_rgba: u32,
+    glyph_class_team_stance_flags: u32,
+    mesh_id: u32,
+    pose_base: u32,
+    entity_id: u32,
+    joint_count: u32,
+    aux0: f32,
+    aux1: f32,
+    aux2: f32,
+    aux3: f32,
+}
+
+pub type JointMotion: cross {
+    rotation: math3d.Quat,
+    slide: f32,
+}
+
+pub type RigRoot: cross {
+    actor: ActorInstance,
+    // Optional starting row in the frame's caller-owned motion table, in model joint order.
+    animation_base: Option[u32],
+    is_self: bool,
+}
+
+pub type RigDrawSpan: cross {
+    first_index: u32,
+    index_count: u32,
+    bucket_start: u32,
+    bucket_count: u32,
+    self_last: bool,
+}
+
+pub type RigPackError: cross =
+    RigRootOverflow
+    | RigSoldierOverflow
+    | RigVehicleOverflow
+    | RigRubbleOverflow
+    | RigHeldOverflow
+    | RigPoseOverflow
+    | RigByteOverflow
+    | UnknownRigModel(u32)
+    | InvalidRigSelf
+    | InvalidRigMotion
+
+pub opaque type RigFrame {
+    instance_bytes: Bytes,
+    pose_bytes: Bytes,
+    instance_len: u64,
+    pose_len: u64,
+    draws: Inline[RigDrawSpan, 17],
+    matrices: Inline[math3d.Mat4, 16],
+}
+
+pub fn rig_affine(m: math3d.Mat4) -> PoseJoint noalloc {
+    let r = math3d.mat4.transpose(m)
+    PoseJoint(rows: [
+        simd.extract(r.x, 0),
+        simd.extract(r.x, 1),
+        simd.extract(r.x, 2),
+        simd.extract(r.x, 3),
+        simd.extract(r.y, 0),
+        simd.extract(r.y, 1),
+        simd.extract(r.y, 2),
+        simd.extract(r.y, 3),
+        simd.extract(r.z, 0),
+        simd.extract(r.z, 1),
+        simd.extract(r.z, 2),
+        simd.extract(r.z, 3),
+    ])
+}
+
+pub fn rest_joint_motion() -> JointMotion noalloc {
+    JointMotion(rotation: math3d.quat.identity(), slide: 0.0f32)
+}
+
+fn byte_range(data: Bytes, off: u64, size: u64) -> bool noalloc {
+    let len = list.len(data)
+    off <= len && size <= len - off
+}
+
+fn write_pose_joint(mut data: Bytes, off: u64, joint_pose: PoseJoint) noalloc {
+    for lane in 0u64 .. 12u64 {
+        list.set_word_le(mut data, off + lane * 4u64, float.to_bits32(joint_pose.rows[lane]))
+    }
+}
+
+fn read_pose_joint(data: Bytes, off: u64) -> PoseJoint noalloc {
+    let mut rows: Inline[f32, 12] = [0.0f32; 12]
+    for lane in 0u64 .. 12u64 {
+        rows[lane] = float.from_bits32(list.word_le(data, off + lane * 4u64))
+    }
+    PoseJoint(rows: rows)
+}
+
+pub fn pack_pose_joint(mut data: Bytes, off: u64, joint_pose: PoseJoint) -> Result[(),
+    RigPackError] noalloc {
+    if !byte_range(data, off, POSE_JOINT_BYTES) {
+        return Error(RigByteOverflow)
+    }
+    write_pose_joint(mut data, off, joint_pose)
+    Ok(())
+}
+
+pub fn unpack_pose_joint(data: Bytes, off: u64) -> Option[PoseJoint] noalloc {
+    if !byte_range(data, off, POSE_JOINT_BYTES) {
+        return None
+    }
+    Some(read_pose_joint(data, off))
+}
+
+fn write_actor_instance(mut data: Bytes, off: u64, actor: ActorInstance) noalloc {
+    write_pose_joint(mut data, off, actor.root)
+    list.set_word_le(mut data, off + 48u64, actor.primary_rgba)
+    list.set_word_le(mut data, off + 52u64, actor.accent_rgba)
+    list.set_word_le(mut data, off + 56u64, actor.emissive_rgba)
+    list.set_word_le(mut data, off + 60u64, actor.glyph_class_team_stance_flags)
+    list.set_word_le(mut data, off + 64u64, actor.mesh_id)
+    list.set_word_le(mut data, off + 68u64, actor.pose_base)
+    list.set_word_le(mut data, off + 72u64, actor.entity_id)
+    list.set_word_le(mut data, off + 76u64, actor.joint_count)
+    list.set_word_le(mut data, off + 80u64, float.to_bits32(actor.aux0))
+    list.set_word_le(mut data, off + 84u64, float.to_bits32(actor.aux1))
+    list.set_word_le(mut data, off + 88u64, float.to_bits32(actor.aux2))
+    list.set_word_le(mut data, off + 92u64, float.to_bits32(actor.aux3))
+}
+
+pub fn pack_actor_instance(mut data: Bytes, off: u64, actor: ActorInstance) -> Result[(),
+    RigPackError] noalloc {
+    if !byte_range(data, off, ACTOR_INSTANCE_BYTES) {
+        return Error(RigByteOverflow)
+    }
+    write_actor_instance(mut data, off, actor)
+    Ok(())
+}
+
+pub fn unpack_actor_instance(data: Bytes, off: u64) -> Option[ActorInstance] noalloc {
+    if !byte_range(data, off, ACTOR_INSTANCE_BYTES) {
+        return None
+    }
+    Some(ActorInstance(
+        root: read_pose_joint(data, off),
+        primary_rgba: list.word_le(data, off + 48u64),
+        accent_rgba: list.word_le(data, off + 52u64),
+        emissive_rgba: list.word_le(data, off + 56u64),
+        glyph_class_team_stance_flags: list.word_le(data, off + 60u64),
+        mesh_id: list.word_le(data, off + 64u64),
+        pose_base: list.word_le(data, off + 68u64),
+        entity_id: list.word_le(data, off + 72u64),
+        joint_count: list.word_le(data, off + 76u64),
+        aux0: float.from_bits32(list.word_le(data, off + 80u64)),
+        aux1: float.from_bits32(list.word_le(data, off + 84u64)),
+        aux2: float.from_bits32(list.word_le(data, off + 88u64)),
+        aux3: float.from_bits32(list.word_le(data, off + 92u64)),
+    ))
+}
+
+fn empty_draw_span() -> RigDrawSpan noalloc {
+    RigDrawSpan(first_index: 0u32, index_count: 0u32, bucket_start: 0u32, bucket_count: 0u32,
+        self_last: false)
+}
+
+pub fn new_rig_frame() -> RigFrame {
+    let mut instances: Bytes = list.with_capacity(MAX_RIG_ACTOR_BYTES)
+    let mut poses: Bytes = list.with_capacity(MAX_RIG_POSE_BYTES)
+    list.fill(mut instances, MAX_RIG_ACTOR_BYTES, 0u8)
+    list.fill(mut poses, MAX_RIG_POSE_BYTES, 0u8)
+    RigFrame(instance_bytes: take instances, pose_bytes: take poses, instance_len: 0u64,
+        pose_len: 0u64, draws: [empty_draw_span(); 17], matrices: [math3d.mat4.identity(); 16])
+}
+
+pub fn rig_instance_bytes(frame: RigFrame) -> View[Bytes] in frame noalloc {
+    list.slice(frame.instance_bytes, 0u64, frame.instance_len)
+}
+
+pub fn rig_pose_bytes(frame: RigFrame) -> View[Bytes] in frame noalloc {
+    list.slice(frame.pose_bytes, 0u64, frame.pose_len)
+}
+
+pub fn rig_draw_span(frame: RigFrame, mesh_id: u32) -> Option[RigDrawSpan] noalloc {
+    let bucket: u64 = int.widen(mesh_id)
+    if bucket >= RIG_MODEL_COUNT {
+        None
+    } else {
+        Some(frame.draws[bucket])
+    }
+}
+
+pub fn rig_camera_bucket_count(span: RigDrawSpan) -> u32 noalloc {
+    if span.self_last {
+        span.bucket_count - 1u32
+    } else {
+        span.bucket_count
+    }
+}
+
+type RigFramePlan {
+    counts: Inline[u32, 17],
+    joint_count: u64,
+    self_model: Option[u32],
+}
+
+fn rig_validate_motion(motion: JointMotion, definition: RigJoint) -> bool noalloc {
+    if !rig_rotation_valid(motion.rotation) || !std.float.is_finite_f32(motion.slide) {
+        return false
+    }
+    float.eq(motion.slide, 0.0f32) || float.gt(
+        math3d.vec3.dot(definition.slide_axis, definition.slide_axis), 0.0f32)
+}
+
+fn plan_rig_frame(catalog: RigCatalog, roots: List[RigRoot], motion: List[JointMotion]) -> Result[
+    RigFramePlan, RigPackError] noalloc {
+    if list.len(roots) > MAX_RIG_ROOTS {
+        return Error(RigRootOverflow)
+    }
+    let mut counts: Inline[u32, 17] = [0u32; 17]
+    let mut self_model: Option[u32] = None
+    let mut soldiers = 0u64
+    let mut vehicles_seen = 0u64
+    let mut rubble = 0u64
+    let mut held = 0u64
+    let mut joints = 0u64
+    for i in 0u64 .. list.len(roots) {
+        let root = roots[i]
+        let mesh_id = root.actor.mesh_id
+        let Some(model) = rig_model(catalog, mesh_id) else {
+            return Error(UnknownRigModel(mesh_id))
+        }
+        let count: u64 = int.widen(model.joint_count)
+        if mesh_id <= RIG_RECON {
+            soldiers += 1u64
+        } else if mesh_id <= RIG_C4 {
+            held += 1u64
+        } else if mesh_id <= RIG_HELI {
+            vehicles_seen += 1u64
+        } else {
+            rubble += 1u64
+        }
+        if root.is_self {
+            if mesh_id > RIG_RECON || self_model != None {
+                return Error(InvalidRigSelf)
+            }
+            self_model = Some(mesh_id)
+        }
+        if let Some(base) = root.animation_base {
+            let at: u64 = int.widen(base)
+            if mesh_id == RIG_RUBBLE || at + count > list.len(motion) {
+                return Error(InvalidRigMotion)
+            }
+            let first: u64 = int.widen(model.first_joint)
+            for j in 0u64 .. count {
+                if !rig_validate_motion(motion[at + j], catalog.joints[first + j]) {
+                    return Error(InvalidRigMotion)
+                }
+            }
+        }
+        if mesh_id != RIG_RUBBLE {
+            joints += count
+        }
+        counts[int.widen(mesh_id)] += 1u32
+    }
+    if soldiers > 254u64 {
+        return Error(RigSoldierOverflow)
+    }
+    if vehicles_seen > 8u64 {
+        return Error(RigVehicleOverflow)
+    }
+    if rubble > 64u64 {
+        return Error(RigRubbleOverflow)
+    }
+    if held > 1u64 {
+        return Error(RigHeldOverflow)
+    }
+    if rubble > 0u64 {
+        joints += 1u64
+    }
+    if joints > MAX_RIG_POSE_JOINTS {
+        return Error(RigPoseOverflow)
+    }
+    Ok(RigFramePlan(counts: counts, joint_count: joints, self_model: self_model))
+}
+
+fn rig_local_pose(spec: RigJoint, motion: JointMotion) -> math3d.Mat4 noalloc {
+    if float.eq(motion.slide, 0.0f32) {
+        return math3d.mat4.from_trs(spec.pivot, math3d.quat.mul(spec.rest_rot, motion.rotation),
+            math3d.vec3.one())
+    }
+    // Slide along the authored local axis after the rest and animation rotations.
+    let rotation = math3d.quat.mul(spec.rest_rot, motion.rotation)
+    let offset = math3d.quat.rotate_vec3(rotation, math3d.vec3.scale(spec.slide_axis, motion.slide))
+    math3d.mat4.from_trs(math3d.vec3.add(spec.pivot, offset), rotation, math3d.vec3.one())
+}
+
+fn write_actor_pose(mut frame: RigFrame, catalog: RigCatalog, model: RigModel, base: u64,
+    motion: List[JointMotion], animation_base: Option[u32]) noalloc {
+    let first: u64 = int.widen(model.first_joint)
+    let count: u64 = int.widen(model.joint_count)
+    for j in 0u64 .. count {
+        let spec = catalog.joints[first + j]
+        let local = if let Some(at) = animation_base {
+            rig_local_pose(spec, motion[(int.widen(at) : u64) + j])
+        } else {
+            math3d.mat4.from_trs(spec.pivot, spec.rest_rot, math3d.vec3.one())
+        }
+        let composed = if spec.parent == RIG_NO_PARENT {
+            local
+        } else {
+            math3d.mat4.mul(frame.matrices[int.widen(spec.parent)], local)
+        }
+        frame.matrices[j] = composed
+        write_pose_joint(mut frame.pose_bytes, (base + j) * POSE_JOINT_BYTES, rig_affine(composed))
+    }
+}
+
+// Root order comes from the roster's stable entity traversal. Counting sort preserves that order
+// within each mesh bucket, with the local soldier assigned to the final row of its bucket.
+pub fn pack_rig_frame(mut frame: RigFrame, catalog: RigCatalog, roots: List[RigRoot], motion: List[
+    JointMotion]) -> Result[(), RigPackError] noalloc {
+    let plan = plan_rig_frame(catalog, roots, motion)?
+    let actor_bytes = list.len(roots) * ACTOR_INSTANCE_BYTES
+    let pose_bytes = plan.joint_count * POSE_JOINT_BYTES
+    if actor_bytes > list.len(frame.instance_bytes) || pose_bytes > list.len(frame.pose_bytes) {
+        return Error(RigByteOverflow)
+    }
+    let mut cursor: Inline[u32, 17] = [0u32; 17]
+    let mut prefix = 0u32
+    for key in 0u64 .. RIG_MODEL_COUNT {
+        let model = catalog.models[key]
+        let count = plan.counts[key]
+        frame.draws[key] = RigDrawSpan(first_index: model.first_index,
+            index_count: model.index_count, bucket_start: prefix, bucket_count: count,
+            self_last: plan.self_model == Some(model.mesh_id))
+        cursor[key] = prefix
+        prefix += count
+    }
+    let mut pose_cursor = 0u64
+    if plan.counts[int.widen(RIG_RUBBLE)] > 0u32 {
+        write_pose_joint(mut frame.pose_bytes, 0u64, rig_affine(math3d.mat4.identity()))
+        pose_cursor = 1u64
+    }
+    for i in 0u64 .. list.len(roots) {
+        let root = roots[i]
+        let mut actor = root.actor
+        let key: u64 = int.widen(actor.mesh_id)
+        let model = catalog.models[key]
+        let slot = if root.is_self {
+            let span = frame.draws[key]
+            span.bucket_start + span.bucket_count - 1u32
+        } else {
+            let at = cursor[key]
+            cursor[key] += 1u32
+            at
+        }
+        actor.joint_count = model.joint_count
+        actor.pose_base = 0u32
+        if actor.mesh_id != RIG_RUBBLE {
+            actor.pose_base = int.narrow(pose_cursor)
+            write_actor_pose(mut frame, catalog, model, pose_cursor, motion, root.animation_base)
+            pose_cursor += int.widen(model.joint_count)
+        }
+        write_actor_instance(mut frame.instance_bytes, (int.widen(slot) : u64) *
+            ACTOR_INSTANCE_BYTES, actor)
+    }
+    frame.instance_len = actor_bytes
+    frame.pose_len = pose_bytes
+    Ok(())
+}
