@@ -49,6 +49,7 @@ type FxEvent: cross {
     pos: math3d.Vec3,
     dir: math3d.Vec3,
     time_s: f32,
+    weapon_id: u8,
 }
 
 type Effects {
@@ -97,7 +98,12 @@ fn new_effects() -> Effects {
 }
 
 fn fx_queue(mut fx: Effects, kind: u32, pos: math3d.Vec3, dir: math3d.Vec3, t: f32) noalloc {
-    if !list.push_within(mut fx.events, FxEvent(kind: kind, pos: pos, dir: dir, time_s: t)) {
+    fx_queue_weapon(mut fx, kind, pos, dir, t, game_rules.WPN_ASSAULT_RIFLE)
+}
+
+fn fx_queue_weapon(mut fx: Effects, kind: u32, pos: math3d.Vec3, dir: math3d.Vec3, t: f32,
+    weapon_id: u8) noalloc {
+    if !list.push_within(mut fx.events, FxEvent(kind, pos, dir, time_s: t, weapon_id)) {
         fx.dropped += 1u64
     }
 }
@@ -179,11 +185,58 @@ fn fx_cell_solid(pool: client_render.ChunkPagePool, p: math3d.Vec3) -> bool noal
         conquest_map.meters_to_voxel_floor(p.y), conquest_map.meters_to_voxel_floor(p.z))
 }
 
+fn fx_spawn_rocket(mut fx: Effects, e: FxEvent, pool: client_render.ChunkPagePool,
+    eye: math3d.Vec3) {
+    let zero = math3d.vec3.zero()
+    let speed = game_rules.weapon_spec(game_rules.WPN_RPG7).muzzle_velocity_mps
+    let mut distance = server.MAX_RAYCAST_DIST_M
+    for step in 1u32 ..= 288u32 {
+        let d = (float.from_int(step) : f32) * 0.25f32
+        if fx_cell_solid(pool, math3d.vec3.add(e.pos, math3d.vec3.scale(e.dir, d))) {
+            distance = d
+            break
+        }
+    }
+    let travel_s = distance / speed
+    let velocity = math3d.vec3.scale(e.dir, speed)
+    fx_light(mut fx, e.pos, zero, e.time_s, 0.12f32, math3d.vec3.new(1.0f32, 0.43f32, 0.13f32),
+        6.0f32, 9.0f32, eye)
+    fx_store(mut fx, fx_particle(FX_FLASH, e.pos, e.time_s, e.dir, 0.09f32, zero, 0.23f32,
+        0xff398bffu32, 0u32, 0.07f32))
+    let rocket_seed = fx.seed
+    fx_store(mut fx, fx_particle(FX_TRACER, e.pos, e.time_s, velocity, travel_s, zero, 0.06f32,
+        0xff56bfffu32, rocket_seed, 0.04f32))
+    for j in 0u32 .. 10u32 {
+        let offset = travel_s * (float.from_int(j) : f32) / 10.0f32
+        let pos = math3d.vec3.add(e.pos, math3d.vec3.scale(velocity, offset))
+        let rise = math3d.vec3.new((fx_rand(mut fx) - 0.5f32) * 0.7f32, 0.6f32, (fx_rand(mut fx) -
+            0.5f32) * 0.7f32)
+        let plume_seed = fx.seed
+        fx_store(mut fx, fx_particle(FX_SMOKE, pos, e.time_s + offset, rise, 0.65f32, zero, 0.10f32,
+            0xad8a8580u32, plume_seed, 0.38f32))
+    }
+}
+
 fn fx_spawn(mut fx: Effects, e: FxEvent, pool: client_render.ChunkPagePool, eye: math3d.Vec3) {
     let zero = math3d.vec3.zero()
     let gravity = math3d.vec3.new(0.0f32, -9.81f32, 0.0f32)
     let shot = e.kind == FX_FLASH
+    if shot && e.weapon_id == game_rules.WPN_RPG7 {
+        fx_spawn_rocket(mut fx, e, pool, eye)
+        return
+    }
+    if shot && (e.weapon_id == game_rules.WPN_C4_CHARGE || e.weapon_id ==
+        game_rules.WPN_FRAG_GRENADE) {
+        return
+    }
     let blast = e.kind == FX_SMOKE
+    let heavy = blast && (e.weapon_id == game_rules.WPN_RPG7 || e.weapon_id ==
+        server.EXPLOSION_TANK_HE)
+    let blast_scale = if heavy {
+        1.6f32
+    } else {
+        1.0f32
+    }
     let mut impact = e.pos
     let mut hit = !shot
     if shot {
@@ -228,13 +281,19 @@ fn fx_spawn(mut fx: Effects, e: FxEvent, pool: client_render.ChunkPagePool, eye:
     }
     if blast {
         fx_light(mut fx, e.pos, zero, e.time_s, 0.32f32, math3d.vec3.new(1.0f32, 0.48f32, 0.19f32),
-            12.0f32, 16.0f32, eye)
+            12.0f32 * blast_scale, 16.0f32, eye)
+        if heavy {
+            fx_store(mut fx, fx_particle(FX_FLASH, e.pos, e.time_s, math3d.vec3.unit_y(), 0.16f32,
+                zero, 0.38f32, 0xff3d9affu32, 0u32, 0.66f32))
+        }
     }
     if !hit {
         return
     }
     let births = if shot {
         6u32
+    } else if heavy {
+        24u32
     } else {
         16u32
     }
@@ -247,9 +306,9 @@ fn fx_spawn(mut fx: Effects, e: FxEvent, pool: client_render.ChunkPagePool, eye:
             fx_particle(FX_SPARK, impact, e.time_s, math3d.vec3.scale(dir, 4.0f32), 0.16f32 + y *
                 0.16f32, gravity, 0.021f32, 0xff63c5ffu32, fx.seed, 0.009f32)
         } else if blast {
-            fx_particle(FX_SMOKE, impact, e.time_s, math3d.vec3.scale(dir, 1.8f32), 1.2f32 + y,
-                math3d.vec3.new(0.0f32, 0.9f32, 0.0f32), 0.12f32, 0xcd383b40u32, fx.seed, 0.65f32 +
-                y * 0.4f32)
+            fx_particle(FX_SMOKE, impact, e.time_s, math3d.vec3.scale(dir, 1.8f32 * blast_scale),
+                1.2f32 * blast_scale + y, math3d.vec3.new(0.0f32, 0.9f32, 0.0f32), 0.12f32,
+                0xcd383b40u32, fx.seed, (0.65f32 + y * 0.4f32) * blast_scale)
         } else {
             fx_particle(FX_DUST, impact, e.time_s, math3d.vec3.scale(dir, 2.1f32), 0.5f32 + y *
                 0.7f32, math3d.vec3.new(0.0f32, -1.1f32, 0.0f32), 0.09f32, 0xb7b5c6d3u32, fx.seed,
@@ -468,15 +527,66 @@ fn fx_observe(mut fx: Effects, mut scene: client_render.SceneBuffers, s: client_
             continue
         }
         match event {
-            EvLocalShot(_, pos) => {
-                let eye = math3d.vec3.new(pos.x, pos.y + server.PLAYER_EYE_HEIGHT_M, pos.z)
+            EvLocalShot(weapon_id, pos) => {
+                let stance = s.hud.vm.stance
+                let eye = math3d.vec3.new(pos.x, pos.y + server.stance_eye_height_m(stance), pos.z)
                 scene.shot_sequence = Some(s.net.client_tick)
-                fx_queue(mut fx, FX_LOCAL_FIRE, eye, math3d.vec3.new(dx, dy, dz), t)
+                fx_queue_weapon(mut fx, FX_LOCAL_FIRE, eye, math3d.vec3.new(dx, dy, dz), t,
+                    weapon_id)
             },
-            EvRemoteShot(_, _, pos, dir) => fx_queue(mut fx, FX_FLASH, pos, dir, t),
+            EvRemoteShot(_, weapon_id, pos, dir) => fx_queue_weapon(mut fx, FX_FLASH, pos, dir, t,
+                weapon_id),
             EvVoxelCollapse(pos, _) => fx_queue(mut fx, FX_DUST, pos, math3d.vec3.unit_y(), t),
-            EvExplosion(_, pos, _) => fx_queue(mut fx, FX_SMOKE, pos, math3d.vec3.unit_y(), t),
+            EvExplosion(weapon_id, pos, _) => fx_queue_weapon(mut fx, FX_SMOKE, pos,
+                math3d.vec3.unit_y(), t, weapon_id),
             _ => {},
         }
     }
+}
+
+@test
+fn law_weapon_fx_emit_distinct_particles() -> Result[(), String] {
+    let pool = client_render.new_chunk_page_pool(16u32, 4u64)
+    let eye = math3d.vec3.new(10.0f32, 2.0f32, 10.0f32)
+    let dir = math3d.vec3.unit_x()
+    let weapons: Inline[u8, 4] = [game_rules.WPN_LMG, game_rules.WPN_RPG7,
+        game_rules.WPN_FRAG_GRENADE, game_rules.WPN_C4_CHARGE]
+    for i in 0u64 .. 4u64 {
+        let mut fx = new_effects()
+        let event = FxEvent(kind: FX_FLASH, pos: eye, dir: dir, time_s: 1.0f32,
+            weapon_id: weapons[i])
+        if let Error(_) = bound bytes 0 {
+            fx_spawn(mut fx, event, pool, eye)
+        } {
+            return Error("weapon FX allocated while spawning particles")
+        }
+        let mut brass = 0u64
+        let mut smoke = 0u64
+        let mut streak = 0u64
+        for j in 0u64 .. FX_SLOTS {
+            let p = fx.particles[j]
+            if float.le(p.life, 0.0f32) {
+                continue
+            }
+            if p.kind == FX_BRASS {
+                brass += 1u64
+            } else if p.kind == FX_SMOKE {
+                smoke += 1u64
+            } else if p.kind == FX_TRACER {
+                streak += 1u64
+            }
+        }
+        if i == 0u64 {
+            if brass != 1u64 || smoke != 0u64 || streak != 1u64 {
+                return Error("LMG must emit one casing and tracer")
+            }
+        } else if i == 1u64 {
+            if brass != 0u64 || smoke == 0u64 || streak != 1u64 {
+                return Error("RPG must emit a rocket streak and smoke without brass")
+            }
+        } else if brass != 0u64 || smoke != 0u64 || streak != 0u64 {
+            return Error("thrown and placed explosives must not emit firearm effects")
+        }
+    }
+    Ok(())
 }

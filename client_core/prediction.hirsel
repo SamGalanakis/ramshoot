@@ -297,7 +297,11 @@ pub fn apply_authoritative(f: PredictedFrame, own: netcode.types.OwnPlayerState)
     PredictedFrame noalloc {
     let mut out = f
     out.vehicle_id = own.vehicle_id
-    out.seat_idx = own.seat_idx
+    out.seat_idx = if own.vehicle_id != 0u16 {
+        own.seat_idx
+    } else {
+        0u8
+    }
     let (stance_u8, life, _, _, _, _, _, grounded) = server.unpack_own_stance_flags(
         own.stance_flags)
     out.life_state = life
@@ -316,8 +320,47 @@ pub fn apply_authoritative(f: PredictedFrame, own: netcode.types.OwnPlayerState)
         out.capsule.velocity = physics.math.v3(cms_to_mps(own.vel_x_cms), cms_to_mps(own.vel_y_cms),
             cms_to_mps(own.vel_z_cms))
     }
-    out.weapon = weapon_row_with_active_mag(out.weapon, own.ammo)
+    out.weapon = reconcile_weapon_row(out.weapon, own)
     out
+}
+
+fn reconcile_weapon_row(row: game_rules.WeaponStateRow, own: netcode.types.OwnPlayerState) ->
+    game_rules.WeaponStateRow noalloc {
+    let Some(weapon_id) = server.own_weapon_identity(own) else {
+        return row
+    }
+    let slot = if weapon_id == row.primary_id {
+        game_rules.SLOT_PRIMARY
+    } else if weapon_id == row.secondary_id {
+        game_rules.SLOT_SECONDARY
+    } else if weapon_id == row.gadget_id {
+        game_rules.SLOT_GADGET
+    } else {
+        return row
+    }
+    let mut corrected = row
+    if row.active_slot != slot {
+        corrected.active_slot = slot
+        corrected.reload_ticks_remaining = 0u16
+        corrected.reload_is_tactical = 0u8
+        corrected.ads_blend = 0.0f32
+        corrected.burst_shot_index = 0u32
+        corrected.switch_cooldown_ticks = 0u16
+    }
+    corrected = weapon_row_with_active_mag(corrected, own.ammo)
+    let cooldown: u16 = int.widen(own.fire_cooldown_ticks)
+    corrected.fire_cooldown_ticks = if cooldown == 63u16 && slot == row.active_slot {
+        order.max(cooldown, row.fire_cooldown_ticks)
+    } else {
+        cooldown
+    }
+    corrected
+}
+
+/// View recoil in radians, applied to the camera angles after sampling input.
+pub fn predicted_view_recoil(row: game_rules.WeaponStateRow) -> (f32, f32) noalloc {
+    let radians_per_degree = math3d.PI / 180.0f32
+    (row.recoil_yaw * radians_per_degree, row.recoil_pitch * radians_per_degree)
 }
 
 fn dist3(a: physics.math.Vec3, b: physics.math.Vec3) -> f32 noalloc {
@@ -380,13 +423,16 @@ pub fn reconcile_with_snapshot(mut p: MovementPredictor, world: voxel.World,
     let ack = own.ack_input_tick
     let Some(predicted) = history_get(p.history, ack) else {
         let mut f = apply_authoritative(p.current, own)
+        // No acknowledged weapon row to correct or replay from. Keep the local full row.
+        f.weapon = p.current.weapon
         f.tick = p.current.tick
         p.current = f
         history_record(mut p.history, f)
         p.stats.hard_resets += 1u64
         return HardReset
     }
-    let seat_ok = predicted.vehicle_id == own.vehicle_id && predicted.seat_idx == own.seat_idx
+    let seat_ok = predicted.vehicle_id == own.vehicle_id && (own.vehicle_id == 0u16 ||
+        predicted.seat_idx == own.seat_idx)
     if own.vehicle_id != 0u16 && seat_ok {
         // Vehicle motion and orientation come from authoritative Box3D snapshots.
         let vehicle_frame = apply_authoritative(predicted, own)
@@ -405,8 +451,17 @@ pub fn reconcile_with_snapshot(mut p: MovementPredictor, world: voxel.World,
     }
     let (_, life, _, _, _, _, _, _) = server.unpack_own_stance_flags(own.stance_flags)
     let life_ok = predicted.life_state == life
-    let ammo_ok = own.vehicle_id != 0u16 || weapon_row_active_mag(predicted.weapon) == own.ammo
-    if seat_ok && life_ok && !float.gt(err, RECONCILE_EPSILON_M) && ammo_ok {
+    let corrected_weapon = reconcile_weapon_row(predicted.weapon, own)
+    let ammo_ok = corrected_weapon.active_slot == predicted.weapon.active_slot &&
+        weapon_row_active_mag(corrected_weapon) == weapon_row_active_mag(predicted.weapon) &&
+        corrected_weapon.fire_cooldown_ticks == predicted.weapon.fire_cooldown_ticks
+    let (stance, _, _, _, _, _, _, grounded) = server.unpack_own_stance_flags(own.stance_flags)
+    let stance_ok = server.character_stance_to_u8(predicted.capsule.stance) == stance &&
+        (match predicted.capsule.ground_state {
+        OnGround => grounded,
+        _ => !grounded,
+    })
+    if seat_ok && life_ok && stance_ok && !float.gt(err, RECONCILE_EPSILON_M) && ammo_ok {
         p.stats.in_sync += 1u64
         p.stats.last_post_error_m = err
         return InSync
@@ -419,8 +474,7 @@ pub fn reconcile_with_snapshot(mut p: MovementPredictor, world: voxel.World,
     history_record(mut p.history, corrected)
     let mut prev = corrected
     let mut replayed: u32 = 0u32
-    let span = local_tick - ack
-    if local_tick > ack && span <= MAX_REPLAY_TICKS {
+    if local_tick > ack && local_tick - ack <= MAX_REPLAY_TICKS {
         let mut t = ack + 1u32
         while t <= local_tick {
             let Some(rec) = history_get(p.history, t) else {

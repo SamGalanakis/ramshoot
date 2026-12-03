@@ -736,7 +736,11 @@ pub fn hud_apply_own_state(mut h: HudModel, own: netcode.types.OwnPlayerState,
     let vz: f32 = float.from_int(own.vel_z_cms)
     h.vm.move_speed_mps = float.sqrt(vx * vx + vz * vz) * 0.01f32
     h.own_vehicle_id = own.vehicle_id
-    h.own_seat_idx = own.seat_idx
+    h.own_seat_idx = if own.vehicle_id != 0u16 {
+        own.seat_idx
+    } else {
+        0u8
+    }
     let t: f32 = float.from_int(server_tick)
     let hz: f32 = float.from_int(h.tick_hz)
     h.vm.match_clock_s = t / hz
@@ -811,6 +815,11 @@ fn rebuild_roster_and_squad(mut h: HudModel) noalloc {
     h.vm.roster_count = int.truncate(rcount)
 }
 
+fn hit_marker_duration(tick_hz: u32) -> u16 noalloc {
+    let ticks = (int.widen(tick_hz) : u64) * (int.widen(HIT_MARKER_TTL_TICKS) : u64) / 60u64
+    int.narrow(order.min(65535u64, order.max(1u64, ticks)))
+}
+
 // Applies one Ch 0 control event directly into `HudModel.vm` (kills/downs/revives, per-hit damage
 // + directional bearing, live Conquest tickets/flag progress/contested state, and 254p roster).
 pub fn hud_apply_control_event(mut h: HudModel, ev: netcode.types.ControlEvent) noalloc {
@@ -834,8 +843,12 @@ pub fn hud_apply_control_event(mut h: HudModel, ev: netcode.types.ControlEvent) 
             }
         }
         if ev.actor_id == h.local_id && ev.target_id != h.local_id && (is_kill || is_down) {
+            let previous = h.vm.hit_marker
+            let ttl = hit_marker_duration(h.tick_hz)
+            let confirmed_head = headshot || (is_down && previous.headshot && previous.target_id ==
+                ev.target_id && previous.ttl_ticks == ttl)
             h.vm.hit_marker = HitMarker(active: true, downed: is_down, kill: is_kill,
-                headshot: headshot, target_id: ev.target_id, ttl_ticks: HIT_MARKER_TTL_TICKS)
+                headshot: confirmed_head, target_id: ev.target_id, ttl_ticks: ttl)
         }
         if ev.target_id == h.local_id {
             if is_kill {
@@ -867,7 +880,8 @@ pub fn hud_apply_control_event(mut h: HudModel, ev: netcode.types.ControlEvent) 
         let dmg: u32 = ev.param_a & 0xFFFFu32
         if ev.actor_id == h.local_id && (is_vehicle || ev.target_id != h.local_id) {
             h.vm.hit_marker = HitMarker(active: true, downed: false, kill: false,
-                headshot: headshot, target_id: ev.target_id, ttl_ticks: HIT_MARKER_TTL_TICKS)
+                headshot: headshot, target_id: ev.target_id,
+                ttl_ticks: hit_marker_duration(h.tick_hz))
         }
         if !is_vehicle && ev.target_id == h.local_id {
             let world_ang = server.u16_angle_to_rad(int.truncate(ev.param_b & 65535u32))

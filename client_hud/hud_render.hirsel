@@ -108,9 +108,9 @@ pub fn new_hud_renderer() -> HudRenderer {
     )
 }
 
-// Layout unit: 1 px at 1080p, scaled linearly with viewport height.
+// Keep geometry large enough for an 8 px bitmap cell at compact window sizes.
 pub fn ui_unit(vh: f32) -> f32 noalloc {
-    vh / 1080.0f32
+    std.float.max_f32(0.5f32, vh / 1080.0f32)
 }
 
 // Integer bitmap-font scale (8x8 cells stay pixel-exact): 2 at >= 1000 px tall, else 1.
@@ -301,8 +301,9 @@ fn vehicle_name(kind: u8) -> String {
 // ---------------------------------------------------------------------------------------------
 pub fn conquest_strip_rect(vw: f32, vh: f32) -> ui_im.Rect noalloc {
     let u = ui_unit(vh)
-    let w = snap(720.0f32 * u)
-    ui_im.rect(snap((vw - w) * 0.5f32), snap(16.0f32 * u), w, snap(56.0f32 * u))
+    let w = snap(std.float.min_f32(720.0f32 * u, vw - 16.0f32))
+    let h = std.float.max_f32(snap(56.0f32 * u), 32.0f32 * text_scale(vh))
+    ui_im.rect(snap((vw - w) * 0.5f32), snap(16.0f32 * u), w, h)
 }
 
 pub fn flag_badge_rect(i: u64, vw: f32, vh: f32) -> ui_im.Rect noalloc {
@@ -362,7 +363,12 @@ fn draw_conquest_strip(mut ctx: ui_im.UiContext, mut t: Bytes, vm: client_core.H
     let u = ui_unit(vh)
     let ts = text_scale(vh)
     let strip = conquest_strip_rect(vw, vh)
-    let clock_w = snap(132.0f32 * u)
+    let csc = if float.lt(vh, 600.0f32) {
+        ts
+    } else {
+        ts * 2.0f32
+    }
+    let clock_w = std.float.max_f32(snap(132.0f32 * u), 48.0f32 * csc)
     let side_w = (strip.w - clock_w) * 0.5f32
     let pad = snap(6.0f32 * u)
     let max_t: f32 = float.from_int(game_rules.DEFAULT_TICKETS)
@@ -386,8 +392,13 @@ fn draw_conquest_strip(mut ctx: ui_im.UiContext, mut t: Bytes, vm: client_core.H
     ui_im.draw.rect_filled(mut ctx, ui_im.rect(a_bar.x + a_bar.w - fa, a_bar.y, fa, a_bar.h),
         col_cobalt())
     let _ = label(mut ctx, mut t, "TEAM A", a_r.x + pad, a_r.y + pad, ts, col_cobalt())
+    let ticket_scale = if float.lt(vh, 600.0f32) {
+        ts
+    } else {
+        ts * 2.0f32
+    }
     let ta_u = nonneg_u64(vm.tickets_a)
-    number_r(mut ctx, mut t, ta_u, a_r.x + a_r.w - pad, a_r.y + pad, ts * 1.5f32, col_concrete())
+    number_r(mut ctx, mut t, ta_u, a_r.x + a_r.w - pad, a_r.y + pad, ticket_scale, col_concrete())
     // Team B: signal red block mirrored.
     let b_r = ui_im.rect(strip.x + side_w + clock_w, strip.y, side_w, strip.h)
     ui_im.draw.rect_filled(mut ctx, b_r, col_slab())
@@ -397,7 +408,7 @@ fn draw_conquest_strip(mut ctx: ui_im.UiContext, mut t: Bytes, vm: client_core.H
         ui_im.rect(b_bar.x, b_bar.y, b_bar.w * clamp01(tb / max_t), b_bar.h), col_red())
     label_r(mut ctx, mut t, "TEAM B", b_r.x + b_r.w - pad, b_r.y + pad, ts, col_red())
     let tb_u = nonneg_u64(vm.tickets_b)
-    let _ = number(mut ctx, mut t, tb_u, b_r.x + pad, b_r.y + pad, ts * 1.5f32, col_concrete())
+    let _ = number(mut ctx, mut t, tb_u, b_r.x + pad, b_r.y + pad, ticket_scale, col_concrete())
     // Clock: solid concrete plate, ink mm:ss.
     let c_r = ui_im.rect(strip.x + side_w, strip.y, clock_w, strip.h)
     ui_im.draw.rect_filled(mut ctx, c_r, col_concrete())
@@ -415,7 +426,6 @@ fn draw_conquest_strip(mut ctx: ui_im.UiContext, mut t: Bytes, vm: client_core.H
     list.push(mut t, b':')
     list.push(mut t, b'0' + int.truncate(ss / 10u64))
     list.push(mut t, b'0' + int.truncate(ss % 10u64))
-    let csc = ts * 2.0f32
     let cw = text_width(t, csc)
     draw_t(mut ctx, t, c_r.x + (c_r.w - cw) * 0.5f32, c_r.y + (c_r.h - 8.0f32 * csc) * 0.5f32, csc,
         col_ink())
@@ -432,7 +442,7 @@ fn draw_conquest_strip(mut ctx: ui_im.UiContext, mut t: Bytes, vm: client_core.H
         }
         list.clear(mut t)
         list.push(mut t, flag_letter(f.id))
-        let lsc = ts * 1.5f32
+        let lsc = ts
         draw_t(mut ctx, t, br.x + (br.w - 8.0f32 * lsc) * 0.5f32, br.y + (br.h - 8.0f32 * lsc) *
             0.5f32, lsc, ink)
         if vm.capture_flag == f.id {
@@ -477,7 +487,7 @@ fn draw_reticle(mut ctx: ui_im.UiContext, mut t: Bytes, vm: client_core.HudViewM
     if hm.active && hm.ttl_ticks > 0u16 {
         let ttl: f32 = float.from_int(hm.ttl_ticks)
         let total: f32 = float.from_int(client_core.HIT_MARKER_TTL_TICKS)
-        let fade = clamp01(ttl / total)
+        let fade = clamp01(ttl * 2.0f32 / total)
         let base = if hm.headshot {
             col_ochre()
         } else if hm.kill {
@@ -502,16 +512,24 @@ fn draw_reticle(mut ctx: ui_im.UiContext, mut t: Bytes, vm: client_core.HudViewM
         for k in 0u64 .. 4u64 {
             let dx = dirs[k * 2u64] * 0.7071068f32
             let dy = dirs[k * 2u64 + 1u64] * 0.7071068f32
-            ui_im.draw.line_segment(mut ctx, math3d.Vec2(x: c.x + dx * r0, y: c.y + dy * r0),
-                math3d.Vec2(x: c.x + dx * r1, y: c.y + dy * r1), ht, hc)
+            let start = math3d.Vec2(x: c.x + dx * r0, y: c.y + dy * r0)
+            let end = math3d.Vec2(x: c.x + dx * r1, y: c.y + dy * r1)
+            ui_im.draw.line_segment(mut ctx, start, end, ht + 2.0f32,
+                ui_im.color_scale_alpha(col_ink(), fade))
+            ui_im.draw.line_segment(mut ctx, start, end, ht, hc)
         }
-        if hm.kill {
-            let ksc = ts
-            label_c(mut ctx, mut t, if hm.headshot {
+        if hm.kill || hm.headshot {
+            let title = if hm.headshot {
                 "HEADSHOT"
             } else {
                 "KILL"
-            }, c.x, c.y + r1 + snap(10.0f32 * u), ksc, base)
+            }
+            let y = c.y + r1 + snap(10.0f32 * u)
+            set_lit(mut t, title)
+            let w = text_width(t, ts)
+            ui_im.draw.rect_filled(mut ctx, ui_im.rect(c.x - w * 0.5f32 - 4.0f32, y - 2.0f32, w +
+                8.0f32, ts * 8.0f32 + 4.0f32), ui_im.color_scale_alpha(col_slab(), fade))
+            draw_t(mut ctx, t, c.x - w * 0.5f32, y, ts, hc)
         }
     }
     // Directional damage ticks around the reticle ring.
@@ -570,15 +588,32 @@ pub fn status_panel_rect(vw: f32, vh: f32) -> ui_im.Rect noalloc {
     ui_im.rect(snap(24.0f32 * u), vh - snap(24.0f32 * u) - h, w, h)
 }
 
+fn occupied_squad_count(vm: client_core.HudViewModel) -> u64 noalloc {
+    let mut occupied = 0u64
+    for i in 0u64 .. client_core.SQUAD_SLOTS {
+        if vm.squad[i].valid {
+            occupied += 1u64
+        }
+    }
+    occupied
+}
+
 fn draw_status_panel(mut ctx: ui_im.UiContext, mut t: Bytes, vm: client_core.HudViewModel, vw: f32,
     vh: f32) {
     let u = ui_unit(vh)
     let ts = text_scale(vh)
-    let p = status_panel_rect(vw, vh)
+    let full = status_panel_rect(vw, vh)
     let pad = snap(8.0f32 * u)
+    let occupied = occupied_squad_count(vm)
+    let rows: f32 = float.from_int((occupied + 3u64) / 4u64)
+    let slot_h = snap(34.0f32 * u)
+    let badge_h = snap(52.0f32 * u)
+    let extra = rows * (slot_h + pad)
+    let height = badge_h + pad + extra
+    let p = ui_im.rect(full.x, full.y + full.h - height, full.w, height)
     ui_im.draw.rect_filled(mut ctx, p, col_slab())
     // Class badge: solid class-colored block, concrete caps.
-    let badge = ui_im.rect(p.x, p.y, snap(112.0f32 * u), snap(52.0f32 * u))
+    let badge = ui_im.rect(p.x, p.y, std.float.max_f32(snap(112.0f32 * u), 64.0f32 * ts), badge_h)
     ui_im.draw.rect_filled(mut ctx, badge, class_color(vm.class_id))
     label_c(mut ctx, mut t, class_name(vm.class_id), badge.x + badge.w * 0.5f32, badge.y +
         (badge.h - 8.0f32 * ts) * 0.5f32, ts, if vm.class_id == game_rules.CLASS_ENGINEER {
@@ -607,18 +642,17 @@ fn draw_status_panel(mut ctx: ui_im.UiContext, mut t: Bytes, vm: client_core.Hud
     // Squad roster strip.
     let sy = badge.y + badge.h + pad
     let slot_w = (p.w - pad * 5.0f32) / 4.0f32
-    let slot_h = snap(34.0f32 * u)
+    let mut slot = 0u64
     for i in 0u64 .. client_core.SQUAD_SLOTS {
         let s = vm.squad[i]
-        let col: f32 = float.from_int(i % 4u64)
-        let row: f32 = float.from_int(i / 4u64)
-        let sr = ui_im.rect(snap(p.x + pad + col * (slot_w + pad)), sy + row * (slot_h + pad),
-            snap(slot_w), slot_h)
         if !s.valid {
-            ui_im.draw.rect_stroke(mut ctx, sr, 1.0f32,
-                ui_im.color_with_alpha(col_concrete(), 60u8))
             continue
         }
+        let col: f32 = float.from_int(slot % 4u64)
+        let row: f32 = float.from_int(slot / 4u64)
+        let sr = ui_im.rect(snap(p.x + pad + col * (slot_w + pad)), sy + row * (slot_h + pad),
+            snap(slot_w), slot_h)
+        slot += 1u64
         let alive = s.life_state == game_rules.LIFE_ALIVE
         let accent = if s.life_state == game_rules.LIFE_DOWNED {
             col_red()
@@ -631,8 +665,6 @@ fn draw_status_panel(mut ctx: ui_im.UiContext, mut t: Bytes, vm: client_core.Hud
             accent)
         player_tag(mut t, s.player_id)
         draw_t(mut ctx, t, sr.x + snap(8.0f32 * u), sr.y + 2.0f32, 1.0f32, col_concrete())
-        label_r(mut ctx, mut t, class_short(s.class_id), sr.x + sr.w, sr.y + 2.0f32, 1.0f32,
-            class_color(s.class_id))
         let hf: f32 = float.from_int(s.health)
         ui_im.draw.progress_bar(mut ctx, ui_im.rect(sr.x + snap(8.0f32 * u),
             sr.y + sr.h - snap(8.0f32 * u), sr.w - snap(8.0f32 * u), snap(4.0f32 * u) + 1.0f32),
@@ -676,9 +708,14 @@ fn draw_status_panel(mut ctx: ui_im.UiContext, mut t: Bytes, vm: client_core.Hud
 // --- Bottom-right weapon & vehicle ------------------------------------------------------------
 pub fn weapon_panel_rect(vw: f32, vh: f32) -> ui_im.Rect noalloc {
     let u = ui_unit(vh)
-    let w = snap(380.0f32 * u)
-    let h = snap(170.0f32 * u)
+    let ts = text_scale(vh)
+    let w = std.float.max_f32(snap(380.0f32 * u), 192.0f32 * ts)
+    let h = std.float.max_f32(snap(170.0f32 * u), 82.0f32 * ts)
     ui_im.rect(vw - snap(24.0f32 * u) - w, vh - snap(24.0f32 * u) - h, w, h)
+}
+
+fn weapon_metadata_width(vh: f32) -> f32 noalloc {
+    std.float.max_f32(snap(96.0f32 * ui_unit(vh)), 56.0f32 * text_scale(vh))
 }
 
 fn draw_weapon_panel(mut ctx: ui_im.UiContext, mut t: Bytes, vm: client_core.HudViewModel, vw: f32,
@@ -694,7 +731,7 @@ fn draw_weapon_panel(mut ctx: ui_im.UiContext, mut t: Bytes, vm: client_core.Hud
     let _ = label(mut ctx, mut t, weapon_name(vm.weapon_id), plate.x + pad, plate.y + (plate.h -
         8.0f32 * ts) * 0.5f32, ts, col_ink())
     // Ammo: huge tabular mag, small reserve.
-    let big = ts * 3.0f32
+    let big = ts * 2.0f32
     let mag: u64 = int.widen(vm.mag)
     let mag_col = if mag == 0u64 {
         col_red()
@@ -703,35 +740,35 @@ fn draw_weapon_panel(mut ctx: ui_im.UiContext, mut t: Bytes, vm: client_core.Hud
     }
     let ay = plate.y + plate.h + pad
     let mw = number(mut ctx, mut t, mag, p.x + pad, ay, big, mag_col)
-    let _ = label(mut ctx, mut t, "/", p.x + pad + mw + pad, ay + 8.0f32 * big - 8.0f32 * ts *
-        1.5f32, ts * 1.5f32, ui_im.color_with_alpha(col_concrete(), 150u8))
-    let _ = number(mut ctx, mut t, int.widen(vm.reserve), p.x + pad * 2.0f32 + mw + 8.0f32 * ts *
-        1.5f32 + pad, ay + 8.0f32 * big - 8.0f32 * ts * 1.5f32, ts * 1.5f32,
-        ui_im.color_with_alpha(col_concrete(), 150u8))
-    // Fire mode + gadget badges, right column.
-    let bw = snap(96.0f32 * u)
-    let bh = snap(24.0f32 * u)
+    let reserve_x = p.x + pad + mw + pad
+    let reserve_y = ay + 8.0f32 * (big - ts)
+    let dim = ui_im.color_with_alpha(col_concrete(), 180u8)
+    let slash = label(mut ctx, mut t, "/", reserve_x, reserve_y, ts, dim)
+    let _ = number(mut ctx, mut t, int.widen(vm.reserve), reserve_x + slash, reserve_y, ts, dim)
+    // Keep metadata in a separate right column with room for "FRG 9".
+    let bw = weapon_metadata_width(vh)
+    let bh = std.float.max_f32(snap(24.0f32 * u), 12.0f32 * ts)
     let fm = ui_im.rect(p.x + p.w - pad - bw, ay, bw, bh)
-    ui_im.draw.rect_stroke(mut ctx, fm, 2.0f32, col_concrete())
+    ui_im.draw.rect_stroke(mut ctx, fm, 1.0f32, col_concrete())
     label_c(mut ctx, mut t, fire_mode_name(vm.fire_mode), fm.x + fm.w * 0.5f32, fm.y + (bh -
-        8.0f32) * 0.5f32, 1.0f32, col_concrete())
+        8.0f32 * ts) * 0.5f32, ts, col_concrete())
     let gd = ui_im.rect(fm.x, fm.y + bh + snap(4.0f32 * u), bw, bh)
     ui_im.draw.rect_filled(mut ctx, gd, col_terracotta())
-    let gx = label(mut ctx, mut t, weapon_tag(game_rules.WPN_FRAG_GRENADE), gd.x + snap(6.0f32 * u),
-        gd.y + (bh - 8.0f32) * 0.5f32, 1.0f32, col_concrete())
-    let _ = gx
-    number_r(mut ctx, mut t, int.widen(vm.gadget_count), gd.x + gd.w - snap(6.0f32 * u), gd.y +
-        (bh - 8.0f32) * 0.5f32, 1.0f32, col_concrete())
+    let text_y = gd.y + (bh - 8.0f32 * ts) * 0.5f32
+    let _ = label(mut ctx, mut t, weapon_tag(game_rules.WPN_FRAG_GRENADE), gd.x + 4.0f32 * ts,
+        text_y, ts, col_concrete())
+    number_r(mut ctx, mut t, int.widen(vm.gadget_count), gd.x + gd.w - 4.0f32 * ts, text_y, ts,
+        col_concrete())
     // Reload progress across the panel foot.
     let rb = ui_im.rect(p.x + pad, p.y + p.h - pad - snap(8.0f32 * u), p.w - pad * 2.0f32,
         snap(8.0f32 * u))
     if vm.reloading {
         ui_im.draw.progress_bar(mut ctx, rb, vm.reload_progress, col_ink(), col_ochre())
-        label_r(mut ctx, mut t, if vm.reload_tactical {
+        let _ = label(mut ctx, mut t, if vm.reload_tactical {
             "RELOAD"
         } else {
             "RELOAD EMPTY"
-        }, rb.x + rb.w, rb.y - snap(4.0f32 * u) - 8.0f32, 1.0f32, col_ochre())
+        }, rb.x + pad, rb.y - snap(4.0f32 * u) - 8.0f32 * ts, ts, col_ochre())
     } else {
         ui_im.draw.rect_filled(mut ctx, rb, ui_im.color_with_alpha(col_concrete(), 40u8))
     }

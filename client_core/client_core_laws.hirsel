@@ -49,7 +49,16 @@ fn own_from_frame(f: PredictedFrame, ack: u32) -> netcode.types.OwnPlayerState {
     own.vel_x_cms = round_i16(f.capsule.velocity.x * 100.0f32)
     own.vel_y_cms = round_i16(f.capsule.velocity.y * 100.0f32)
     own.vel_z_cms = round_i16(f.capsule.velocity.z * 100.0f32)
+    let grounded = match f.capsule.ground_state {
+        OnGround => true,
+        _ => false,
+    }
+    own.stance_flags = server.pack_own_stance_flags(server.character_stance_to_u8(f.capsule.stance),
+        f.life_state, false, false, game_rules.TEAM_NONE_U8, game_rules.CLASS_ASSAULT, 0.0f32,
+        grounded)
+    own.seat_idx = server.pack_own_weapon_identity(weapon_row_active_id(f.weapon))
     own.ammo = weapon_row_active_mag(f.weapon)
+    own.fire_cooldown_ticks = int.narrow(order.min(f.weapon.fire_cooldown_ticks, 63u16))
     own
 }
 
@@ -474,6 +483,7 @@ fn law_4_live_udp_client_sessions_against_match_server(clk: Clock, network: Net,
     let mut gadget_before: u16 = 0u16
     let mut gadget_min: u16 = 65535u16
     let mut max_entities: u8 = 0u8
+    let mut max_rubble: u8 = 0u8
     for t in 1u32 ..= 60u32 {
         let fire = t >= 18u32 && t <= 22u32
         let _ = session_send_input(mut s0, clk, gadget_cmd(t, 49152u16, fire))?
@@ -485,6 +495,7 @@ fn law_4_live_udp_client_sessions_against_match_server(clk: Clock, network: Net,
         let _ = session_poll(mut s1, clk, 0u64)?
         session_render(mut s0, clk)
         session_render(mut s1, clk)
+        max_rubble = order.max(max_rubble, s0.iv.rubble_count)
         if s0.hud.vm.hit_marker.active || s0.hud.vm.killfeed_count > 0u8 {
             saw_hit_feedback = true
         }
@@ -604,6 +615,7 @@ fn law_4_live_udp_client_sessions_against_match_server(clk: Clock, network: Net,
     require(s0.hud.vm.flags[1].owner_team == game_rules.TEAM_A_U8,
         "Flag B capture must show Team A ownership on the HUD")?
     require(gadget_min < gadget_before, "predicted RPG ammo must decrement")?
+    require(max_rubble >= 8u8, "eight physics rubble cubes must replicate after RPG impact")?
     require(ctrl.synced && ctrl.rtt.samples >= 3u32, "clock controller must sync over UDP")?
     require(s0.hud.vm.net.synced && float.gt(s0.hud.vm.net.rtt_ms, 0.0f32),
         "HUD net telemetry must reflect the synced clock")?
@@ -900,5 +912,155 @@ fn law_audio_ring_preserves_fifo_and_counts_overflow() -> Result[(), String] {
     if let Error(_) = outcome {
         return Error("audio ring exceeded zero bytes")
     }
+    Ok(())
+}
+
+fn law_stale_primary_ammo(class_id: u8, primary_mag: u16, gadget_id: u8, gadget_mag: u16) -> Result[
+    (), String] {
+    let replica = new_voxel_replica(LAW_SEED)
+    let mut p = new_movement_predictor(120u32, class_id)
+    place_predictor(mut p, 26.0f32, 4.0f32, 51.0f32)
+    let primary = predictor_step(mut p, replica.map.world, walk_cmd(1u32))
+    require(weapon_row_active_mag(primary.weapon) == primary_mag, "wrong primary fixture")?
+    let mut switch_cmd = walk_cmd(140u32)
+    switch_cmd.weapon_slot = game_rules.SLOT_GADGET
+    let gadget = predictor_step(mut p, replica.map.world, switch_cmd)
+    require(weapon_row_active_id(gadget.weapon) == gadget_id && weapon_row_active_mag(
+        gadget.weapon) == gadget_mag, "wrong gadget fixture")?
+    // Lose the first ACK frame and apply two snapshots in reverse ACK order.
+    history_invalidate_all(mut p.history)
+    history_record(mut p.history, gadget)
+    let mut fired = own_from_frame(gadget, 140u32)
+    fired.ammo = gadget_mag - 1u16
+    fired.fire_cooldown_ticks = 63u8
+    let _ = reconcile_with_snapshot(mut p, replica.map.world, fired, 140u32)
+    require(weapon_row_active_mag(p.current.weapon) == fired.ammo &&
+        p.current.weapon.fire_cooldown_ticks == 63u16,
+        "an identified gadget snapshot must correct its magazine and cooldown")?
+    let _ = reconcile_with_snapshot(mut p, replica.map.world, own_from_frame(primary, 1u32), 140u32)
+    require(weapon_row_active_id(p.current.weapon) == gadget_id && weapon_row_active_mag(
+        p.current.weapon) == fired.ammo && p.current.weapon.fire_cooldown_ticks == 63u16 &&
+        weapon_row_active_reserve(p.current.weapon) == weapon_row_active_reserve(gadget.weapon),
+        "stale primary snapshot overwrote the gadget")
+}
+
+@test
+fn law_engineer_lmg_ack_cannot_refill_rpg() -> Result[(), String] {
+    law_stale_primary_ammo(game_rules.CLASS_ENGINEER, 100u16, game_rules.WPN_RPG7, 1u16)
+}
+
+@test
+fn law_recon_bolt_ack_cannot_refill_c4() -> Result[(), String] {
+    law_stale_primary_ammo(game_rules.CLASS_RECON, 6u16, game_rules.WPN_C4_CHARGE, 1u16)
+}
+
+@test
+fn law_clock_slew_uses_rate_in_both_queue_directions() -> Result[(), String] {
+    for depth in -1i32 ..= 3i32 {
+        if depth != -1i32 && depth != 3i32 {
+            continue
+        }
+        let mut monitor = netcode.clock.new_server_queue_monitor()
+        let mut ctrl = netcode.clock.new_clock_controller(120u32)
+        ctrl.synced = true
+        for tick in 1u32 ..= 12u32 {
+            netcode.clock.record_queue_depth(mut monitor, depth)
+            let (q4, starved, _) = netcode.clock.queue_telemetry(monitor)
+            let _ = netcode.clock.on_snapshot(mut ctrl, 0u64, 0u64, false, 0u16, tick, q4, starved)
+        }
+        let period = clock_tick_interval_ns(ctrl)
+        if depth < 0i32 {
+            require(float.gt(ctrl.relative_speed, 1.0) && period < ctrl.tick_dt_ns,
+                "starvation must shorten the send interval")?
+        } else {
+            require(float.lt(ctrl.relative_speed, 1.0) && period > ctrl.tick_dt_ns,
+                "excess input depth must lengthen the send interval")?
+        }
+    }
+    Ok(())
+}
+
+@test
+fn law_udp_challenge_connect_and_deploy_recover_from_loss(clk: Clock, network: Net, tasks: Tasks) ->
+    Result[(), String] waits {
+    let now_ms = 27000u64
+    let match_id = 14016u64
+    let key = fleet_control.directory_signing_key()
+    let cfg = server.MatchServerConfig(match_id: match_id, seed: LAW_SEED, zone: "test",
+        tick_hz: 120u32, shards: 1u64, bind_addr: Addr(ip: net.LOCALHOST_V4, port: 0u16),
+        udp_buffer_bytes: server.DEFAULT_UDP_KERNEL_BUFFER_BYTES, cookie_k0: 419u64,
+        cookie_k1: 23042u64, ticket_key: clone(key), enable_fow: false)
+    let mut srv = result.unwrap(server.new_match_server(network, clk, tasks, cfg))
+    let ticket = fleet_control.sign_join_ticket(key, match_id, 5u64, "retry", now_ms, 30000u64)
+    let mut pc = begin_deploy_connection(network, srv.bound_addr, take ticket, 277u64,
+        game_rules.TEAM_A_U8, game_rules.CLASS_ASSAULT)?
+    let _ = server.server_poll_udp(mut srv, clk, now_ms, 50000000u64, 4u64)
+    require(result.unwrap(
+        receive_datagrams(mut pc.sock, mut pc.rx_buf, mut pc.rx_pkts, clk, 50000000u64)) == 1u64,
+        "fixture must drop the first challenge response")?
+    let _ = pending_poll(mut pc, clk, 0u64)?
+    std.clock.sleep_ns(clk, HANDSHAKE_RETRY_NS)
+    let _ = pending_poll(mut pc, clk, 0u64)?
+    let _ = server.server_poll_udp(mut srv, clk, now_ms, 50000000u64, 4u64)
+    let _ = pending_poll(mut pc, clk, 50000000u64)?
+    let _ = server.server_poll_udp(mut srv, clk, now_ms, 50000000u64, 4u64)
+    require(result.unwrap(
+        receive_datagrams(mut pc.sock, mut pc.rx_buf, mut pc.rx_pkts, clk, 50000000u64)) == 1u64 &&
+        srv.stats.handshakes_completed == 1u64, "fixture must drop the accepted Connect response")?
+    std.clock.sleep_ns(clk, HANDSHAKE_RETRY_NS)
+    let _ = pending_poll(mut pc, clk, 0u64)?
+    let _ = server.server_poll_udp(mut srv, clk, now_ms, 50000000u64, 4u64)
+    let _ = pending_poll(mut pc, clk, 50000000u64)?
+    let mut session = finish_connection(take pc, srv.tick_hz)?
+    let slot: u64 = int.widen(session.client_id)
+    require(srv.stats.handshakes_completed == 1u64 && srv.active_players == 1u16,
+        "duplicate Connect must reuse the admitted peer")?
+    let request = server.LoadoutRequest(class_id: game_rules.CLASS_ENGINEER,
+        primary_weapon_id: game_rules.WPN_LMG, spawn_kind: server.SPAWN_HQ, spawn_target_id: 0u16,
+        flags: 0u8)
+    session_send_loadout(mut session, request)?
+    require(result.unwrap(
+        receive_datagrams(mut srv.sock, mut srv.rx_buf, mut srv.rx_pkts, clk, 50000000u64)) ==
+        1u64 && srv.peer_deploy_seq[slot] == 0u8, "fixture must drop the first loadout request")?
+    let _ = session_poll(mut session, clk, 0u64)?
+    std.clock.sleep_ns(clk, LOADOUT_RETRY_NS)
+    let _ = session_poll(mut session, clk, 0u64)?
+    let _ = server.server_poll_udp(mut srv, clk, now_ms, 50000000u64, 4u64)
+    let rep = server.server_step_and_send_tick(mut srv, clk)
+    require(rep.bound_zero_ok && srv.peer_deploy_seq[slot] == 1u8,
+        "loadout retry must deploy once")?
+    require(result.unwrap(receive_datagrams(mut session.sock, mut session.rx_buf,
+        mut session.rx_pkts, clk, 50000000u64)) == 1u64, "fixture must drop the deploy result")?
+    std.clock.sleep_ns(clk, LOADOUT_RETRY_NS)
+    let _ = session_poll(mut session, clk, 0u64)?
+    let _ = server.server_poll_udp(mut srv, clk, now_ms, 50000000u64, 4u64)
+    let next = server.server_step_and_send_tick(mut srv, clk)
+    let _ = session_poll(mut session, clk, 50000000u64)?
+    require(next.bound_zero_ok && srv.peer_deploy_seq[slot] == 1u8 && session.deploy_seq == 1u8 &&
+        session.hud.vm.mag == 100u16,
+        "duplicate Deploy must preserve the first spawn and deliver the selected kit")?
+    let Some(result) = session.loadout_result else {
+        return Error("the numbered deploy result did not reach the client")
+    }
+    require(result.request_id == 1u16 && result.status == server.LOADOUT_ACCEPTED,
+        "the retry receipt must identify the accepted deploy request")?
+    let invalid = server.LoadoutRequest(class_id: game_rules.CLASS_ENGINEER,
+        primary_weapon_id: game_rules.WPN_LMG, spawn_kind: server.SPAWN_FLAG,
+        spawn_target_id: 999u16, flags: 0u8)
+    session_send_loadout(mut session, invalid)?
+    let _ = server.server_poll_udp(mut srv, clk, now_ms, 50000000u64, 4u64)
+    let _ = server.server_step_and_send_tick(mut srv, clk)
+    let _ = session_poll(mut session, clk, 50000000u64)?
+    let Some(refusal) = session.loadout_result else {
+        return Error("the numbered deploy refusal did not reach the client")
+    }
+    require(refusal.request_id == 2u16 && refusal.status == server.LOADOUT_INVALID &&
+        refusal.spawn_kind == server.SPAWN_FLAG && refusal.spawn_target_id == 999u16 &&
+        session.deploy_seq == 1u8, "deploy refusal must identify the rejected spawn choice")?
+    let seen = session.clock_est.newest_recv_ns
+    require(session_snapshot_age_ms(session, seen + 1234000000u64) == 1234u64,
+        "snapshot age must keep increasing without snapshot traffic")?
+    close_session(take session)
+    server.close_match_server(take srv)
     Ok(())
 }

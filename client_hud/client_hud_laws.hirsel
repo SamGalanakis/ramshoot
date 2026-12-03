@@ -465,3 +465,92 @@ fn law_6_draw_list_is_deterministic() -> Result[(), String] {
     require(draw_list_digest(a.ctx.draw_list) != da, "a ticket change must change the draw list")?
     Ok(())
 }
+
+fn hud_text_rects_do_not_overlap(dl: ui_im.DrawList, area: ui_im.Rect) -> Result[u64, String] {
+    let empty = ui_im.rect(0.0f32, 0.0f32, 0.0f32, 0.0f32)
+    let mut glyphs: Inline[ui_im.Rect, 80] = [empty; 80]
+    let mut count = 0u64
+    for cmd_id in 0u64 .. int.widen(dl.command_count) {
+        let cmd = ui_im.draw.read_command(dl, cmd_id)
+        if cmd.texture_id != ui_im.TEXTURE_BITMAP_FONT {
+            continue
+        }
+        let first: u64 = int.widen(cmd.first_index)
+        let quads: u64 = int.widen(cmd.index_count / 6u32)
+        for q in 0u64 .. quads {
+            let at = first + q * 6u64
+            let a = ui_im.draw.read_vertex_pos(dl, int.widen(ui_im.draw.read_index(dl, at)))
+            let b = ui_im.draw.read_vertex_pos(dl, int.widen(ui_im.draw.read_index(dl, at + 2u64)))
+            let left = std.float.min_f32(a.x, b.x)
+            let right = std.float.max_f32(a.x, b.x)
+            let top = std.float.min_f32(a.y, b.y)
+            let bottom = std.float.max_f32(a.y, b.y)
+            if !float.ge(left, area.x) || !float.lt(left, area.x + area.w) || !float.ge(top,
+                area.y) || !float.lt(top, area.y + area.h) {
+                continue
+            }
+            require(float.le(right, area.x + area.w) && float.le(bottom, area.y + area.h),
+                "HUD glyph escapes its panel")?
+            for i in 0u64 .. count {
+                let prior = glyphs[i]
+                require(float.ge(left, prior.x + prior.w) || float.le(right, prior.x) || float.ge(
+                    top, prior.y + prior.h) || float.le(bottom, prior.y),
+                    "HUD glyphs overlap in compact layout")?
+            }
+            require(count < 80u64, "HUD text fixture has too many glyphs")?
+            glyphs[count] = ui_im.rect(left, top, right - left, bottom - top)
+            count += 1u64
+        }
+    }
+    Ok(count)
+}
+
+@test
+fn law_compact_hud_reflows_tickets_clock_ammo_map_and_squad() -> Result[(), String] {
+    let layout = conquest_map.build_riverfront_layout(LAW_SEED)
+    let hm = client_core.new_hud_model(LOCAL_ID, game_rules.TEAM_A_U8, game_rules.CLASS_ENGINEER,
+        120u32, layout)
+    let mut vm = hm.vm
+    vm.weapon_id = game_rules.WPN_LMG
+    vm.mag = 100u16
+    vm.reserve = 300u16
+    vm.gadget_count = 2u16
+    vm.tickets_a = 1000i32
+    vm.tickets_b = 1000i32
+    vm.match_clock_s = 754.0f32
+    vm.reloading = true
+    let mut r = new_hud_renderer()
+    r.show_telemetry = false
+    for height in [360.0f32, 720.0f32] {
+        let width = height * (16.0f32 / 9.0f32)
+        if let Error(_) = bound bytes 0 {
+            render_hud_frame(mut r, vm, layout, width, height)
+        } {
+            return Error("compact HUD allocated while rendering")
+        }
+        let strip = conquest_strip_rect(width, height)
+        let map = minimap_rect(width, height)
+        let title = ui_im.rect(map.x, map.y, map.w, minimap_title_height(height))
+        require(float.le(map.x + map.w, strip.x), "map must clear the conquest strip")?
+        let top_glyphs = hud_text_rects_do_not_overlap(r.ctx.draw_list, strip)?
+        let ammo_glyphs = hud_text_rects_do_not_overlap(r.ctx.draw_list,
+            weapon_panel_rect(width, height))?
+        let map_glyphs = hud_text_rects_do_not_overlap(r.ctx.draw_list, title)?
+        require(top_glyphs >= 23u64 && ammo_glyphs >= 20u64 && map_glyphs >= 12u64,
+            "compact HUD must retain clock, tickets, ammo, mode, grenades and map title")?
+        let solo = r.ctx.draw_list.vertex_count
+        let squadmate = client_core.SquadSlot(valid: true, player_id: 53u16,
+            class_id: game_rules.CLASS_MEDIC, health: 100u8, life_state: game_rules.LIFE_ALIVE)
+        vm.squad[6] = squadmate
+        render_hud_frame(mut r, vm, layout, width, height)
+        let with_squad = r.ctx.draw_list.vertex_count
+        require(with_squad > solo, "solo status must omit empty squad cells")?
+        vm.squad[6].valid = false
+        vm.squad[0] = squadmate
+        render_hud_frame(mut r, vm, layout, width, height)
+        require(r.ctx.draw_list.vertex_count == with_squad,
+            "sparse squad positions must produce only occupied cards")?
+        vm.squad[0].valid = false
+    }
+    Ok(())
+}

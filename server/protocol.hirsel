@@ -68,6 +68,35 @@ pub const SPAWN_SQUADMATE: u8 = 2u8
 
 pub const LOADOUT_VOLUNTARY_REDEPLOY: u8 = 1u8
 
+pub const LOADOUT_ACCEPTED: u8 = 0u8
+
+pub const LOADOUT_INVALID: u8 = 1u8
+
+pub const LOADOUT_SPAWN_DENIED: u8 = 2u8
+
+pub const LOADOUT_SPAWN_BLOCKED: u8 = 3u8
+
+pub const LOADOUT_REDEPLOYING: u8 = 4u8
+
+pub const LOADOUT_RESPAWN_COOLDOWN: u8 = 5u8
+
+pub const LOADOUT_FLAG_NOT_OWNED: u8 = 6u8
+
+pub const LOADOUT_FLAG_CONTESTED: u8 = 7u8
+
+pub const LOADOUT_INVALID_SQUADMATE: u8 = 8u8
+
+pub const LOADOUT_SQUADMATE_NOT_ALIVE: u8 = 9u8
+
+pub const LOADOUT_SQUADMATE_IN_COMBAT: u8 = 10u8
+
+pub type LoadoutResult: cross {
+    request_id: u16,
+    status: u8,
+    spawn_kind: u8,
+    spawn_target_id: u16,
+}
+
 pub type PingResponse {
     accepting: bool,
     echo_ts_us: u64,
@@ -132,6 +161,11 @@ pub fn decode_ping_response(data: Bytes) -> Option[PingResponse] noalloc {
 }
 
 pub fn encode_loadout_request(mut out: Bytes, req: LoadoutRequest) -> bool {
+    encode_numbered_loadout_request(mut out, req, 0u16)
+}
+
+pub fn encode_numbered_loadout_request(mut out: Bytes, req: LoadoutRequest, request_id: u16) ->
+    bool {
     list.clear(mut out)
     if list.capacity(out) < LOADOUT_WIRE_BYTES {
         return false
@@ -141,7 +175,7 @@ pub fn encode_loadout_request(mut out: Bytes, req: LoadoutRequest) -> bool {
     assert(list.push_within(mut out, req.spawn_kind))
     push_u16_le(mut out, req.spawn_target_id)
     assert(list.push_within(mut out, req.flags))
-    push_u16_le(mut out, 0u16)
+    push_u16_le(mut out, request_id)
     true
 }
 
@@ -152,12 +186,19 @@ pub fn valid_primary_loadout(class_id: u8, weapon_id: u8) -> bool {
 }
 
 pub fn decode_loadout_request(data: Bytes) -> Option[LoadoutRequest] noalloc {
-    if list.len(data) != LOADOUT_WIRE_BYTES || data[5] > LOADOUT_VOLUNTARY_REDEPLOY || read_u16_le(
-        data, 6u64) != 0u16 {
+    if let Some((req, _)) = decode_numbered_loadout_request(data) {
+        Some(req)
+    } else {
+        None
+    }
+}
+
+pub fn decode_numbered_loadout_request(data: Bytes) -> Option[(LoadoutRequest, u16)] noalloc {
+    if list.len(data) != LOADOUT_WIRE_BYTES || data[5] > LOADOUT_VOLUNTARY_REDEPLOY {
         return None
     }
-    Some(LoadoutRequest(class_id: data[0], primary_weapon_id: data[1], spawn_kind: data[2],
-        spawn_target_id: read_u16_le(data, 3u64), flags: data[5]))
+    Some((LoadoutRequest(class_id: data[0], primary_weapon_id: data[1], spawn_kind: data[2],
+        spawn_target_id: read_u16_le(data, 3u64), flags: data[5]), read_u16_le(data, 6u64)))
 }
 
 pub const VOIP_MAX_PAYLOAD_BYTES: u64 = 160u64
@@ -208,6 +249,11 @@ pub const CH0_EV_CONQUEST_SYNC: u8 = 9u8
 pub const CH0_EV_SCORE_DELTA: u8 = 10u8
 
 pub const CH0_EV_SCORE_TOTALS: u8 = 11u8
+
+pub const CH0_EV_LOADOUT_RESULT: u8 = 12u8
+
+// On accepted Connect responses the reason byte is otherwise unused.
+pub const CONNECT_NUMBERED_LOADOUTS: u8 = 128u8
 
 pub const CONNECT_REQ_FIXED_BYTES: u64 = 21u64
 
@@ -260,6 +306,30 @@ pub fn default_player_capsule(pos: math3d.Vec3, yaw_rad: f32) ->
     ch.stance = Stand
     ch.ground_state = OnGround
     ch
+}
+
+pub fn stance_eye_height_m(stance: u8) -> f32 noalloc {
+    if stance == game_rules.STANCE_PRONE {
+        0.55f32
+    } else if stance == game_rules.STANCE_CROUCH {
+        0.98f32
+    } else {
+        1.55f32
+    }
+}
+
+// The 4-bit seat field is unused on foot. Zero still decodes as a legacy snapshot without ID.
+pub fn own_weapon_identity(own: netcode.types.OwnPlayerState) -> Option[u8] noalloc {
+    if own.vehicle_id == 0u16 && own.seat_idx > 0u8 && own.seat_idx <= game_rules.WPN_C4_CHARGE +
+        1u8 {
+        Some(own.seat_idx - 1u8)
+    } else {
+        None
+    }
+}
+
+pub fn pack_own_weapon_identity(weapon_id: u8) -> u8 noalloc {
+    weapon_id + 1u8
 }
 
 pub fn character_stance_to_u8(st: physics.character.Stance) -> u8 noalloc {

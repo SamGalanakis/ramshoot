@@ -21,7 +21,7 @@ const UDP_GROUP_RECHECK_NS: u64 = 50000u64
 
 pub const MAX_RAYCAST_DIST_M: f32 = 72.0f32
 
-pub const PLAYER_EYE_HEIGHT_M: f32 = 1.5f32
+pub const PLAYER_EYE_HEIGHT_M: f32 = 1.55f32
 
 pub const VEHICLE_ENTER_RADIUS_M: f32 = 6.5f32
 
@@ -113,6 +113,11 @@ fn new_carve_cursor() -> CarveCursor noalloc {
     CarveCursor(applied: 0u64, count: 0u64, block_id: 1u16, last_seq: 0u32, sent_bits: 0u32)
 }
 
+type PeerAdmission {
+    response: ConnectResponse,
+    ticket_mac: Inline[u8, 32],
+}
+
 pub type MatchServer {
     match_id: u64,
     map_seed: u64,
@@ -135,6 +140,8 @@ pub type MatchServer {
     lobby_squad_map: Inline[u64, 64],
     lobby_players: List[String],
     peer_deploy_seq: Inline[u8, 254],
+    peer_admission: Inline[Option[PeerAdmission], 254],
+    peer_loadout: Inline[Option[LoadoutResult], 254],
     peer_last_udp_ns: Inline[u64, 254],
     last_human_udp_ns: u64,
     openers: List[Option[packet.Opener]],
@@ -388,6 +395,8 @@ pub fn new_match_server(
         lobby_squad_map: [0u64; 64],
         lobby_players: take lobby_players,
         peer_deploy_seq: [0u8; 254],
+        peer_admission: [None; 254],
+        peer_loadout: [None; 254],
         peer_last_udp_ns: [0u64; 254],
         last_human_udp_ns: 0u64,
         openers: take openers,
@@ -851,6 +860,18 @@ fn handle_connect_req(mut srv: MatchServer, peer: Addr, now_ns: u64, now_ms: u64
         return
     }
     srv.last_human_udp_ns = now_ns
+    for slot in 0u64 .. SERVER_MAX_PLAYERS {
+        if let Some(admission) = srv.peer_admission[slot] {
+            if srv.peers[slot].peer_addr == peer && admission.response.client_nonce ==
+                req.client_nonce && admission.ticket_mac == req.ticket.mac {
+                srv.peer_last_udp_ns[slot] = now_ns
+                if let Ok(_) = encode_connect_response(mut srv.ctrl_tx_buf, admission.response) {
+                    let _ = send_control_datagram(mut srv, peer)
+                }
+                return
+            }
+        }
+    }
     let mut team = choose_admission_team(srv, req.desired_team)
     let mut lobby_squad: Option[u64] = None
     let mut evict: Option[u16] = None
@@ -950,7 +971,7 @@ fn handle_connect_req(mut srv: MatchServer, peer: Addr, now_ns: u64, now_ms: u64
     srv.stats.handshakes_completed += 1u64
     let resp = ConnectResponse(
         accepted: true,
-        reject_reason: REJECT_NONE,
+        reject_reason: CONNECT_NUMBERED_LOADOUTS,
         client_nonce: req.client_nonce,
         server_nonce: server_nonce,
         client_id: client_id,
@@ -960,6 +981,7 @@ fn handle_connect_req(mut srv: MatchServer, peer: Addr, now_ns: u64, now_ms: u64
         team: srv.rules.combatants.team[slot],
         class_id: srv.rules.combatants.class_id[slot],
     )
+    srv.peer_admission[slot] = Some(PeerAdmission(response: resp, ticket_mac: req.ticket.mac))
     if let Ok(_) = encode_connect_response(mut srv.ctrl_tx_buf, resp) {
         let _ = send_control_datagram(mut srv, peer)
     }
@@ -1098,6 +1120,8 @@ fn release_peer(mut srv: MatchServer, slot: u64) waits {
     }
     srv.lobby_players[slot] = ""
     srv.peers[slot].active = false
+    srv.peer_admission[slot] = None
+    srv.peer_loadout[slot] = None
     srv.openers[slot] = None
     srv.rules.combatants.life_state[slot] = game_rules.LIFE_DEAD
     srv.active_players -= 1u16
@@ -1119,24 +1143,21 @@ pub fn expire_idle_peers(mut srv: MatchServer, now_ns: u64, idle_ns: u64) waits 
     }
 }
 
-fn handle_loadout(mut srv: MatchServer, slot: u64) {
-    let Some(req) = decode_loadout_request(srv.open_plain) else {
-        return
-    }
+fn apply_loadout(mut srv: MatchServer, slot: u64, req: LoadoutRequest) -> u8 {
     if !valid_primary_loadout(req.class_id, req.primary_weapon_id) {
-        return
+        return LOADOUT_INVALID
     }
     let target: game_rules.SpawnTarget = if req.spawn_kind == SPAWN_HQ {
         SpawnTeamHQ
     } else if req.spawn_kind == SPAWN_FLAG {
         if req.spawn_target_id > 255u16 {
-            return
+            return LOADOUT_INVALID
         }
         SpawnFlag(int.narrow(req.spawn_target_id))
     } else if req.spawn_kind == SPAWN_SQUADMATE {
         SpawnSquadmate(req.spawn_target_id)
     } else {
-        return
+        return LOADOUT_INVALID
     }
     let previous_life = srv.rules.combatants.life_state[slot]
     let selecting = srv.peer_deploy_seq[slot] == 0u8 && srv.peer_ack_input_tick[slot] == 0u32
@@ -1145,21 +1166,30 @@ fn handle_loadout(mut srv: MatchServer, slot: u64) {
             let _ = vehicles.exit_seat(mut srv.battlefield, int.truncate(slot))
             srv.rules.combatants.life_state[slot] = game_rules.LIFE_DEAD
             srv.rules.combatants.respawn_cooldown_ticks[slot] = int.narrow(3u32 * srv.tick_hz)
+            return LOADOUT_REDEPLOYING
         }
-        return
+        return LOADOUT_SPAWN_DENIED
     }
     srv.rules.combatants.life_state[slot] = game_rules.LIFE_DEAD
     let allowed = game_rules.validate_spawn_target(srv.rules, slot, target)
     srv.rules.combatants.life_state[slot] = previous_life
     let SpawnAllowed(x, y, z) = allowed else {
-        return
+        return match allowed {
+            DeniedRespawnCooldown => LOADOUT_RESPAWN_COOLDOWN,
+            DeniedFlagNotOwned => LOADOUT_FLAG_NOT_OWNED,
+            DeniedFlagContested => LOADOUT_FLAG_CONTESTED,
+            DeniedInvalidSquadmate => LOADOUT_INVALID_SQUADMATE,
+            DeniedSquadmateNotAlive => LOADOUT_SQUADMATE_NOT_ALIVE,
+            DeniedSquadmateInCombat => LOADOUT_SQUADMATE_IN_COMBAT,
+            _ => LOADOUT_SPAWN_DENIED,
+        }
     }
     let pos = math3d.vec3.new(x, y, z)
     let min = math3d.vec3.new(x - 0.3f32, y + 0.01f32, z - 0.3f32)
     let max = math3d.vec3.new(x + 0.3f32, y + 1.8f32, z + 0.3f32)
     if physics.voxel_collide.box_has_solid(srv.map.world, conquest_map.VOXEL_SIZE_M,
         math3d.Aabb(min: min, max: max)) {
-        return
+        return LOADOUT_SPAWN_BLOCKED
     }
     let _ = vehicles.exit_seat(mut srv.battlefield, int.truncate(slot))
     srv.rules.combatants.life_state[slot] = game_rules.LIFE_DEAD
@@ -1177,6 +1207,39 @@ fn handle_loadout(mut srv: MatchServer, slot: u64) {
     srv.peer_vel_y[slot] = 0.0f32
     srv.peer_vel_z[slot] = 0.0f32
     srv.peer_deploy_seq[slot] = int.wrapping_add(srv.peer_deploy_seq[slot], 1u8)
+    LOADOUT_ACCEPTED
+}
+
+fn handle_loadout(mut srv: MatchServer, slot: u64) {
+    let Some((req, request_id)) = decode_numbered_loadout_request(srv.open_plain) else {
+        return
+    }
+    if request_id == 0u16 {
+        let _ = apply_loadout(mut srv, slot, req)
+        return
+    }
+    let mut outcome = LoadoutResult(request_id, status: LOADOUT_INVALID, spawn_kind: req.spawn_kind,
+        spawn_target_id: req.spawn_target_id)
+    let mut replayed = false
+    if let Some(previous) = srv.peer_loadout[slot] {
+        let distance = int.wrapping_sub(request_id, previous.request_id)
+        if distance >= 32768u16 {
+            return
+        }
+        if distance == 0u16 {
+            outcome = previous
+            replayed = true
+        }
+    }
+    if !replayed {
+        outcome.status = apply_loadout(mut srv, slot, req)
+        srv.peer_loadout[slot] = Some(outcome)
+    }
+    let seq = next_aux_ch0_seq(mut srv)
+    let _ = queue_ch0_to_peer(mut srv, slot, netcode.types.ControlEvent(seq: seq,
+        kind: CH0_EV_LOADOUT_RESULT, flags: outcome.status, actor_id: int.truncate(slot),
+        target_id: outcome.spawn_target_id, param_a: int.widen(outcome.request_id),
+        param_b: int.widen(outcome.spawn_kind)), 0u8)
 }
 
 fn handle_sealed_client_packet(mut srv: MatchServer, peer: Addr, now_ns: u64) waits {
@@ -1465,6 +1528,42 @@ fn queue_ch0_to_active_peers(mut srv: MatchServer, ev: netcode.types.ControlEven
         }
     }
     queued
+}
+
+fn spawn_rpg_impact_rubble(mut srv: MatchServer, hit_point: math3d.Vec3, direction: math3d.Vec3,
+    material_id: u8) noalloc {
+    let away = math3d.vec3.scale(direction, -1.0f32)
+    let spawn = math3d.vec3.add(hit_point, math3d.vec3.scale(away, 0.40f32))
+    for i in 0u32 .. 8u32 {
+        let angle = (float.from_int(i) : f32) * (math3d.TAU / 8.0f32)
+        let (sin, cos) = std.float.sin_cos_f32(angle)
+        let radial = math3d.vec3.new(cos, 0.0f32, sin)
+        let pos = math3d.vec3.add(spawn, math3d.vec3.scale(radial, 0.32f32))
+        let vel = math3d.vec3.add(math3d.vec3.scale(away, 3.4f32),
+            math3d.vec3.new(cos * 2.8f32, 2.8f32 + sin * 0.9f32, sin * 2.8f32))
+        let _ = vehicles.spawn_rubble_cube(mut srv.battlefield.rubble, mut srv.battlefield.world,
+            pos, vel, material_id)
+    }
+    srv.stats.rubble_cubes_spawned += 8u64
+}
+
+fn shot_hit_head(cb: vehicles.CombatBridge, shot: vehicles.ShotOutcome, victim: u16) ->
+    bool noalloc {
+    let index: u64 = int.widen(shot.hit_tick & physics.ballistics.POSE_RING_MASK)
+    let pose_frame = view cb.ring.frames[index]
+    if pose_frame.tick != shot.hit_tick {
+        return false
+    }
+    let entity_id: u32 = int.widen(victim)
+    for i in 0u64 .. int.widen(pose_frame.count) {
+        let pose = pose_frame.poses[i]
+        if pose.active && pose.entity_id == entity_id {
+            if let HitCapsule(cap) = pose.shape {
+                return float.gt(cap.b.y, cap.a.y) && float.ge(shot.hit_point_m.y, cap.b.y)
+            }
+        }
+    }
+    false
 }
 
 fn emit_hit_damage_event(
@@ -2010,7 +2109,8 @@ fn finish_gameplay(mut srv: MatchServer, sim_now_ns: u64) -> HotTickReport {
         let wpn_id = srv.peer_pre_wpn[pid]
         let spec = game_rules.weapon_spec(wpn_id)
         let ox = srv.rules.combatants.px[pid]
-        let oy = srv.rules.combatants.py[pid] + PLAYER_EYE_HEIGHT_M
+        let oy = srv.rules.combatants.py[pid] + stance_eye_height_m(
+            srv.rules.combatants.stance[pid])
         let oz = srv.rules.combatants.pz[pid]
         let (dx, dy, dz) = yaw_pitch_to_look(srv.peer_yaw[pid], srv.peer_pitch[pid])
         if spec.carve.op != game_rules.CARVE_OP_NONE {
@@ -2036,6 +2136,9 @@ fn finish_gameplay(mut srv: MatchServer, sim_now_ns: u64) -> HotTickReport {
                 explosions_triggered += 1u32
                 if outcome.carved {
                     record_carve(mut srv, outcome.cmd)
+                    if wpn_id == game_rules.WPN_RPG7 {
+                        spawn_rpg_impact_rubble(mut srv, hit.point, ray.dir, hit.material_id)
+                    }
                 }
                 apply_explosion_splash(mut srv, pid, wpn_id, hit_pos, spec.carve.splash_radius_m)
                 broadcast_explosion(mut srv, pid16, wpn_id, hit_pos)
@@ -2063,8 +2166,9 @@ fn finish_gameplay(mut srv: MatchServer, sim_now_ns: u64) -> HotTickReport {
                     } else {
                         0.0f32
                     }
-                    emit_hit_damage_event(mut srv, pid16, vid16, wpn_id, shot.damage, false, false,
-                        bearing)
+                    let headshot = shot_hit_head(srv.combat_bridge, shot, vid16)
+                    emit_hit_damage_event(mut srv, pid16, vid16, wpn_id, shot.damage, headshot,
+                        false, bearing)
                 },
                 ShotVehicle(vslot_hit) => {
                     emit_hit_damage_event(mut srv, pid16, int.truncate(vslot_hit), wpn_id,
@@ -2501,7 +2605,11 @@ fn finish_gameplay(mut srv: MatchServer, sim_now_ns: u64) -> HotTickReport {
                 0u16
             },
             vehicle_id: vid,
-            seat_idx: seat_idx,
+            seat_idx: if vid == 0u16 {
+                pack_own_weapon_identity(game_rules.active_weapon_id(srv.rules.weapons, pid))
+            } else {
+                seat_idx
+            },
             health: hp_u8,
             ammo: game_rules.active_weapon_mag(srv.rules.weapons, pid),
             fire_cooldown_ticks: cd_u8,
