@@ -1,0 +1,1245 @@
+pub const RIG_SOLDIER_SLOTS: u64 = 254u64
+
+pub const RIG_FOOT_IK_SLOTS: u64 = 24u64
+
+const RIG_VEHICLE_SLOTS: u64 = 8u64
+
+const SOLDIER_WALK_CYCLE_M: f32 = 1.50f32
+
+const ANIM_TAU: f32 = 6.28318530718f32
+
+const ANIM_EPS: f32 = 0.0001f32
+
+pub type AnimatedRigPose: cross {
+    mesh_id: u32,
+    root: PoseJoint,
+    joints: Inline[JointMotion, 16],
+    aux: Inline[f32, 4],
+}
+
+fn anim_clamp(value: f32, low: f32, high: f32) -> f32 noalloc {
+    std.float.clamp_f32(value, low, high)
+}
+
+fn anim_saturate(value: f32) -> f32 noalloc {
+    anim_clamp(value, 0.0f32, 1.0f32)
+}
+
+fn anim_smooth(value: f32) -> f32 noalloc {
+    let t = anim_saturate(value)
+    t * t * (3.0f32 - 2.0f32 * t)
+}
+
+fn anim_ramp(value: f32, start: f32, end: f32) -> f32 noalloc {
+    anim_smooth((value - start) / (end - start))
+}
+
+fn anim_wrap(angle: f32) -> f32 noalloc {
+    angle - ANIM_TAU * float.floor((angle + math3d.PI) / ANIM_TAU)
+}
+
+fn anim_filter(dt: f32, seconds: f32) -> f32 noalloc {
+    1.0f32 - std.float.exp_f32(-dt / seconds)
+}
+
+fn anim_flat(value: math3d.Vec3) -> math3d.Vec3 noalloc {
+    point(value.x, 0.0f32, value.z)
+}
+
+fn anim_neg_z() -> math3d.Vec3 noalloc {
+    point(0.0f32, 0.0f32, -1.0f32)
+}
+
+// The pinned math3d rotation constructors do not expose noalloc.
+fn anim_rot_x(angle: f32) -> math3d.Quat noalloc {
+    let (s, c) = std.float.sin_cos_f32(angle * 0.5f32)
+    math3d.quat.new(s, 0.0f32, 0.0f32, c)
+}
+
+fn anim_rot_y(angle: f32) -> math3d.Quat noalloc {
+    let (s, c) = std.float.sin_cos_f32(angle * 0.5f32)
+    math3d.quat.new(0.0f32, s, 0.0f32, c)
+}
+
+fn anim_rot_z(angle: f32) -> math3d.Quat noalloc {
+    let (s, c) = std.float.sin_cos_f32(angle * 0.5f32)
+    math3d.quat.new(0.0f32, 0.0f32, s, c)
+}
+
+fn anim_turn_between(from: math3d.Vec3, to: math3d.Vec3) -> math3d.Quat noalloc {
+    let dot = math3d.vec3.dot(from, to)
+    if float.lt(dot, -0.99999f32) {
+        let axis = if float.lt(float.abs(from.x), 0.8f32) {
+            math3d.vec3.unit_x()
+        } else {
+            math3d.vec3.unit_y()
+        }
+        let v = math3d.vec3.normalize(math3d.vec3.cross(from, axis))
+        return math3d.quat.new(v.x, v.y, v.z, 0.0f32)
+    }
+    let v = math3d.vec3.cross(from, to)
+    math3d.quat.normalize(math3d.quat.new(v.x, v.y, v.z, 1.0f32 + dot))
+}
+
+fn anim_rigid(position: math3d.Vec3, rotation: math3d.Quat, origin: math3d.Vec3) ->
+    PoseJoint noalloc {
+    rig_affine(math3d.mat4.from_trs(math3d.vec3.sub(position, origin), rotation, math3d.vec3.one()))
+}
+
+fn anim_pose(mesh_id: u32, position: math3d.Vec3, rotation: math3d.Quat, origin: math3d.Vec3) ->
+    AnimatedRigPose noalloc {
+    AnimatedRigPose(mesh_id: mesh_id, root: anim_rigid(position, rotation, origin),
+        joints: [rest_joint_motion(); 16], aux: [0.0f32; 4])
+}
+
+// Sequence numbers share the sender's wrapping counter. A replayed older edge cannot fire again.
+fn anim_new_edge(last: Option[u32], event: Option[u32]) -> bool noalloc {
+    let Some(seq) = event else {
+        return false
+    }
+    let Some(previous) = last else {
+        return true
+    }
+    let delta = int.wrapping_sub(seq, previous)
+    delta != 0u32 && delta < 0x80000000u32
+}
+
+pub type SoldierSeatPose: cross {
+    position: math3d.Vec3,
+    rotation: math3d.Quat,
+}
+
+pub type SoldierAnimSample: cross {
+    slot: u64,
+    entity_id: u32,
+    // Changes on session reset or a new spawn lifetime, including slot reuse with the same entity ID.
+    generation: u64,
+    time_s: f64,
+    position: math3d.Vec3,
+    yaw: f32,
+    pitch: f32,
+    aim: f32,
+    class_id: u8,
+    stance: u8,
+    life_state: u8,
+    seated: bool,
+    seat: Option[SoldierSeatPose],
+    visible: bool,
+}
+
+fn anim_has_seat(seat: Option[SoldierSeatPose]) -> bool noalloc {
+    if let Some(_) = seat {
+        true
+    } else {
+        false
+    }
+}
+
+pub fn remote_soldier_anim_sample(remote: client_core.RemoteRender, slot: u64, generation: u64,
+    tick_hz: u32, aim: f32, seat: Option[SoldierSeatPose], visible: bool) ->
+    SoldierAnimSample noalloc {
+    let hz: f64 = float.from_int(order.max(tick_hz, 1u32))
+    let tick: f64 = float.from_int(remote.base_tick)
+    let frac: f64 = float.from_int(remote.frac)
+    SoldierAnimSample(slot: slot, entity_id: int.widen(remote.entity_id), generation: generation,
+        time_s: (tick + frac / 255.0) / hz, position: point(remote.x, remote.y, remote.z),
+        yaw: yaw_q16_to_rad(remote.yaw_q16), pitch: pitch_q16_to_rad(remote.pitch_q16), aim: aim,
+        class_id: remote.class_id, stance: remote.stance, life_state: remote.life_state,
+        seated: remote.vehicle_id != 0u16 || anim_has_seat(seat), seat: seat, visible: visible)
+}
+
+pub opaque type SoldierAnimState {
+    valid: bool,
+    entity_id: u32,
+    generation: u64,
+    time_s: f64,
+    position: math3d.Vec3,
+    yaw: f32,
+    speed: f32,
+    yaw_rate: f32,
+    phase: f32,
+    life_state: u8,
+    planted: Inline[Option[math3d.Vec3], 2],
+}
+
+pub type SoldierFootProbes: cross {
+    slot: u64,
+    // Bounded downward rays from these world positions, in left/right order.
+    origins: Inline[math3d.Vec3, 2],
+    max_drop_m: f32,
+}
+
+pub type SoldierGroundHeights: cross {
+    // World Y at the corresponding probe hit. None means the ray missed.
+    feet: Inline[Option[f32], 2],
+}
+
+type SoldierIkCandidate {
+    slot: u64,
+    distance_sq: f32,
+}
+
+pub opaque type SoldierAnimPool {
+    states: Inline[SoldierAnimState, 254],
+    ik: Inline[SoldierIkCandidate, 24],
+    rank: Inline[u8, 254],
+    ik_count: u64,
+}
+
+fn empty_soldier_anim_state() -> SoldierAnimState noalloc {
+    SoldierAnimState(valid: false, entity_id: 0u32, generation: 0u64, time_s: 0.0,
+        position: math3d.vec3.zero(), yaw: 0.0f32, speed: 0.0f32, yaw_rate: 0.0f32, phase: 0.0f32,
+        life_state: game_rules.LIFE_DEAD, planted: [None; 2])
+}
+
+pub fn new_soldier_anim_pool() -> SoldierAnimPool noalloc {
+    SoldierAnimPool(states: [empty_soldier_anim_state(); 254],
+        ik: [SoldierIkCandidate(slot: 0u64, distance_sq: 0.0f32); 24], rank: [24u8; 254],
+        ik_count: 0u64)
+}
+
+fn reset_soldier_sample(sample: SoldierAnimSample) -> SoldierAnimState noalloc {
+    let offset: f32 = float.from_int(int.wrapping_mul(sample.entity_id, 2654435761u32) >> 16u32)
+    SoldierAnimState(valid: true, entity_id: sample.entity_id, generation: sample.generation,
+        time_s: sample.time_s, position: sample.position, yaw: sample.yaw, speed: 0.0f32,
+        yaw_rate: 0.0f32, phase: offset * (ANIM_TAU / 65536.0f32), life_state: sample.life_state,
+        planted: [None; 2])
+}
+
+fn advance_soldier(mut state: SoldierAnimState, sample: SoldierAnimSample) noalloc {
+    if !state.valid || state.entity_id != sample.entity_id || state.generation !=
+        sample.generation || (state.life_state != game_rules.LIFE_ALIVE && sample.life_state ==
+        game_rules.LIFE_ALIVE) {
+        state = reset_soldier_sample(sample)
+        return
+    }
+    state.life_state = sample.life_state
+    let dt: f32 = float.narrow(sample.time_s - state.time_s)
+    if !float.gt(dt, 0.0f32) {
+        return
+    }
+    let delta = math3d.vec3.sub(sample.position, state.position)
+    if float.gt(math3d.vec3.length_squared(delta), 9.0f32) {
+        state = reset_soldier_sample(sample)
+        return
+    }
+    let distance = math3d.vec3.length(anim_flat(delta))
+    if float.ge(distance, SOLDIER_WALK_CYCLE_M * 0.5f32) {
+        state.planted = [None; 2]
+    }
+    let rate = anim_wrap(sample.yaw - state.yaw) / dt
+    let alpha = anim_filter(dt, 0.09f32)
+    state.speed += (distance / dt - state.speed) * alpha
+    state.yaw_rate += (rate - state.yaw_rate) * alpha
+    state.phase = anim_wrap(state.phase + distance * (ANIM_TAU / SOLDIER_WALK_CYCLE_M))
+    state.time_s = sample.time_s
+    state.position = sample.position
+    state.yaw = sample.yaw
+}
+
+fn soldier_ik_eligible(sample: SoldierAnimSample) -> bool noalloc {
+    sample.visible && sample.life_state == game_rules.LIFE_ALIVE && !sample.seated &&
+        !anim_has_seat(sample.seat) && sample.stance != game_rules.STANCE_PRONE
+}
+
+fn insert_soldier_ik(mut pool: SoldierAnimPool, slot: u64, distance_sq: f32) noalloc {
+    let mut at = pool.ik_count
+    for i in 0u64 .. pool.ik_count {
+        let entry = pool.ik[i]
+        if float.lt(distance_sq, entry.distance_sq) || (float.eq(distance_sq, entry.distance_sq) &&
+            slot < entry.slot) {
+            at = i
+            break
+        }
+    }
+    if at == RIG_FOOT_IK_SLOTS {
+        return
+    }
+    pool.ik_count = order.min(pool.ik_count + 1u64, RIG_FOOT_IK_SLOTS)
+    let mut i = pool.ik_count - 1u64
+    while i > at {
+        pool.ik[i] = pool.ik[i - 1u64]
+        i -= 1u64
+    }
+    pool.ik[at] = SoldierIkCandidate(slot: slot, distance_sq: distance_sq)
+}
+
+// Supply at most one sample per stable slot. Build the ground query list after this pass.
+pub fn prepare_soldier_animation(mut pool: SoldierAnimPool, samples: List[SoldierAnimSample],
+    eye: math3d.Vec3) noalloc {
+    pool.ik_count = 0u64
+    for i in 0u64 .. list.len(samples) {
+        let sample = samples[i]
+        if sample.slot >= RIG_SOLDIER_SLOTS {
+            continue
+        }
+        advance_soldier(mut pool.states[sample.slot], sample)
+        if soldier_ik_eligible(sample) {
+            let d2 = math3d.vec3.length_squared(
+                math3d.vec3.sub(pool.states[sample.slot].position, eye))
+            if float.le(d2, 225.0f32) {
+                insert_soldier_ik(mut pool, sample.slot, d2)
+            }
+        }
+    }
+    pool.rank = [24u8; 254]
+    for i in 0u64 .. pool.ik_count {
+        pool.rank[pool.ik[i].slot] = int.narrow(i)
+    }
+    for i in 0u64 .. RIG_SOLDIER_SLOTS {
+        if pool.rank[i] == 24u8 {
+            pool.states[i].planted = [None; 2]
+        }
+    }
+}
+
+pub fn soldier_foot_probe_count(pool: SoldierAnimPool) -> u64 noalloc {
+    pool.ik_count
+}
+
+fn soldier_heading(yaw: f32) -> math3d.Quat noalloc {
+    anim_rot_y(-math3d.FRAC_PI_2 - yaw)
+}
+
+fn gait_step(wave: f32) -> f32 noalloc {
+    wave / float.sqrt(0.5f32 + 0.5f32 * wave * wave)
+}
+
+pub fn soldier_foot_probes(pool: SoldierAnimPool, rank: u64) -> Option[SoldierFootProbes] noalloc {
+    if rank >= pool.ik_count {
+        return None
+    }
+    let slot = pool.ik[rank].slot
+    let state = pool.states[slot]
+    let rotation = soldier_heading(state.yaw)
+    let swing = SOLDIER_WALK_CYCLE_M * 0.25f32 * gait_step(std.float.sin_f32(state.phase)) *
+        anim_saturate(state.speed / 0.35f32)
+    let mut origins: Inline[math3d.Vec3, 2] = [math3d.vec3.zero(); 2]
+    for foot in 0u64 .. 2u64 {
+        let side = if foot == 0u64 {
+            -1.0f32
+        } else {
+            1.0f32
+        }
+        let step = point(side * 0.112f32, 0.42f32, side * swing)
+        origins[foot] = math3d.vec3.add(state.position, math3d.quat.rotate_vec3(rotation, step))
+    }
+    Some(SoldierFootProbes(slot: slot, origins: origins, max_drop_m: 0.90f32))
+}
+
+type AnimLimb {
+    upper: math3d.Quat,
+    lower: math3d.Quat,
+}
+
+// The pole is a bend direction in parent space. Both segment lengths come from the rig pivots.
+fn anim_two_bone(target: math3d.Vec3, pole: math3d.Vec3, a: f32, b: f32) -> AnimLimb noalloc {
+    let raw_distance = math3d.vec3.length(target)
+    let down = point(0.0f32, -1.0f32, 0.0f32)
+    let axis = if float.gt(raw_distance, ANIM_EPS) {
+        math3d.vec3.scale(target, 1.0f32 / raw_distance)
+    } else {
+        down
+    }
+    let d = anim_clamp(raw_distance, float.abs(a - b) + ANIM_EPS, a + b - ANIM_EPS)
+    let dot = math3d.vec3.dot(pole, axis)
+    let bend = if float.lt(float.abs(dot), 0.999f32) {
+        pole
+    } else {
+        math3d.vec3.unit_x()
+    }
+    let perp = math3d.vec3.normalize(
+        math3d.vec3.sub(bend, math3d.vec3.scale(axis, math3d.vec3.dot(bend, axis))))
+    let along = (a * a + d * d - b * b) / (2.0f32 * d)
+    let offset = float.sqrt(std.float.max_f32(0.0f32, a * a - along * along))
+    let knee = math3d.vec3.add(math3d.vec3.scale(axis, along), math3d.vec3.scale(perp, offset))
+    let ankle = math3d.vec3.scale(axis, d)
+    let upper = anim_turn_between(down, math3d.vec3.normalize(knee))
+    let lower = anim_turn_between(down, math3d.vec3.normalize(math3d.vec3.sub(ankle, knee)))
+    AnimLimb(upper: upper, lower: math3d.quat.mul(math3d.quat.conjugate(upper), lower))
+}
+
+fn pose_soldier_arm(mut joints: Inline[JointMotion, 16], catalog: RigCatalog, model: RigModel,
+    arm: u64, aim: f32, pitch: f32, swing: f32, fold: f32) noalloc {
+    let first: u64 = int.widen(model.first_joint)
+    let shoulder = catalog.joints[first + arm]
+    let base = anim_rot_x(swing + fold)
+    if float.le(aim, 0.0f32) {
+        joints[arm].rotation = base
+        joints[arm + 1u64].rotation = anim_rot_x(-0.15f32 - fold * 0.6f32)
+        return
+    }
+    let left = arm == 4u64
+    let x = if left {
+        -0.075f32
+    } else {
+        0.085f32
+    }
+    let forward = if left {
+        -0.48f32
+    } else {
+        -0.30f32
+    }
+    let grip = math3d.quat.rotate_vec3(anim_rot_x(pitch), point(x, 0.02f32, forward))
+    let limb = anim_two_bone(math3d.vec3.sub(grip, shoulder.pivot), point(0.0f32, -1.0f32, 0.0f32),
+        -catalog.joints[first + arm + 1u64].pivot.y, -catalog.joints[first + arm + 2u64].pivot.y)
+    let aim_rotation = math3d.quat.mul(math3d.quat.conjugate(shoulder.rest_rot), limb.upper)
+    joints[arm].rotation = math3d.quat.nlerp(base, aim_rotation, aim)
+    joints[arm + 1u64].rotation = math3d.quat.nlerp(anim_rot_x(-0.15f32), limb.lower, aim)
+}
+
+type SoldierLegPose {
+    hip: f32,
+    knee: f32,
+    support: bool,
+}
+
+fn pose_soldier_leg(mut joints: Inline[JointMotion, 16], mut plant: Option[math3d.Vec3],
+    leg: SoldierLegPose, index: u64, model: RigModel, catalog: RigCatalog,
+    pelvis_world: math3d.Vec3, pelvis_rotation: math3d.Quat, probe: Option[math3d.Vec3]) noalloc {
+    let base_hip = anim_rot_x(leg.hip)
+    let base_knee = anim_rot_x(leg.knee)
+    let mut hip = base_hip
+    let mut knee = base_knee
+    if !leg.support {
+        plant = None
+    } else {
+        match plant {
+            None => {
+                plant = probe
+            },
+            Some(_) => {},
+        }
+    }
+    if let Some(target) = plant {
+        let first: u64 = int.widen(model.first_joint)
+        let a = -catalog.joints[first + index + 1u64].pivot.y
+        let b = -catalog.joints[first + index + 2u64].pivot.y
+        let local = math3d.quat.rotate_vec3(math3d.quat.conjugate(pelvis_rotation),
+            math3d.vec3.sub(target, pelvis_world))
+        let delta = math3d.vec3.sub(local, catalog.joints[first + index].pivot)
+        // Keep a reachable contact exact. Fade to gait over the first 15 cm of overextension.
+        let reach = a + b - ANIM_EPS
+        let weight = 1.0f32 - anim_ramp(math3d.vec3.length(delta), reach, reach + 0.15f32)
+        if float.gt(weight, 0.0f32) {
+            let limb = anim_two_bone(delta, anim_neg_z(), a, b)
+            hip = math3d.quat.nlerp(base_hip, limb.upper, weight)
+            knee = math3d.quat.nlerp(base_knee, limb.lower, weight)
+        }
+    }
+    joints[index].rotation = hip
+    joints[index + 1u64].rotation = knee
+    joints[index + 2u64].rotation = math3d.quat.conjugate(math3d.quat.mul(hip, knee))
+}
+
+pub fn soldier_animation_pose(mut pool: SoldierAnimPool, catalog: RigCatalog,
+    sample: SoldierAnimSample, ground: Inline[SoldierGroundHeights, 24], origin: math3d.Vec3) ->
+    Option[AnimatedRigPose] noalloc {
+    if sample.slot >= RIG_SOLDIER_SLOTS || sample.life_state == game_rules.LIFE_DEAD {
+        return None
+    }
+    let mesh = rig_soldier_model(sample.class_id)?
+    let model = rig_model(catalog, mesh)?
+    let state = pool.states[sample.slot]
+    if !state.valid || state.entity_id != sample.entity_id || state.generation !=
+        sample.generation {
+        return None
+    }
+    let downed = sample.life_state == game_rules.LIFE_DOWNED
+    let prone = sample.stance == game_rules.STANCE_PRONE
+    let crouch = sample.stance == game_rules.STANCE_CROUCH
+    let seated = sample.seated || anim_has_seat(sample.seat)
+    let walking = !seated && !downed && !prone
+    let amplitude = if walking {
+        anim_saturate(0.30f32 * float.sqrt(state.speed))
+    } else {
+        0.0f32
+    }
+    let (wave, stride) = std.float.sin_cos_f32(state.phase)
+    let step = gait_step(wave)
+    let bob = 0.025f32 * amplitude * wave * wave
+    let rank: u64 = int.widen(pool.rank[sample.slot])
+    let has_ik = walking && sample.visible && rank < pool.ik_count
+    let height = if downed {
+        -0.77f32
+    } else if prone {
+        -0.64f32
+    } else if crouch {
+        -0.29f32 + bob
+    } else {
+        // Leave enough bend in the authored straight leg to carry a planted stride.
+        -0.16f32 * anim_saturate(amplitude * 4.0f32) + bob
+    }
+    let pelvis_pitch = if downed {
+        1.50f32
+    } else if prone {
+        -math3d.FRAC_PI_2
+    } else {
+        0.0f32
+    }
+    let pelvis = anim_rot_x(pelvis_pitch)
+    let mut rotation = soldier_heading(state.yaw)
+    let mut position = state.position
+    if let Some(seat) = sample.seat {
+        rotation = seat.rotation
+        position = seat.position
+    }
+    let first: u64 = int.widen(model.first_joint)
+    let pelvis_pivot = catalog.joints[first].pivot
+    let offset = if seated {
+        math3d.vec3.scale(pelvis_pivot, -1.0f32)
+    } else {
+        point(0.0f32, height, 0.0f32)
+    }
+    position = math3d.vec3.add(position, math3d.quat.rotate_vec3(rotation, offset))
+    let mut pose = anim_pose(mesh, position, rotation, origin)
+    pose.joints[0].rotation = pelvis
+    let bank = if walking {
+        anim_clamp(-state.yaw_rate * 0.035f32, -0.12f32, 0.12f32)
+    } else {
+        0.0f32
+    }
+    let aim = if downed {
+        0.0f32
+    } else {
+        anim_saturate(sample.aim)
+    }
+    let pitch = anim_clamp(sample.pitch, -1.4f32, 1.4f32)
+    let chest_pitch = 0.35f32 * pitch * aim + if crouch && walking {
+        -0.16f32
+    } else {
+        0.0f32
+    }
+    pose.joints[1].rotation = math3d.quat.mul(anim_rot_z(bank), anim_rot_x(chest_pitch))
+    pose.joints[2].rotation = anim_rot_x(0.45f32 * pitch * aim)
+    let fold = if downed {
+        0.8f32
+    } else if prone {
+        0.48f32
+    } else {
+        0.0f32
+    }
+    let pelvis_world = math3d.vec3.add(position, math3d.quat.rotate_vec3(rotation, pelvis_pivot))
+    let pelvis_rotation = math3d.quat.mul(rotation, pelvis)
+    for foot in 0u64 .. 2u64 {
+        let side = if foot == 0u64 {
+            1.0f32
+        } else {
+            -1.0f32
+        }
+        let support = has_ik && (float.lt(side * stride, 0.0f32) || float.lt(state.speed, 0.06f32))
+        let mut target: Option[math3d.Vec3] = None
+        if support {
+            if let Some(heights) = soldier_foot_probes(pool, rank) {
+                if let Some(y) = ground[rank].feet[foot] {
+                    let hit = heights.origins[foot]
+                    if std.float.is_finite_f32(y) && float.le(y, hit.y) && float.ge(y, hit.y -
+                        heights.max_drop_m) {
+                        target = Some(point(hit.x, y + 0.09f32, hit.z))
+                    }
+                }
+            }
+        }
+        let (hip, knee) = if seated {
+            (1.45f32, -1.5f32)
+        } else if downed {
+            (0.32f32 + 0.16f32 * side, -1.35f32)
+        } else if prone {
+            (0.05f32 * side, -0.24f32)
+        } else {
+            let crouch_hip = if crouch {
+                0.72f32
+            } else {
+                0.0f32
+            }
+            let crouch_knee = if crouch {
+                -1.16f32
+            } else {
+                0.0f32
+            }
+            (crouch_hip + side * step * 0.52f32 * amplitude, crouch_knee - std.float.max_f32(0.0f32,
+                side * stride) * 0.85f32 * amplitude)
+        }
+        pose_soldier_arm(mut pose.joints, catalog, model, 4u64 + foot * 6u64, aim, pitch -
+            chest_pitch, -side * step * 0.28f32 * amplitude, fold)
+        pose_soldier_leg(mut pose.joints, mut pool.states[sample.slot].planted[foot],
+            SoldierLegPose(hip: hip, knee: knee, support: support), 7u64 + foot * 6u64, model,
+            catalog, pelvis_world, pelvis_rotation, target)
+    }
+    Some(pose)
+}
+
+pub const HELD_NEAR_PLANE_M: f32 = 0.035f32
+
+const HELD_HAND_BLEND_S: f32 = 0.08f32
+
+pub type HeldAnimInput: cross {
+    generation: u64,
+    weapon_id: u8,
+    class_id: u8,
+    dt_s: f32,
+    remaining_reload_ticks: u16,
+    tactical_reload: bool,
+    ads_blend: f32,
+    // Predicted camera/aim recoil, in radians. Supply zero for axes the view already inherited.
+    base_pitch: f32,
+    base_yaw: f32,
+    look_yaw_delta: f32,
+    look_pitch_delta: f32,
+    speed_mps: f32,
+    shot_sequence: Option[u32],
+    // Normalized RPG raise, grenade throw or C4 placement progress.
+    equipment_action: f32,
+    // Lower the model when the caller's camera-to-wall query reports an obstruction.
+    wall_obstruction: f32,
+}
+
+type HeldSpring {
+    displacement: f32,
+    velocity: f32,
+}
+
+pub opaque type HeldAnimState {
+    generation: u64,
+    mesh: Option[u32],
+    shot_sequence: Option[u32],
+    recoil_z: HeldSpring,
+    recoil_pitch: HeldSpring,
+    flash_left: f32,
+    sway_yaw: f32,
+    sway_roll: f32,
+    bob_phase: f32,
+    was_reloading: bool,
+    blend_left: f32,
+    hands_view: Inline[math3d.Vec3, 2],
+    blend_from_view: Inline[math3d.Vec3, 2],
+}
+
+pub type AnimatedHeldPose: cross {
+    pose: AnimatedRigPose,
+    hand_offsets: Inline[math3d.Vec3, 2],
+    // Accepted firearm edge for the caller's muzzle and ejection event journal.
+    firearm_shot: bool,
+}
+
+pub fn new_held_anim_state() -> HeldAnimState noalloc {
+    let rest = HeldSpring(displacement: 0.0f32, velocity: 0.0f32)
+    HeldAnimState(generation: 0u64, mesh: None, shot_sequence: None, recoil_z: rest,
+        recoil_pitch: rest, flash_left: 0.0f32, sway_yaw: 0.0f32, sway_roll: 0.0f32,
+        bob_phase: 0.0f32, was_reloading: false, blend_left: 0.0f32,
+        hands_view: [math3d.vec3.zero(); 2], blend_from_view: [math3d.vec3.zero(); 2])
+}
+
+fn held_spring_step(mut spring: HeldSpring, impulse: f32, cap: f32, dt: f32) noalloc {
+    let omega = 26.0f32
+    let v = spring.velocity + impulse
+    let x = spring.displacement
+    let b = v + omega * x
+    let decay = std.float.exp_f32(-omega * dt)
+    let next = (x + b * dt) * decay
+    spring.displacement = anim_clamp(next, -cap, cap)
+    spring.velocity = (v - omega * b * dt) * decay
+    if float.gt(float.abs(next), cap) && float.gt(spring.velocity * next, 0.0f32) {
+        spring.velocity = 0.0f32
+    }
+}
+
+// Socket points are authored in joint space. Walk the parent chain up to model space.
+fn held_rest_socket(catalog: RigCatalog, model: RigModel, anchor: RigSocket) ->
+    math3d.Vec3 noalloc {
+    let first: u64 = int.widen(model.first_joint)
+    let mut at = anchor.joint_id
+    let mut pos = anchor.point
+    while at != RIG_NO_PARENT {
+        let spec = catalog.joints[first + int.widen(at)]
+        pos = math3d.vec3.add(spec.pivot, math3d.quat.rotate_vec3(spec.rest_rot, pos))
+        at = spec.parent
+    }
+    pos
+}
+
+pub opaque type HeldReloadTiming {
+    ticks: Inline[u16, 48],
+}
+
+// Build when the active tick rate changes. Both durations match the gameplay reload rule.
+pub fn new_held_reload_timing(tick_hz: u32) -> HeldReloadTiming {
+    let mut timing = HeldReloadTiming(ticks: [1u16; 48])
+    for class_index in 0u64 .. 4u64 {
+        let stats = game_rules.class_spec(int.narrow(class_index))
+        for weapon_index in 0u64 .. 6u64 {
+            let spec = game_rules.weapon_spec(int.narrow(weapon_index))
+            let at = class_index * 12u64 + weapon_index * 2u64
+            timing.ticks[at] = game_rules.seconds_to_ticks(spec.empty_reload_s /
+                stats.reload_speed_mult, tick_hz)
+            timing.ticks[at + 1u64] = game_rules.seconds_to_ticks(spec.tactical_reload_s /
+                stats.reload_speed_mult, tick_hz)
+        }
+    }
+    timing
+}
+
+pub fn held_reload_ticks(timing: HeldReloadTiming, weapon_id: u8, class_id: u8, tactical: bool) ->
+    Option[u16] noalloc {
+    if weapon_id > game_rules.WPN_SIDEARM || class_id >= game_rules.CLASS_COUNT {
+        return None
+    }
+    let weapon_index: u64 = int.widen(weapon_id)
+    let class_index: u64 = int.widen(class_id)
+    let at = class_index * 12u64 + weapon_index * 2u64
+    Some(timing.ticks[if tactical {
+        at + 1u64
+    } else {
+        at
+    }])
+}
+
+type HeldReloadPose {
+    tilt: f32,
+    support: f32,
+    mag: JointMotion,
+    action: JointMotion,
+}
+
+fn held_reload_pose(mesh: u32, phase: f32, recoil: f32) -> HeldReloadPose noalloc {
+    let dip = anim_ramp(phase, 0.0f32, 0.20f32) * (1.0f32 - anim_ramp(phase, 0.78f32, 1.0f32))
+    let release = anim_ramp(phase, 0.20f32, 0.45f32)
+    let insert = anim_ramp(phase, 0.45f32, 0.78f32)
+    let travel = release * (1.0f32 - insert)
+    let mag_twist = travel * (0.32f32 - 0.56f32 * insert)
+    let mag = JointMotion(rotation: anim_rot_z(mag_twist), slide: travel * 0.18f32)
+    let mut action = rest_joint_motion()
+    if mesh == RIG_LMG {
+        action.rotation = anim_rot_x(dip * 0.82f32)
+    } else if mesh == RIG_SIDEARM {
+        let rack = anim_ramp(phase, 0.66f32, 0.78f32) * (1.0f32 - anim_ramp(phase, 0.78f32,
+            0.90f32))
+        action.slide = std.float.max_f32(0.045f32 * rack, 0.030f32 * anim_saturate(recoil /
+            0.03f32))
+    }
+    HeldReloadPose(tilt: dip,
+        support: anim_ramp(phase, 0.20f32, 0.34f32) * (1.0f32 - anim_ramp(phase, 0.78f32, 1.0f32)),
+        mag: mag, action: action)
+}
+
+pub fn held_animation_pose(mut state: HeldAnimState, catalog: RigCatalog, timing: HeldReloadTiming,
+    input: HeldAnimInput) -> Option[AnimatedHeldPose] noalloc {
+    let mesh = rig_held_model(input.weapon_id)?
+    let model = rig_model(catalog, mesh)?
+    let right_socket = model.sockets.right_grip?
+    let left_socket = model.sockets.left_grip?
+    let first: u64 = int.widen(model.first_joint)
+    let firearm = mesh <= RIG_SIDEARM
+    let reloading = firearm && input.remaining_reload_ticks > 0u16
+    let dt = std.float.max_f32(input.dt_s, 0.0f32)
+    if state.generation != input.generation {
+        state = new_held_anim_state()
+        state.generation = input.generation
+    }
+    let switched = state.mesh != Some(mesh)
+    if let Some(_) = state.mesh {
+        if switched || (state.was_reloading && !reloading) {
+            state.blend_from_view = state.hands_view
+            state.blend_left = HELD_HAND_BLEND_S
+        }
+    }
+    if switched {
+        let rest = HeldSpring(displacement: 0.0f32, velocity: 0.0f32)
+        state.recoil_z = rest
+        state.recoil_pitch = rest
+        state.flash_left = 0.0f32
+    }
+    state.mesh = Some(mesh)
+    state.was_reloading = reloading
+    let edge = anim_new_edge(state.shot_sequence, input.shot_sequence)
+    if edge {
+        state.shot_sequence = input.shot_sequence
+    }
+    let shot = edge && firearm
+    let (kick_z, kick_pitch) = if shot {
+        (2.0f32, 4.0f32)
+    } else {
+        (0.0f32, 0.0f32)
+    }
+    held_spring_step(mut state.recoil_z, kick_z, 0.055f32, dt)
+    held_spring_step(mut state.recoil_pitch, kick_pitch, 0.11f32, dt)
+    state.flash_left = if shot {
+        0.065f32
+    } else {
+        std.float.max_f32(0.0f32, state.flash_left - dt)
+    }
+    let ads = anim_smooth(input.ads_blend)
+    let hip = point(0.22f32, -0.20f32, -0.45f32)
+    let mut position = hip
+    let mut ads_rotation = math3d.quat.identity()
+    if let Some(rear_socket) = model.sockets.rear_sight {
+        if let Some(front_socket) = model.sockets.front_post {
+            let rear = held_rest_socket(catalog, model, rear_socket)
+            let front = held_rest_socket(catalog, model, front_socket)
+            let sight_direction = math3d.vec3.normalize(math3d.vec3.sub(front, rear))
+            let aim_rotation = anim_turn_between(sight_direction, anim_neg_z())
+            let aim_position = math3d.vec3.sub(point(0.0f32, 0.0f32, -0.18f32),
+                math3d.quat.rotate_vec3(aim_rotation, rear))
+            position = math3d.vec3.lerp(hip, aim_position, ads)
+            ads_rotation = math3d.quat.nlerp(ads_rotation, aim_rotation, ads)
+        }
+    }
+    let sway_limit = math3d.PI / 120.0f32
+    let alpha = anim_filter(dt, 0.055f32)
+    let yaw_target = anim_clamp(-2.0f32 * input.look_yaw_delta, -sway_limit, sway_limit)
+    let roll_target = anim_clamp(-1.6f32 * input.look_yaw_delta - 0.5f32 * input.look_pitch_delta,
+        -sway_limit, sway_limit)
+    state.sway_yaw += (yaw_target - state.sway_yaw) * alpha
+    state.sway_roll += (roll_target - state.sway_roll) * alpha
+    let speed = std.float.max_f32(0.0f32, input.speed_mps)
+    state.bob_phase = anim_wrap(state.bob_phase + speed * dt * (ANIM_TAU / 1.50f32))
+    let (s, c) = std.float.sin_cos_f32(state.bob_phase)
+    let bob = 0.012f32 * anim_saturate(speed / 5.0f32) * (1.0f32 - 0.85f32 * ads)
+    // At full ADS, bob along the sight ray.
+    let bob_offset = point(c * bob * (1.0f32 - ads), s * bob * (1.0f32 - ads), s * bob * ads)
+    position = math3d.vec3.add(position, bob_offset)
+    let reload_phase = if reloading {
+        let duration: f32 = float.from_int(
+            held_reload_ticks(timing, input.weapon_id, input.class_id, input.tactical_reload)?)
+        1.0f32 - anim_saturate((float.from_int(input.remaining_reload_ticks) : f32) / duration)
+    } else {
+        0.0f32
+    }
+    let reload = held_reload_pose(mesh, reload_phase, state.recoil_z.displacement)
+    let wall = anim_smooth(input.wall_obstruction)
+    let mut pitch = input.base_pitch + state.recoil_pitch.displacement - 0.36f32 * reload.tilt -
+        0.50f32 * wall
+    let mut roll = state.sway_roll * (1.0f32 - ads) + 0.51f32 * reload.tilt + 0.25f32 * wall
+    position = math3d.vec3.add(position, point(-0.09f32 * reload.tilt, -0.12f32 * reload.tilt -
+        0.17f32 * wall, 0.01f32 * wall))
+    let action = anim_saturate(input.equipment_action)
+    let mut action_joint = reload.action
+    if mesh == RIG_RPG7 {
+        let raise = anim_smooth(action)
+        pitch += 0.32f32 * raise
+        roll -= 0.18f32 * (1.0f32 - raise)
+        position = math3d.vec3.add(position, point(0.0f32, 0.08f32 * raise, -0.07f32 * raise))
+    } else if mesh == RIG_GRENADE {
+        let windup = anim_ramp(action, 0.0f32, 0.55f32) * (1.0f32 - anim_ramp(action, 0.55f32,
+            1.0f32))
+        let throw = anim_ramp(action, 0.55f32, 1.0f32)
+        pitch += 0.72f32 * windup - 0.55f32 * throw
+        roll += 0.46f32 * windup
+        position = math3d.vec3.add(position, point(0.03f32, 0.13f32 * windup, 0.15f32 * windup -
+            0.12f32 * throw))
+        action_joint.rotation = anim_rot_x(-0.75f32 * anim_ramp(action, 0.0f32, 0.35f32))
+    } else if mesh == RIG_C4 {
+        let reach = anim_smooth(action)
+        pitch -= 0.60f32 * reach
+        position = math3d.vec3.add(position, point(-0.055f32 * reach, -0.13f32 * reach, -0.15f32 *
+            reach))
+        action_joint.slide = 0.016f32 * reach
+    }
+    position = math3d.vec3.add(position,
+        math3d.quat.rotate_vec3(ads_rotation, point(0.0f32, 0.0f32, state.recoil_z.displacement)))
+    let rotation = math3d.quat.mul(ads_rotation, math3d.quat.mul(anim_rot_y(input.base_yaw +
+        state.sway_yaw * (1.0f32 - ads)), math3d.quat.mul(anim_rot_x(pitch), anim_rot_z(roll))))
+    let mut pose = anim_pose(mesh, position, rotation, math3d.vec3.zero())
+    pose.joints[3].rotation = reload.mag.rotation
+    pose.joints[3].slide = reload.mag.slide
+    pose.joints[12] = action_joint
+    pose.aux[0] = state.flash_left / 0.065f32
+    let rest_grips: Inline[math3d.Vec3, 2] = [held_rest_socket(catalog, model, right_socket),
+        held_rest_socket(catalog, model, left_socket)]
+    let magazine = catalog.joints[first + 3u64]
+    let mag_rotation = math3d.quat.mul(magazine.rest_rot, reload.mag.rotation)
+    let mag_pos = math3d.vec3.add(magazine.pivot, math3d.quat.rotate_vec3(mag_rotation,
+        math3d.vec3.scale(magazine.slide_axis, reload.mag.slide)))
+    let mag_grip = math3d.vec3.add(mag_pos, point(-0.05f32, -0.042f32, 0.0f32))
+    let support_grip = math3d.vec3.lerp(rest_grips[1], mag_grip, reload.support)
+    let mut hand_offsets: Inline[math3d.Vec3, 2] = [math3d.vec3.zero(); 2]
+    let targets: Inline[math3d.Vec3, 2] = [rest_grips[0], support_grip]
+    let blend = anim_smooth(1.0f32 - state.blend_left / HELD_HAND_BLEND_S)
+    for i in 0u64 .. 2u64 {
+        let target_view = math3d.vec3.add(position, math3d.quat.rotate_vec3(rotation, targets[i]))
+        state.hands_view[i] = math3d.vec3.lerp(state.blend_from_view[i], target_view, blend)
+        let local = math3d.quat.rotate_vec3(math3d.quat.conjugate(rotation),
+            math3d.vec3.sub(state.hands_view[i], position))
+        hand_offsets[i] = math3d.vec3.sub(local, rest_grips[i])
+    }
+    state.blend_left = std.float.max_f32(0.0f32, state.blend_left - dt)
+    Some(AnimatedHeldPose(pose: pose, hand_offsets: hand_offsets, firearm_shot: shot))
+}
+
+pub type VehicleAnimSample: cross {
+    slot: u64,
+    generation: u64,
+    kind: conquest_map.VehicleKind,
+    time_s: f64,
+    position: math3d.Vec3,
+    // Physics uses +Z forward. The authored visual hull uses -Z forward.
+    rotation: math3d.Quat,
+    destroyed: bool,
+    discontinuity: bool,
+    turret_yaw: f32,
+    turret_pitch: f32,
+    // Angle and time must describe the same interpolation sample.
+    rotor_angle: f32,
+    he_sequence: Option[u32],
+}
+
+pub fn remote_vehicle_anim_sample(remote: client_core.VehicleRender, generation: u64, time_s: f64,
+    discontinuity: bool, he_sequence: Option[u32]) -> Option[VehicleAnimSample] noalloc {
+    if !remote.active {
+        return None
+    }
+    let kind: conquest_map.VehicleKind = match remote.kind {
+        0u8 => Jeep,
+        1u8 => Tank,
+        2u8 => Heli,
+        _ => {
+            return None
+        },
+    }
+    Some(VehicleAnimSample(slot: int.widen(remote.slot), generation: generation, kind: kind,
+        time_s: time_s, position: point(remote.x, remote.y, remote.z), rotation: remote.rotation,
+        destroyed: remote.destroyed, discontinuity: discontinuity,
+        turret_yaw: remote.turret_yaw_rad, turret_pitch: remote.turret_pitch_rad,
+        rotor_angle: remote.rotor_angle_rad, he_sequence: he_sequence))
+}
+
+type VehicleAnimState {
+    valid: bool,
+    generation: u64,
+    kind: conquest_map.VehicleKind,
+    time_s: f64,
+    position: math3d.Vec3,
+    rotation: math3d.Quat,
+    yaw: f32,
+    wreck: bool,
+    wheel_roll: f32,
+    steer: f32,
+    turret_yaw: f32,
+    turret_pitch: f32,
+    he_sequence: Option[u32],
+    recoil_time_left: f32,
+    left_tread: f32,
+    right_tread: f32,
+    wrapped_rotor: f32,
+    rotor_angle: f64,
+    rotor_rate: f32,
+    have_rotor_rate: bool,
+    velocity: math3d.Vec3,
+    cyclic: math3d.Vec3,
+}
+
+pub opaque type VehicleAnimPool {
+    states: Inline[VehicleAnimState, 8],
+}
+
+fn empty_vehicle_anim_state() -> VehicleAnimState noalloc {
+    VehicleAnimState(valid: false, generation: 0u64, kind: Jeep, time_s: 0.0,
+        position: math3d.vec3.zero(), rotation: math3d.quat.identity(), yaw: 0.0f32, wreck: false,
+        wheel_roll: 0.0f32, steer: 0.0f32, turret_yaw: 0.0f32, turret_pitch: 0.0f32,
+        he_sequence: None, recoil_time_left: 0.0f32, left_tread: 0.0f32, right_tread: 0.0f32,
+        wrapped_rotor: 0.0f32, rotor_angle: 0.0, rotor_rate: 0.0f32, have_rotor_rate: false,
+        velocity: math3d.vec3.zero(), cyclic: math3d.vec3.zero())
+}
+
+pub fn new_vehicle_anim_pool() -> VehicleAnimPool noalloc {
+    VehicleAnimPool(states: [empty_vehicle_anim_state(); 8])
+}
+
+fn vehicle_anim_yaw(rotation: math3d.Quat, fallback: f32) -> f32 noalloc {
+    let forward = math3d.quat.rotate_vec3(rotation, math3d.vec3.unit_z())
+    if float.gt(forward.x * forward.x + forward.z * forward.z, ANIM_EPS) {
+        std.float.atan2_f32(forward.x, forward.z)
+    } else {
+        fallback
+    }
+}
+
+fn reset_vehicle_anim(sample: VehicleAnimSample) -> VehicleAnimState noalloc {
+    let mut state = empty_vehicle_anim_state()
+    state.valid = true
+    state.generation = sample.generation
+    state.kind = sample.kind
+    state.time_s = sample.time_s
+    state.position = sample.position
+    state.rotation = math3d.quat.normalize(sample.rotation)
+    state.yaw = vehicle_anim_yaw(state.rotation, 0.0f32)
+    state.wreck = sample.destroyed
+    state.turret_yaw = sample.turret_yaw
+    state.turret_pitch = sample.turret_pitch
+    state.wrapped_rotor = sample.rotor_angle
+    state.rotor_angle = float.widen(sample.rotor_angle)
+    state
+}
+
+fn step_heli_anim(mut state: VehicleAnimState, sample: VehicleAnimSample, delta: math3d.Vec3,
+    rotation: math3d.Quat, dt: f32) noalloc {
+    let wrapped = anim_wrap(sample.rotor_angle - state.wrapped_rotor)
+    let expected = if state.have_rotor_rate {
+        state.rotor_rate * dt
+    } else {
+        wrapped
+    }
+    let rotor_delta = wrapped + ANIM_TAU * float.round((expected - wrapped) / ANIM_TAU)
+    state.rotor_angle += float.widen(rotor_delta)
+    state.rotor_rate = rotor_delta / dt
+    state.wrapped_rotor = sample.rotor_angle
+    state.have_rotor_rate = true
+    let velocity = math3d.vec3.scale(delta, 1.0f32 / dt)
+    let accel = math3d.vec3.scale(math3d.vec3.sub(velocity, state.velocity), 1.0f32 / dt)
+    let local = math3d.quat.rotate_vec3(math3d.quat.conjugate(rotation), accel)
+    let tilt = point(-local.z * 0.025f32, 0.0f32, local.x * 0.025f32)
+    state.cyclic = math3d.vec3.lerp(state.cyclic, tilt, anim_filter(dt, 0.075f32))
+    let max_tilt = math3d.PI / 30.0f32
+    let length = math3d.vec3.length(state.cyclic)
+    if float.gt(length, max_tilt) {
+        state.cyclic = math3d.vec3.scale(state.cyclic, max_tilt / length)
+    }
+    state.velocity = velocity
+}
+
+fn step_vehicle_anim(mut state: VehicleAnimState, sample: VehicleAnimSample) noalloc {
+    let new_lifetime = !state.valid || state.generation != sample.generation || state.kind !=
+        sample.kind
+    let dt: f32 = float.narrow(sample.time_s - state.time_s)
+    let delta = math3d.vec3.sub(sample.position, state.position)
+    let gap = sample.discontinuity || float.gt(dt, 0.25f32)
+    let teleport = float.gt(dt, 0.0f32) && float.gt(math3d.vec3.length_squared(delta), 9.0f32)
+    if new_lifetime {
+        state = reset_vehicle_anim(sample)
+    } else if sample.destroyed || state.wreck {
+        state.wreck = true
+        state.rotor_rate = 0.0f32
+        if float.gt(dt, 0.0f32) {
+            state.position = sample.position
+            state.rotation = math3d.quat.normalize(sample.rotation)
+            state.time_s = sample.time_s
+        }
+        return
+    } else if teleport || gap {
+        let he_sequence = state.he_sequence
+        state = reset_vehicle_anim(sample)
+        state.he_sequence = he_sequence
+    } else if float.gt(dt, 0.0f32) {
+        let orientation = math3d.quat.normalize(sample.rotation)
+        let yaw = vehicle_anim_yaw(orientation, state.yaw)
+        let turn = anim_wrap(yaw - state.yaw)
+        let (s, c) = std.float.sin_cos_f32(state.yaw + turn * 0.5f32)
+        let distance = delta.x * s + delta.z * c
+        match sample.kind {
+            Jeep => {
+                let v = distance / dt
+                state.wheel_roll = anim_wrap(state.wheel_roll + distance / 0.39f32)
+                if float.gt(float.abs(v), 0.05f32) {
+                    let steer = std.float.atan_f32(2.56f32 * (turn / dt) / v)
+                    state.steer = anim_clamp(steer, -math3d.PI / 6.0f32, math3d.PI / 6.0f32)
+                } else {
+                    state.steer *= 1.0f32 - anim_filter(dt, 0.09f32)
+                }
+            },
+            Tank => {
+                let track_distance = 1.39f32 * turn
+                state.left_tread += (distance - track_distance) / 0.26f32
+                state.right_tread += (distance + track_distance) / 0.26f32
+                state.turret_yaw = sample.turret_yaw
+                state.turret_pitch = sample.turret_pitch
+                state.recoil_time_left = std.float.max_f32(0.0f32, state.recoil_time_left - dt)
+            },
+            Heli => {
+                step_heli_anim(mut state, sample, delta, orientation, dt)
+            },
+        }
+        state.position = sample.position
+        state.rotation = orientation
+        state.yaw = yaw
+        state.time_s = sample.time_s
+    }
+    if sample.kind == Tank && !state.wreck && anim_new_edge(state.he_sequence, sample.he_sequence) {
+        state.he_sequence = sample.he_sequence
+        state.recoil_time_left = 0.16f32
+    }
+}
+
+fn heli_mast_rotation(cyclic: math3d.Vec3) -> math3d.Quat noalloc {
+    let tilt = math3d.vec3.length(cyclic)
+    if float.le(tilt, ANIM_EPS) {
+        return math3d.quat.identity()
+    }
+    let (s, c) = std.float.sin_cos_f32(tilt * 0.5f32)
+    math3d.quat.new(cyclic.x * s / tilt, 0.0f32, cyclic.z * s / tilt, c)
+}
+
+pub fn vehicle_animation_pose(mut pool: VehicleAnimPool, sample: VehicleAnimSample,
+    origin: math3d.Vec3) -> Option[AnimatedRigPose] noalloc {
+    if sample.slot >= RIG_VEHICLE_SLOTS {
+        return None
+    }
+    step_vehicle_anim(mut pool.states[sample.slot], sample)
+    let state = pool.states[sample.slot]
+    let visual_rotation = math3d.quat.mul(state.rotation,
+        math3d.quat.new(0.0f32, 1.0f32, 0.0f32, 0.0f32))
+    let mut pose = anim_pose(rig_vehicle_model(sample.kind), state.position, visual_rotation,
+        origin)
+    match sample.kind {
+        Jeep => {
+            let steer = anim_rot_y(state.steer)
+            pose.joints[1].rotation = steer
+            pose.joints[2].rotation = steer
+            let roll = anim_rot_x(-state.wheel_roll)
+            for wheel in 3u64 .. 7u64 {
+                pose.joints[wheel].rotation = roll
+            }
+        },
+        Tank => {
+            pose.joints[1].rotation = anim_rot_y(state.turret_yaw)
+            pose.joints[2].rotation = anim_rot_x(state.turret_pitch)
+            pose.joints[3].slide = 0.18f32 * anim_smooth(state.recoil_time_left / 0.16f32)
+            pose.aux[0] = state.left_tread
+            pose.aux[1] = state.right_tread
+        },
+        Heli => {
+            let tau: f64 = float.widen(ANIM_TAU)
+            let rotor: f32 = float.narrow(state.rotor_angle - tau * float.floor(state.rotor_angle /
+                tau))
+            pose.joints[1].rotation = heli_mast_rotation(state.cyclic)
+            pose.joints[2].rotation = anim_rot_y(rotor)
+            pose.joints[4].rotation = anim_rot_x(anim_wrap(rotor * 3.0f32))
+            // The opaque rotor reads blade chord; the sorted FX rotor reads disc coverage.
+            pose.aux[0] = anim_saturate((float.abs(state.rotor_rate) - 12.0f32) / 16.0f32)
+            pose.aux[1] = 1.0f32 - 0.85f32 * pose.aux[0]
+        },
+    }
+    pose.aux[3] = if state.wreck {
+        1.0f32
+    } else {
+        0.0f32
+    }
+    Some(pose)
+}
+
+pub fn rubble_animation_pose(sample: client_core.RubbleRender, origin: math3d.Vec3) -> Option[
+    AnimatedRigPose] noalloc {
+    if !sample.live {
+        return None
+    }
+    let mut pose = anim_pose(RIG_RUBBLE, point(sample.x, sample.y, sample.z),
+        math3d.quat.normalize(sample.rotation), origin)
+    pose.aux[0] = math3d.vec3.length(point(sample.vx, sample.vy, sample.vz))
+    Some(pose)
+}
+
+pub opaque type RigAnimBatch {
+    roots: List[RigRoot],
+    motion: List[JointMotion],
+    held_mesh: Option[u32],
+    hand_offsets: Inline[math3d.Vec3, 2],
+}
+
+pub fn new_rig_anim_batch() -> RigAnimBatch {
+    RigAnimBatch(roots: list.with_capacity(MAX_RIG_ROOTS),
+        motion: list.with_capacity(MAX_RIG_POSE_JOINTS), held_mesh: None,
+        hand_offsets: [math3d.vec3.zero(); 2])
+}
+
+pub fn begin_rig_animation(mut batch: RigAnimBatch) {
+    list.clear(mut batch.roots)
+    list.clear(mut batch.motion)
+    batch.held_mesh = None
+    batch.hand_offsets = [math3d.vec3.zero(); 2]
+}
+
+fn append_animation(mut batch: RigAnimBatch, catalog: RigCatalog, style: ActorInstance,
+    pose: AnimatedRigPose, is_self: bool) -> Result[(), RigPackError] noalloc {
+    let Some(model) = rig_model(catalog, pose.mesh_id) else {
+        return Error(UnknownRigModel(pose.mesh_id))
+    }
+    if list.len(batch.roots) >= MAX_RIG_ROOTS {
+        return Error(RigRootOverflow)
+    }
+    let mut base: Option[u32] = None
+    if pose.mesh_id != RIG_RUBBLE {
+        let count: u64 = int.widen(model.joint_count)
+        if list.len(batch.motion) + count > MAX_RIG_POSE_JOINTS {
+            return Error(RigPoseOverflow)
+        }
+        base = Some(int.narrow(list.len(batch.motion)))
+        for j in 0u64 .. count {
+            let _ = list.push_within(mut batch.motion, pose.joints[j])
+        }
+    }
+    let mut actor = style
+    actor.mesh_id = pose.mesh_id
+    actor.root = pose.root
+    actor.aux0 = pose.aux[0]
+    actor.aux1 = pose.aux[1]
+    actor.aux2 = pose.aux[2]
+    actor.aux3 = pose.aux[3]
+    let _ = list.push_within(mut batch.roots,
+        RigRoot(actor: actor, animation_base: base, is_self: is_self))
+    Ok(())
+}
+
+pub fn append_world_animation(mut batch: RigAnimBatch, catalog: RigCatalog, actor: ActorInstance,
+    pose: AnimatedRigPose, is_self: bool) -> Result[(), RigPackError] noalloc {
+    if pose.mesh_id >= RIG_ASSAULT_RIFLE && pose.mesh_id <= RIG_C4 {
+        return Error(InvalidRigMotion)
+    }
+    append_animation(mut batch, catalog, actor, pose, is_self)
+}
+
+pub fn append_held_animation(mut batch: RigAnimBatch, catalog: RigCatalog, actor: ActorInstance,
+    held: AnimatedHeldPose) -> Result[(), RigPackError] noalloc {
+    if let Some(_) = batch.held_mesh {
+        return Error(RigHeldOverflow)
+    }
+    if held.pose.mesh_id < RIG_ASSAULT_RIFLE || held.pose.mesh_id > RIG_C4 {
+        return Error(InvalidRigMotion)
+    }
+    append_animation(mut batch, catalog, actor, held.pose, false)?
+    batch.held_mesh = Some(held.pose.mesh_id)
+    batch.hand_offsets = held.hand_offsets
+    Ok(())
+}
+
+fn offset_packed_joint(mut frame: RigFrame, at: u64, offset: math3d.Vec3) noalloc {
+    let byte_offset = at * POSE_JOINT_BYTES
+    let mut affine = read_pose_joint(frame.pose_bytes, byte_offset)
+    affine.rows[3] += offset.x
+    affine.rows[7] += offset.y
+    affine.rows[11] += offset.z
+    write_pose_joint(mut frame.pose_bytes, byte_offset, affine)
+}
+
+pub fn pack_animated_rig_frame(mut frame: RigFrame, catalog: RigCatalog, batch: RigAnimBatch) ->
+    Result[(), RigPackError] noalloc {
+    pack_rig_frame(mut frame, catalog, batch.roots, batch.motion)?
+    if let Some(mesh) = batch.held_mesh {
+        let span = frame.draws[int.widen(mesh)]
+        let at: u64 = int.widen(span.bucket_start)
+        let Some(actor) = unpack_actor_instance(frame.instance_bytes, at *
+            ACTOR_INSTANCE_BYTES) else {
+            return Error(RigByteOverflow)
+        }
+        let base: u64 = int.widen(actor.pose_base)
+        // Each hand and its sleeve move together in model space.
+        for hand in 0u64 .. 2u64 {
+            let sleeve = base + 8u64 + hand * 2u64
+            offset_packed_joint(mut frame, sleeve, batch.hand_offsets[hand])
+            offset_packed_joint(mut frame, sleeve + 1u64, batch.hand_offsets[hand])
+        }
+    }
+    Ok(())
+}
+
+pub fn append_animated_rubble(mut batch: RigAnimBatch, catalog: RigCatalog,
+    sample: client_core.RubbleRender, entity_id: u32, origin: math3d.Vec3) -> Result[(),
+    RigPackError] noalloc {
+    let Some(pose) = rubble_animation_pose(sample, origin) else {
+        return Ok(())
+    }
+    let actor = ActorInstance(root: pose.root, primary_rgba: material_gfx_rgba8(sample.material),
+        accent_rgba: gfx_ink_slate(), emissive_rgba: 0u32,
+        glyph_class_team_stance_flags: pack_glyph_and_flags(0u8, sample.material, 0u8, 0u32),
+        mesh_id: RIG_RUBBLE, pose_base: 0u32, entity_id: entity_id, joint_count: 1u32, aux0: 0.0f32,
+        aux1: 0.0f32, aux2: 0.0f32, aux3: 0.0f32)
+    append_animation(mut batch, catalog, actor, pose, false)
+}

@@ -1,0 +1,688 @@
+fn anim_law_soldier(slot: u64, x: f32, time: f64) -> SoldierAnimSample noalloc {
+    SoldierAnimSample(slot: slot, entity_id: int.narrow(slot), generation: 1u64, time_s: time,
+        position: point(x, 0.0f32, 0.0f32), yaw: 0.0f32, pitch: 0.0f32, aim: 0.0f32,
+        class_id: int.narrow(slot % 4u64), stance: game_rules.STANCE_STAND,
+        life_state: game_rules.LIFE_ALIVE, seated: false, seat: None, visible: true)
+}
+
+fn anim_law_ground(y: f32) -> Inline[SoldierGroundHeights, 24] noalloc {
+    [SoldierGroundHeights(feet: [Some(y); 2]); 24]
+}
+
+fn anim_law_world_joint(frame: RigFrame, pose: AnimatedRigPose, id: u64) -> math3d.Vec3 noalloc {
+    let Some(affine) = unpack_pose_joint(rig_pose_bytes(frame), id * POSE_JOINT_BYTES) else {
+        return point(10000.0f32, 10000.0f32, 10000.0f32)
+    }
+    law_pose_point(pose.root, law_pose_point(affine, math3d.vec3.zero()))
+}
+
+fn anim_law_offset(a: math3d.Vec3, b: math3d.Vec3) -> f32 noalloc {
+    math3d.vec3.length(math3d.vec3.sub(a, b))
+}
+
+@test
+fn law_soldier_gait_and_foot_plant() -> Result[(), String] {
+    let catalog = law_rig_catalog()?
+    let mut pool = new_soldier_anim_pool()
+    let mut batch = new_rig_anim_batch()
+    let mut frame = new_rig_frame()
+    let eye = math3d.vec3.zero()
+    let ground = anim_law_ground(0.03f32)
+    let mut sample = anim_law_soldier(0u64, 0.0f32, 0.0)
+    let mut samples: List[SoldierAnimSample] = [sample]
+    let mut measured: Inline[u32, 2] = [0u32; 2]
+    let mut first_boot: Inline[math3d.Vec3, 2] = [eye; 2]
+    let mut in_support: Inline[bool, 2] = [false; 2]
+    prepare_soldier_animation(mut pool, samples, eye)
+    for i in 1u64 .. 110u64 {
+        sample.time_s = (float.from_int(i) : f64) / 120.0
+        sample.position.x = (float.from_int(i) : f32) * 0.025f32
+        samples[0] = sample
+        prepare_soldier_animation(mut pool, samples, eye)
+        let Some(pose) = soldier_animation_pose(mut pool, catalog, sample, ground, eye) else {
+            return Error("missing soldier pose during gait")
+        }
+        begin_rig_animation(mut batch)
+        let style = law_rig_root(RIG_ASSAULT, 0u32, false, None).actor
+        if let Error(_) = append_world_animation(mut batch, catalog, style, pose, false) {
+            return Error("gait pose refused by animation batch")
+        }
+        if let Error(_) = pack_animated_rig_frame(mut frame, catalog, batch) {
+            return Error("gait pose refused by rig packer")
+        }
+        for foot in 0u64 .. 2u64 {
+            let boot = anim_law_world_joint(frame, pose, 9u64 + foot * 6u64)
+            if let Some(target) = pool.states[0].planted[foot] {
+                if in_support[foot] {
+                    require(float.lt(anim_law_offset(boot, first_boot[foot]), 0.04f32),
+                        "boot slid at least 4 cm from first support-frame contact")?
+                } else {
+                    first_boot[foot] = boot
+                }
+                require(float.lt(anim_law_offset(boot, target), 0.04f32) && float.lt(
+                    float.abs(boot.y - 0.12f32), 0.04f32),
+                    "packed boot missed the flat-step contact")?
+                in_support[foot] = true
+                measured[foot] += 1u32
+            } else {
+                in_support[foot] = false
+            }
+        }
+    }
+    require(measured[0] >= 45u32 && measured[1] >= 45u32,
+        "both legs must plant through full strides")?
+    sample.visible = false
+    samples[0] = sample
+    prepare_soldier_animation(mut pool, samples, eye)
+    let Some(gait) = soldier_animation_pose(mut pool, catalog, sample, ground, eye) else {
+        return Error("missing offscreen base gait")
+    }
+    let left = gait.joints[7].rotation.x
+    let right = gait.joints[13].rotation.x
+    require(float.lt(left * right, -0.001f32) && law_near(left, -right),
+        "hip swing must oppose on the base gait")?
+    let frozen_phase = pool.states[0].phase
+    let frozen_speed = pool.states[0].speed
+    let frozen_x = pool.states[0].position.x
+    sample.yaw = math3d.FRAC_PI_2
+    sample.position.x += 0.25f32
+    samples[0] = sample
+    prepare_soldier_animation(mut pool, samples, eye)
+    require(law_near(pool.states[0].phase, frozen_phase) && law_near(pool.states[0].speed,
+        frozen_speed) && law_near(pool.states[0].position.x, frozen_x) && law_near(
+        pool.states[0].yaw, 0.0f32), "a repeated interpolation time advanced soldier gait")?
+    sample.time_s += 1.0 / 120.0
+    samples[0] = sample
+    prepare_soldier_animation(mut pool, samples, eye)
+    let Some(turn) = soldier_animation_pose(mut pool, catalog, sample, ground, eye) else {
+        return Error("missing 90-degree turn pose")
+    }
+    require(float.gt(pool.states[0].yaw_rate, 0.0f32) && law_near(turn.joints[1].rotation.z,
+        std.float.sin_f32(-0.06f32)), "a right turn must bank right and clamp at 0.12 rad")?
+    sample.time_s += 1.0 / 120.0
+    sample.position.x += 3.01f32
+    sample.visible = true
+    samples[0] = sample
+    prepare_soldier_animation(mut pool, samples, eye)
+    require(law_near(pool.states[0].phase, 0.0f32) && law_near(pool.states[0].speed, 0.0f32) &&
+        law_near(pool.states[0].yaw_rate, 0.0f32), "teleport failed to reset the soldier state")?
+    if let Some(_) = pool.states[0].planted[0] {
+        return Error("teleport retained a stale foot lock")
+    }
+    let mut other_stances: Inline[SoldierAnimSample, 3] = [sample; 3]
+    other_stances[0].stance = game_rules.STANCE_CROUCH
+    other_stances[1].stance = game_rules.STANCE_PRONE
+    other_stances[2].life_state = game_rules.LIFE_DOWNED
+    let mut heights: Inline[f32, 4] = [0.0f32; 4]
+    for i in 0u64 .. 4u64 {
+        let body = if i == 0u64 {
+            sample
+        } else {
+            other_stances[i - 1u64]
+        }
+        let Some(pose) = soldier_animation_pose(mut pool, catalog, body, ground, eye) else {
+            return Error("missing stance pose")
+        }
+        begin_rig_animation(mut batch)
+        let style = law_rig_root(RIG_ASSAULT, 0u32, false, None).actor
+        if let Error(_) = append_world_animation(mut batch, catalog, style, pose, false) {
+            return Error("stance pose refused by animation batch")
+        }
+        if let Error(_) = pack_animated_rig_frame(mut frame, catalog, batch) {
+            return Error("stance pose refused by rig packer")
+        }
+        heights[i] = anim_law_world_joint(frame, pose, 2u64).y
+    }
+    require(float.gt(heights[0] - heights[1], 0.25f32) && float.gt(heights[1] - heights[2],
+        0.40f32) && float.gt(float.abs(heights[2] - heights[3]), 0.06f32),
+        "stand/crouch/prone/downed must have distinct head heights")?
+    let mut mounted = sample
+    let seat = SoldierSeatPose(position: point(10.0f32, 1.1f32, 0.8f32),
+        rotation: anim_rot_y(0.45f32))
+    mounted.seat = Some(seat)
+    samples[0] = mounted
+    prepare_soldier_animation(mut pool, samples, eye)
+    let Some(sitting) = soldier_animation_pose(mut pool, catalog, mounted, ground, eye) else {
+        return Error("missing mounted pose")
+    }
+    let Some(pelvis) = rig_joint(catalog, RIG_ASSAULT, 0u8) else {
+        return Error("missing pelvis")
+    }
+    require(soldier_foot_probe_count(pool) == 0u64 && float.lt(
+        anim_law_offset(law_pose_point(sitting.root, pelvis.pivot), seat.position), 0.0001f32) &&
+        float.gt(sitting.joints[7].rotation.x, 0.60f32),
+        "mounted pose must anchor at the seat and suppress standing legs")?
+    let mut nearby: List[SoldierAnimSample] = list.with_capacity(35u64)
+    for i in 0u64 .. 35u64 {
+        let slot = 34u64 - i
+        let mut candidate = anim_law_soldier(slot, (float.from_int(slot) : f32) * 0.5f32, 1.0)
+        candidate.generation = 2u64
+        candidate.visible = slot != 0u64
+        list.push(mut nearby, candidate)
+    }
+    prepare_soldier_animation(mut pool, nearby, eye)
+    require(soldier_foot_probe_count(pool) == 24u64,
+        "foot probes exceeded or underfilled 24 soldiers")?
+    for i in 0u64 .. 24u64 {
+        let Some(probe) = soldier_foot_probes(pool, i) else {
+            return Error("missing selected foot probes")
+        }
+        require(probe.slot == i + 1u64, "foot probes did not select the closest visible soldiers")?
+    }
+    let mut edge: List[SoldierAnimSample] = [
+        anim_law_soldier(0u64, 15.0f32, 2.0),
+        anim_law_soldier(1u64, 15.001f32, 2.0),
+    ]
+    prepare_soldier_animation(mut pool, edge, eye)
+    require(soldier_foot_probe_count(pool) == 1u64, "IK cutoff must include 15 m exactly")?
+    edge[0].time_s = 2.01
+    edge[0].yaw = math3d.PI - 0.01f32
+    prepare_soldier_animation(mut pool, edge, eye)
+    edge[0].time_s = 2.02
+    edge[0].yaw = -math3d.PI + 0.01f32
+    prepare_soldier_animation(mut pool, edge, eye)
+    require(float.gt(pool.states[0].yaw_rate, 0.0f32),
+        "the wrapped yaw delta incorrectly changed the sign of the turn")?
+    edge[0].life_state = game_rules.LIFE_DEAD
+    prepare_soldier_animation(mut pool, edge, eye)
+    edge[0].life_state = game_rules.LIFE_ALIVE
+    prepare_soldier_animation(mut pool, edge, eye)
+    require(law_near(pool.states[0].yaw_rate, 0.0f32) && law_near(pool.states[0].phase, 0.0f32),
+        "respawn must reset gait even at a stalled sample time")?
+    Ok(())
+}
+
+fn anim_law_held_input(weapon_id: u8) -> HeldAnimInput noalloc {
+    HeldAnimInput(generation: 1u64, weapon_id: weapon_id, class_id: game_rules.CLASS_MEDIC,
+        dt_s: 1.0f32 / 120.0f32, remaining_reload_ticks: 0u16, tactical_reload: true,
+        ads_blend: 0.0f32, base_pitch: 0.0f32, base_yaw: 0.0f32, look_yaw_delta: 0.0f32,
+        look_pitch_delta: 0.0f32, speed_mps: 0.0f32, shot_sequence: None, equipment_action: 0.0f32,
+        wall_obstruction: 0.0f32)
+}
+
+fn anim_law_pack_held(mut frame: RigFrame, mut batch: RigAnimBatch, catalog: RigCatalog,
+    held: AnimatedHeldPose) -> Result[(), String] {
+    begin_rig_animation(mut batch)
+    let style = law_rig_root(held.pose.mesh_id, 0u32, false, None).actor
+    if let Error(_) = append_held_animation(mut batch, catalog, style, held) {
+        return Error("viewmodel pose refused by animation batch")
+    }
+    if let Error(_) = pack_animated_rig_frame(mut frame, catalog, batch) {
+        return Error("viewmodel pose refused by rig packer")
+    }
+    Ok(())
+}
+
+fn anim_law_sight_pixels(frame: RigFrame, pose: AnimatedRigPose, anchor: RigSocket) -> f32 noalloc {
+    let at: u64 = int.widen(anchor.joint_id)
+    let Some(affine) = unpack_pose_joint(rig_pose_bytes(frame), at * POSE_JOINT_BYTES) else {
+        return 10000.0f32
+    }
+    let p = law_pose_point(pose.root, law_pose_point(affine, anchor.point))
+    if float.ge(p.z, -HELD_NEAR_PLANE_M) {
+        return 10000.0f32
+    }
+    // A vertical FOV of 70 degrees at 1280 by 720 gives a 514.13 pixel focal length.
+    float.sqrt(p.x * p.x + p.y * p.y) * 514.13f32 / -p.z
+}
+
+@test
+fn law_held_ads_recoil_reload_and_equipment() -> Result[(), String] {
+    let catalog = law_rig_catalog()?
+    let mut batch = new_rig_anim_batch()
+    let mut frame = new_rig_frame()
+    let timing = new_held_reload_timing(120u32)
+    for w in 0u64 .. 6u64 {
+        let mut input = anim_law_held_input(int.narrow(w))
+        let mut state = new_held_anim_state()
+        let Some(hip) = held_animation_pose(mut state, catalog, timing, input) else {
+            return Error("missing hip pose")
+        }
+        let hip_root = law_pose_point(hip.pose.root, math3d.vec3.zero())
+        require(float.lt(anim_law_offset(hip_root, point(0.22f32, -0.20f32, -0.45f32)), 0.00001f32),
+            "idle hip root differs from authored view-space position")?
+        input.ads_blend = 1.0f32
+        let Some(held) = held_animation_pose(mut state, catalog, timing, input) else {
+            return Error("missing ADS pose")
+        }
+        let Some(model) = rig_model(catalog, held.pose.mesh_id) else {
+            return Error("missing firearm")
+        }
+        let Some(rear) = model.sockets.rear_sight else {
+            return Error("missing rear sight socket")
+        }
+        let Some(front) = model.sockets.front_post else {
+            return Error("missing front sight socket")
+        }
+        anim_law_pack_held(mut frame, mut batch, catalog, held)?
+        require(float.le(anim_law_sight_pixels(frame, held.pose, rear), 2.0f32) && float.le(
+            anim_law_sight_pixels(frame, held.pose, front), 2.0f32),
+            "rear and front sights must project within 2 px of screen center")?
+        let rear_joint: u64 = int.widen(rear.joint_id)
+        let p = anim_law_world_joint(frame, held.pose, rear_joint)
+        require(law_near(p.z, -0.18f32), "ADS rear sight must sit 0.18 m down the view ray")?
+    }
+    let mut state = new_held_anim_state()
+    let mut input = anim_law_held_input(game_rules.WPN_ASSAULT_RIFLE)
+    let mut peak = 0.0f32
+    let mut previous = 0.0f32
+    for i in 0u64 .. 96u64 {
+        input.shot_sequence = if i < 2u64 {
+            Some(12u32)
+        } else {
+            Some(11u32)
+        }
+        let Some(held) = held_animation_pose(mut state, catalog, timing, input) else {
+            return Error("missing recoil pose")
+        }
+        require(held.firearm_shot == (i == 0u64), "replayed cosmetic sequence retriggered recoil")?
+        let z = state.recoil_z.displacement
+        let pitch = state.recoil_pitch.displacement
+        require(float.ge(z, 0.0f32) && float.le(z, 0.055f32) && float.le(pitch, 0.11f32) &&
+            law_near(pitch, 2.0f32 * z), "recoil spring exceeded its cap or crossed rest")?
+        if i == 0u64 {
+            let first_x = 2.0f32 * input.dt_s * std.float.exp_f32(-26.0f32 * input.dt_s)
+            require(law_near(z, first_x), "first spring step disagrees with critical damping")?
+        }
+        if i >= 5u64 {
+            require(float.le(z, previous), "recoil must decay monotonically after the peak")?
+        }
+        peak = std.float.max_f32(peak, z)
+        previous = z
+    }
+    require(float.gt(peak, 0.027f32) && float.lt(previous, 0.00001f32),
+        "recoil failed to peak or settle")?
+    for i in 0u32 .. 32u32 {
+        input.shot_sequence = Some(13u32 + i)
+        let _ = held_animation_pose(mut state, catalog, timing, input)
+        require(float.le(state.recoil_z.displacement, 0.055f32) && float.le(
+            state.recoil_pitch.displacement, 0.11f32), "repeated impulses exceeded recoil caps")?
+    }
+    let phases: Inline[f32, 4] = [0.10f32, 0.35f32, 0.65f32, 0.90f32]
+    let mut sixty: Inline[math3d.Vec3, 4] = [math3d.vec3.zero(); 4]
+    for rate in 1u32 .. 3u32 {
+        let hz = rate * 60u32
+        let reload_timing = new_held_reload_timing(hz)
+        state = new_held_anim_state()
+        input = anim_law_held_input(game_rules.WPN_LMG)
+        let spec = game_rules.weapon_spec(input.weapon_id)
+        let stats = game_rules.class_spec(input.class_id)
+        let total = game_rules.seconds_to_ticks(spec.tactical_reload_s / stats.reload_speed_mult,
+            hz)
+        let total_f: f32 = float.from_int(total)
+        let mut mag: Inline[math3d.Vec3, 4] = [math3d.vec3.zero(); 4]
+        for i in 0u64 .. 4u64 {
+            let Ok(ticks) = (float.to_int(float.round((1.0f32 - phases[i]) * total_f)) : Result[u16,
+                FloatError]) else {
+                return Error("reload ticks fixture out of range")
+            }
+            input.remaining_reload_ticks = ticks
+            let Some(reload) = held_animation_pose(mut state, catalog, reload_timing, input) else {
+                return Error("missing reload pose")
+            }
+            anim_law_pack_held(mut frame, mut batch, catalog, reload)?
+            let Some(mag_pose) = unpack_pose_joint(rig_pose_bytes(frame), 3u64 *
+                POSE_JOINT_BYTES) else {
+                return Error("missing magazine pose row")
+            }
+            mag[i] = law_pose_point(mag_pose, math3d.vec3.zero())
+            if i == 1u64 {
+                require(float.gt(math3d.vec3.length(reload.hand_offsets[1]), 0.07f32) && float.gt(
+                    reload.pose.joints[12].rotation.x, 0.30f32),
+                    "LMG feed cover or support hand stuck")?
+                let left = anim_law_world_joint(frame, reload.pose, 11u64)
+                let shift = reload.hand_offsets[1]
+                let Some(lmg) = rig_model(catalog, RIG_LMG) else {
+                    return Error("missing LMG model")
+                }
+                let Some(grip) = lmg.sockets.left_grip else {
+                    return Error("missing support grip")
+                }
+                let expected = math3d.vec3.add(held_rest_socket(catalog, lmg, grip), shift)
+                require(float.lt(anim_law_offset(left, law_pose_point(reload.pose.root, expected)),
+                    0.0001f32), "packed support-hand translation differs from evaluated path")?
+            }
+            if rate == 1u32 {
+                sixty[i] = mag[i]
+            } else {
+                require(float.lt(anim_law_offset(sixty[i], mag[i]), 0.007f32),
+                    "magazine choreography disagrees between 60 and 120 Hz")?
+            }
+        }
+        require(float.gt(anim_law_offset(mag[0], mag[1]), 0.07f32) && float.gt(
+            anim_law_offset(mag[1], mag[2]), 0.035f32) && float.gt(anim_law_offset(mag[2], mag[3]),
+            0.035f32) && float.lt(anim_law_offset(mag[0], mag[3]), 0.0001f32),
+            "release and insertion must displace the magazine before it returns home")?
+    }
+    state = new_held_anim_state()
+    input = anim_law_held_input(game_rules.WPN_SIDEARM)
+    let Some(total) = held_reload_ticks(timing, input.weapon_id, input.class_id, true) else {
+        return Error("missing sidearm reload timing")
+    }
+    input.remaining_reload_ticks = total * 22u16 / 100u16
+    let Some(slide) = held_animation_pose(mut state, catalog, timing, input) else {
+        return Error("missing sidearm")
+    }
+    require(float.gt(slide.pose.joints[12].slide, 0.035f32), "sidearm slide failed to rack")?
+    let hands_before = state.hands_view
+    input.remaining_reload_ticks = 0u16
+    input.dt_s = 0.01f32
+    let _ = held_animation_pose(mut state, catalog, timing, input)
+    require(float.lt(anim_law_offset(state.hands_view[1], hands_before[1]), 0.0001f32),
+        "reload cancel snapped the support hand")?
+    for _ in 0u64 .. 8u64 {
+        let _ = held_animation_pose(mut state, catalog, timing, input)
+    }
+    let Some(restored) = held_animation_pose(mut state, catalog, timing, input) else {
+        return Error("missing restored sidearm")
+    }
+    require(float.lt(math3d.vec3.length(restored.hand_offsets[1]), 0.0001f32),
+        "reload cancel did not restore grip in 0.08 seconds")?
+    let before_switch = state.hands_view
+    let mut gadget_x: Inline[f32, 3] = [0.0f32; 3]
+    for i in 0u64 .. 3u64 {
+        input = anim_law_held_input(game_rules.WPN_RPG7 + int.narrow(i))
+        input.equipment_action = 0.55f32
+        input.shot_sequence = Some(100u32 + int.narrow(i))
+        let Some(held) = held_animation_pose(mut state, catalog, timing, input) else {
+            return Error("missing equipment rig")
+        }
+        require(!held.firearm_shot && law_near(held.pose.aux[0], 0.0f32),
+            "equipment action emitted a firearm muzzle or ejection edge")?
+        if i == 0u64 {
+            require(float.lt(anim_law_offset(state.hands_view[0], before_switch[0]), 0.0001f32) &&
+                float.lt(anim_law_offset(state.hands_view[1], before_switch[1]), 0.0001f32),
+                "equipment switch snapped the hand positions")?
+        }
+        gadget_x[i] = held.pose.root.rows[9]
+    }
+    require(float.gt(gadget_x[0], 0.1f32) && float.gt(gadget_x[1], gadget_x[0] + 0.3f32) &&
+        float.lt(gadget_x[2], -0.2f32), "RPG, grenade and C4 must use distinct held motion")?
+    Ok(())
+}
+
+fn anim_law_vehicle(slot: u64, kind: conquest_map.VehicleKind) -> VehicleAnimSample noalloc {
+    VehicleAnimSample(slot: slot, generation: 1u64, kind: kind, time_s: 0.0,
+        position: math3d.vec3.zero(), rotation: math3d.quat.identity(), destroyed: false,
+        discontinuity: false, turret_yaw: 0.0f32, turret_pitch: 0.0f32, rotor_angle: 0.0f32,
+        he_sequence: None)
+}
+
+@test
+fn law_jeep_tank_and_heli_animation() -> Result[(), String] {
+    let mut pool = new_vehicle_anim_pool()
+    let origin = math3d.vec3.zero()
+    let mut jeep = anim_law_vehicle(0u64, Jeep)
+    let _ = vehicle_animation_pose(mut pool, jeep, origin)
+    jeep.time_s = 0.10
+    jeep.position.z = 0.39f32
+    let Some(roll) = vehicle_animation_pose(mut pool, jeep, origin) else {
+        return Error("missing Jeep")
+    }
+    for i in 3u64 .. 7u64 {
+        require(law_near(roll.joints[i].rotation.x, std.float.sin_f32(-0.50f32)),
+            "Jeep wheel did not roll one radian")?
+    }
+    jeep.time_s = 0.20
+    jeep.position.z += 0.39f32
+    jeep.rotation = anim_rot_y(0.21f32)
+    let Some(steer) = vehicle_animation_pose(mut pool, jeep, origin) else {
+        return Error("missing steered Jeep")
+    }
+    require(law_near(steer.joints[1].rotation.y, std.float.sin_f32(math3d.PI / 12.0f32)) &&
+        law_near(steer.joints[1].rotation.y, steer.joints[2].rotation.y),
+        "front steer must have the turn sign and clamp to thirty degrees")?
+    for tick in 3u64 .. 11u64 {
+        jeep.time_s = (float.from_int(tick) : f64) * 0.1
+        let _ = vehicle_animation_pose(mut pool, jeep, origin)
+    }
+    require(float.lt(float.abs(pool.states[0].steer), 0.0001f32),
+        "Jeep steering did not decay to zero")?
+    jeep.time_s += 0.30
+    let Some(gap) = vehicle_animation_pose(mut pool, jeep, origin) else {
+        return Error("missing Jeep after gap")
+    }
+    require(law_near(gap.joints[3].rotation.x, 0.0f32),
+        "Jeep retained roll across interpolation gap")?
+    jeep.time_s += 0.01
+    jeep.position.z += 0.20f32
+    let _ = vehicle_animation_pose(mut pool, jeep, origin)
+    jeep.time_s += 0.01
+    jeep.position.z += 3.01f32
+    let _ = vehicle_animation_pose(mut pool, jeep, origin)
+    require(law_near(pool.states[0].wheel_roll, 0.0f32), "Jeep retained roll across teleport")?
+    let mut tank = anim_law_vehicle(1u64, Tank)
+    let _ = vehicle_animation_pose(mut pool, tank, origin)
+    tank.time_s = 0.04
+    tank.rotation = anim_rot_y(0.40f32)
+    tank.turret_yaw = 0.60f32
+    tank.turret_pitch = 0.20f32
+    tank.he_sequence = Some(4u32)
+    let Some(he) = vehicle_animation_pose(mut pool, tank, origin) else {
+        return Error("missing tank recoil pose")
+    }
+    require(law_near(he.joints[3].slide, 0.18f32) && law_near(he.aux[0], -1.39f32 * 0.40f32 /
+        0.26f32) && law_near(he.aux[1], -he.aux[0]),
+        "turn-in-place tracks or tank HE recoil disagrees with the pose law")?
+    tank.time_s += 0.08
+    let Some(half) = vehicle_animation_pose(mut pool, tank, origin) else {
+        return Error("missing tank recovery")
+    }
+    require(law_near(half.joints[3].slide, 0.09f32),
+        "tank recoil had not recovered halfway at 80 ms")?
+    tank.time_s += 0.08
+    let Some(recovered) = vehicle_animation_pose(mut pool, tank, origin) else {
+        return Error("missing recovered tank")
+    }
+    require(law_near(recovered.joints[3].slide, 0.0f32), "tank recoil did not settle by 160 ms")?
+    tank.destroyed = true
+    tank.position.x += 0.20f32
+    tank.turret_yaw = -1.0f32
+    tank.time_s += 0.02
+    let Some(wreck) = vehicle_animation_pose(mut pool, tank, origin) else {
+        return Error("missing tank wreck")
+    }
+    require(law_near(wreck.joints[1].rotation.y, recovered.joints[1].rotation.y) && law_near(
+        wreck.joints[2].rotation.x, recovered.joints[2].rotation.x) && law_near(wreck.root.rows[3],
+        0.20f32), "tank wreck must keep the last turret pose and follow replicated hull movement")?
+    let rates: Inline[f32, 3] = [8.0f32, 20.0f32, 35.0f32]
+    let blends: Inline[f32, 3] = [0.0f32, 0.5f32, 1.0f32]
+    for i in 0u64 .. 3u64 {
+        let mut heli = anim_law_vehicle(2u64 + i, Heli)
+        heli.rotation = math3d.quat.mul(anim_rot_x(0.22f32), anim_rot_z(0.18f32))
+        heli.rotor_angle = 6.18f32
+        let _ = vehicle_animation_pose(mut pool, heli, origin)
+        heli.position = point(0.65f32, 0.0f32, 0.15f32)
+        heli.time_s = 0.02
+        heli.rotor_angle = heli.rotor_angle + rates[i] * 0.02f32 - ANIM_TAU
+        let Some(flying) = vehicle_animation_pose(mut pool, heli, origin) else {
+            return Error("missing heli pose")
+        }
+        let neck = flying.joints[1].rotation
+        let sine = float.sqrt(neck.x * neck.x + neck.z * neck.z)
+        let tilt = 2.0f32 * std.float.atan2_f32(sine, neck.w)
+        require(float.gt(tilt, 0.08f32) && float.le(tilt, math3d.PI / 30.0f32 + 0.00001f32),
+            "heli cyclic tilt must respond and stay within six degrees")?
+        require(law_near(flying.aux[0], blends[i]) && law_near(flying.aux[1], 1.0f32 - 0.85f32 *
+            blends[i]) && float.gt(pool.states[heli.slot].rotor_angle, 6.28318530718),
+            "heli rotor failed to unwrap or blend blade chord and disc coverage")?
+        let root_up = point(flying.root.rows[1], flying.root.rows[5], flying.root.rows[9])
+        require(float.lt(
+            anim_law_offset(root_up, math3d.quat.rotate_vec3(heli.rotation, math3d.vec3.unit_y())),
+            0.00001f32), "heli hull did not inherit replicated pitch and bank")?
+        heli.time_s += 0.10
+        heli.rotor_angle = 0.0f32
+        heli.destroyed = true
+        let Some(stopped) = vehicle_animation_pose(mut pool, heli, origin) else {
+            return Error("missing wrecked heli")
+        }
+        require(law_near(stopped.aux[0], 0.0f32) && math3d.quat.approx_eq(
+            stopped.joints[2].rotation, flying.joints[2].rotation, 0.00001f32),
+            "heli rotor did not stop on the last flying angle")?
+    }
+    Ok(())
+}
+
+fn anim_law_rigid(pose: PoseJoint) -> bool noalloc {
+    let rows = pose.rows
+    for i in 0u64 .. 12u64 {
+        if !std.float.is_finite_f32(rows[i]) {
+            return false
+        }
+    }
+    let x = point(rows[0], rows[1], rows[2])
+    let y = point(rows[4], rows[5], rows[6])
+    let z = point(rows[8], rows[9], rows[10])
+    float.lt(float.abs(math3d.vec3.length_squared(x) - 1.0f32), 0.0001f32) && float.lt(
+        float.abs(math3d.vec3.length_squared(y) - 1.0f32), 0.0001f32) && float.lt(
+        float.abs(math3d.vec3.length_squared(z) - 1.0f32), 0.0001f32) && float.lt(
+        anim_law_offset(math3d.vec3.cross(x, y), z), 0.0001f32)
+}
+
+fn anim_law_check_maxima(frame: RigFrame) -> bool noalloc {
+    let instances = rig_instance_bytes(frame)
+    let palette = rig_pose_bytes(frame)
+    if list.len(instances) != MAX_RIG_ACTOR_BYTES || list.len(palette) != MAX_RIG_POSE_BYTES {
+        return false
+    }
+    for i in 0u64 .. MAX_RIG_ROOTS {
+        let Some(actor) = unpack_actor_instance(instances, i * ACTOR_INSTANCE_BYTES) else {
+            return false
+        }
+        if !anim_law_rigid(actor.root) {
+            return false
+        }
+    }
+    for i in 0u64 .. MAX_RIG_POSE_JOINTS {
+        let Some(affine) = unpack_pose_joint(palette, i * POSE_JOINT_BYTES) else {
+            return false
+        }
+        if !anim_law_rigid(affine) {
+            return false
+        }
+    }
+    true
+}
+
+fn anim_law_max_frame(mut frame: RigFrame, mut batch: RigAnimBatch, mut soldiers: SoldierAnimPool,
+    mut vehicles_pool: VehicleAnimPool, mut held_state: HeldAnimState, catalog: RigCatalog,
+    samples: List[SoldierAnimSample], timing: HeldReloadTiming, tick: u64) -> Result[(),
+    RigPackError] {
+    begin_rig_animation(mut batch)
+    let time = (float.from_int(tick) : f64) / 120.0
+    let time_f: f32 = float.narrow(time)
+    let eye = math3d.vec3.zero()
+    let origin = point(16.0f32, 0.0f32, 16.0f32)
+    prepare_soldier_animation(mut soldiers, samples, eye)
+    if soldier_foot_probe_count(soldiers) != RIG_FOOT_IK_SLOTS {
+        return Error(InvalidRigMotion)
+    }
+    let ground = anim_law_ground(0.0f32)
+    for i in 0u64 .. RIG_SOLDIER_SLOTS {
+        let sample = samples[i]
+        let Some(pose) = soldier_animation_pose(mut soldiers, catalog, sample, ground,
+            origin) else {
+            return Error(InvalidRigMotion)
+        }
+        let style = law_rig_root(pose.mesh_id, sample.entity_id, false, None).actor
+        append_world_animation(mut batch, catalog, style, pose, i == 0u64)?
+    }
+    for i in 0u64 .. 8u64 {
+        let kind: conquest_map.VehicleKind = match i % 3u64 {
+            0u64 => Jeep,
+            1u64 => Tank,
+            _ => Heli,
+        }
+        let mut sample = anim_law_vehicle(i, kind)
+        sample.time_s = time
+        sample.position = point(15.0f32 + (float.from_int(i) : f32), 0.0f32, time_f * 3.2f32)
+        sample.rotation = anim_rot_y(time_f * 1.66f32)
+        sample.turret_yaw = time_f * 3.0f32
+        sample.turret_pitch = 0.20f32
+        sample.rotor_angle = time_f * 35.0f32
+        sample.he_sequence = Some(1u32)
+        let Some(pose) = vehicle_animation_pose(mut vehicles_pool, sample, origin) else {
+            return Error(InvalidRigMotion)
+        }
+        let style = law_rig_root(pose.mesh_id, 300u32 + int.narrow(i), false, None).actor
+        append_world_animation(mut batch, catalog, style, pose, false)?
+    }
+    let mut rubble = client_core.empty_rubble_render()
+    rubble.live = true
+    rubble.y = 0.50f32 - time_f * 0.20f32
+    rubble.vy = -0.20f32
+    for i in 0u64 .. 64u64 {
+        rubble.x = (float.from_int(i) : f32) * 0.5f32
+        rubble.rotation = anim_rot_x(time_f * 13.0f32 + (float.from_int(i) : f32) / 19.0f32)
+        append_animated_rubble(mut batch, catalog, rubble, 500u32 + int.narrow(i), origin)?
+    }
+    let mut input = anim_law_held_input(game_rules.WPN_LMG)
+    let Some(duration) = held_reload_ticks(timing, input.weapon_id, input.class_id, true) else {
+        return Error(InvalidRigMotion)
+    }
+    input.remaining_reload_ticks = duration / 2u16 - int.narrow(tick)
+    input.ads_blend = 0.63f32
+    input.speed_mps = 3.0f32
+    input.shot_sequence = Some(102u32)
+    let Some(held) = held_animation_pose(mut held_state, catalog, timing, input) else {
+        return Error(InvalidRigMotion)
+    }
+    let style = law_rig_root(RIG_LMG, 600u32, false, None).actor
+    append_held_animation(mut batch, catalog, style, held)?
+    pack_animated_rig_frame(mut frame, catalog, batch)?
+    if !anim_law_check_maxima(frame) {
+        return Error(InvalidRigMotion)
+    }
+    Ok(())
+}
+
+@test
+fn law_animation_max_254_soldiers_8_vehicles_64_rubble_and_held_zero_alloc(out: Stdout) -> Result[
+    (), String] {
+    let catalog = law_rig_catalog()?
+    let mut frame = new_rig_frame()
+    let mut batch = new_rig_anim_batch()
+    let mut soldiers = new_soldier_anim_pool()
+    let mut vehicles_pool = new_vehicle_anim_pool()
+    let mut held_state = new_held_anim_state()
+    let timing = new_held_reload_timing(120u32)
+    let mut samples: List[SoldierAnimSample] = list.with_capacity(RIG_SOLDIER_SLOTS)
+    for i in 0u64 .. RIG_SOLDIER_SLOTS {
+        let mut sample = anim_law_soldier(i, (float.from_int(i % 16u64) : f32) * 0.55f32, 0.0)
+        sample.position.z = (float.from_int(i / 16u64) : f32) * 0.55f32
+        sample.aim = 0.80f32
+        sample.pitch = 0.17f32
+        list.push(mut samples, sample)
+    }
+    prepare_soldier_animation(mut soldiers, samples, math3d.vec3.zero())
+    let receipt = bound bytes 0 {
+        let mut result: Result[(), RigPackError] = Ok(())
+        for tick in 1u64 .. 5u64 {
+            let time = (float.from_int(tick) : f64) / 120.0
+            for i in 0u64 .. RIG_SOLDIER_SLOTS {
+                samples[i].time_s = time
+                samples[i].position.x += 0.025f32
+            }
+            result = anim_law_max_frame(mut frame, mut batch, mut soldiers, mut vehicles_pool,
+                mut held_state, catalog, samples, timing, tick)
+            if let Error(_) = result {
+                break
+            }
+        }
+        result
+    }
+    match receipt {
+        Ok(Ok(())) => {},
+        Ok(Error(_)) => {
+            return Error("maximum animation/pack rejected a pose or produced a nonrigid matrix")
+        },
+        Error(_) => {
+            return Error("maximum animation/pack refused under bound bytes 0")
+        },
+    }
+    require(float.gt(soldiers.states[100].speed, 0.1f32) && float.gt(
+        vehicles_pool.states[2].rotor_rate, 28.0f32),
+        "maxima law did not advance soldier gait and vehicle motion")?
+    let _ = stdout.write(out, "4 ticks, 327 roots, 4177 rigid joints, 24 IK soldiers, 0 refusals\n")
+    Ok(())
+}
