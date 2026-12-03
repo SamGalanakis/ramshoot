@@ -12,12 +12,64 @@ function instrument() {
     down: 0,
     poses: [],
     sounds: [],
+    played: [],
     shotTimes: [],
     flight: 0,
     kinds: [],
     freeze: null,
     held: null,
   });
+  const play = AudioBufferSourceNode.prototype.start;
+  AudioBufferSourceNode.prototype.start = function (...args) {
+    if (this.buffer) proof.played.push(this.buffer.length);
+    return play.apply(this, args);
+  };
+  function observe(name, v) {
+    if (name === 'init') {
+      proof.shotTimes = [];
+      proof.blasts = 0;
+      proof.blastTime = 0;
+    }
+    if (name === 'player') {
+      if (v.getUint32(24, true) > proof.shotTimes.length)
+        proof.shotTimes.push(v.getFloat32(52, true));
+      if (v.getUint32(32, true) > proof.blasts) {
+        proof.blasts = v.getUint32(32, true);
+        proof.blastTime = v.getFloat32(52, true);
+      }
+      if (v.getUint32(44, true)) proof.flight++;
+    }
+    if (name === 'scene') {
+      const t = v.getFloat32(0, true),
+        n = v.getUint32(28, true);
+      proof.down = Array.from({ length: n }, (_, i) => v.getUint32(48 + i * 20, true)).reduce(
+        (a, b) => a + b,
+        0,
+      );
+      const off = 32 + n * 20,
+        count = v.getUint32(off, true);
+      if (count > 0 && proof.poses.length < 1500) {
+        const pose = Array.from({ length: 10 }, (_, i) => v.getFloat32(off + 4 + i * 4, true));
+        proof.poses.push([t, ...pose]);
+      }
+    }
+    if (name === 'effects') {
+      proof.kinds = Array.from({ length: v.getUint32(0, true) }, (_, i) =>
+        v.getUint32(4 + i * 40 + 20, true),
+      );
+    }
+  }
+  window.Worker = class extends Worker {
+    constructor(...args) {
+      super(...args);
+      this.addEventListener('message', ({ data }) => {
+        if (!data.states) observe('init');
+        for (const bytes of data.states || []) observe('player', new DataView(bytes.buffer));
+        if (data.scene) observe('scene', new DataView(data.scene.buffer));
+        if (data.effects) observe('effects', new DataView(data.effects.buffer));
+      });
+    }
+  };
   const instantiate = WebAssembly.instantiateStreaming.bind(WebAssembly);
   WebAssembly.instantiateStreaming = async (...args) => {
     const { module, instance } = await instantiate(...args);
@@ -38,39 +90,7 @@ function instrument() {
       const status = e.hc_run();
       if (status) return status;
       const v = new DataView(e.memory.buffer, ctl[4], ctl[5]);
-      if (name === 'init') {
-        proof.shotTimes = [];
-        proof.blasts = 0;
-        proof.blastTime = 0;
-      }
-      if (name === 'tick') {
-        if (v.getUint32(24, true) > proof.shotTimes.length)
-          proof.shotTimes.push(v.getFloat32(52, true));
-        if (v.getUint32(32, true) > proof.blasts) {
-          proof.blasts = v.getUint32(32, true);
-          proof.blastTime = v.getFloat32(52, true);
-        }
-        if (v.getUint32(44, true)) proof.flight++;
-      }
-      if (name === 'scene') {
-        const t = v.getFloat32(0, true),
-          n = v.getUint32(28, true);
-        proof.down = Array.from({ length: n }, (_, i) => v.getUint32(48 + i * 20, true)).reduce(
-          (a, b) => a + b,
-          0,
-        );
-        const off = 32 + n * 20,
-          count = v.getUint32(off, true);
-        if (count > 0 && proof.poses.length < 1500) {
-          const pose = Array.from({ length: 10 }, (_, i) => v.getFloat32(off + 4 + i * 4, true));
-          proof.poses.push([t, ...pose]);
-        }
-      }
-      if (name === 'effects') {
-        proof.kinds = Array.from({ length: v.getUint32(0, true) }, (_, i) =>
-          v.getUint32(4 + i * 40 + 20, true),
-        );
-      }
+      observe(name, v);
       if (name === 'sound') {
         const floats = new Float32Array(e.memory.buffer, ctl[4] + 4, (ctl[5] - 4) / 4);
         proof.sounds.push({
@@ -124,6 +144,275 @@ async function frameRate(page) {
         requestAnimationFrame(sample);
       }),
   );
+}
+
+// Wrap the shipped module's render functions in the test page only. Query GPU
+// elapsed time asynchronously so measuring a pass doesn't serialize the frame.
+async function profileBlasts(page, url, directory) {
+  await page.addInitScript(() => {
+    const rows = [],
+      pending = [];
+    let frame,
+      previous,
+      enabled = false,
+      gl,
+      timer;
+    let between = {},
+      simulation,
+      resolvedImpact = 0;
+    const uploaded = new Map();
+    window.Worker = class extends Worker {
+      constructor(...args) {
+        super(...args);
+        simulation = this;
+        this.addEventListener('message', ({ data }) => {
+          for (const state of data.states || []) resolvedImpact = new Uint32Array(state.buffer)[8];
+          if (!data.more) profile.settledImpact = resolvedImpact;
+          if (enabled && data.timings)
+            for (const [k, v] of Object.entries(data.timings)) between[k] = (between[k] || 0) + v;
+        });
+      }
+    };
+    function add(key, value) {
+      frame[key] = (frame[key] || 0) + value;
+    }
+    window.profile = {
+      rows,
+      get hasWorker() {
+        return !!simulation;
+      },
+      checkMeshes() {
+        const { port1, port2 } = new MessageChannel();
+        return new Promise((resolve) => {
+          port1.onmessage = ({ data }) => {
+            const mismatches = [];
+            for (const [id, bytes] of data) {
+              const actual = uploaded.get(id),
+                expected = bytes.subarray(4);
+              if (
+                !actual ||
+                actual.length !== expected.length ||
+                expected.some((x, i) => x !== actual[i])
+              )
+                mismatches.push(id);
+            }
+            port1.close();
+            resolve({ count: data.length, mismatches });
+          };
+          simulation.postMessage({ audit: port2 }, [port2]);
+        });
+      },
+      start() {
+        enabled = true;
+      },
+      stop() {
+        enabled = false;
+      },
+      watch(name, fn) {
+        return function (...args) {
+          if (name === 'chunk') uploaded.set(args[0], args[1]);
+          if (!frame) {
+            if (enabled && name === 'wasm' && args[0] === 'blast_ray') {
+              const start = performance.now(),
+                result = fn.apply(this, args);
+              between.blast_ray = performance.now() - start;
+              return result;
+            }
+            return fn.apply(this, args);
+          }
+          let key = name;
+          if (key === 'wasm') key = args[0];
+          if (key === 'drawQuads') key = args[1] ? 'shadow' : 'terrain';
+          const gpu = timer && ['shadow', 'terrain', 'drawActors', 'drawSprites'].includes(key);
+          const query = gpu && gl.createQuery();
+          if (query) gl.beginQuery(timer.TIME_ELAPSED_EXT, query);
+          const start = performance.now();
+          const result = fn.apply(this, args);
+          add(key, performance.now() - start);
+          if (key === 'mesh') add('chunks', 1);
+          if (key === 'bufferData' || key === 'bufferSubData') {
+            const data = args[key === 'bufferData' ? 1 : 2];
+            add(
+              'uploadBytes',
+              typeof data === 'number'
+                ? data
+                : args.length === 5
+                  ? args[4] * data.BYTES_PER_ELEMENT
+                  : data.byteLength,
+            );
+          }
+          if (query) {
+            gl.endQuery(timer.TIME_ELAPSED_EXT);
+            pending.push({ query, frame, key });
+          }
+          return result;
+        };
+      },
+      attach(context) {
+        gl = context;
+        timer = gl.getExtension('EXT_disjoint_timer_query_webgl2');
+        for (const key of [
+          'bufferData',
+          'bufferSubData',
+          'createVertexArray',
+          'drawElements',
+          'drawArraysInstanced',
+        ])
+          gl[key] = this.watch(key, gl[key]);
+      },
+      collect() {
+        for (let i = pending.length - 1; i >= 0; i--) {
+          const { frame: row, key, query } = pending[i];
+          if (!gl.getQueryParameter(query, gl.QUERY_RESULT_AVAILABLE)) continue;
+          if (!gl.getParameter(timer.GPU_DISJOINT_EXT))
+            row[key + 'GPU'] =
+              (row[key + 'GPU'] || 0) + gl.getQueryParameter(query, gl.QUERY_RESULT) / 1e6;
+          gl.deleteQuery(query);
+          pending.splice(i, 1);
+        }
+        return pending.length;
+      },
+    };
+    const raf = requestAnimationFrame.bind(window);
+    window.requestAnimationFrame = (cb) =>
+      raf((time) => {
+        if (cb.name !== 'frame' || !enabled) return cb(time);
+        if (previous) previous.interval = time - previous.time;
+        frame = {
+          time,
+          impact: Number(document.querySelector('#stage').dataset.impacts),
+        };
+        Object.assign(frame, between);
+        between = {};
+        rows.push(frame);
+        const start = performance.now();
+        cb(time);
+        frame.cpu = performance.now() - start;
+        previous = frame;
+        frame = null;
+      });
+  });
+  const errors = [];
+  page.on('pageerror', (e) => errors.push(e.message));
+  page.on('console', (m) => {
+    if (m.type() === 'error') errors.push(m.text());
+  });
+  await page.context().route('**/demo/simulation.js', async (route) => {
+    const response = await route.fetch();
+    let script = await response.text();
+    script = script.replace(
+      '  return { call, close:',
+      `
+      return { call: (name, ...args) => {
+        const start = performance.now(), result = call(name, ...args);
+        metrics[name] = (metrics[name] || 0) + performance.now() - start;
+        if (name === 'mesh') metrics.chunks = (metrics.chunks || 0) + 1;
+        return result;
+      }, close:`,
+    );
+    script = script.replace(
+      'async function simulate(data) {',
+      `
+      async function simulate(data) {
+        if (data.audit) {
+          const all = Array.from({length: 128}, (_, id) => mesh(id));
+          data.audit.postMessage(all, all.map(m => m[1].buffer));
+          data.audit.close(); return;
+        }`,
+    );
+    script =
+      `let metrics = {};
+       const deliver = self.postMessage.bind(self);
+       self.postMessage = (data, buffers) => {
+         data.timings = metrics; metrics = {}; deliver(data, buffers);
+       };\n` + script;
+    await route.fulfill({ response, body: script });
+  });
+  await page.route('**/demo/app.js', async (route) => {
+    const response = await route.fetch();
+    let script = await response.text();
+    script = script.replace(
+      '  return { geometry, patrol, effects, chunk, draw };',
+      [
+        'profile.attach(gl);',
+        ...['chunk', 'drawQuads', 'drawActors', 'drawSprites', 'draw'].map(
+          (n) => n + ' = profile.watch("' + n + '", ' + n + ');',
+        ),
+        '  return { geometry, patrol, effects, chunk, draw };',
+      ].join('\n'),
+    );
+    script = script.replace(
+      'return { call, close:',
+      "return { call: profile.watch('wasm', call), close:",
+    );
+    await route.fulfill({ response, body: script });
+  });
+  await page.goto(url);
+  await page
+    .waitForFunction(() => document.querySelector('#stage').dataset.ready)
+    .catch(async (e) => {
+      throw Error([e.message, await page.locator('#loading').textContent(), ...errors].join('\n'));
+    });
+  await frameRate(page);
+  await page.evaluate(() => profile.start());
+  for (const [i, [key, dx, dy]] of [
+    ['A3', 0, 16],
+    ['B-2', 0, 12],
+    ['R-17', 0, 7],
+    ['S-6', 0, 10],
+    ['A3', -12, 14],
+  ].entries()) {
+    const b = await page.locator('[data-key="' + key + '"]').boundingBox();
+    await page.mouse.click(Math.round(b.x + b.width / 2 + dx), Math.round(b.y + b.height + dy));
+    await page.waitForFunction(
+      (n) => Number(document.querySelector('#stage').dataset.impacts) === n,
+      i + 1,
+    );
+  }
+  await page.waitForFunction(() => !profile.hasWorker || profile.settledImpact === 5);
+  await page.evaluate(
+    () =>
+      new Promise((resolve) => {
+        let n = 0;
+        function settle() {
+          if (++n === 5) {
+            profile.stop();
+            resolve();
+          } else requestAnimationFrame(settle);
+        }
+        requestAnimationFrame(settle);
+      }),
+  );
+  await page.screenshot({
+    path: path.join(directory, '01-iso-after-blasts.png'),
+  });
+  await page.waitForFunction(() => profile.collect() === 0);
+  const meshes = await page.evaluate(() => profile.hasWorker && profile.checkMeshes());
+  if (meshes) assert.deepEqual(meshes, { count: 128, mismatches: [] });
+  const glError = await page
+    .locator('#model')
+    .evaluate((node) => node.getContext('webgl2').getError());
+  assert.equal(glError, 0);
+  const rows = await page.evaluate(() => profile.rows);
+  assert.ok(rows.some((row) => row.chunks > 0) && rows.some((row) => row.impact === 5));
+  assert.deepEqual(errors, []);
+  const worst = rows.reduce((a, b) => (a.cpu > b.cpu ? a : b));
+  const maxima = Object.fromEntries(
+    [...new Set(rows.flatMap(Object.keys))].map((k) => [
+      k,
+      Math.max(...rows.map((r) => r[k] || 0)),
+    ]),
+  );
+  await fs.writeFile(
+    path.join(directory, 'isometric-profile.json'),
+    JSON.stringify({ worst, maxima, meshes, glError, rows }, null, 2),
+  );
+  console.log(JSON.stringify({ worst, maxima, meshes, glError }));
+  assert.ok(
+    worst.cpu <= Number(process.env.MAX_BLAST_CPU_MS || 33.4),
+    'worst blast frame CPU ' + worst.cpu,
+  );
+  assert.ok(maxima.interval < 100, 'blast presentation interval ' + maxima.interval);
 }
 
 async function verify(page, url, directory) {
@@ -271,6 +560,9 @@ async function verify(page, url, directory) {
   await wait(() => Number(document.querySelector('#stage').dataset.position.split(',')[2]) > 36);
   await page.keyboard.up('s');
   await page.keyboard.press('2');
+  // Level the downward spawn view so the blast opens the wall at capsule
+  // height. A low hit also digs a pit whose lip can catch the capsule.
+  await page.mouse.move(cx, cy - 15);
   await page.evaluate(() => {
     window.proof.poses = [];
     window.proof.flight = 0;
@@ -305,7 +597,8 @@ async function verify(page, url, directory) {
   await page.keyboard.up('w');
   const sounds = await page.evaluate(() => window.proof.sounds);
   assert.deepEqual([...new Set(sounds.map((s) => s.cue))].sort(), [0, 1, 2, 3, 4]);
-  assert.ok(sounds.every((s) => s.frames > 0 && s.peak > 0.001));
+  const playedFrames = await page.evaluate(() => proof.played);
+  assert.ok(sounds.every((s) => s.frames > 0 && s.peak > 0.001 && playedFrames.includes(s.frames)));
   assert.ok(
     isometricFps >= 30 && walkingFps >= 30,
     'at least 30 frames per second in both projections',
@@ -416,6 +709,12 @@ async function verify(page, url, directory) {
     args: ['--use-angle=swiftshader', '--enable-unsafe-swiftshader'],
   });
   try {
+    const profilePage = await browser.newPage({
+      viewport: { width: 1440, height: 900 },
+    });
+    await profileBlasts(profilePage, url, directory);
+    await profilePage.close();
+    if (process.env.PROFILE_ONLY) return;
     await verify(await browser.newPage({ viewport: { width: 1440, height: 900 } }), url, directory);
   } finally {
     await browser.close();

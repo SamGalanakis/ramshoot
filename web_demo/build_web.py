@@ -105,10 +105,14 @@ def build(update_lock):
                             "wasm32-unknown-unknown", "-o", str(raw)], cwd=stage, check=True)
             # Restrict Binaryen to stable browser features. Keep the compute descriptor intact.
             optimizer = os.environ.get("WASM_OPT", "wasm-opt")
-            subprocess.run([optimizer, "--enable-multivalue", "--enable-bulk-memory",
-                            "--enable-sign-ext", "--enable-simd", "--enable-nontrapping-float-to-int",
-                            "-Oz", "--merge-similar-functions", "--outlining", "-Oz",
-                            str(raw), "-o", str(output)], check=True)
+            features = ["--enable-multivalue", "--enable-bulk-memory", "--enable-sign-ext",
+                        "--enable-simd", "--enable-nontrapping-float-to-int"]
+            passes = ["-Oz", "--merge-similar-functions", "--outlining", "-Oz"]
+            subprocess.run([optimizer, *features, *passes, str(raw), "-o", str(output)], check=True)
+            if name == "ramshoot_demo.wasm":
+                # Reloop the size-optimized module to fold the compiler's nested branches.
+                subprocess.run([optimizer, *features, "--flatten", "--rereloop", *passes,
+                                str(output), "-o", str(output)], check=True)
             subprocess.run(["node", "-e", """
                 const module = new WebAssembly.Module(require('node:fs').readFileSync(process.argv[1]));
                 if (WebAssembly.Module.imports(module).length) throw Error('unexpected host imports');
@@ -116,7 +120,7 @@ def build(update_lock):
                     throw Error('missing Hirsel compute descriptor');
             """, str(output)], check=True)
             if output.stat().st_size >= 2_000_000:
-                raise ValueError(f"{name} exceeds the 2 MB browser asset budget")
+                raise ValueError(f"{name} ({output.stat().st_size} bytes) exceeds the 2 MB browser asset budget")
 
         compile_module("ramshoot_demo.wasm")
         manifest = stage / "web_demo/hirsel.hcfg"
@@ -150,15 +154,19 @@ def embed():
             output.append(f"    append_release_link(mut html, base, {asset})")
     output.extend(["    string.into_bytes(take html)", "}"])
     javascript = b"\n".join((HERE / name).read_bytes() for name in
-                             ["shaders.js", "renderer.js", "app.js"])
+                             ["engine.js", "shaders.js", "renderer.js", "app.js"])
     for name, data in [("web_script", javascript), ("web_wasm", (HERE / "ramshoot_demo.wasm").read_bytes())]:
         output.extend(["", f"fn {name}() -> Bytes {{", f"    {hirsel_blob(data)}", "}"])
     output.extend(["", "fn web_brand_assets() -> List[BrandAsset] {", "    ["])
     for name, mime, filename in BRAND_ASSETS:
         body = hirsel_blob((BRAND / filename).read_bytes())
         output.append(f'        BrandAsset(name: "{name}", mime: b"{mime}", body: arc.new({body})),')
-    for name, mime in [("theme.ogg", "audio/ogg"), ("rigs.wasm", "application/wasm")]:
-        body = hirsel_blob((HERE / name).read_bytes())
+    for name, mime in [("theme.ogg", "audio/ogg"), ("rigs.wasm", "application/wasm"),
+                       ("simulation.js", "application/javascript")]:
+        data = (HERE / name).read_bytes()
+        if name == "simulation.js":
+            data = (HERE / "engine.js").read_bytes() + b"\n" + data
+        body = hirsel_blob(data)
         output.append(f'        BrandAsset(name: "{name}", mime: b"{mime}", body: arc.new({body})),')
     output.extend(["    ]", "}"])
     target = ROOT / "server_app/web_assets.hirsel"

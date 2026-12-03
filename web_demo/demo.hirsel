@@ -1,4 +1,5 @@
 pub type Demo {
+    occupancy: List[u32],
     map: conquest_map.GeneratedMap,
     scratch: voxel.MesherScratch,
     output: voxel.MeshOutput,
@@ -56,14 +57,27 @@ pub fn init() -> Demo {
     cfg.solver.gravity.y = -18.0f32
     let mut world = physics.new_world(cfg)
     let rubble = vehicles.new_rubble_ring(mut world)
-    Demo(map: take m, scratch: voxel.mesher_scratch_new(), output: voxel.mesh_output_new(16384),
-        player: spawn_player(), world: take world, rubble: take rubble, vehicle_inputs: list.new(),
-        destruction: take destruction, fx: new_effects(), time: 0.0, eye: 1.55, ads: 0.0,
-        recoil: 0.0, weapon: game_rules.WPN_ASSAULT_RIFLE, shots: 0, hits: 0, blasts: 0,
-        cooldown: [0u16; 2], rocket: false, rocket_pos: math3d.vec3.zero(),
-        rocket_vel: math3d.vec3.zero(), flight_ticks: 0, chip: voxel.VoxelCoord(x: -1, y: -1,
-        z: -1), chip_count: 0, collapsing: false, impact_pos: math3d.vec3.zero(),
-        down_until: [0.0f32; 4], health: [100.0f32; 4], bot_pos: [math3d.vec3.zero(); 4])
+    let mut occupancy: List[u32] = list.with_capacity(128u64 * 1024u64)
+    for id in 0i32 .. 128i32 {
+        let c = voxel.ChunkCoord(x: id & 7i32, y: id >> 6i32, z: (id >> 3i32) & 7i32)
+        let slot = voxel.world_chunk_slot(m.world, c)
+        for col in 0u64 .. 1024u64 {
+            let word = match slot {
+                Some(i) => voxel.chunk_col_occ(m.world.chunks[i], col & 31u64, col >> 5u64),
+                None => 0u32,
+            }
+            list.push(mut occupancy, word)
+        }
+    }
+    Demo(occupancy: take occupancy, map: take m, scratch: voxel.mesher_scratch_new(),
+        output: voxel.mesh_output_new(16384), player: spawn_player(), world: take world,
+        rubble: take rubble, vehicle_inputs: list.new(), destruction: take destruction,
+        fx: new_effects(), time: 0.0, eye: 1.55, ads: 0.0, recoil: 0.0,
+        weapon: game_rules.WPN_ASSAULT_RIFLE, shots: 0, hits: 0, blasts: 0, cooldown: [0u16; 2],
+        rocket: false, rocket_pos: math3d.vec3.zero(), rocket_vel: math3d.vec3.zero(),
+        flight_ticks: 0, chip: voxel.VoxelCoord(x: -1, y: -1, z: -1), chip_count: 0,
+        collapsing: false, impact_pos: math3d.vec3.zero(), down_until: [0.0f32; 4],
+        health: [100.0f32; 4], bot_pos: [math3d.vec3.zero(); 4])
 }
 
 pub fn mesh(mut d: Demo, x: i32, y: i32, z: i32) -> Bytes {
@@ -268,7 +282,8 @@ pub fn blast_ray(mut d: Demo, ox: f32, oy: f32, oz: f32, dx: f32, dy: f32, dz: f
     d.flight_ticks = 0
 }
 
-pub fn tick(mut d: Demo, dt: f32, keys: u32, yaw: f32, pitch: f32, mode: u32) -> Player {
+pub fn advance(mut d: Demo, dt: f32, keys: u32, yaw: f32, pitch: f32, mode: u32) -> bool {
+    let previous_blasts = d.blasts
     d.time += dt
     for i in 0u64 .. 4u64 {
         if float.le(d.down_until[i], d.time) {
@@ -352,6 +367,10 @@ pub fn tick(mut d: Demo, dt: f32, keys: u32, yaw: f32, pitch: f32, mode: u32) ->
             d.rocket_pos = math3d.vec3.add(d.rocket_pos, math3d.vec3.scale(dir, range))
         }
     }
+    d.blasts != previous_blasts
+}
+
+pub fn collapse(mut d: Demo) {
     if d.collapsing {
         let res = conquest_map.step_destruction(mut d.map.world, mut d.destruction, 1800u64)
         d.collapsing = !res.converged
@@ -370,6 +389,9 @@ pub fn tick(mut d: Demo, dt: f32, keys: u32, yaw: f32, pitch: f32, mode: u32) ->
         let _ = vehicles.spawn_rubble_from_collapse(mut d.rubble, mut d.world, d.map.world,
             mut d.destruction)
     }
+}
+
+pub fn step_rubble(mut d: Demo, dt: f32) {
     if d.rubble.live_count > 0u32 {
         physics.step_world_after_characters(mut d.world, d.map.world, d.vehicle_inputs, dt)
         for i in 0u32 .. vehicles.MAX_RUBBLE_CUBES {
@@ -385,6 +407,9 @@ pub fn tick(mut d: Demo, dt: f32, keys: u32, yaw: f32, pitch: f32, mode: u32) ->
             }
         }
     }
+}
+
+pub fn player(d: Demo) -> Player {
     let p = d.player.position
     Player(x: p.x, y: p.y, z: p.z, eye: d.eye, speed: math3d.vec3.length(d.player.velocity),
         grounded: match d.player.ground_state {
@@ -399,12 +424,73 @@ pub fn tick(mut d: Demo, dt: f32, keys: u32, yaw: f32, pitch: f32, mode: u32) ->
     }, dirty: int.widen(d.destruction.dirty_count), time: d.time, tilt: d.recoil)
 }
 
-pub fn dirty_chunks(mut d: Demo) -> List[u32] {
-    let mut chunks: List[u32] = list.new()
+pub type DirtyMeshes: codec {
+    mask: Inline[u32, 4],
+    x: f32,
+    y: f32,
+    z: f32,
+}
+
+// Quad8 visibility and ambient occlusion sample a one-voxel halo, including
+// corners. Compare only chunks reported by destruction against the last drain.
+pub fn dirty_chunks(mut d: Demo) -> DirtyMeshes {
+    let mut mask = [0u32; 4]
     while let Some(c) = conquest_map.pop_dirty_chunk(mut d.destruction) {
-        list.push(mut chunks, int.narrow(c.x + 8i32 * c.z + 64i32 * c.y))
+        let Some(slot) = voxel.world_chunk_slot(d.map.world, c) else {
+            continue
+        }
+        let chunk_id: u64 = int.widen((int.narrow(c.x + 8i32 * c.z + 64i32 * c.y) : u32))
+        let base = chunk_id << 10u64
+        for col in 0u64 .. 1024u64 {
+            let x = col & 31u64
+            let y = col >> 5u64
+            let word = voxel.chunk_col_occ(d.map.world.chunks[slot], x, y)
+            let delta = word ^ d.occupancy[base + col]
+            if delta == 0u32 {
+                continue
+            }
+            d.occupancy[base + col] = word
+            let x0 = if x == 0u64 && c.x > 0i32 {
+                c.x - 1i32
+            } else {
+                c.x
+            }
+            let x1 = if x == 31u64 && c.x < 7i32 {
+                c.x + 1i32
+            } else {
+                c.x
+            }
+            let y0 = if y == 0u64 && c.y > 0i32 {
+                c.y - 1i32
+            } else {
+                c.y
+            }
+            let y1 = if y == 31u64 && c.y < 1i32 {
+                c.y + 1i32
+            } else {
+                c.y
+            }
+            let z0 = if (delta & 1u32) != 0u32 && c.z > 0i32 {
+                c.z - 1i32
+            } else {
+                c.z
+            }
+            let z1 = if (delta >> 31u32) != 0u32 && c.z < 7i32 {
+                c.z + 1i32
+            } else {
+                c.z
+            }
+            for cy in y0 .. y1 + 1i32 {
+                for cz in z0 .. z1 + 1i32 {
+                    for cx in x0 .. x1 + 1i32 {
+                        let id: u32 = int.narrow(cx + 8i32 * cz + 64i32 * cy)
+                        mask[id >> 5u32] = mask[id >> 5u32] | 1u32 << (id & 31u32)
+                    }
+                }
+            }
+        }
     }
-    take chunks
+    DirtyMeshes(mask: mask, x: d.impact_pos.x, y: d.impact_pos.y, z: d.impact_pos.z)
 }
 
 pub type Sprite: codec {

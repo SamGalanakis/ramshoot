@@ -8,7 +8,10 @@ async function refresh() {
   request = controller;
   const timeout = setTimeout(() => controller.abort(), 8000);
   try {
-    const response = await fetch('/status.json', { cache: 'no-store', signal: controller.signal });
+    const response = await fetch('/status.json', {
+      cache: 'no-store',
+      signal: controller.signal,
+    });
     if (!response.ok) throw Error(response.status);
     const s = await response.json();
     el('livemap').textContent = s.map;
@@ -194,7 +197,12 @@ function formation(geometry, pose) {
       ctx.fill();
     }
     const id = 'formation-' + team;
-    svgNode(defs, 'image', { id, href: icon.toDataURL(), width: 17, height: 20 });
+    svgNode(defs, 'image', {
+      id,
+      href: icon.toDataURL(),
+      width: 17,
+      height: 20,
+    });
     for (let i = 0; i < 127; i++)
       svgNode(root, 'use', {
         href: '#' + id,
@@ -204,39 +212,6 @@ function formation(geometry, pose) {
   }
 }
 
-// Compute v2 owns its state. Copy a result only inside its begin/run/release
-// lifetime. The descriptor supplies entry IDs across compiler revisions.
-async function engine(path) {
-  const response = await fetch(path);
-  if (!response.ok) throw Error('Wasm download failed');
-  const { module, instance } = await WebAssembly.instantiateStreaming(response, {});
-  const desc = JSON.parse(
-    new TextDecoder().decode(WebAssembly.Module.customSections(module, 'hirsel.compute.v2')[0]),
-  ).descriptor;
-  const ids = new Map(desc.entries.map((row) => [row.path.at(-1), row.id]));
-  const e = instance.exports,
-    control = new Uint32Array(e.memory.buffer, e.hc_control(), 10);
-  function call(name, values = [], integers = []) {
-    const raw = values instanceof Uint8Array;
-    const length = raw ? values.length : values.length * 4;
-    let status = e.hc_begin(ids.get(name), length, 120000000n, 24000000000n, 0n, 0n);
-    if (status) throw Error(name + ' begin ' + status);
-    try {
-      const input = new DataView(e.memory.buffer, control[2], length);
-      if (raw) new Uint8Array(e.memory.buffer, control[2], length).set(values);
-      else
-        values.forEach((v, i) =>
-          integers.includes(i) ? input.setUint32(i * 4, v, true) : input.setFloat32(i * 4, v, true),
-        );
-      status = e.hc_run();
-      if (status) throw Error(name + ' failed ' + status + ' / ' + control[6]);
-      return new Uint8Array(e.memory.buffer, control[4], control[5]).slice();
-    } finally {
-      e.hc_release();
-    }
-  }
-  return { call, close: () => e.hc_close() };
-}
 function districtAudio(wasm) {
   let context,
     master,
@@ -292,6 +267,24 @@ function districtAudio(wasm) {
     } else enable();
   };
   return {
+    async prepare() {
+      if (!window.AudioBuffer) return;
+      for (let index = 0; index < 5; index++) {
+        const bytes = wasm.call('sound', [index], [0]);
+        const samples = new Float32Array(bytes.buffer, 4);
+        const buffer = new AudioBuffer({
+          numberOfChannels: 2,
+          length: samples.length / 2,
+          sampleRate: 48000,
+        });
+        for (let c = 0; c < 2; c++) {
+          const channel = buffer.getChannelData(c);
+          for (let i = 0; i < channel.length; i++) channel[i] = samples[2 * i + c];
+        }
+        bank.set(index, buffer);
+        await new Promise(requestAnimationFrame);
+      }
+    },
     gesture() {
       if (!unlocked) {
         unlocked = true;
@@ -300,16 +293,6 @@ function districtAudio(wasm) {
     },
     play(index) {
       if (!enabled || !context || context.state !== 'running') return;
-      if (!bank.has(index)) {
-        const bytes = wasm.call('sound', [index], [0]);
-        const samples = new Float32Array(bytes.buffer, 4);
-        const buffer = context.createBuffer(2, samples.length / 2, 48000);
-        for (let c = 0; c < 2; c++) {
-          const channel = buffer.getChannelData(c);
-          for (let i = 0; i < channel.length; i++) channel[i] = samples[2 * i + c];
-        }
-        bank.set(index, buffer);
-      }
       const node = context.createBufferSource();
       node.buffer = bank.get(index);
       node.connect(master);
@@ -323,11 +306,16 @@ async function exhibit() {
     loading = el('loading'),
     walk = el('walk'),
     reset = el('reset');
-  const gpu = renderer(canvas),
-    [wasm, rigs] = await Promise.all([
-      engine('/demo/ramshoot_demo.wasm'),
-      engine('/demo/rigs.wasm'),
-    ]);
+  const gpu = renderer(canvas);
+  const rigs = await engine('/demo/rigs.wasm');
+  let worker,
+    pending,
+    solveStarted,
+    singleStep = false;
+  const snapshots = [];
+  const rays = [];
+  const isoEye = [165, 102, 197],
+    isoF = unit(sub([64, 4, 64], isoEye));
   const audio = districtAudio(rigs);
   let walkMode = false,
     blend = 0,
@@ -339,7 +327,6 @@ async function exhibit() {
     cam,
     last,
     t = 0,
-    lastPatrol = -1,
     jumpQueued = false,
     physicsSeconds = 0,
     movingScale = 1,
@@ -379,10 +366,6 @@ async function exhibit() {
     stage.append(node);
     return { node, pos };
   });
-  function mesh(x, y, z) {
-    const data = wasm.call('mesh', [x, y, z], [0, 1, 2]);
-    gpu.chunk(x + 8 * z + 64 * y, data.subarray(4));
-  }
   function mode(value) {
     walkMode = value;
     firing = tap = ads = false;
@@ -406,29 +389,49 @@ async function exhibit() {
     loading.hidden = false;
     loading.textContent = 'Assembling district…';
     if (!first) {
-      wasm.close();
+      worker.terminate();
       rigs.close();
       mode(false);
     }
-    wasm.call('init');
+    pending = false;
+    snapshots.length = 0;
+    singleStep = false;
+    rays.length = 0;
+    worker = new Worker('/demo/simulation.js', { type: 'module' });
+    const initial = new Promise((resolve, reject) => {
+      worker.onerror = (event) => reject(Error(event.message));
+      worker.onmessage = ({ data }) => resolve(data);
+    });
+    worker.postMessage({ init: true });
     rigs.call('init_rigs');
+    const [district] = await Promise.all([initial, first && audio.prepare()]);
+    worker.onerror = (event) => {
+      busy = true;
+      failure(Error(event.message));
+    };
+    worker.onmessage = ({ data }) => {
+      snapshots.push(data);
+      if (!data.more) singleStep = performance.now() - solveStarted > 1000 / 60;
+    };
     if (first) {
       const data = rigs.call('geometry');
       gpu.geometry(data);
-      formation(data, rigs.call('actors', wasm.call('scene', [0], [0])));
+      formation(data, rigs.call('actors', district.scene));
     }
-    for (let y = 0; y < 2; y++)
-      for (let z = 0; z < 8; z++) {
-        for (let x = 0; x < 8; x++) mesh(x, y, z);
-        if (z % 2 === 1) await new Promise((r) => requestAnimationFrame(r));
-      }
+    for (const [id, bytes] of district.meshes) gpu.chunk(id, bytes.subarray(4));
     player = [46.75, 4.05, 40];
     yaw = Math.PI;
     pitch = -0.045;
     blend = 0;
     shots = hits = blasts = t = tilt = hitUntil = 0;
     el('hits').value = el('carved').value = '0';
-    Object.assign(stage.dataset, { hits: '0', shots: '0', rubble: '0', rocket: '0', carved: '0' });
+    Object.assign(stage.dataset, {
+      hits: '0',
+      shots: '0',
+      rubble: '0',
+      rocket: '0',
+      carved: '0',
+    });
     eyeHeight = 1.55;
     stage.dataset.impacts = '0';
     busy = false;
@@ -436,75 +439,82 @@ async function exhibit() {
     loading.hidden = true;
     mode(false);
     gpu.effects(new Uint8Array(4));
-    lastPatrol = -1;
   }
   await init(true);
   function frame(now) {
     const dt = Math.max(0, Math.min(0.12, (now - (last ?? now)) / 1000));
     last = now;
     if (!busy && !document.hidden) {
-      physicsSeconds += dt;
-      let dirty = false;
-      while (physicsSeconds >= 1 / 60) {
-        physicsSeconds -= 1 / 60;
-        const input =
-          (keys & ~16) |
-          (jumpQueued ? 16 : 0) |
-          (firing || tap ? 128 : 0) |
-          (weapon === 2 ? 256 : 0) |
-          (ads ? 512 : 0);
-        const bytes = wasm.call('tick', [1 / 60, input, yaw, pitch, +walkMode], [1, 4]);
-        const f = new Float32Array(bytes.buffer),
-          u = new Uint32Array(bytes.buffer);
-        player = Array.from(f.subarray(0, 3));
-        eyeHeight = f[3];
-        tilt = f[14];
-        t = f[13];
-        jumpQueued = tap = false;
-        if (u[6] > shots) audio.play(weapon === 1 ? 0 : 1);
-        if (u[7] > hits) {
-          hitUntil = t + 0.2;
-          audio.play(4);
+      physicsSeconds = Math.min(0.12, physicsSeconds + dt);
+      if (snapshots.length) {
+        const snapshot = snapshots.shift();
+        const { states, meshes, scene, effects, weapon: firedWeapon } = snapshot;
+        const lastBlasts = blasts;
+        pending = snapshot.more;
+        for (const bytes of states) {
+          const f = new Float32Array(bytes.buffer),
+            u = new Uint32Array(bytes.buffer);
+          player = Array.from(f.subarray(0, 3));
+          eyeHeight = f[3];
+          tilt = f[14];
+          t = f[13];
+          if (u[6] > shots) audio.play(firedWeapon === 1 ? 0 : 1);
+          if (u[7] > hits) {
+            hitUntil = t + 0.2;
+            audio.play(4);
+          }
+          if (u[8] > blasts) {
+            audio.play(2);
+            if (u[10]) audio.play(3);
+          }
+          shots = u[6];
+          hits = u[7];
+          blasts = u[8];
+          Object.assign(stage.dataset, {
+            position: player.join(','),
+            eye: eyeHeight,
+            speed: f[4],
+            grounded: u[5],
+            hits,
+            shots,
+            impacts: blasts,
+            carved: u[9],
+            rubble: u[10],
+            rocket: u[11],
+            seconds: t,
+          });
+          if (el('hits').value !== String(hits)) el('hits').value = hits;
+          if (el('carved').value !== String(u[9])) el('carved').value = u[9];
         }
-        if (u[8] > blasts) {
-          audio.play(2);
-          if (u[10]) audio.play(3);
-        }
-        shots = u[6];
-        hits = u[7];
-        blasts = u[8];
-        dirty ||= u[12] > 0;
-        Object.assign(stage.dataset, {
-          position: player.join(','),
-          eye: eyeHeight,
-          speed: f[4],
-          grounded: u[5],
-          hits,
-          shots,
-          impacts: blasts,
-          carved: u[9],
-          rubble: u[10],
-          rocket: u[11],
-          seconds: t,
-        });
-        if (el('hits').value !== String(hits)) el('hits').value = hits;
-        if (el('carved').value !== String(u[9])) el('carved').value = u[9];
+        for (const [id, bytes] of meshes) gpu.chunk(id, bytes.subarray(4));
+        if (scene)
+          gpu.patrol(
+            rigs.call('actors', scene),
+            now,
+            !walkMode && !meshes.length && blasts === lastBlasts && blasts > 0,
+          );
+        if (effects) gpu.effects(effects);
       }
-      if (dirty) {
-        const ids = new Uint32Array(wasm.call('dirty_chunks').buffer);
-        const affected = new Set(ids.subarray(1));
-        for (const id of ids.subarray(1)) {
-          const x = id % 8,
-            z = (id >> 3) % 8,
-            y = id >> 6;
-          // Adjacent meshes own the newly exposed face on a chunk seam.
-          if (x > 0) affected.add(id - 1);
-          if (x < 7) affected.add(id + 1);
-          if (z > 0) affected.add(id - 8);
-          if (z < 7) affected.add(id + 8);
-          affected.add(y === 0 ? id + 64 : id - 64);
-        }
-        for (const id of affected) mesh(id % 8, id >> 6, (id >> 3) % 8);
+      if (!pending && physicsSeconds >= 1 / 60) {
+        const modelRocket = !walkMode && (rays.length || blasts || stage.dataset.rocket === '1');
+        const steps = Math.min(singleStep || modelRocket ? 1 : 2, Math.floor(physicsSeconds * 60));
+        physicsSeconds -= steps / 60;
+        const input =
+          (keys & ~16) | (firing ? 128 : 0) | (weapon === 2 ? 256 : 0) | (ads ? 512 : 0);
+        const once = (jumpQueued ? 16 : 0) | (tap ? 128 : 0);
+        solveStarted = performance.now();
+        worker.postMessage({
+          steps,
+          input,
+          once,
+          yaw,
+          pitch,
+          walk: +walkMode,
+          weapon,
+          rays: rays.splice(0),
+        });
+        jumpQueued = tap = false;
+        pending = true;
       }
       el('sight').classList.toggle('hit', t < hitUntil);
       blend += (Number(walkMode) - blend) * (1 - Math.exp(-dt * 6.8));
@@ -533,37 +543,33 @@ async function exhibit() {
         canvas.width = w;
         canvas.height = h;
       }
-      const aspect = w / h,
-        isoEye = [165, 102, 197],
-        isoF = unit(sub([64, 4, 64], isoEye)),
-        look = [
+      const aspect = w / h;
+      const changedView = blend !== 0 || !cam || cam.perspective !== 0 || cam.aspect !== aspect;
+      if (changedView) {
+        const look = [
           Math.sin(yaw) * Math.cos(pitch + tilt),
           Math.sin(pitch + tilt),
           Math.cos(yaw) * Math.cos(pitch + tilt),
         ];
-      const eye = mix(isoEye, add(player, [0, eyeHeight, 0]), blend);
-      cam = camera(
-        eye,
-        unit(mix(isoF, look, blend)),
-        aspect,
-        Math.max(52, 96 / aspect) * (1 - blend),
-        0.65 * blend,
-      );
-      if (t - lastPatrol >= 1 / 30 || lastPatrol < 0) {
-        gpu.patrol(rigs.call('actors', wasm.call('scene', [+walkMode], [0])));
-        lastPatrol = t;
+        const eye = mix(isoEye, add(player, [0, eyeHeight, 0]), blend);
+        cam = camera(
+          eye,
+          unit(mix(isoF, look, blend)),
+          aspect,
+          Math.max(52, 96 / aspect) * (1 - blend),
+          0.65 * blend,
+        );
       }
-      if (shots || blasts || stage.dataset.rocket === '1') gpu.effects(wasm.call('effects'));
       gpu.draw(cam, t, moving);
       if (!stage.dataset.ready) stage.dataset.ready = 'true';
-      if (blend < 0.002)
+      if (changedView && blend < 0.002)
         for (const { node, pos } of marks) {
           const rel = sub(pos, cam.eye);
           node.style.left = 50 + (50 * dot(rel, cam.right)) / (cam.ortho * aspect) + '%';
           node.style.top = 'calc(' + (50 - (50 * dot(rel, cam.up)) / cam.ortho) + '% - 13px)';
           node.hidden = false;
         }
-      else for (const { node } of marks) node.hidden = true;
+      else if (blend >= 0.002) for (const { node } of marks) node.hidden = true;
     }
     requestAnimationFrame(frame);
   }
@@ -665,7 +671,7 @@ async function exhibit() {
     }
     if (hi <= lo) return;
     origin = add(origin, scale(dir, lo + 0.0001));
-    wasm.call('blast_ray', [...origin, ...dir]);
+    rays.push([...origin, ...dir]);
     audio.play(1);
     stage.dataset.rocket = '1';
   }
