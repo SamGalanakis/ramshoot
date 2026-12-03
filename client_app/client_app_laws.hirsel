@@ -118,6 +118,10 @@ fn law_headless_live_udp_solo_60_frames(graphics: Foreign[gfx.Gfx], playback: Fo
     let mut hud = client_hud.new_hud_renderer()
     let mut input = new_input()
     let mut audio = open_audio(playback, opus, true)?
+    tick_menu_audio_bridge(mut audio, LobbyMusic, default_mixer_volumes(), 0u64)?
+    let Ok(()) = client_audio.engine_start(mut audio.engine) else {
+        return Error("Null playback failed to start")
+    }
     if let Some(mut srv) = game.solo {
         // Put the Engineer next to the B-2 West Hall wall before the first snapshot.
         game_rules.set_player_position(mut srv.rules, int.widen(game.session.client_id), 23.0f32,
@@ -560,5 +564,71 @@ fn law_vulkan_class_outlines_and_pack_digits(graphics: Foreign[gfx.Gfx], clk: Cl
         }
         outlines[j] = hash
     }
+    Ok(())
+}
+
+@test
+fn law_desktop_movement_projects_right_and_forward_at_cardinal_headings() -> Result[(), String] {
+    let map = conquest_map.generate_riverfront_map(MAP_SEED)
+    let predictor = client_core.new_movement_predictor(SOLO_HZ, game_rules.CLASS_ASSAULT)
+    let origin = math3d.vec3.new(64.0f32, 90.0f32, 64.0f32)
+    let mut input = new_input()
+    for heading in 0i64 .. 4i64 {
+        input.yaw = heading * 16384i64
+        let (yaw, _) = camera_angles(input)
+        let (sy, cy) = std.float.sin_cos_f32(yaw)
+        for key in [32u32, 30u32, 17u32] {
+            input_key(mut input, key, true)
+            let cmd = input_command(input)
+            input_key(mut input, key, false)
+            let motion = server.character_input_from_cmd(cmd)
+            let initial = server.default_player_capsule(origin, motion.yaw)
+            let delta = server.step_player_capsule(initial, motion, map.world, predictor.bodies,
+                predictor.gravity, 1.0f32 / 60.0f32).position
+            let dx = delta.x - origin.x
+            let dz = delta.z - origin.z
+            let screen_right = dz * cy - dx * sy
+            let forward = dx * cy + dz * sy
+            if key == 17u32 {
+                assert(float.gt(forward, 0.0001f32) && float.lt(float.abs(screen_right), 0.0001f32))
+            } else if key == 32u32 {
+                assert(float.gt(screen_right, 0.0001f32) && float.lt(float.abs(forward), 0.0001f32))
+            } else {
+                assert(
+                    float.lt(screen_right, -0.0001f32) && float.lt(float.abs(forward), 0.0001f32))
+            }
+        }
+    }
+    Ok(())
+}
+
+@test
+fn law_desktop_latches_taps_and_accepts_both_crouch_keys() -> Result[(), String] {
+    let mut input = new_input()
+    input_key(mut input, 46u32, true)
+    assert(input_command(input).buttons & netcode.types.BTN_CROUCH != 0u16)
+    input_key(mut input, 29u32, true)
+    input_key(mut input, 46u32, false)
+    assert(input_command(input).buttons & netcode.types.BTN_CROUCH != 0u16)
+    input_key(mut input, 29u32, false)
+    assert(input_command(input).buttons & netcode.types.BTN_CROUCH == 0u16)
+    input_key(mut input, 57u32, true)
+    input_key(mut input, 57u32, false)
+    input_key(mut input, 19u32, true)
+    input_key(mut input, 19u32, false)
+    input_mouse_button(mut input, gfx.BACKEND_VULKAN, 272u32, true)
+    input_mouse_button(mut input, gfx.BACKEND_VULKAN, 272u32, false)
+    let taps = netcode.types.BTN_JUMP | netcode.types.BTN_RELOAD | netcode.types.BTN_FIRE
+    assert(consume_input_command(mut input, false).buttons == taps)
+    assert(consume_input_command(mut input, false).buttons == 0u16)
+    input_key(mut input, 18u32, true)
+    assert(consume_input_command(mut input, true).buttons == server.BTN_REVIVE)
+    assert(consume_input_command(mut input, false).buttons == netcode.types.BTN_USE_SEAT)
+    let motion = gfx.RawMouse(dx_fp16: 2048i64, dy_fp16: -2048i64, wheel_x_fp16: 0i64,
+        wheel_y_fp16: 0i64, buttons_mask: 0i64, last_event_ns: 0i64)
+    for _ in 0u64 .. 4u64 {
+        input_mouse(mut input, motion)
+    }
+    assert(input.yaw == 3i64 && input.pitch == 3i64)
     Ok(())
 }

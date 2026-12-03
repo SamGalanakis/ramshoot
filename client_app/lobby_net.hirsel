@@ -11,6 +11,8 @@ pub type LobbyServer: send {
     map_name: String,
     address: Addr,
     players: u64,
+    humans: Option[u64],
+    bots: Option[u64],
     max_players: u64,
     tick_hz: u64,
     sleeping: bool,
@@ -72,6 +74,7 @@ pub type LobbyNetCmd: send =
 
 pub type LobbyNetEvent: send =
     ServersListed(List[LobbyServer])
+    | ServerPing(u64, u64, u64)
     | WakeProgress(u64)
     | ServerAwake(u64)
     | SquadUpdated(LobbySquad, Option[LobbyCredentials])
@@ -95,6 +98,12 @@ pub opaque type LobbyNetwork {
     events: Receiver[LobbyNetReply],
     cancel: Sender[u64],
     task_handle: Task[()],
+    ping_handle: Task[()],
+}
+
+type LobbyPingJob: send {
+    id: u64,
+    rows: List[LobbyServer],
 }
 
 type LobbyNetWorker: send {
@@ -105,6 +114,7 @@ type LobbyNetWorker: send {
     requests: Receiver[LobbyNetRequest],
     events: Sender[LobbyNetReply],
     cancel: Receiver[u64],
+    pings: Sender[LobbyPingJob],
 }
 
 type LobbyJson = Map[String, String]
@@ -253,6 +263,14 @@ fn lobby_decode_squad(fields: LobbyJson) -> Result[LobbySquad, String] {
         leader_id: lobby_text(fields, "leader_id")?, members: take members, order: order))
 }
 
+fn lobby_optional_count(row: LobbyJson, name: String) -> Result[Option[u64], String] {
+    if map.get(row, name) == None {
+        Ok(None)
+    } else {
+        Ok(Some(lobby_number(row, name)?))
+    }
+}
+
 fn lobby_decode_servers(source: String) -> Result[List[LobbyServer], String] {
     let fields = lobby_object(source)?
     let rows = lobby_field(fields, "servers", lobby_array)?
@@ -264,9 +282,11 @@ fn lobby_decode_servers(source: String) -> Result[List[LobbyServer], String] {
         list.push(mut servers, LobbyServer(match_id: lobby_number(row, "match_id")?,
             name: lobby_text(row, "name")?, zone: lobby_text(row, "region")?,
             map_name: lobby_text(row, "map")?, address: lobby_address(row)?,
-            players: lobby_number(row, "players")?, max_players: lobby_number(row, "max_players")?,
-            tick_hz: lobby_number(row, "tick_hz")?, sleeping: lobby_text(row, "status")? ==
-            "sleeping", accepting: lobby_bool(row, "accepting")?, rtt_ms: None))
+            players: lobby_number(row, "players")?, humans: lobby_optional_count(row, "humans")?,
+            bots: lobby_optional_count(row, "bots")?, max_players: lobby_number(row,
+            "max_players")?, tick_hz: lobby_number(row, "tick_hz")?,
+            sleeping: lobby_text(row, "status")? == "sleeping",
+            accepting: lobby_bool(row, "accepting")?, rtt_ms: None))
     }
     Ok(take servers)
 }
@@ -468,16 +488,7 @@ fn lobby_execute(client: std.http_client.Client, worker: LobbyNetWorker,
     match request.command {
         RefreshServers => {
             let data = lobby_request(client, worker, "/api/v1/servers", [])?
-            let mut rows = lobby_decode_servers(data)?
-            for i in 0u64 .. list.len(rows) {
-                if !rows[i].sleeping {
-                    if let Some((rtt, pong)) = lobby_udp_ping(worker.network, worker.clock,
-                        rows[i].address) {
-                        rows[i].rtt_ms = Some(rtt)
-                        rows[i].tick_hz = int.widen(pong.tick_hz)
-                    }
-                }
-            }
+            let rows = lobby_decode_servers(data)?
             Ok(ServersListed(take rows))
         },
         WakeServer => lobby_wake(client, worker, request.id),
@@ -546,6 +557,20 @@ fn lobby_enroll(client: std.http_client.Client, worker: LobbyNetWorker, player: 
         Some(LobbyCredentials(player_id: clone(player.player_id), member_token: take token))))
 }
 
+fn run_lobby_pings(take job: (Net, Clock, Receiver[LobbyPingJob], Sender[LobbyNetReply])) waits {
+    let (network, clock, take pings, take events) = take job
+    while let Ok(take batch) = channel.receive(pings) {
+        for row in batch.rows {
+            if !row.sleeping {
+                if let Some((rtt, pong)) = lobby_udp_ping(network, clock, row.address) {
+                    let _ = channel.try_send(events, LobbyNetReply(id: batch.id,
+                        event: ServerPing(row.match_id, rtt, int.widen(pong.tick_hz))))
+                }
+            }
+        }
+    }
+}
+
 fn run_lobby_network(take job: (LobbyNetWorker, Trust)) waits {
     let (take worker, take trust) = take job
     let mut limits = std.http_client.limits(LOBBY_HTTP_LIMIT)
@@ -560,9 +585,17 @@ fn run_lobby_network(take job: (LobbyNetWorker, Trust)) waits {
             },
             Error(_) => LobbyNetFailed("Could not start the lobby HTTP pool"),
         }
+        let ping_job = if let ServersListed(rows) = event {
+            Some(LobbyPingJob(id: request.id, rows: clone(rows)))
+        } else {
+            None
+        }
         if let Error(_) = channel.send(worker.events,
             LobbyNetReply(id: request.id, event: take event)) {
             return
+        }
+        if let Some(take batch) = take ping_job {
+            let _ = channel.try_send(worker.pings, take batch)
         }
     }
 }
@@ -574,12 +607,16 @@ pub fn start_lobby_network(network: Net, clock: Clock, tasks: Tasks, take trust:
     let (take outbox, take events): (Sender[LobbyNetReply], Receiver[LobbyNetReply]) = channel.new(
         32u64)
     let (take cancel, take cancelled): (Sender[u64], Receiver[u64]) = channel.new(8u64)
+    let (take pings, take ping_inbox): (Sender[LobbyPingJob], Receiver[LobbyPingJob]) = channel.new(
+        1u64)
+    let ping_handle = task.spawn(tasks, bytes 4194304u64, (network, clock, take ping_inbox,
+        channel.sender(outbox)), run_lobby_pings)
     let job = LobbyNetWorker(network: network, clock: clock, tasks: tasks, origin: take origin,
-        requests: take inbox, events: take outbox, cancel: take cancelled)
+        requests: take inbox, events: take outbox, cancel: take cancelled, pings: take pings)
     let task_handle = task.spawn(tasks, bytes 33554432u64, (take job, take trust),
         run_lobby_network)
     LobbyNetwork(requests: take requests, events: take events, cancel: take cancel,
-        task_handle: take task_handle)
+        task_handle: take task_handle, ping_handle: take ping_handle)
 }
 
 pub fn lobby_net_submit(worker: LobbyNetwork, take request: LobbyNetRequest) -> Result[(),
@@ -599,8 +636,9 @@ pub fn lobby_net_cancel_wake(worker: LobbyNetwork, id: u64) -> bool noalloc {
 }
 
 pub fn stop_lobby_network(take worker: LobbyNetwork) waits {
-    let LobbyNetwork(task_handle: take handle, ..) = take worker
+    let LobbyNetwork(task_handle: take handle, ping_handle: take ping, ..) = take worker
     let _ = std.task.cancel_join(take handle)
+    let _ = std.task.cancel_join(take ping)
 }
 
 fn direct_lobby_event(worker: LobbyNetwork, clk: Clock, id: u64, take command: LobbyNetCmd,
@@ -617,6 +655,7 @@ fn direct_lobby_event(worker: LobbyNetwork, clk: Clock, id: u64, take command: L
             }
             match take event {
                 WakeProgress(_) => {},
+                ServerPing(..) => {},
                 LobbyNetFailed(take message) => return Error(take message),
                 take ready => return Ok(take ready),
             }
@@ -646,6 +685,7 @@ fn request_direct_lobby_ticket(worker: LobbyNetwork, clk: Clock, take player_id:
 
 pub type LobbyHostAction =
     NoLobbyHostAction
+    | StartPractice
     | CopyInvite(String)
     | ConnectWithTicket(LobbyTicket)
     | SendDeployLoadout(server.LoadoutRequest)
@@ -654,10 +694,12 @@ pub type LobbyHostAction =
 pub type LobbyFlow {
     screen: LobbyScreen,
     model: LobbyOverlayModel,
+    last_deploy: DeployChoice,
     credentials: Option[LobbyCredentials],
     next_request: u64,
     pending: Option[u64],
     pending_read: bool,
+    directory_id: u64,
     next_refresh_ns: u64,
     next_roster_ns: u64,
     observed_epoch: u64,
@@ -669,10 +711,10 @@ pub type LobbyFlow {
 pub fn new_lobby_flow(take player_id: String) -> LobbyFlow {
     let mut model = empty_lobby_model()
     model.player_id = take player_id
-    LobbyFlow(screen: Lobby(QuickPlay), model: take model, credentials: None, next_request: 1u64,
-        pending: None, pending_read: false, next_refresh_ns: 0u64, next_roster_ns: 0u64,
-        observed_epoch: 0u64, connection_started_ns: 0u64, target_match: 0u64,
-        return_tab: QuickPlay)
+    LobbyFlow(screen: Lobby(QuickPlay), model: take model, last_deploy: initial_deploy_choice(),
+        credentials: None, next_request: 1u64, pending: None, pending_read: false,
+        directory_id: 0u64, next_refresh_ns: 0u64, next_roster_ns: 0u64, observed_epoch: 0u64,
+        connection_started_ns: 0u64, target_match: 0u64, return_tab: QuickPlay)
 }
 
 fn flow_player(flow: LobbyFlow, choice: DeployChoice) -> LobbyPlayer {
@@ -766,6 +808,11 @@ fn flow_intent(mut flow: LobbyFlow, worker: LobbyNetwork, choice: DeployChoice, 
         RefreshServerList => {
             flow.next_refresh_ns = now
         },
+        PlayPractice => {
+            flow.pending = None
+            flow.model.notice = ""
+            return StartPractice
+        },
         JoinLiveMatch => {
             let target = flow_primary_match(flow)
             flow_live_join(mut flow, worker, target, now)
@@ -819,6 +866,15 @@ fn flow_intent(mut flow: LobbyFlow, worker: LobbyNetwork, choice: DeployChoice, 
             }
         },
         SubmitLoadout(request) => return SendDeployLoadout(request),
+        RedeployMatch => {
+            let mut spawn = flow.last_deploy
+            spawn.redeploy = true
+            flow.screen = DeploySelect(spawn)
+            flow.model.notice = "REDEPLOYING"
+            return SendDeployLoadout(server.LoadoutRequest(class_id: spawn.class_id,
+                primary_weapon_id: spawn.weapon_id, spawn_kind: spawn.spawn_kind,
+                spawn_target_id: spawn.spawn_target, flags: server.LOADOUT_VOLUNTARY_REDEPLOY))
+        },
         PauseMatch => {
             flow.screen = Pause(flow.model.volumes)
         },
@@ -828,11 +884,6 @@ fn flow_intent(mut flow: LobbyFlow, worker: LobbyNetwork, choice: DeployChoice, 
         },
         ResumeMatch => {
             flow.screen = Playing
-        },
-        ChangeSquad => {
-            flow.return_tab = Squad
-            flow.screen = Lobby(Squad)
-            return CloseLobbyMatch
         },
         DisconnectMatch => {
             flow.screen = Lobby(flow.return_tab)
@@ -863,6 +914,7 @@ fn flow_reply(mut flow: LobbyFlow, worker: LobbyNetwork, choice: DeployChoice,
             flow.model.servers = take rows
         },
         WakeProgress(_) => {},
+        ServerPing(_, _, _) => {},
         ServerAwake(match_id) => {
             if flow.target_match != 0u64 && flow.target_match != match_id {
                 lobby_flow_connection_failed(mut flow, "The selected match is unavailable")
@@ -939,8 +991,23 @@ pub fn tick_lobby_flow(mut flow: LobbyFlow, worker: LobbyNetwork, choice: Deploy
     }
     while let Ok(take reply) = lobby_net_poll(worker) {
         let LobbyNetReply(id: id, event: take event) = take reply
+        if let ServerPing(match_id, rtt, tick_hz) = event {
+            if flow.directory_id == id {
+                for i in 0u64 .. list.len(flow.model.servers) {
+                    if flow.model.servers[i].match_id == match_id {
+                        flow.model.servers[i].rtt_ms = Some(rtt)
+                        flow.model.servers[i].tick_hz = tick_hz
+                        break
+                    }
+                }
+            }
+            continue
+        }
         if flow.pending != Some(id) {
             continue
+        }
+        if let ServersListed(_) = event {
+            flow.directory_id = id
         }
         if let WakeProgress(_) = event {
             continue
@@ -975,6 +1042,7 @@ pub fn tick_lobby_flow(mut flow: LobbyFlow, worker: LobbyNetwork, choice: Deploy
 
 /// Call after the UDP handshake has been accepted.
 pub fn lobby_flow_connected(mut flow: LobbyFlow, choice: DeployChoice) {
+    flow.last_deploy = choice
     flow.screen = DeploySelect(choice)
 }
 

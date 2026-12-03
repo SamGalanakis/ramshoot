@@ -37,8 +37,7 @@ rm -f -- "$stage/libexec/ramshoot-game.hirsel-debug"
 cat > "$stage/play-ramshoot.sh" <<'SH'
 #!/bin/sh
 set -eu
-cd -- "$(dirname -- "$0")"
-exec ./ramshoot-client "$@"
+exec "$(dirname -- "$(realpath -- "$0")")/ramshoot-client" "$@"
 SH
 chmod +x "$stage/play-ramshoot.sh"
 

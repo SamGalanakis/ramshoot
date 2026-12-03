@@ -45,6 +45,12 @@ int main(int argc, char **argv) {
     for (int i = 1; i < argc; ++i) {
         arguments[i + 4] = argv[i];
     }
+    // Hirsel resolves the game's Dir(".") grant at launch.
+    if (chdir(*executable ? executable : "/") != 0) {
+        perror("ramshoot-client: open installation directory");
+        free(arguments);
+        return 127;
+    }
     execv(launcher, arguments);
     perror("ramshoot-client: start Hirsel launcher");
     free(arguments);
