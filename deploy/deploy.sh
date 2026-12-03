@@ -8,7 +8,11 @@ org=personal
 domain=ramshoot.hirsel.ai
 
 mkdir -p target/fly
-"$HIRSEL" build server_app --locked --release --target x86_64-unknown-linux-gnu -o target/fly/ramshoot-server
+if [[ -n ${RAMSHOOT_SERVER_BINARY:-} ]]; then
+    install -m755 -- "$RAMSHOOT_SERVER_BINARY" target/fly/ramshoot-server
+else
+    "$HIRSEL" build server_app --locked --release --target x86_64-unknown-linux-gnu -o target/fly/ramshoot-server
+fi
 
 apps=$(fly apps list --org "$org" --json)
 if ! jq -e --arg app "$app" 'any(.[]; .Name == $app)' <<<"$apps" >/dev/null; then

@@ -1,3 +1,5 @@
+pub const LIVE_LOBBY_HOST: String = "ramshoot.hirsel.ai"
+
 pub const LIVE_LOBBY_URL: String = "https://ramshoot.hirsel.ai"
 
 const LOBBY_HTTP_LIMIT: u64 = 131072u64
@@ -167,22 +169,16 @@ fn lobby_bool(fields: LobbyJson, name: String) -> Result[bool, String] {
 fn lobby_address(fields: LobbyJson) -> Result[Addr, String] {
     let display = lobby_text(fields, "udp_endpoint")?
     let ipv4 = lobby_text(fields, "udp_ipv4")?
-    if ipv4 == "" {
-        return parse_endpoint(display)
+    let endpoint = parse_endpoint(display)?
+    let parsed = if ipv4 == "" {
+        std.net.parse_ip(endpoint.name)
+    } else {
+        std.net.parse_ip(ipv4)
     }
-    let Some((_, raw_port)) = std.string.rsplit_once(display, ":") else {
-        return Error("Lobby endpoint is missing a UDP port")
-    }
-    let Ok(port) = (int.parse(raw_port) : Result[u16, ParseError]) else {
-        return Error("Invalid lobby UDP port")
-    }
-    let Ok(ip) = std.net.parse_ip(ipv4) else {
+    let Ok(ip) = parsed else {
         return Error("Invalid lobby UDP address")
     }
-    if port == 0u16 {
-        return Error("Invalid lobby UDP port")
-    }
-    Ok(Addr(ip: ip, port: port))
+    Ok(Addr(ip: ip, port: endpoint.port))
 }
 
 fn lobby_loadout(fields: LobbyJson) -> Result[(u8, u8), String] {
@@ -605,6 +601,47 @@ pub fn lobby_net_cancel_wake(worker: LobbyNetwork, id: u64) -> bool noalloc {
 pub fn stop_lobby_network(take worker: LobbyNetwork) waits {
     let LobbyNetwork(task_handle: take handle, ..) = take worker
     let _ = std.task.cancel_join(take handle)
+}
+
+fn direct_lobby_event(worker: LobbyNetwork, clk: Clock, id: u64, take command: LobbyNetCmd,
+    wait_ns: u64) -> Result[LobbyNetEvent, String] waits {
+    if let Error(_) = lobby_net_submit(worker, LobbyNetRequest(id: id, command: take command)) {
+        return Error("Could not queue the match request")
+    }
+    let timeout = host.mono_ns(clk) + wait_ns
+    while host.mono_ns(clk) < timeout {
+        while let Ok(take reply) = lobby_net_poll(worker) {
+            let LobbyNetReply(id: response_id, event: take event) = take reply
+            if response_id != id {
+                continue
+            }
+            match take event {
+                WakeProgress(_) => {},
+                LobbyNetFailed(take message) => return Error(take message),
+                take ready => return Ok(take ready),
+            }
+        }
+        std.clock.sleep_ns(clk, 10000000u64)
+    }
+    Error("Match request timed out")
+}
+
+fn request_direct_lobby_ticket(worker: LobbyNetwork, clk: Clock, take player_id: String) -> Result[
+    LobbyTicket, String] waits {
+    let ServerAwake(match_id) = direct_lobby_event(worker, clk, 1u64, WakeServer,
+        16000000000u64)? else {
+        return Error("Unexpected response while waking the match")
+    }
+    let player = LobbyPlayer(player_id: take player_id, class_id: game_rules.CLASS_ENGINEER,
+        weapon_id: game_rules.WPN_LMG)
+    let TicketMinted(take ticket) = direct_lobby_event(worker, clk, 2u64,
+        MintTicket(take player, match_id, 0u64, None), 6000000000u64)? else {
+        return Error("Unexpected response while requesting a join ticket")
+    }
+    if ticket.tick_hz != 60u64 && ticket.tick_hz != 120u64 {
+        return Error("Unsupported server tick rate")
+    }
+    Ok(take ticket)
 }
 
 pub type LobbyHostAction =

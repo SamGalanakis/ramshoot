@@ -10,8 +10,8 @@ fn require(ok: bool, message: String) -> Result[(), String] {
 }
 
 fn law_options() -> Options {
-    Options(remote: None, bots: 8u16, frames: Some(60u64), headless: true, null_audio: true,
-        capture_dir: None)
+    Options(lobby: false, remote: None, bots: 8u16, frames: Some(60u64), headless: true,
+        null_audio: true, capture_dir: None)
 }
 
 fn render_readback(mut gpu: Gpu, pool: client_render.ChunkPagePool, cam: client_render.CameraParams,
@@ -112,6 +112,7 @@ fn law_headless_live_udp_solo_60_frames(graphics: Foreign[gfx.Gfx], playback: Fo
     seed_pages(mut pool, game.session.replica.map)?
     let mut gpu = gfx_result(new_gpu(graphics, LAW_WIDTH, LAW_HEIGHT, true, false, pool))?
     gfx_result(gpu_upload_pages(mut gpu, mut pool))?
+    prepare_scene_map(mut gpu, game.session.replica.map.layout)?
     let initial_pages = gpu.uploaded_pages
     let initial_meshes = pool.total_remeshes
     let mut hud = client_hud.new_hud_renderer()
@@ -148,7 +149,10 @@ fn law_headless_live_udp_solo_60_frames(graphics: Foreign[gfx.Gfx], playback: Fo
         let begin_ns = host.mono_ns(clk)
         require(gfx_result(gpu_begin(mut gpu, clk))?, "headless frame did not begin")?
         let cam = camera_for(game.session, input, gpu)
-        render_match(mut gpu, mut game, mut pool, mut hud, mut input, mut audio, clk, cam,
+        tick_audio_bridge(mut audio, mut game.session, cam, MatchMusic, default_mixer_volumes(),
+            begin_ns, 600u64)?
+        render_game_hud(mut hud, mut game.session, input, gpu)?
+        render_match(mut gpu, mut game, mut pool, mut input, hud.ctx.draw_list, true, clk, cam,
             begin_ns)?
         renderable_bots = order.max(renderable_bots, game.session.iv.count)
         published += 1u64
@@ -191,7 +195,7 @@ fn law_headless_live_udp_solo_60_frames(graphics: Foreign[gfx.Gfx], playback: Fo
         client_render.pool_check_conservation(pool),
         "live carve must replace and upload resident pages")?
     require(audio.frames_played > 0u64, "mixed audio must feed the playback device")?
-    close_audio(take audio)
+    close_audio_bridge(take audio)
     close_match(take game)
     Ok(())
 }

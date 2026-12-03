@@ -8,13 +8,17 @@ const REMOTE_HZ: u32 = 120u32
 
 const HANDSHAKE_TIMEOUT_NS: u64 = 5000000000u64
 
-const AUDIO_BLOCK_NS: u64 = 20000000u64
-
 const USAGE: String =
-    "ramshoot-client (--solo | --connect IP:PORT) [--headless] [--frames N] [--bots 0..253] [--null-audio]\nramshoot-client --headless --capture-hero DIR\n"
+    "ramshoot-client [--solo | --connect HOST:PORT] [--headless] [--frames N] [--bots 0..253] [--null-audio]\nramshoot-client --headless --capture-hero DIR\n"
+
+type DirectEndpoint: key {
+    name: String,
+    port: u16,
+}
 
 type Options {
-    remote: Option[Addr],
+    lobby: bool,
+    remote: Option[DirectEndpoint],
     bots: u16,
     frames: Option[u64],
     headless: bool,
@@ -27,29 +31,17 @@ type Match {
     session: client_core.ClientSession,
 }
 
-type Audio {
-    engine: client_audio.AudioEngine,
-    voip: client_audio.VoipPipeline,
-    stereo: Bytes,
-    radio: Bytes,
-    next_block_ns: u64,
-    shot_mag: u16,
-    carve_count: u64,
-    last_step_ns: u64,
-    frames_played: u64,
-}
-
-fn parse_endpoint(raw: String) -> Result[Addr, String] {
+fn parse_endpoint(raw: String) -> Result[DirectEndpoint, String] {
     let pair = if std.string.starts_with(raw, "[") {
         std.string.split_once(string.slice(raw, 1u64, list.len(string.as_bytes(raw))), "]:")
     } else {
         std.string.split_once(raw, ":")
     }
-    let Some((ip_text, port_text)) = pair else {
-        return Error("--connect expects IP:PORT or [IPv6]:PORT")
+    let Some((name, port_text)) = pair else {
+        return Error("--connect expects HOST:PORT or [IPv6]:PORT")
     }
-    let Ok(ip) = std.net.parse_ip(ip_text) else {
-        return Error("--connect expects a numeric IP address")
+    if name == "" {
+        return Error("--connect requires a hostname or IP address")
     }
     let Ok(port) = (int.parse(port_text) : Result[u16, ParseError]) else {
         return Error("--connect expects a port in 1..65535")
@@ -57,11 +49,11 @@ fn parse_endpoint(raw: String) -> Result[Addr, String] {
     if port == 0u16 {
         return Error("--connect expects a port in 1..65535")
     }
-    Ok(Addr(ip: ip, port: port))
+    Ok(DirectEndpoint(name: clone(name), port: port))
 }
 
 fn parse_options(argv: Args) -> Result[Options, String] {
-    let mut options = Options(remote: None, bots: 8u16, frames: None, headless: false,
+    let mut options = Options(lobby: false, remote: None, bots: 8u16, frames: None, headless: false,
         null_audio: false, capture_dir: None)
     let mut solo = false
     let mut bots_given = false
@@ -130,12 +122,13 @@ fn parse_options(argv: Args) -> Result[Options, String] {
         }
         return Ok(take options)
     }
-    if solo == (options.remote != None) {
-        return Error("choose exactly one of --solo and --connect")
+    if solo && options.remote != None {
+        return Error("--solo and --connect cannot be used together")
     }
-    if !solo && bots_given {
-        return Error("--bots requires --solo")
+    if bots_given && !solo && !options.headless {
+        return Error("--bots requires --solo or --headless")
     }
+    options.lobby = !solo && !options.headless && options.remote == None
     Ok(options)
 }
 
@@ -144,6 +137,28 @@ fn gfx_result[T](take result: Result[T, gfx.GfxError]) -> Result[T, String] {
         Ok(take value) => Ok(take value),
         Error(err) => Error(clone(err.message)),
     }
+}
+
+fn direct_address(network: Net, clk: Clock, endpoint: DirectEndpoint) -> Result[Addr,
+    String] waits {
+    if let Ok(ip) = std.net.parse_ip(endpoint.name) {
+        return Ok(Addr(ip: ip, port: endpoint.port))
+    }
+    let mut addresses: List[Ip] = list.with_capacity(16u64)
+    if let Error(_) = std.net.lookup(network, mut addresses, endpoint.name,
+        At(clk, host.mono_ns(clk) + HANDSHAKE_TIMEOUT_NS)) {
+        return Error("could not resolve the match hostname")
+    }
+    Ok(Addr(ip: addresses[0u64], port: endpoint.port))
+}
+
+fn player_name(rnd: Random) -> String {
+    let mut random_id: Bytes = list.with_capacity(8u64)
+    host.random(rnd, mut random_id)
+    let mut name = string.with_capacity(24u64)
+    string.push(mut name, "PLAYER-")
+    string.push_u64(mut name, (list.word_be(random_id, 0u64) : u64) % 10000000000u64)
+    take name
 }
 
 fn open_match(network: Net, clk: Clock, rnd: Random, tasks: Tasks, options: Options) -> Result[
@@ -165,15 +180,34 @@ fn open_match(network: Net, clk: Clock, rnd: Random, tasks: Tasks, options: Opti
         }
         Some(take srv)
     }
-    let (endpoint, hz) = if let Some(srv) = local {
-        (srv.bound_addr, srv.tick_hz)
+    let mut hz = SOLO_HZ
+    let mut team = game_rules.TEAM_A_U8
+    let mut class = game_rules.CLASS_ENGINEER
+    let mut ticket = fleet_control.sign_join_ticket(key, MATCH_ID, nonce, "desktop",
+        host.wall_ms(clk), fleet_control.DIRECTORY_TICKET_TTL_MS)
+    let endpoint = if let Some(direct) = options.remote {
+        if direct.name == LIVE_LOBBY_HOST && direct.port == 27015u16 {
+            let worker = start_lobby_network(network, clk, tasks, System, LIVE_LOBBY_URL)
+            let minted = request_direct_lobby_ticket(worker, clk, player_name(rnd))
+            stop_lobby_network(take worker)
+            let LobbyTicket(ticket: take sealed, address, team: chosen_team, class_id, tick_hz,
+                ..) = minted?
+            hz = int.narrow(tick_hz)
+            team = chosen_team
+            class = class_id
+            ticket = take sealed
+            address
+        } else {
+            hz = REMOTE_HZ
+            direct_address(network, clk, direct)?
+        }
+    } else if let Some(srv) = local {
+        srv.bound_addr
     } else {
-        (option.unwrap(options.remote), REMOTE_HZ)
+        return Error("missing match endpoint")
     }
-    let ticket = fleet_control.sign_join_ticket(key, MATCH_ID, nonce, "desktop", host.wall_ms(clk),
-        fleet_control.DIRECTORY_TICKET_TTL_MS)
-    let mut pending = client_core.begin_connection(network, endpoint, take ticket, nonce,
-        game_rules.TEAM_A_U8, game_rules.CLASS_ENGINEER)?
+    let mut pending = client_core.begin_connection(network, endpoint, take ticket, nonce, team,
+        class)?
     let deadline = host.mono_ns(clk) + HANDSHAKE_TIMEOUT_NS
     while host.mono_ns(clk) < deadline {
         if let Some(mut srv) = local {
@@ -224,27 +258,20 @@ fn close_match(take game: Match) waits {
 }
 
 fn open_audio(grant: Foreign[miniaudio.Audio], opus: Foreign[opus_dnn.Opus], null_audio: bool) ->
-    Result[Audio, String] waits {
+    Result[AudioBridge, String] waits {
     let Ok(take opened) = client_audio.create_audio_engine(grant, null_audio) else {
         return Error("could not open the playback device")
     }
     let mut engine = take opened
     if let Error(_) = client_audio.engine_start(mut engine) {
+        client_audio.destroy_audio_engine(take engine)
         return Error("could not start the playback device")
     }
     let Ok(take voip) = client_audio.create_voip_pipeline(opus) else {
+        client_audio.destroy_audio_engine(take engine)
         return Error("could not open Opus decoders")
     }
-    let pcm_size = client_audio.AUDIO_BLOCK_FRAMES * client_audio.AUDIO_CHANNELS * 4u64
-    Ok(Audio(engine: take engine, voip: take voip, stereo: client_audio.alloc_zero_bytes(pcm_size),
-        radio: client_audio.alloc_zero_bytes(pcm_size), next_block_ns: 0u64, shot_mag: 0u16,
-        carve_count: 0u64, last_step_ns: 0u64, frames_played: 0u64))
-}
-
-fn close_audio(take audio: Audio) waits {
-    let Audio(engine: take engine, voip: take voip, ..) = take audio
-    client_audio.destroy_voip_pipeline(take voip)
-    client_audio.destroy_audio_engine(take engine)
+    Ok(new_audio_bridge(take engine, take voip))
 }
 
 fn camera_angles(input: InputState) -> (f32, f32) noalloc {
@@ -262,67 +289,6 @@ fn camera_for(s: client_core.ClientSession, input: InputState, gpu: Gpu) ->
     client_render.CameraParams(pos_m: math3d.vec3.new(me.x, me.y + server.PLAYER_EYE_HEIGHT_M,
         me.z), yaw_rad: yaw, pitch_rad: pitch, fov_y_deg: s.hud.vm.fov_deg, aspect: w / h,
         z_near: 0.1f32, z_far: 256.0f32, cull_widen_rad: 0.20f32)
-}
-
-fn mix_audio(mut audio: Audio, mut s: client_core.ClientSession, cam: client_render.CameraParams,
-    now: u64) -> Result[(), String] {
-    let (sy, cy) = std.float.sin_cos_f32(cam.yaw_rad)
-    let (sp, cp) = std.float.sin_cos_f32(cam.pitch_rad)
-    let dir = math3d.vec3.new(cy * cp, sp, sy * cp)
-    let vel = s.predictor.current.capsule.velocity
-    let world = view s.replica.map.world
-    let mats = view s.replica.map.mats
-    if let Error(_) = client_audio.engine_update_listener(mut audio.engine, world, cam.pos_m, dir,
-        math3d.vec3.new(vel.x, vel.y, vel.z)) {
-        return Error("could not update spatial audio")
-    }
-    let mag = s.hud.vm.mag
-    let mut ping: Option[client_audio.SfxKind] = None
-    if s.stats.carves_applied > audio.carve_count {
-        ping = Some(SfxExplosion)
-    } else if mag < audio.shot_mag && s.predictor.current.cmd.buttons & netcode.types.BTN_FIRE !=
-        0u16 {
-        ping = Some(if s.predictor.current.cmd.weapon_slot == game_rules.SLOT_GADGET {
-            SfxRpgLaunch
-        } else {
-            SfxRifleCrack
-        })
-    } else if now >= audio.last_step_ns + 350000000u64 && (s.predictor.current.cmd.move_x != 0i8 ||
-        s.predictor.current.cmd.move_y != 0i8) {
-        ping = Some(SfxFootstep)
-        audio.last_step_ns = now
-    }
-    if let Some(cue) = ping {
-        if let Error(_) = client_audio.engine_trigger_sfx(mut audio.engine, world, mats, cue,
-            cam.pos_m, 0.6f32) {
-            return Error("could not start sound cue")
-        }
-    }
-    audio.shot_mag = mag
-    audio.carve_count = s.stats.carves_applied
-    if now < audio.next_block_ns {
-        return Ok(())
-    }
-    audio.next_block_ns = now + AUDIO_BLOCK_NS
-    client_audio.clear_pcm_bytes(mut audio.stereo)
-    client_audio.clear_pcm_bytes(mut audio.radio)
-    for i in 0u64 .. int.widen(s.iv.count) {
-        let e = s.iv.entities[i]
-        client_audio.voip_set_speaker_position(mut audio.voip, e.entity_id,
-            math3d.vec3.new(e.x, e.y, e.z))
-    }
-    let _ = client_audio.voip_drain_and_mix(mut audio.voip, mut s.voip, mut audio.engine, world,
-        mats, mut audio.stereo, mut audio.radio)?
-    if let Error(_) = client_audio.engine_mix_sfx_into(mut audio.engine, mut audio.stereo) {
-        return Error("could not mix spatial audio")
-    }
-    client_audio.mix_dry_radio_into_master(mut audio.stereo, audio.radio,
-        client_audio.AUDIO_BLOCK_FRAMES)
-    let Ok(frames) = miniaudio.push_playback(mut audio.engine.dev, audio.stereo) else {
-        return Error("could not write playback samples")
-    }
-    audio.frames_played += frames
-    Ok(())
 }
 
 fn seed_pages(mut pool: client_render.ChunkPagePool, map: conquest_map.GeneratedMap) -> Result[(),
@@ -364,23 +330,46 @@ fn update_pages(mut pool: client_render.ChunkPagePool, mut replica: client_core.
     Ok(())
 }
 
-fn render_match(mut gpu: Gpu, mut game: Match, mut pool: client_render.ChunkPagePool,
-    mut hud: client_hud.HudRenderer, mut input: InputState, mut audio: Audio, clk: Clock,
-    cam: client_render.CameraParams, begin_ns: u64) -> Result[(), String] waits {
-    update_pages(mut pool, mut game.session.replica)?
-    gfx_result(gpu_upload_pages(mut gpu, mut pool))?
-    game.session.hud.vm.scoreboard_open = input.scoreboard
+fn render_game_hud(mut hud: client_hud.HudRenderer, mut session: client_core.ClientSession,
+    input: InputState, gpu: Gpu) -> Result[(), String] {
+    session.hud.vm.scoreboard_open = input.scoreboard
     hud.show_telemetry = input.telemetry
     let w: f32 = float.from_int(gpu.targets.width)
     let h: f32 = float.from_int(gpu.targets.height)
-    let map = game.session.replica.map.layout
     let rendered = bound bytes 0 {
-        client_hud.render_hud_frame(mut hud, game.session.hud.vm, map, w, h)
+        client_hud.render_hud_frame(mut hud, session.hud.vm, session.replica.map.layout, w, h)
     }
     if let Error(_) = rendered {
         return Error("POSTER HUD refused its allocation bound")
     }
-    mix_audio(mut audio, mut game.session, cam, host.mono_ns(clk))?
+    Ok(())
+}
+
+fn prepare_scene_map(mut gpu: Gpu, layout: conquest_map.ConquestMapLayout) -> Result[(),
+    String] waits {
+    gfx_result(gfx.upload_u8(mut gpu.ctx, gpu.clouds, 0u64, cloud_boxes(layout.seed)))?
+    gfx_result(gfx.upload_u32(mut gpu.ctx, gpu.sign_masks, 0u64, sign_chunk_masks(layout)))?
+    gpu.map_seed = Some(layout.seed)
+    Ok(())
+}
+
+fn render_match(mut gpu: Gpu, mut game: Match, mut pool: client_render.ChunkPagePool,
+    mut input: InputState, draw: ui_im.DrawList, locked: bool, clk: Clock,
+    cam: client_render.CameraParams, begin_ns: u64) -> Result[(), String] waits {
+    match (bound bytes 0 {
+        render_match_frame(mut gpu, mut game, mut pool, mut input, draw, locked, clk, cam, begin_ns)
+    }) {
+        Ok(result) => result,
+        Error(_) => Error("Match rendering exceeded its zero-byte budget"),
+    }
+}
+
+fn render_match_frame(mut gpu: Gpu, mut game: Match, mut pool: client_render.ChunkPagePool,
+    mut input: InputState, draw: ui_im.DrawList, locked: bool, clk: Clock,
+    cam: client_render.CameraParams, begin_ns: u64) -> Result[(), String] waits {
+    update_pages(mut pool, mut game.session.replica)?
+    gfx_result(gpu_upload_pages(mut gpu, mut pool))?
+    let map = game.session.replica.map.layout
     let prediction = view game.session.predictor.current
     let mut body = client_core.empty_remote_render()
     body.entity_id = game.session.client_id
@@ -405,10 +394,8 @@ fn render_match(mut gpu: Gpu, mut game: Match, mut pool: client_render.ChunkPage
     gpu.encoder.scene_time = float.narrow(game.session.iv.server_est_tick) / (float.from_int(
         game.session.tick_hz) : f32)
     gfx_result(gpu_encode(mut gpu, pool, cam, game.session.iv,
-        game.session.predictor.current.weapon, map, hud.ctx.draw_list))?
-    if !gpu.headless {
-        // Wayland dispatches new pointer events while polling the display.
-        gfx_result(poll_input(mut gpu.ctx, mut input, gpu.surface.backend_id))?
+        game.session.predictor.current.weapon, map, draw))?
+    if locked && !gpu.headless {
         let mouse = gfx_result(gfx.drain_raw_mouse(mut gpu.ctx))?
         input_mouse(mut input, mouse)
     }
@@ -428,10 +415,12 @@ fn advance_presented_match(mut game: Match, mut gpu: Gpu, clk: Clock,
     Ok(())
 }
 
-fn run_match(mut game: Match, mut gpu: Gpu, mut audio: Audio, mut pool: client_render.ChunkPagePool,
-    clk: Clock, limit: Option[u64]) -> Result[u64, String] waits {
+fn run_match(mut game: Match, mut gpu: Gpu, mut audio: AudioBridge,
+    mut pool: client_render.ChunkPagePool, clk: Clock, limit: Option[u64]) -> Result[u64,
+    String] waits {
     seed_pages(mut pool, game.session.replica.map)?
     gfx_result(gpu_upload_pages(mut gpu, mut pool))?
+    prepare_scene_map(mut gpu, game.session.replica.map.layout)?
     let mut hud = client_hud.new_hud_renderer()
     let mut input = new_input()
     gpu.scene.tick_hz = game.session.tick_hz
@@ -458,8 +447,11 @@ fn run_match(mut game: Match, mut gpu: Gpu, mut audio: Audio, mut pool: client_r
         let begin_ns = host.mono_ns(clk)
         if gfx_result(gpu_begin(mut gpu, clk))? {
             let camera = camera_for(game.session, input, gpu)
-            render_match(mut gpu, mut game, mut pool, mut hud, mut input, mut audio, clk, camera,
-                begin_ns)?
+            tick_audio_bridge(mut audio, mut game.session, camera, MatchMusic,
+                default_mixer_volumes(), now, 600u64)?
+            render_game_hud(mut hud, mut game.session, input, gpu)?
+            render_match(mut gpu, mut game, mut pool, mut input, hud.ctx.draw_list, true, clk,
+                camera, begin_ns)?
             submitted += 1u64
             if limit == Some(submitted) {
                 break
@@ -472,33 +464,444 @@ fn run_match(mut game: Match, mut gpu: Gpu, mut audio: Audio, mut pool: client_r
     Ok(submitted)
 }
 
+type DesktopInput {
+    game: InputState,
+    ui: ui_im.InputState,
+    keys: LobbyTabKeys,
+    escape_down: bool,
+    ignore_pointer: bool,
+}
+
+fn new_desktop_input() -> DesktopInput {
+    let mut ui = ui_im.empty_input()
+    ui.text_input = list.with_capacity(24u64)
+    DesktopInput(game: new_input(), ui: take ui, keys: empty_lobby_keys(), escape_down: false,
+        ignore_pointer: false)
+}
+
+fn desktop_key(mut input: DesktopInput, backend: u32, code: u32, down: bool, locked: bool) noalloc {
+    let key = input_keycode(backend, code)
+    if key == 1u32 {
+        input.ui.key_escape = input.ui.key_escape || (down && !input.escape_down)
+        input.escape_down = down
+    } else if locked {
+        input_key(mut input.game, key, down)
+    } else if down {
+        let metal = backend == gfx.BACKEND_METAL
+        input.keys.tab_quick = input.keys.tab_quick || key == 2u32
+        input.keys.tab_servers = input.keys.tab_servers || key == 3u32
+        input.keys.tab_squad = input.keys.tab_squad || key == 4u32
+        input.keys.space = input.keys.space || key == 57u32
+        input.ui.key_tab = input.ui.key_tab || key == 15u32
+        input.ui.key_enter = input.ui.key_enter || code == (if metal {
+            36u32
+        } else {
+            28u32
+        })
+        input.ui.key_backspace = input.ui.key_backspace || code == (if metal {
+            51u32
+        } else {
+            14u32
+        })
+        input.ui.key_up = input.ui.key_up || code == (if metal {
+            126u32
+        } else {
+            103u32
+        })
+        input.ui.key_down = input.ui.key_down || code == (if metal {
+            125u32
+        } else {
+            108u32
+        })
+    }
+}
+
+fn reset_game_buttons(mut input: InputState) noalloc {
+    input.buttons = 0u16
+    input.movement = 0u16
+    input.scoreboard = false
+    input.telemetry_down = false
+}
+
+fn poll_desktop(mut gpu: Gpu, mut input: DesktopInput, locked: bool) -> Result[(), String] waits {
+    let text = replace(mut input.ui.text_input, list.new())
+    input.ui = ui_im.InputState(pointer: input.ui.pointer, pointer_down: input.ui.pointer_down,
+        pointer_pressed: false, pointer_released: false, scroll_delta: math3d.vec2.zero(),
+        key_up: false, key_down: false, key_left: false, key_right: false, key_enter: false,
+        key_escape: false, key_tab: false, key_backspace: false, text_input: take text)
+    list.clear(mut input.ui.text_input)
+    input.keys = empty_lobby_keys()
+    let poll = gfx_result(gfx.poll_input(mut gpu.ctx, mut input.game.events))?
+    let backend = gpu.surface.backend_id
+    let scale = (float.from_int(gpu.surface.scale_x120) : f32) / 120.0f32
+    for i in 0u64 .. poll.event_count {
+        let ev = gfx_result(gfx.decode_input_event(input.game.events, i * 16u64))?
+        let kind: u32 = int.widen(ev.kind)
+        if kind == gfx.EVENT_CLOSE {
+            input.game.closed = true
+        } else if kind == gfx.EVENT_KEY_DOWN || kind == gfx.EVENT_KEY_UP {
+            desktop_key(mut input, backend, ev.code, kind == gfx.EVENT_KEY_DOWN, locked)
+        } else if kind == gfx.EVENT_FOCUS && ev.value == 0u32 {
+            reset_game_buttons(mut input.game)
+            input.escape_down = false
+            input.ui.pointer_down = false
+            input.ui.pointer_released = true
+        } else if !locked {
+            if kind == gfx.EVENT_MOUSE_POS {
+                input.ui.pointer.x = (float.from_int((int.truncate(ev.code) : i32)) : f32) * scale
+                input.ui.pointer.y = (float.from_int((int.truncate(ev.value) : i32)) : f32) * scale
+            } else if kind == gfx.EVENT_MOUSE_BUTTON && ev.code == (if backend ==
+                gfx.BACKEND_METAL {
+                0u32
+            } else {
+                272u32
+            }) {
+                input.ui.pointer_down = ev.value != 0u32
+                input.ui.pointer_pressed = input.ui.pointer_pressed || ev.value != 0u32
+                input.ui.pointer_released = input.ui.pointer_released || ev.value == 0u32
+            } else if kind == gfx.EVENT_TEXT_CHAR && ev.value < 128u32 {
+                let _ = list.push_within(mut input.ui.text_input, int.narrow(ev.value))
+            }
+        }
+    }
+    if locked {
+        input_mouse(mut input.game, poll.mouse)
+        if input.ignore_pointer {
+            input.game.buttons &= ~(netcode.types.BTN_FIRE | netcode.types.BTN_ADS)
+            input.ignore_pointer = poll.mouse.buttons_mask & 3i64 != 0i64
+        }
+    } else {
+        input.ui.scroll_delta.y = -(float.from_int(poll.mouse.wheel_y_fp16) : f32) / 65536.0f32
+    }
+    Ok(())
+}
+
+type LobbyHandshake {
+    pending: client_core.PendingConnection,
+    expires_ns: u64,
+    tick_hz: u32,
+    choice: DeployChoice,
+}
+
+type DesktopLobby {
+    flow: LobbyFlow,
+    overlay: LobbyOverlay,
+    handshake: Option[LobbyHandshake],
+    game: Option[Match],
+    deploying: Option[(u8, u64)],
+    next_tick: u64,
+}
+
+fn start_lobby_handshake(network: Net, rnd: Random, take ticket: LobbyTicket, now: u64) -> Result[
+    LobbyHandshake, String] waits {
+    let LobbyTicket(ticket: take sealed, address, team, class_id, weapon_id, tick_hz) = take ticket
+    if tick_hz != 60u64 && tick_hz != 120u64 {
+        return Error("Unsupported server tick rate")
+    }
+    let mut entropy: Bytes = list.with_capacity(8u64)
+    host.random(rnd, mut entropy)
+    let pending = client_core.begin_deploy_connection(network, address, take sealed,
+        list.word_be(entropy, 0u64), team, class_id)?
+    let mut choice = initial_deploy_choice()
+    choice.class_id = class_id
+    choice.weapon_id = weapon_id
+    Ok(LobbyHandshake(pending: take pending, expires_ns: now + HANDSHAKE_TIMEOUT_NS,
+        tick_hz: int.narrow(tick_hz), choice: choice))
+}
+
+fn lobby_handshake_ready(mut handshake: LobbyHandshake, clk: Clock, now: u64) -> Result[bool,
+    String] waits {
+    match client_core.pending_poll(mut handshake.pending, clk, 0u64)? {
+        Connected => Ok(true),
+        Rejected(_) => Error("Server rejected the join ticket"),
+        _ => if now >= handshake.expires_ns {
+            Error("UDP connection timed out")
+        } else {
+            Ok(false)
+        },
+    }
+}
+
+fn poll_lobby_handshake(mut lobby: DesktopLobby, mut gpu: Gpu,
+    mut pool: client_render.ChunkPagePool, clk: Clock, now: u64) -> Result[(), String] waits {
+    let Some(take opened) = replace(mut lobby.handshake, None) else {
+        return Ok(())
+    }
+    let mut pending = take opened
+    match lobby_handshake_ready(mut pending, clk, now) {
+        Ok(false) => {
+            lobby.handshake = Some(take pending)
+        },
+        Ok(true) => {
+            let LobbyHandshake(pending: take handshake, tick_hz, choice, ..) = take pending
+            match client_core.finish_connection(take handshake, tick_hz) {
+                Ok(take session) => {
+                    gfx_result(gfx.wait_idle(mut gpu.ctx))?
+                    pool = client_render.new_chunk_page_pool(client_render.DEFAULT_PAGE_CAPACITY,
+                        client_render.MAX_CHUNKS_TRACKED)
+                    seed_pages(mut pool, session.replica.map)?
+                    gpu.has_initial_occupancy = false
+                    gfx_result(gpu_upload_pages(mut gpu, mut pool))?
+                    prepare_scene_map(mut gpu, session.replica.map.layout)?
+                    gpu.fx = new_effects()
+                    gpu.scene = client_render.new_scene_buffers()
+                    gpu.scene.tick_hz = tick_hz
+                    gpu.scene.timing = client_render.new_held_reload_timing(tick_hz)
+                    lobby.next_tick = host.mono_ns(clk)
+                    lobby_deploy_targets(mut lobby.flow.model, session.hud.vm, session.iv)
+                    lobby.game = Some(Match(solo: None, session: take session))
+                    lobby_flow_connected(mut lobby.flow, choice)
+                },
+                Error(take message) => lobby_flow_connection_failed(mut lobby.flow, take message),
+            }
+        },
+        Error(take message) => lobby_flow_connection_failed(mut lobby.flow, take message),
+    }
+    Ok(())
+}
+
+fn close_lobby_match(mut lobby: DesktopLobby) waits {
+    lobby.handshake = None
+    lobby.deploying = None
+    if let Some(take game) = replace(mut lobby.game, None) {
+        close_match(take game)
+    }
+}
+
+fn lobby_host_action(mut lobby: DesktopLobby, take action: LobbyHostAction, network: Net,
+    rnd: Random, out: Stdout, now: u64) waits {
+    match take action {
+        NoLobbyHostAction => {},
+        CopyInvite(take code) => {
+            let mut line = string.from("\x1b]52;c;")
+            std.base64.encode(mut line, string.as_bytes(code))
+            string.push(mut line, "\x07SQUAD_CODE=")
+            string.push(mut line, code)
+            string.push(mut line, "\n")
+            let _ = stdout.write(out, line)
+        },
+        ConnectWithTicket(take ticket) => {
+            match start_lobby_handshake(network, rnd, take ticket, now) {
+                Ok(take pending) => {
+                    lobby.handshake = Some(take pending)
+                },
+                Error(take message) => lobby_flow_connection_failed(mut lobby.flow, take message),
+            }
+        },
+        SendDeployLoadout(request) => {
+            if lobby.deploying == None {
+                if let Some(mut game) = lobby.game {
+                    match client_core.session_send_loadout(mut game.session, request) {
+                        Ok(()) => {
+                            lobby.deploying = Some((game.session.deploy_seq, now + 1500000000u64))
+                            lobby.flow.model.notice = "DEPLOYING"
+                        },
+                        Error(take message) => {
+                            lobby.flow.model.notice = take message
+                        },
+                    }
+                }
+            }
+        },
+        CloseLobbyMatch => close_lobby_match(mut lobby),
+    }
+}
+
+fn tick_lobby_match(mut lobby: DesktopLobby, mut gpu: Gpu, input: InputState, clk: Clock,
+    now: u64) -> Result[(), String] waits {
+    if let Some(mut game) = lobby.game {
+        let mut cmd = input_command(input)
+        if !lobby_pointer_locked(lobby.flow.screen) {
+            cmd.move_x = 0i8
+            cmd.move_y = 0i8
+            cmd.buttons = 0u16
+        }
+        let tick_ns = client_core.session_next_tick_dt_ns(game.session)
+        lobby.next_tick = order.max(lobby.next_tick, now - order.min(now, 7u64 * tick_ns))
+        while lobby.next_tick <= now {
+            advance_presented_match(mut game, mut gpu, clk, cmd)?
+            lobby.next_tick += tick_ns
+            if let Some(_) = game.solo {
+                lobby.next_tick = host.mono_ns(clk) + tick_ns
+                break
+            }
+        }
+        lobby_deploy_targets(mut lobby.flow.model, game.session.hud.vm, game.session.iv)
+        if let Some((seq, deadline)) = lobby.deploying {
+            if game.session.deploy_seq != seq {
+                lobby.deploying = None
+                lobby.flow.model.notice = ""
+                lobby_flow_deployed(mut lobby.flow)
+            } else if now >= deadline {
+                lobby.deploying = None
+                lobby.flow.model.notice = "Spawn unavailable. Select a spawn and deploy again."
+            }
+        }
+    }
+    Ok(())
+}
+
+fn lobby_camera(gpu: Gpu, now: u64) -> client_render.CameraParams noalloc {
+    let phase = (float.from_int(now % 180000000000u64) : f32) * (math3d.TAU / 180000000000.0f32)
+    let (s, c) = std.float.sin_cos_f32(phase)
+    let w: f32 = float.from_int(gpu.targets.width)
+    let h: f32 = float.from_int(gpu.targets.height)
+    client_render.CameraParams(pos_m: math3d.vec3.new(64.0f32 - c * 47.0f32, 29.0f32, 32.0f32 - s *
+        47.0f32), yaw_rad: phase, pitch_rad: -0.36f32, fov_y_deg: 68.0f32, aspect: w / h,
+        z_near: 0.1f32, z_far: 256.0f32, cull_widen_rad: 0.20f32)
+}
+
+fn run_desktop_lobby(mut lobby: DesktopLobby, worker: LobbyNetwork, mut gpu: Gpu,
+    mut audio: AudioBridge, mut pool: client_render.ChunkPagePool, network: Net, clk: Clock,
+    rnd: Random, out: Stdout, limit: Option[u64]) -> Result[u64, String] waits {
+    let mut layout = if let Some(game) = lobby.game {
+        seed_pages(mut pool, game.session.replica.map)?
+        gpu.scene.tick_hz = game.session.tick_hz
+        gpu.scene.timing = client_render.new_held_reload_timing(game.session.tick_hz)
+        game.session.replica.map.layout
+    } else {
+        let map = conquest_map.generate_riverfront_map(MAP_SEED)
+        seed_pages(mut pool, map)?
+        map.layout
+    }
+    gfx_result(gpu_upload_pages(mut gpu, mut pool))?
+    prepare_scene_map(mut gpu, layout)?
+    lobby.next_tick = host.mono_ns(clk)
+    let mut input = new_desktop_input()
+    let mut hud = client_hud.new_hud_renderer()
+    let mut locked = false
+    let mut submitted = 0u64
+    let empty_view = client_core.new_interp_view()
+    let menu_weapon = client_core.weapon_predictor_row(
+        client_core.new_weapon_predictor(game_rules.CLASS_ASSAULT, SOLO_HZ))
+    loop {
+        let desired = lobby_pointer_locked(lobby.flow.screen)
+        if desired != locked {
+            gfx_result(gfx.set_cursor_locked(mut gpu.ctx, desired))?
+            let _ = gfx_result(gfx.drain_raw_mouse(mut gpu.ctx))?
+            reset_game_buttons(mut input.game)
+            input.ignore_pointer = desired
+            locked = desired
+        }
+        poll_desktop(mut gpu, mut input, locked)?
+        if input.game.closed {
+            break
+        }
+        let now = host.mono_ns(clk)
+        tick_lobby_match(mut lobby, mut gpu, input.game, clk, now)?
+        let mode = lobby_audio_mode(lobby.flow.screen)
+        if let Some(mut game) = lobby.game {
+            layout = game.session.replica.map.layout
+            let camera = camera_for(game.session, input.game, gpu)
+            tick_audio_bridge(mut audio, mut game.session, camera, mode, lobby.flow.model.volumes,
+                now, 600u64)?
+        } else {
+            tick_menu_audio_bridge(mut audio, mode, lobby.flow.model.volumes, now)?
+        }
+        let mut action: LobbyAction = LobbyIdle
+        if gfx_result(gpu_begin(mut gpu, clk))? {
+            action = render_overlay(mut lobby.overlay, mut lobby.flow.screen, lobby.flow.model,
+                input.ui, input.keys, float.from_int(gpu.targets.width),
+                float.from_int(gpu.targets.height))
+            if let Some(mut game) = lobby.game {
+                let draw = if locked {
+                    render_game_hud(mut hud, mut game.session, input.game, gpu)?
+                    view hud.ctx.draw_list
+                } else {
+                    view lobby.overlay.ctx.draw_list
+                }
+                let camera = camera_for(game.session, input.game, gpu)
+                render_match(mut gpu, mut game, mut pool, mut input.game, draw, locked, clk, camera,
+                    now)?
+            } else {
+                gpu.encoder.local_body = None
+                gpu.scene.speed_mps = 0.0f32
+                gpu.scene.equipment_action = 0.0f32
+                let camera = lobby_camera(gpu, now)
+                gfx_result(gpu_encode(mut gpu, pool, camera, empty_view, menu_weapon, layout,
+                    lobby.overlay.ctx.draw_list))?
+                gfx_result(
+                    gpu_submit(mut gpu, clk, camera.yaw_rad, camera.pitch_rad, camera.pos_m, now))?
+            }
+            submitted += 1u64
+            if limit == Some(submitted) {
+                break
+            }
+        } else {
+            std.clock.sleep_ns(clk, 2000000u64)
+        }
+        let host_action = tick_lobby_flow(mut lobby.flow, worker, lobby_quick_loadout(
+            lobby.overlay), action, now)
+        lobby_host_action(mut lobby, take host_action, network, rnd, out, now)
+        poll_lobby_handshake(mut lobby, mut gpu, mut pool, clk, now)?
+    }
+    Ok(submitted)
+}
+
 fn print_error(err: Stderr, message: String) waits {
     let _ = stderr.write(err, "ramshoot-client: ")
     let _ = stderr.write(err, message)
     let _ = stderr.write(err, "\n")
 }
 
+fn run_client_mode(options: Options, mut gpu: Gpu, mut audio: AudioBridge,
+    mut pool: client_render.ChunkPagePool, network: Net, clk: Clock, rnd: Random, tasks: Tasks,
+    stereo_opus: Foreign[opus_native.Opus], cwd: Dir, out: Stdout) -> Result[u64, String] waits {
+    if options.headless {
+        let mut game = open_match(network, clk, rnd, tasks, options)?
+        let result = run_match(mut game, mut gpu, mut audio, mut pool, clk, options.frames)
+        close_match(take game)
+        return result
+    }
+    gfx_result(gfx.set_cursor_locked(mut gpu.ctx, false))?
+    let music = install_bridge_music(mut audio.engine, cwd, scoped fn(
+        take pack: client_audio.MusicPack) -> Result[client_audio.MusicBus,
+        client_audio.MusicError] {
+        client_audio.create_music_bus(stereo_opus, take pack)
+    })
+    if options.lobby {
+        music?
+    }
+    let game = if options.lobby {
+        None
+    } else {
+        Some(open_match(network, clk, rnd, tasks, options)?)
+    }
+    let mut flow = new_lobby_flow(player_name(rnd))
+    if !options.lobby {
+        flow.screen = Playing
+    }
+    let worker = start_lobby_network(network, clk, tasks, System, LIVE_LOBBY_URL)
+    let mut lobby = DesktopLobby(flow: take flow, overlay: new_lobby_overlay(), handshake: None,
+        game: take game, deploying: None, next_tick: 0u64)
+    let result = run_desktop_lobby(mut lobby, worker, mut gpu, mut audio, mut pool, network, clk,
+        rnd, out, options.frames)
+    close_lobby_match(mut lobby)
+    stop_lobby_network(take worker)
+    result
+}
+
 fn start_client(options: Options, network: Net, clk: Clock, rnd: Random, tasks: Tasks,
-    graphics: Foreign[gfx.Gfx], playback: Foreign[miniaudio.Audio], opus: Foreign[opus_dnn.Opus]) ->
-    Result[u64, String] waits {
+    graphics: Foreign[gfx.Gfx], playback: Foreign[miniaudio.Audio], opus: Foreign[opus_dnn.Opus],
+    stereo_opus: Foreign[opus_native.Opus], cwd: Dir, out: Stdout) -> Result[u64, String] waits {
     let mut pool = client_render.new_chunk_page_pool(client_render.DEFAULT_PAGE_CAPACITY,
         client_render.MAX_CHUNKS_TRACKED)
     let mut gpu = gfx_result(
         new_gpu(graphics, WINDOW_WIDTH, WINDOW_HEIGHT, options.headless, false, pool))?
     let mut audio = open_audio(playback, opus, options.null_audio || options.headless)?
-    let mut game = open_match(network, clk, rnd, tasks, options)?
-    let result = run_match(mut game, mut gpu, mut audio, mut pool, clk, options.frames)
+    let result = run_client_mode(options, mut gpu, mut audio, mut pool, network, clk, rnd, tasks,
+        stereo_opus, cwd, out)
     let idle = gfx_result(gfx.wait_idle(mut gpu.ctx))
-    close_audio(take audio)
-    close_match(take game)
+    close_audio_bridge(take audio)
     let frames = result?
     idle?
     Ok(frames)
 }
 
 pub fn main(argv: Args, network: Net, clk: Clock, rnd: Random, tasks: Tasks, graphics: Foreign[
-    gfx.Gfx], playback: Foreign[miniaudio.Audio], opus: Foreign[opus_dnn.Opus], out: Stdout,
-    err: Stderr, cwd: Dir, temporary: Dir) -> Result[(), Exit] waits {
+    gfx.Gfx], playback: Foreign[miniaudio.Audio], opus: Foreign[opus_dnn.Opus],
+    stereo_opus: Foreign[opus_native.Opus], out: Stdout, err: Stderr, cwd: Dir, temporary: Dir) ->
+    Result[(), Exit] waits {
     if args.len(argv) == 1u64 && option.unwrap(args.get(argv, 0u64)) == "--help" {
         let _ = stdout.write(out, USAGE)
         return Ok(())
@@ -519,7 +922,8 @@ pub fn main(argv: Args, network: Net, clk: Clock, rnd: Random, tasks: Tasks, gra
             capture_heroes(cwd, dir, graphics, clk)
         }
     } else {
-        start_client(options, network, clk, rnd, tasks, graphics, playback, opus)
+        start_client(options, network, clk, rnd, tasks, graphics, playback, opus, stereo_opus, cwd,
+            out)
     }
     match result {
         Ok(frames) => {

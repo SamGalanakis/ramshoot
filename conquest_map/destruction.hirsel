@@ -19,6 +19,7 @@ pub type CollapseSpawn: cross {
     pos_m: math3d.Vec3,
     vel_mps: math3d.Vec3,
     approx_bricks: u16,
+    material_id: u8,
 }
 
 pub type ExplosionOutcome: cross {
@@ -58,6 +59,7 @@ fn empty_collapse_spawn() -> CollapseSpawn {
         pos_m: math3d.vec3.zero(),
         vel_mps: math3d.vec3.zero(),
         approx_bricks: 0u16,
+        material_id: 0u8,
     )
 }
 
@@ -74,7 +76,10 @@ pub fn new_destruction_state(w: voxel.World, mats: voxel.MaterialTable) -> Destr
     // byte masks per node, even when the pass was reached through a small work budget.
     let out_carves: List[voxel.VoxelCarveCmd] = list.with_capacity(DEFAULT_COLLAPSE_MAX_NODES *
         8u64)
-    let out_debris: List[voxel.DebrisSpawnCmd] = list.with_capacity(64u64)
+    // A detached node occupies at most one 4×4×4 brick. The solver emits a command
+    // for every cleared voxel, so a full detach can emit 64 commands per node.
+    let out_debris: List[voxel.DebrisSpawnCmd] = list.with_capacity(DEFAULT_COLLAPSE_MAX_NODES *
+        64u64)
     DestructionState(
         solver: solver,
         dirty_chunks: [zero_chunk_coord(); 128],
@@ -263,6 +268,11 @@ pub fn apply_carve_explosion(
     )
 }
 
+fn collapse_brick_center(voxel_coord: i16) -> i32 noalloc {
+    let v: i32 = int.widen(voxel_coord)
+    ((v >> 2i32) << 2i32) + 2i32
+}
+
 // Advances the A2 structural support-forest collapse solver within `step_budget` work units.
 // Clears detached bricks (emitting op 2 whole-brick clears or op 5 masked partial-brick clears),
 // marks affected chunks dirty, refreshes A3 air_vis, and records `CollapseSpawn` descriptors.
@@ -298,20 +308,28 @@ pub fn step_destruction(
         }
     }
     let n_debris = list.len(d.out_debris)
+    let mut previous: Option[u32] = None
     for i in 0u64 .. n_debris {
-        let dcmd = d.out_debris[i]
         let sc: u64 = int.widen(d.collapse_spawn_count)
-        if sc < MAX_COLLAPSE_SPAWNS {
-            let px = voxel_to_meters(int.widen(dcmd.x), int.widen(dcmd.y), int.widen(dcmd.z))
-            let bricks: u16 = dcmd.vel_packed & 0x3Fu16
-            d.collapse_spawns[sc] = CollapseSpawn(
-                cluster_id: dcmd.cluster_id,
-                pos_m: px,
-                vel_mps: math3d.vec3.new(0.0f32, -1.5f32, 0.0f32),
-                approx_bricks: bricks,
-            )
-            d.collapse_spawn_count += 1u8
+        if sc == MAX_COLLAPSE_SPAWNS {
+            break
         }
+        let dcmd = d.out_debris[i]
+        if previous == Some(dcmd.cluster_id) {
+            continue
+        }
+        previous = Some(dcmd.cluster_id)
+        // Preserve the brick-centered spawn used by the physics rubble ring.
+        let px = voxel_to_meters(collapse_brick_center(dcmd.x), collapse_brick_center(dcmd.y),
+            collapse_brick_center(dcmd.z))
+        d.collapse_spawns[sc] = CollapseSpawn(
+            cluster_id: dcmd.cluster_id,
+            pos_m: px,
+            vel_mps: math3d.vec3.new(0.0f32, -1.5f32, 0.0f32),
+            approx_bricks: dcmd.vel_packed & 0x3Fu16,
+            material_id: dcmd.material_id,
+        )
+        d.collapse_spawn_count += 1u8
     }
     d.total_collapsed_voxels += int.widen(res.cleared_voxels)
     d.total_collapse_clusters += int.widen(res.debris_clusters)
