@@ -212,12 +212,17 @@ fn law_6_talker_opus_voip_and_miniaudio_null_pump(
     let speaker_ids: Inline[u16, 6] = [101u16, 102u16, 103u16, 201u16, 202u16, 203u16]
     let freqs: Inline[f64, 6] = [220.0, 330.0, 440.0, 550.0, 660.0, 770.0]
     let is_squad: Inline[bool, 6] = [true, true, true, false, false, false]
+    // Updating everyone in a full match must leave decoder admission to actual talkers.
+    for player in 0u64 .. game_rules.MAX_PLAYERS {
+        voip_set_speaker_position(mut vp, int.narrow(player), math3d.vec3.zero())
+    }
     // Place proximity talkers around the listener inside/near the hall.
     voip_set_speaker_position(mut vp, 201u16, math3d.vec3.new(51.5f32, 5.5f32, 22.0f32))
     voip_set_speaker_position(mut vp, 202u16, math3d.vec3.new(46.5f32, 5.5f32, 20.5f32))
     voip_set_speaker_position(mut vp, 203u16, math3d.vec3.new(49.0f32, 5.5f32, 25.0f32))
     let mut spatial_accum = alloc_zero_bytes(AUDIO_BLOCK_FRAMES * 2u64 * 4u64)
-    let mut radio_accum = alloc_zero_bytes(AUDIO_BLOCK_FRAMES * 2u64 * 4u64)
+    let mut radio_accum = alloc_zero_bytes(STEREO_BLOCK_BYTES)
+    let mut master = alloc_zero_bytes(STEREO_BLOCK_BYTES)
     // Start null-backend device and pump 4 consecutive 20 ms blocks (80 ms) so Opus SILK/Hybrid
     // lookahead warms up and full energy reaches the null-backend SPSC ring.
     let Ok(_) = engine_start(mut eng) else {
@@ -251,26 +256,24 @@ fn law_6_talker_opus_voip_and_miniaudio_null_pump(
             }
         }
         require(active_talkers == 6u64, "all 6 VoipHookState talker slots must be active")?
-        let Ok(mixed_sfx) = engine_mix_sfx_into(mut eng, mut spatial_accum) else {
-            let _ = engine_stop(mut eng)
-            destroy_voip_pipeline(take vp)
-            destroy_audio_engine(take eng)
-            return Error("engine_mix_sfx_into failed")
+        let mixed = bound bytes 0 {
+            voip_drain_and_mix(mut vp, mut hook, mut eng, g.world, g.mats, mut spatial_accum,
+                mut radio_accum)
         }
-        let _ = mixed_sfx
-        let mixed_voip = voip_drain_and_mix(mut vp, mut hook, mut eng, g.world, g.mats,
-            mut spatial_accum, mut radio_accum)?
-        require(mixed_voip == 6u64, "must decode and mix all 6 VoIP talkers per block")?
-        // Apply A8 reverb to spatial bus (SFX + proximity VoIP), then sum dry 2D squad radio.
-        let Ok(_) = miniaudio.apply_reverb(mut eng.mixer, mut spatial_accum) else {
-            let _ = engine_stop(mut eng)
-            destroy_voip_pipeline(take vp)
-            destroy_audio_engine(take eng)
-            return Error("miniaudio.apply_reverb failed")
+        let Ok(Ok(6u64)) = mixed else {
+            return Error("all six Opus voices must render without allocating")
         }
-        mix_dry_radio_into_master(mut spatial_accum, radio_accum, AUDIO_BLOCK_FRAMES)
-        last_block_rms = stereo_rms(spatial_accum, AUDIO_BLOCK_FRAMES)
-        let Ok(pushed) = miniaudio.push_playback(mut eng.dev, spatial_accum) else {
+        let rendered = bound bytes 0 {
+            engine_mix_block(mut eng, spatial_accum, radio_accum, mut master)
+        }
+        let Ok(Ok(_)) = rendered else {
+            return Error("five-bus mix failed its zero-byte bound")
+        }
+        last_block_rms = stereo_rms(master, AUDIO_BLOCK_FRAMES)
+        let pushed_pcm = bound bytes 0 {
+            miniaudio.push_playback(mut eng.dev, master)
+        }
+        let Ok(Ok(pushed)) = pushed_pcm else {
             let _ = engine_stop(mut eng)
             destroy_voip_pipeline(take vp)
             destroy_audio_engine(take eng)
@@ -402,4 +405,420 @@ fn law_dred_5_packet_burst_drop_recovery(opus_f: Foreign[opus_native.Opus]) -> R
     let rms = std.float.sqrt(energy_sq / float.from_int(total_samples))
     require(float.gt(rms, 0.02),
         "DRED-recovered 5-packet burst PCM must have non-silent energy (RMS > 0.02)")
+}
+
+fn law_peak(pcm: Bytes) -> f64 {
+    let mut peak: f64 = 0.0
+    for i in 0u64 .. (AUDIO_BLOCK_FRAMES * 2u64) {
+        peak = std.float.max(peak, std.float.abs(float.widen(read_f32_le(pcm, i))))
+    }
+    peak
+}
+
+fn law_channel_rms(pcm: Bytes, ch: u64) -> f64 {
+    let mut energy: f64 = 0.0
+    for i in 0u64 .. AUDIO_BLOCK_FRAMES {
+        let v = float.widen(read_f32_le(pcm, i * 2u64 + ch))
+        energy += v * v
+    }
+    std.float.sqrt(energy / 960.0)
+}
+
+fn law_cue(cue: SfxCue, pos: math3d.Vec3, local: bool, gain: f32) -> SfxEvent noalloc {
+    SfxEvent(cue: cue, pos_m: pos, gain: gain, local: local, enemy_aimed: false,
+        dealt_damage: false)
+}
+
+@test
+fn law_254_distant_shooters_and_spatial_pump_allocate_zero(audio: Foreign[miniaudio.Audio]) ->
+    Result[(), String] waits {
+    let g = conquest_map.generate_riverfront_map(0x14008c01u64)
+    let Ok(take opened) = create_audio_engine(audio, true) else {
+        return Error("open null engine")
+    }
+    let mut eng = take opened
+    let world = view g.world
+    let mats = view g.mats
+    let listener = math3d.vec3.new(0.0f32, 90.0f32, 0.0f32)
+    let Ok(_) = engine_update_listener(mut eng, world, listener,
+        math3d.vec3.new(0.0f32, 0.0f32, -1.0f32), math3d.vec3.zero()) else {
+        return Error("set distant listener")
+    }
+    let mut out = alloc_zero_bytes(STEREO_BLOCK_BYTES)
+    let silent = alloc_zero_bytes(STEREO_BLOCK_BYTES)
+    for i in 0u64 .. 254u64 {
+        let dx: f32 = float.from_int(i % 40u64)
+        let cue = if i % 8u64 == 0u64 {
+            Gunshot(RocketLauncher)
+        } else {
+            Gunshot(AssaultRifle)
+        }
+        let event = law_cue(cue, math3d.vec3.new(65.0f32 + dx, 90.0f32, -24.0f32), false, 1.0f32)
+        let Ok(Ok(_)) = (bound bytes 0 {
+            engine_queue_cue(mut eng, world, mats, event)
+        }) else {
+            return Error("a distant shooter must deposit without a voice or allocation")
+        }
+    }
+    for _ in 0u64 .. 4u64 {
+        let Ok(Ok(0u64)) = (bound bytes 0 {
+            engine_mix_block(mut eng, silent, silent, mut out)
+        }) else {
+            return Error("the distant bed must render without a voice or allocation")
+        }
+        require(float.le(law_peak(out), 0.985), "master peak exceeds 0.985")?
+    }
+    require(eng.distant_events == 254u64 && eng.delayed.count == 0u64 && eng.rejected_voices ==
+        0u64, "all 254 far cues must bypass the voice pools")?
+    let right = law_channel_rms(out, 1u64)
+    require(float.gt(right, 0.006) && float.gt(right, 3.0 * law_channel_rms(out, 0u64)),
+        "distant right-hand gunfire must be audible and directional")?
+    let rifle = law_cue(Gunshot(SniperRifle), math3d.vec3.new(0.0f32, 90.0f32, -20.0f32), false,
+        1.0f32)
+    let Ok(_) = engine_queue_cue(mut eng, world, mats, rifle) else {
+        return Error("queue delayed spatial shot")
+    }
+    let mut overdrive = alloc_zero_bytes(STEREO_BLOCK_BYTES)
+    for i in 0u64 .. AUDIO_BLOCK_FRAMES * 2u64 {
+        let age: f64 = float.from_int(i / 2u64)
+        write_f32_le(mut overdrive, i, float.narrow(5.0 * sine(380.0, age / 48000.0)))
+    }
+    for block in 0u64 .. 3u64 {
+        let Ok(Ok(mixed)) = (bound bytes 0 {
+            engine_mix_block(mut eng, overdrive, silent, mut out)
+        }) else {
+            return Error("spatial FIR and limiter must render inside the zero-byte bound")
+        }
+        require(mixed == (if block == 2u64 {
+            1u64
+        } else {
+            0u64
+        }), "20 m gunfire must begin at 58 ms and use one voice")?
+        let peak = law_peak(out)
+        require(float.gt(peak, 0.965) && float.le(peak, 0.985),
+            "an overdriven mix must reach the soft knee without clipping")?
+    }
+    let shot_frames = eng.sfx_voices[SPATIAL_VOICE_BASE].sample_cursor
+    require(shot_frames == 81u64, "speed-of-sound delay must preserve the within-block onset")?
+    destroy_audio_engine(take eng)
+    Ok(())
+}
+
+@test
+fn law_blast_ducks_the_music_bus(audio: Foreign[miniaudio.Audio], opus: Foreign[opus_native.Opus],
+    root: Dir) -> Result[(), String] waits {
+    let g = conquest_map.generate_riverfront_map(0x14008c02u64)
+    let Ok(take opened) = create_audio_engine(audio, true) else {
+        return Error("open HDR engine")
+    }
+    let mut eng = take opened
+    let Ok(take control_opened) = create_audio_engine(audio, true) else {
+        return Error("open blast-only reference")
+    }
+    let mut control = take control_opened
+    let pack = match read_music_pack(root) {
+        Ok(take decoded) => take decoded,
+        Error(InvalidMusicPack) => return Error("invalid HDR law soundtrack"),
+        Error(_) => return Error("read HDR law soundtrack"),
+    }
+    let Ok(take music) = create_music_bus(opus, take pack) else {
+        return Error("open soundtrack")
+    }
+    engine_install_music(mut eng, take music)
+    let silent = alloc_zero_bytes(STEREO_BLOCK_BYTES)
+    let mut out = alloc_zero_bytes(STEREO_BLOCK_BYTES)
+    let mut fx_only = alloc_zero_bytes(STEREO_BLOCK_BYTES)
+    let listener = math3d.vec3.new(0.0f32, 90.0f32, 0.0f32)
+    let forward = math3d.vec3.new(0.0f32, 0.0f32, -1.0f32)
+    let Ok(_) = engine_update_listener(mut eng, g.world, listener, forward,
+        math3d.vec3.zero()) else {
+        return Error("update HDR listener")
+    }
+    let Ok(_) = engine_update_listener(mut control, g.world, listener, forward,
+        math3d.vec3.zero()) else {
+        return Error("update reference listener")
+    }
+    let mut energy_ref: f64 = 0.0
+    let mut energy_ducked: f64 = 0.0
+    for block in 0u64 .. 12u64 {
+        if block == 8u64 {
+            let at = math3d.vec3.new(0.0f32, 90.0f32, -11.0f32)
+            let event = law_cue(Explosion(HeavyBlast), at, false, 1.0f32)
+            let Ok(_) = engine_queue_cue(mut eng, g.world, g.mats, event) else {
+                return Error("queue nearby blast")
+            }
+            let Ok(_) = engine_queue_cue(mut control, g.world, g.mats, event) else {
+                return Error("queue reference blast")
+            }
+        }
+        let Ok(Ok(_)) = (bound bytes 0 {
+            engine_mix_block(mut eng, silent, silent, mut out)
+        }) else {
+            return Error("music and blast must mix without allocation")
+        }
+        let Ok(_) = engine_mix_block(mut control, silent, silent, mut fx_only) else {
+            return Error("mix reference blast")
+        }
+        if block == 11u64 {
+            for i in 0u64 .. (AUDIO_BLOCK_FRAMES * 2u64) {
+                let dry = float.widen(read_f32_le(eng.bus_music, i))
+                let delta = float.widen(read_f32_le(out, i) - read_f32_le(fx_only, i))
+                energy_ref += dry * dry
+                energy_ducked += delta * delta
+            }
+        }
+    }
+    let gain_db = 10.0 * std.float.log10(energy_ducked / energy_ref)
+    require(float.gt(energy_ref, 0.3) && float.gt(gain_db, -13.1) && float.lt(gain_db, -11.0),
+        "the blast must attenuate the audible music contribution by about 12 dB")?
+    require(float.gt(eng.hdr.top, HDR_FLOOR_DB), "the blast must lift the HDR window")?
+    destroy_audio_engine(take control)
+    destroy_audio_engine(take eng)
+    Ok(())
+}
+
+fn law_sfx_bands(audio: Foreign[miniaudio.Audio], world: voxel.World, mats: voxel.MaterialTable,
+    cue: SfxCue) -> Result[(f64, f64), String] waits {
+    let Ok(take opened) = create_audio_engine(audio, true) else {
+        return Error("open catalog engine")
+    }
+    let mut eng = take opened
+    let event = law_cue(cue, math3d.vec3.zero(), true, 0.65f32)
+    let Ok(_) = engine_queue_cue(mut eng, world, mats, event) else {
+        return Error("queue catalog signal")
+    }
+    let mut out = alloc_zero_bytes(STEREO_BLOCK_BYTES)
+    let silent = alloc_zero_bytes(STEREO_BLOCK_BYTES)
+    let mut energy: f64 = 0.0
+    let mut high: f64 = 0.0
+    let mut previous: f64 = 0.0
+    let mut tail: f64 = 0.0
+    for block in 0u64 .. 8u64 {
+        let Ok(Ok(mixed)) = (bound bytes 0 {
+            engine_mix_block(mut eng, silent, silent, mut out)
+        }) else {
+            return Error("catalog voice must render within the zero-byte bound")
+        }
+        require(mixed <= 1u64, "a layered cue must consume one voice")?
+        for i in 0u64 .. AUDIO_BLOCK_FRAMES {
+            let value = float.widen(read_f32_le(out, i * 2u64))
+            let delta = value - previous
+            previous = value
+            energy += value * value
+            high += delta * delta
+            if block >= 2u64 {
+                tail += value * value
+            }
+        }
+    }
+    destroy_audio_engine(take eng)
+    require(float.gt(energy, 0.01), "catalog signal must be audible")?
+    Ok((high / energy, tail / energy))
+}
+
+@test
+fn law_surface_and_weapon_signatures(audio: Foreign[miniaudio.Audio]) -> Result[(), String] waits {
+    let mut world = voxel.world_new()
+    let mats = conquest_map.conquest_material_table()
+    let _ = voxel.world_set_voxel(mut world, 0i32, 2i32, 0i32, conquest_map.MAT_CONCRETE)
+    let _ = voxel.world_set_voxel(mut world, 1i32, 2i32, 0i32, conquest_map.MAT_COBALT_WALKWAY)
+    let _ = voxel.world_set_voxel(mut world, 2i32, 2i32, 0i32, conquest_map.MAT_GLASS)
+    let floor = footstep_surface(world, 0i32, 3i32, 0i32, false)
+    let walkway = footstep_surface(world, 1i32, 3i32, 0i32, false)
+    let canal = footstep_surface(world, 0i32, 3i32, conquest_map.RIVER_Z_MIN, false)
+    let debris = footstep_surface(world, 2i32, 3i32, 0i32, false)
+    require(floor == SurfaceConcrete && walkway == SurfaceSteel && canal == SurfaceWater &&
+        debris == SurfaceRubble,
+        "footsteps must read the voxel beneath the foot and detect the canal")?
+    let (concrete, concrete_tail) = law_sfx_bands(audio, world, mats, Footstep(floor))?
+    let (steel, steel_tail) = law_sfx_bands(audio, world, mats, Footstep(walkway))?
+    let (water, water_tail) = law_sfx_bands(audio, world, mats, Footstep(canal))?
+    let (rubble, rubble_tail) = law_sfx_bands(audio, world, mats, Footstep(debris))?
+    if !(float.gt(steel, concrete * 1.20) && float.gt(water, steel) && float.gt(steel_tail,
+        concrete_tail * 10.0) && float.gt(water_tail, rubble_tail * 1.20) && float.gt(rubble_tail,
+        steel_tail * 1.20) && float.gt(rubble, concrete)) {
+        let measures: Inline[f64, 8] = [concrete, concrete_tail, steel, steel_tail, water,
+            water_tail, rubble, rubble_tail]
+        let mut detail = "footstep (high, tail) ratios"
+        for i in 0u64 .. 8u64 {
+            string.push(mut detail, " ")
+            std.float.push_f64(mut detail, measures[i])
+        }
+        return Error(take detail)
+    }
+    let weapons: Inline[WeaponSound, 6] = [AssaultRifle, SubmachineGun, LightMachineGun,
+        SniperRifle, Shotgun, RocketLauncher]
+    let mut signatures: Inline[(f64, f64), 6] = [(0.0, 0.0); 6]
+    for i in 0u64 .. 6u64 {
+        let (spectrum, tail) = law_sfx_bands(audio, world, mats, Gunshot(weapons[i]))?
+        for j in 0u64 .. i {
+            let (other_spectrum, other_tail) = signatures[j]
+            require(float.gt(std.float.abs(other_spectrum - spectrum) + std.float.abs(other_tail -
+                tail), 0.0007), "weapon profiles must sound distinct")?
+        }
+        signatures[i] = (spectrum, tail)
+    }
+    Ok(())
+}
+
+@test
+fn law_rsopus_real_stems_and_bar_crossfade(opus: Foreign[opus_native.Opus], root: Dir) -> Result[(),
+    String] waits {
+    let pack = match read_music_pack(root) {
+        Ok(take decoded) => take decoded,
+        Error(InvalidMusicPack) => return Error("invalid Lyria pack"),
+        Error(_) => return Error("read the real Lyria pack"),
+    }
+    let mut malformed: Bytes = clone(pack.data)
+    list.set_word_le(mut malformed, RSOP_INDEX_START + 4u64, 1276u16)
+    let Error(InvalidMusicPack) = parse_music_pack(take malformed) else {
+        return Error("pack parser must refuse an oversized packet")
+    }
+    let Ok(take opened) = create_music_bus(opus, take pack) else {
+        return Error("prime stereo Opus")
+    }
+    let mut bus = take opened
+    let mut out = alloc_zero_bytes(STEREO_BLOCK_BYTES)
+    let bar = bus.pack.bar_packets
+    for track in 0u64 .. 9u64 {
+        let lane = 1u64 - bus.active
+        let first = if is_stinger(track) {
+            1u64
+        } else {
+            bus.pack.tracks[track].loop_start
+        }
+        bus.primed = 0u64
+        let Ok(Ok(())) = (bound bytes 0 {
+            music_prime(mut bus, lane, track, first, 2u64)
+        }) else {
+            return Error("Lyria packet pre-roll must allocate zero bytes")
+        }
+        let mut energy: f64 = 0.0
+        let samples = if is_stinger(track) {
+            bar * 2u64
+        } else {
+            bar * 8u64
+        }
+        for _ in 0u64 .. samples {
+            let Ok(Ok(())) = (bound bytes 0 {
+                music_decode_next(mut bus, lane)
+            }) else {
+                return Error("decode a complete 960-frame stereo Opus packet without allocation")
+            }
+            let rms = stereo_rms(bus.pcm[lane], AUDIO_BLOCK_FRAMES)
+            energy += rms * rms
+        }
+        let total: f64 = float.from_int(samples)
+        let rms = std.float.sqrt(energy / total)
+        if !float.gt(rms, 0.02) {
+            let mut msg = "packed track RMS below 0.02 at track "
+            string.push_u64(mut msg, track)
+            string.push(mut msg, ": ")
+            std.float.push_f64(mut msg, rms)
+            return Error(take msg)
+        }
+    }
+    bus.primed = 0u64
+    music_set_volume(mut bus, 0.50f32)
+    music_request(mut bus, MusicPatrolSkirmish)
+    let mut previous: Inline[f32, 2] = [0.0f32; 2]
+    let mut max_seam_delta: f64 = 0.0
+    let mut energy: f64 = 0.0
+    for block in 0u64 .. (bar * 2u64 + 1u64) {
+        if block == 50u64 {
+            music_request(mut bus, MusicContestedAssault)
+        }
+        let Ok(Ok(())) = (bound bytes 0 {
+            music_mix_block(mut bus, mut out)
+        }) else {
+            return Error("decode and crossfade within the zero-byte bound")
+        }
+        if block == 50u64 {
+            require(bus.cursors[bus.active].track == 1u64 && bus.fade_frames == 0u64,
+                "a combat transition must wait for the next bar")?
+        }
+        if block == bar {
+            require(bus.fade_frames == bar * AUDIO_BLOCK_FRAMES && bus.cursors[1u64 -
+                bus.active].track == 2u64 && bus.primed == 2u64,
+                "assault must start at the corresponding bar with two Opus priming packets")?
+        }
+        if block >= bar {
+            let rms = stereo_rms(out, AUDIO_BLOCK_FRAMES)
+            energy += rms * rms
+            for ch in 0u64 .. 2u64 {
+                let first = read_f32_le(out, ch)
+                max_seam_delta = std.float.max(max_seam_delta, std.float.abs(float.widen(first -
+                    previous[ch])))
+            }
+        }
+        for ch in 0u64 .. 2u64 {
+            previous[ch] = read_f32_le(out, (AUDIO_BLOCK_FRAMES - 1u64) * 2u64 + ch)
+        }
+    }
+    let blocks: f64 = float.from_int(bar + 1u64)
+    let fade_rms = std.float.sqrt(energy / blocks)
+    if !(bus.cursors[bus.active].track == 2u64 && bus.fade_frames == 0u64 && float.gt(fade_rms,
+        0.02) && float.lt(max_seam_delta, 0.08)) {
+        let mut msg = "bar-aligned crossfade RMS "
+        std.float.push_f64(mut msg, fade_rms)
+        string.push(mut msg, ", max seam delta ")
+        std.float.push_f64(mut msg, max_seam_delta)
+        return Error(take msg)
+    }
+    let active = bus.active
+    let track = bus.pack.tracks[2u64]
+    bus.primed = 0u64
+    let Ok(Ok(())) = (bound bytes 0 {
+        music_prime(mut bus, active, 2u64, track.loop_end - 1u64, 2u64)
+    }) else {
+        return Error("seek to the last block of a real stem")
+    }
+    bus.primed = 0u64
+    let mut border: Inline[f32, 2] = [0.0f32; 2]
+    for block in 0u64 .. 3u64 {
+        let Ok(Ok(())) = (bound bytes 0 {
+            music_mix_block(mut bus, mut out)
+        }) else {
+            return Error("loop handoff must decode without allocation")
+        }
+        for ch in 0u64 .. 2u64 {
+            let beginning = read_f32_le(out, ch)
+            if block > 0u64 {
+                require(float.lt(float.abs(beginning - border[ch]), 0.08f32),
+                    "the last bar and first bar must join without a click")?
+            }
+            border[ch] = read_f32_le(out, (AUDIO_BLOCK_FRAMES - 1u64) * 2u64 + ch)
+        }
+    }
+    require(bus.active != active && bus.cursors[bus.active].next_packet == track.loop_start + 2u64,
+        "the overlap must land at the first bar without shifting the packet grid")
+}
+
+@test
+fn law_duplex_mic_loopback_forms_twenty_ms_packets(audio: Foreign[miniaudio.Audio], opus: Foreign[
+    opus_native.Opus], clock: Clock) -> Result[(), String] waits {
+    let Ok(take opened) = open_mic_loopback(audio, opus, true) else {
+        return Error("open null duplex microphone")
+    }
+    let mut mic = take opened
+    let mut radio = alloc_zero_bytes(STEREO_BLOCK_BYTES)
+    let mut frames = 0u64
+    for _ in 0u64 .. 12u64 {
+        host.sleep_until(clock, host.mono_ns(clock) + 6000000u64)
+        let result = bound bytes 0 {
+            mix_mic_loopback(mut mic, mut radio)
+        }
+        let Ok(Ok(count)) = result else {
+            return Error("capture and zero-copy microphone loopback must allocate zero bytes")
+        }
+        require(count == 0u64 || count == AUDIO_BLOCK_FRAMES,
+            "mic loopback must buffer partial capture periods")?
+        frames += count
+        if frames >= AUDIO_BLOCK_FRAMES {
+            break
+        }
+    }
+    close_mic_loopback(take mic)
+    require(frames == AUDIO_BLOCK_FRAMES && float.lt(stereo_rms(radio, AUDIO_BLOCK_FRAMES), 0.0001),
+        "null duplex capture must supply one silent 20 ms packet without artificial noise")
 }

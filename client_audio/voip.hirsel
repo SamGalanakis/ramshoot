@@ -29,7 +29,10 @@ pub type VoipPipeline {
     dred_decoder: opus_native.DredDecoder,
     dred_state: opus_native.Dred,
     slot_speaker_ids: Inline[u16, 6],
-    slot_positions: Inline[math3d.Vec3, 6],
+    spatial_speaker_ids: Inline[u16, 6],
+    slot_last_used: Inline[u64, 6],
+    slot_clock: u64,
+    speaker_positions: Inline[Option[math3d.Vec3], 254],
     enc_scratch: Bytes,
     dec_pcm_scratch: Bytes,
     pkt_scratch: Bytes,
@@ -89,7 +92,10 @@ pub fn create_voip_pipeline(opus_f: Foreign[opus_native.Opus]) -> Result[VoipPip
         dred_decoder: take dred_dec,
         dred_state: take dred_st,
         slot_speaker_ids: [game_rules.INVALID_PLAYER_ID; 6],
-        slot_positions: [math3d.vec3.zero(); 6],
+        spatial_speaker_ids: [game_rules.INVALID_PLAYER_ID; 6],
+        slot_last_used: [0u64; 6],
+        slot_clock: 0u64,
+        speaker_positions: [None; 254],
         enc_scratch: alloc_zero_bytes(client_core.VOIP_FRAME_MAX_BYTES),
         dec_pcm_scratch: alloc_zero_bytes(VOIP_FRAME_SAMPLES * 4u64),
         pkt_scratch: list.with_capacity(client_core.VOIP_FRAME_MAX_BYTES),
@@ -113,27 +119,35 @@ pub fn destroy_voip_pipeline(take vp: VoipPipeline) {
 
 /// Registers or updates a remote speaker's world position (in meters) for proximity 3D audio.
 pub fn voip_set_speaker_position(mut vp: VoipPipeline, speaker_id: u16, pos_m: math3d.Vec3) {
-    let slot = resolve_speaker_slot(mut vp, speaker_id)
-    vp.slot_positions[slot] = pos_m
+    let id: u64 = int.widen(speaker_id)
+    if id < game_rules.MAX_PLAYERS {
+        vp.speaker_positions[id] = Some(pos_m)
+    }
 }
 
 fn resolve_speaker_slot(mut vp: VoipPipeline, speaker_id: u16) -> u64 {
-    let mut free: u64 = VOIP_MAX_TALKERS
+    vp.slot_clock += 1u64
+    let mut free = VOIP_MAX_TALKERS
+    let mut oldest = 0u64
     for i in 0u64 .. VOIP_MAX_TALKERS {
         if vp.slot_speaker_ids[i] == speaker_id {
+            vp.slot_last_used[i] = vp.slot_clock
             return i
         }
         if vp.slot_speaker_ids[i] == game_rules.INVALID_PLAYER_ID && free == VOIP_MAX_TALKERS {
             free = i
         }
+        if vp.slot_last_used[i] < vp.slot_last_used[oldest] {
+            oldest = i
+        }
     }
     let chosen = if free < VOIP_MAX_TALKERS {
         free
     } else {
-        let sid_u64: u64 = int.widen(speaker_id)
-        sid_u64 % VOIP_MAX_TALKERS
+        oldest
     }
     vp.slot_speaker_ids[chosen] = speaker_id
+    vp.slot_last_used[chosen] = vp.slot_clock
     chosen
 }
 
@@ -213,7 +227,9 @@ pub fn voip_drain_and_mix(
             break
         }
         let pkt_len: u64 = int.widen(frame.len)
-        if pkt_len == 0u64 || pkt_len > client_core.VOIP_FRAME_MAX_BYTES {
+        let speaker: u64 = int.widen(frame.speaker_id)
+        if speaker >= game_rules.MAX_PLAYERS || pkt_len == 0u64 || pkt_len >
+            client_core.VOIP_FRAME_MAX_BYTES {
             continue
         }
         list.clear(mut vp.pkt_scratch)
@@ -221,73 +237,32 @@ pub fn voip_drain_and_mix(
             let _ = list.push_within(mut vp.pkt_scratch, frame.payload[i])
         }
         let slot = resolve_speaker_slot(mut vp, frame.speaker_id)
-        let Ok(decoded_samples) = opus_native.decode_f32(mut vp.decoders[slot],
-            Some(clone(vp.pkt_scratch)), mut vp.dec_pcm_scratch) else {
-            return Error("opus_native.decode_f32 failed on inbound VoIP frame")
+        let Ok(decoded_samples) = opus_native.decode_view_f32(mut vp.decoders[slot],
+            Some(view vp.pkt_scratch), mut vp.dec_pcm_scratch) else {
+            return Error("opus_native.decode_view_f32 failed on inbound VoIP frame")
         }
         if decoded_samples != VOIP_FRAME_SAMPLES {
             return Error("unexpected decoded Opus frame sample count")
         }
         let voice_id = VOIP_VOICE_BASE + slot
+        if vp.spatial_speaker_ids[slot] != frame.speaker_id {
+            spatial_reset(mut eng.spatial_voices[voice_id])
+            vp.spatial_speaker_ids[slot] = frame.speaker_id
+        }
         if frame.squad {
-            // Squad channel: clear 2D radio mix at listener position, no attenuation or occlusion.
-            let Ok(_) = miniaudio.set_voice_spatial(
-                mut eng.mixer,
-                voice_id,
-                to_ma_vec3(eng.listener_pos),
-                miniaudio.Vec3(x: 0.0f32, y: 0.0f32, z: 0.0f32),
-                1.0f32,
-                100.0f32,
-                0.0f32,
-                0.0f32,
-                NoAttenuation,
-                0u64,
-            ) else {
-                return Error("miniaudio.set_voice_spatial failed for squad voice")
-            }
-            let Ok(_) = miniaudio.set_voice_flags(mut eng.mixer, voice_id, true, false,
-                0.7f32) else {
-                return Error("miniaudio.set_voice_flags failed for squad voice")
-            }
-            let Ok(_) = miniaudio.set_voice_occlusion(mut eng.mixer, voice_id, 0.0f32) else {
-                return Error("miniaudio.set_voice_occlusion failed for squad voice")
-            }
-            let Ok(_) = miniaudio.mix_add(mut eng.mixer, voice_id, vp.dec_pcm_scratch,
-                mut radio_accum) else {
-                return Error("miniaudio.mix_add failed for squad voice")
+            for i in 0u64 .. AUDIO_BLOCK_FRAMES {
+                add_panned(mut radio_accum, i, 1.4 * float.widen(read_f32_le(vp.dec_pcm_scratch,
+                    i)), 0.0)
             }
             vp.squad_frames_mixed += 1u64
-        } else {
-            // Proximity channel: 3D HRTF spatialized with exact L0/AND-mip voxel occlusion.
-            let sp_pos = vp.slot_positions[slot]
-            let occ = probe_source_occlusion(world, mats, sp_pos, eng.listener_pos)
-            let Ok(_) = miniaudio.set_voice_spatial(
-                mut eng.mixer,
-                voice_id,
-                to_ma_vec3(sp_pos),
-                miniaudio.Vec3(x: 0.0f32, y: 0.0f32, z: 0.0f32),
-                1.5f32,
-                60.0f32,
-                1.0f32,
-                0.0f32,
-                Inverse,
-                64u64,
-            ) else {
-                return Error("miniaudio.set_voice_spatial failed for proximity voice")
+        } else if let Some(position) = vp.speaker_positions[speaker] {
+            let relative = math3d.vec3.sub(position, eng.listener_pos)
+            if float.le(math3d.vec3.length_squared(relative), 1225.0f32) {
+                let occ = probe_source_occlusion(world, mats, position, eng.listener_pos)
+                spatial_mix(mut eng.spatial_voices[voice_id], vp.dec_pcm_scratch, mut spatial_accum,
+                    relative, eng.listener_dir, occ.weighted_thickness, 0.85f32 * occ.transmission)
+                vp.proximity_frames_mixed += 1u64
             }
-            let Ok(_) = miniaudio.set_voice_flags(mut eng.mixer, voice_id, true, true, 0.85f32 *
-                occ.transmission) else {
-                return Error("miniaudio.set_voice_flags failed for proximity voice")
-            }
-            let Ok(_) = miniaudio.set_voice_occlusion(mut eng.mixer, voice_id,
-                occ.weighted_thickness) else {
-                return Error("miniaudio.set_voice_occlusion failed for proximity voice")
-            }
-            let Ok(_) = miniaudio.mix_add(mut eng.mixer, voice_id, vp.dec_pcm_scratch,
-                mut spatial_accum) else {
-                return Error("miniaudio.mix_add failed for proximity voice")
-            }
-            vp.proximity_frames_mixed += 1u64
         }
         vp.frames_decoded += 1u64
         mixed += 1u64
@@ -301,15 +276,7 @@ pub fn mix_dry_radio_into_master(mut master_stereo: Bytes, radio_accum: Bytes, f
     for i in 0u64 .. total_samples {
         let m = read_f32_le(master_stereo, i)
         let r = read_f32_le(radio_accum, i)
-        let sum = m + r
-        let clamped = if float.gt(sum, 1.0f32) {
-            1.0f32
-        } else if float.lt(sum, -1.0f32) {
-            -1.0f32
-        } else {
-            sum
-        }
-        write_f32_le(mut master_stereo, i, clamped)
+        write_f32_le(mut master_stereo, i, soft_clip(float.widen(m) + float.widen(r)))
     }
 }
 
@@ -364,4 +331,91 @@ pub fn voip_recover_dred_burst_f32(
         vp.dred_frames_recovered += 1u64
     }
     Ok((span.available, recovered))
+}
+
+pub type MicLoopback {
+    dev: miniaudio.Device,
+    encoder: opus_native.Encoder,
+    decoder: opus_native.Decoder,
+    capture: Bytes,
+    pending: Bytes,
+    pending_frames: u64,
+    packet: Bytes,
+    decoded: Bytes,
+}
+
+pub type MicLoopbackError = MicDevice(miniaudio.Error) | MicCodec(opus_native.Error)
+
+/// Opens a mono capture device for the lobby's mic test and runs it through the radio codec.
+pub fn open_mic_loopback(audio: Foreign[miniaudio.Audio], opus: Foreign[opus_native.Opus],
+    null_backend: bool) -> Result[MicLoopback, MicLoopbackError] waits {
+    let mut device = match miniaudio.open_device(audio, Duplex, 1u64, AUDIO_RING_FRAMES,
+        null_backend) {
+        Ok(take dev) => take dev,
+        Error(e) => return Error(MicDevice(e)),
+    }
+    let mut enc = match opus_native.encoder(opus, Mono) {
+        Ok(take value) => take value,
+        Error(e) => return Error(MicCodec(e)),
+    }
+    if let Error(e) = opus_native.set_bitrate(mut enc, VOIP_TARGET_BITRATE_BPS) {
+        return Error(MicCodec(e))
+    }
+    let dec = match opus_native.decoder(opus, Mono) {
+        Ok(take value) => take value,
+        Error(e) => return Error(MicCodec(e)),
+    }
+    if let Error(e) = miniaudio.start_device(mut device) {
+        return Error(MicDevice(e))
+    }
+    Ok(MicLoopback(dev: take device, encoder: take enc, decoder: take dec,
+        capture: alloc_zero_bytes(AUDIO_BLOCK_FRAMES * 4u64),
+        pending: alloc_zero_bytes(AUDIO_BLOCK_FRAMES * 8u64), pending_frames: 0u64,
+        packet: alloc_zero_bytes(1275u64), decoded: alloc_zero_bytes(AUDIO_BLOCK_FRAMES * 4u64)))
+}
+
+pub fn close_mic_loopback(take loopback: MicLoopback) waits {
+    let MicLoopback(dev: take dev, ..) = take loopback
+    miniaudio.close_device(take dev)
+}
+
+pub fn mix_mic_loopback(mut loopback: MicLoopback, mut radio: Bytes) -> Result[u64,
+    MicLoopbackError] {
+    if list.len(radio) != STEREO_BLOCK_BYTES {
+        return Error(MicDevice(BadArg))
+    }
+    if loopback.pending_frames < AUDIO_BLOCK_FRAMES {
+        let frames = match miniaudio.pull_capture(mut loopback.dev, mut loopback.capture) {
+            Ok(count) => count,
+            Error(e) => return Error(MicDevice(e)),
+        }
+        let incoming = frames * 4u64
+        let offset = loopback.pending_frames * 4u64
+        for i in 0u64 .. incoming {
+            loopback.pending[offset + i] = loopback.capture[i]
+        }
+        loopback.pending_frames += frames
+        if loopback.pending_frames < AUDIO_BLOCK_FRAMES {
+            return Ok(0u64)
+        }
+    }
+    let frame_bytes = AUDIO_BLOCK_FRAMES * 4u64
+    let packet = match opus_native.encode_f32(mut loopback.encoder,
+        list.slice(loopback.pending, 0u64, frame_bytes), mut loopback.packet) {
+        Ok(n) => n,
+        Error(e) => return Error(MicCodec(e)),
+    }
+    let decoded = match opus_native.decode_view_f32(mut loopback.decoder,
+        Some(list.slice(loopback.packet, 0u64, packet)), mut loopback.decoded) {
+        Ok(n) => n,
+        Error(e) => return Error(MicCodec(e)),
+    }
+    loopback.pending_frames -= AUDIO_BLOCK_FRAMES
+    for i in 0u64 .. (loopback.pending_frames * 4u64) {
+        loopback.pending[i] = loopback.pending[frame_bytes + i]
+    }
+    for i in 0u64 .. decoded {
+        add_panned(mut radio, i, float.widen(read_f32_le(loopback.decoded, i)), 0.0)
+    }
+    Ok(decoded)
 }

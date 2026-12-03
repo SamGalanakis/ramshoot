@@ -1,0 +1,390 @@
+pub const MUSIC_PACK_NAME: String = "music.rsopus"
+
+const MUSIC_TRACK_COUNT: u64 = 9u64
+
+const RSOP_INDEX_START: u64 = 256u64
+
+const HALF_PI: f64 = 1.5707963267948966
+
+pub type MusicState: key + send + cross =
+    MusicMenuWorks
+    | MusicPatrolSkirmish
+    | MusicContestedAssault
+    | MusicOvertimeLast100
+    | MusicStingerVictory
+    | MusicStingerDefeat
+    | MusicChillLobby
+    | MusicDeployOverview
+    | MusicPostMatch
+
+pub type MusicError: send =
+    InvalidMusicPack
+    | MusicDecode(opus_native.Error)
+    | InvalidMusicOutput
+    | MusicRead(std.file.BoundedReadError)
+
+type MusicTrack: cross {
+    first: u64,
+    count: u64,
+    loop_start: u64,
+    loop_end: u64,
+}
+
+pub opaque type MusicPack {
+    data: Bytes,
+    tracks: Inline[MusicTrack, 9],
+    bar_packets: u64,
+    blob: u64,
+}
+
+type MusicCursor: cross {
+    track: u64,
+    next_packet: u64,
+}
+
+pub opaque type MusicBus {
+    pack: MusicPack,
+    decoders: List[opus_native.Decoder],
+    pcm: List[Bytes],
+    cursors: Inline[MusicCursor, 2],
+    active: u64,
+    desired: u64,
+    fade_pos: u64,
+    fade_frames: u64,
+    primed: u64,
+    active_blocks: u64,
+    volume: f32,
+    volume_smoothed: f32,
+}
+
+fn music_u16(buf: Bytes, at: u64) -> u64 {
+    let v: u16 = list.word_le(buf, at)
+    int.widen(v)
+}
+
+fn music_u32(buf: Bytes, at: u64) -> u64 {
+    let v: u32 = list.word_le(buf, at)
+    int.widen(v)
+}
+
+/// Reads the shipped pack from the granted assets directory.
+pub fn read_music_pack(assets: Dir) -> Result[MusicPack, MusicError] waits {
+    let mut contents: Bytes = list.new()
+    match std.file.read_bounded(assets, mut contents, MUSIC_PACK_NAME, 3999999u64) {
+        Ok(()) => parse_music_pack(take contents),
+        Error(err) => Error(MusicRead(err)),
+    }
+}
+
+pub fn parse_music_pack(take data: Bytes) -> Result[MusicPack, MusicError] {
+    let size = list.len(data)
+    if size < RSOP_INDEX_START || size >= 4000000u64 || music_u32(data, 0u64) != 0x504f5352u64 ||
+        music_u16(data, 4u64) != 1u64 || music_u16(data, 6u64) != MUSIC_TRACK_COUNT || music_u32(
+        data, 8u64) != AUDIO_SAMPLE_RATE || music_u16(data, 12u64) != AUDIO_CHANNELS || music_u16(
+        data, 14u64) != AUDIO_BLOCK_FRAMES {
+        return Error(InvalidMusicPack)
+    }
+    let bpm = music_u16(data, 16u64)
+    let bar = music_u16(data, 18u64)
+    let total = music_u32(data, 20u64)
+    if bar < 3u64 || bar * bpm + bar / 2u64 < 1200000u64 || bar * bpm > 1200000u64 + bar / 2u64 ||
+        total == 0u64 {
+        return Error(InvalidMusicPack)
+    }
+    for i in 24u64 .. 40u64 {
+        if data[i] != 0u8 {
+            return Error(InvalidMusicPack)
+        }
+    }
+    let blob = RSOP_INDEX_START + total * 8u64
+    if blob >= size {
+        return Error(InvalidMusicPack)
+    }
+    let mut tracks = [MusicTrack(first: 0u64, count: 0u64, loop_start: 0u64, loop_end: 0u64); 9]
+    let mut next = 0u64
+    for i in 0u64 .. MUSIC_TRACK_COUNT {
+        let at = 40u64 + i * 24u64
+        let flags = music_u16(data, at + 2u64)
+        let pre_skip = music_u16(data, at + 4u64)
+        let first = music_u32(data, at + 8u64)
+        let count = music_u32(data, at + 12u64)
+        let start = music_u32(data, at + 16u64)
+        let end = music_u32(data, at + 20u64)
+        if music_u16(data, at) != i || music_u16(data, at + 6u64) != 0u64 || first != next ||
+            count < 2u64 || first + count > total || pre_skip >= AUDIO_BLOCK_FRAMES {
+            return Error(InvalidMusicPack)
+        }
+        if !is_stinger(i) {
+            if flags != 1u64 || start < bar || start % bar != 0u64 || end <= start || end % bar !=
+                0u64 || end + bar > count || (i > 0u64 && end - start != tracks[0u64].loop_end -
+                tracks[0u64].loop_start) {
+                return Error(InvalidMusicPack)
+            }
+        } else if flags != 0u64 || start != 0u64 || end != 0u64 {
+            return Error(InvalidMusicPack)
+        }
+        tracks[i] = MusicTrack(first: first, count: count, loop_start: start, loop_end: end)
+        next += count
+    }
+    if next != total {
+        return Error(InvalidMusicPack)
+    }
+    let mut offset = 0u64
+    for i in 0u64 .. total {
+        let at = RSOP_INDEX_START + i * 8u64
+        let n = music_u16(data, at + 4u64)
+        if music_u32(data, at) != offset || n == 0u64 || n > 1275u64 || music_u16(data, at +
+            6u64) != 0u64 || blob + offset + n > size {
+            return Error(InvalidMusicPack)
+        }
+        offset += n
+    }
+    if blob + offset != size {
+        return Error(InvalidMusicPack)
+    }
+    Ok(MusicPack(data: take data, tracks: tracks, bar_packets: bar, blob: blob))
+}
+
+fn is_stinger(track: u64) -> bool noalloc {
+    track == 4u64 || track == 5u64
+}
+
+fn is_menu_music(track: u64) -> bool noalloc {
+    track == 0u64 || track >= 6u64
+}
+
+fn music_track(state: MusicState) -> u64 noalloc {
+    match state {
+        MusicMenuWorks => 0u64,
+        MusicPatrolSkirmish => 1u64,
+        MusicContestedAssault => 2u64,
+        MusicOvertimeLast100 => 3u64,
+        MusicStingerVictory => 4u64,
+        MusicStingerDefeat => 5u64,
+        MusicChillLobby => 6u64,
+        MusicDeployOverview => 7u64,
+        MusicPostMatch => 8u64,
+    }
+}
+
+pub fn create_music_bus(opus: Foreign[opus_native.Opus], take pack: MusicPack) -> Result[MusicBus,
+    MusicError] {
+    let mut decoders: List[opus_native.Decoder] = list.with_capacity(2u64)
+    let mut pcm: List[Bytes] = list.with_capacity(2u64)
+    let start = pack.tracks[0u64].loop_start
+    for _ in 0u64 .. 2u64 {
+        let decoder = match opus_native.decoder(opus, Stereo) {
+            Ok(take handle) => take handle,
+            Error(err) => return Error(MusicDecode(err)),
+        }
+        list.push(mut decoders, take decoder)
+        list.push(mut pcm, alloc_zero_bytes(STEREO_BLOCK_BYTES))
+    }
+    let mut bus = MusicBus(pack: take pack, decoders: take decoders, pcm: take pcm,
+        cursors: [MusicCursor(track: 0u64, next_packet: start - 2u64); 2], active: 0u64,
+        desired: 0u64, fade_pos: 0u64, fade_frames: 0u64, primed: 0u64, active_blocks: 0u64,
+        volume: 0.65f32, volume_smoothed: 0.0f32)
+    music_decode_next(mut bus, 0u64)?
+    music_decode_next(mut bus, 0u64)?
+    Ok(take bus)
+}
+
+pub fn music_request(mut bus: MusicBus, state: MusicState) {
+    bus.desired = music_track(state)
+}
+
+pub fn music_set_volume(mut bus: MusicBus, gain: f32) {
+    bus.volume = std.float.clamp_f32(gain, 0.0f32, 1.0f32)
+}
+
+/// Selects a match state using local ticket orientation and the current heat estimate.
+pub fn music_update_match(mut bus: MusicBus, playing: bool, our_tickets: u64, their_tickets: u64,
+    seconds_left: u64, contested: bool, combat_heat: f32) {
+    if !playing {
+        if !is_menu_music(bus.desired) {
+            music_request(mut bus, MusicMenuWorks)
+        }
+    } else if their_tickets == 0u64 || our_tickets == 0u64 {
+        music_request(mut bus, if our_tickets == 0u64 {
+            MusicStingerDefeat
+        } else {
+            MusicStingerVictory
+        })
+    } else if bus.desired == 3u64 || bus.cursors[bus.active].track == 3u64 || our_tickets <=
+        100u64 || their_tickets <= 100u64 || seconds_left <= 90u64 {
+        music_request(mut bus, MusicOvertimeLast100)
+    } else if contested || float.ge(combat_heat, 0.45f32) {
+        music_request(mut bus, MusicContestedAssault)
+    } else {
+        music_request(mut bus, MusicPatrolSkirmish)
+    }
+}
+
+fn music_decode_next(mut bus: MusicBus, lane: u64) -> Result[(), MusicError] {
+    let cursor = bus.cursors[lane]
+    let track = bus.pack.tracks[cursor.track]
+    if cursor.next_packet >= track.count {
+        clear_pcm_bytes(mut bus.pcm[lane])
+        return Ok(())
+    }
+    let at = RSOP_INDEX_START + (track.first + cursor.next_packet) * 8u64
+    let start = bus.pack.blob + music_u32(bus.pack.data, at)
+    let end = start + music_u16(bus.pack.data, at + 4u64)
+    let decoded = match opus_native.decode_view_f32(mut bus.decoders[lane],
+        Some(list.slice(bus.pack.data, start, end)), mut bus.pcm[lane]) {
+        Ok(frames) => frames,
+        Error(e) => return Error(MusicDecode(e)),
+    }
+    if decoded != AUDIO_BLOCK_FRAMES {
+        return Error(InvalidMusicPack)
+    }
+    bus.cursors[lane].next_packet += 1u64
+    Ok(())
+}
+
+fn music_fade_plan(bus: MusicBus, ahead: u64) -> (u64, u64, u64) {
+    let cursor = bus.cursors[bus.active]
+    let track = bus.pack.tracks[cursor.track]
+    let requested = bus.desired
+    let edge = cursor.next_packet + ahead
+    if is_stinger(requested) && requested != cursor.track {
+        return (requested, 1u64, 6u64)
+    }
+    if is_stinger(cursor.track) {
+        if !is_stinger(requested) && (requested != 8u64 || edge >= track.count) {
+            return (requested, bus.pack.tracks[requested].loop_start, 6u64)
+        }
+        return (cursor.track, edge, 0u64)
+    }
+    if requested != cursor.track && is_menu_music(requested) {
+        return (requested, bus.pack.tracks[requested].loop_start, 6u64)
+    }
+    let bar = bus.pack.bar_packets
+    let relative = edge - track.loop_start
+    if requested != cursor.track && relative % bar == 0u64 && (cursor.track != 2u64 || requested !=
+        1u64 || bus.active_blocks + ahead >= 400u64) {
+        let target = bus.pack.tracks[requested]
+        let phase = relative % (track.loop_end - track.loop_start)
+        return (requested, target.loop_start + phase, if is_menu_music(cursor.track) {
+            50u64
+        } else {
+            bar
+        })
+    }
+    if edge == track.loop_end {
+        return (cursor.track, track.loop_start, 1u64)
+    }
+    (cursor.track, edge, 0u64)
+}
+
+// Hirsel gap: the pinned opus_native API has no OPUS_RESET_STATE binding.
+// Re-prime each reused decoder with the packets immediately before the seek target.
+fn music_prime(mut bus: MusicBus, lane: u64, track: u64, packet: u64, target: u64) -> Result[(),
+    MusicError] {
+    let start = if packet >= 2u64 {
+        packet - 2u64
+    } else {
+        0u64
+    }
+    let needed = packet - start
+    if bus.cursors[lane].track != track || bus.cursors[lane].next_packet != start + bus.primed ||
+        bus.primed > needed {
+        bus.cursors[lane] = MusicCursor(track: track, next_packet: start)
+        bus.primed = 0u64
+    }
+    while bus.primed < target && bus.primed < needed {
+        music_decode_next(mut bus, lane)?
+        bus.primed += 1u64
+    }
+    Ok(())
+}
+
+pub fn music_mix_block(mut bus: MusicBus, mut stereo: Bytes) -> Result[(), MusicError] {
+    if list.len(stereo) != STEREO_BLOCK_BYTES {
+        return Error(InvalidMusicOutput)
+    }
+    let active = bus.active
+    let spare = 1u64 - active
+    if bus.fade_frames == 0u64 {
+        let (track, packet, blocks) = music_fade_plan(bus, 0u64)
+        if blocks != 0u64 {
+            music_prime(mut bus, spare, track, packet, 2u64)?
+            bus.fade_pos = 0u64
+            bus.fade_frames = blocks * AUDIO_BLOCK_FRAMES
+        } else {
+            let (next_track, next_packet, after_one) = music_fade_plan(bus, 1u64)
+            if after_one != 0u64 {
+                music_prime(mut bus, spare, next_track, next_packet, 2u64)?
+            } else {
+                let (later_track, later_packet, after_two) = music_fade_plan(bus, 2u64)
+                if after_two != 0u64 {
+                    music_prime(mut bus, spare, later_track, later_packet, 1u64)?
+                } else {
+                    bus.primed = 0u64
+                }
+            }
+        }
+    }
+    music_decode_next(mut bus, active)?
+    if bus.fade_frames != 0u64 {
+        music_decode_next(mut bus, spare)?
+    }
+    let expedite = bus.fade_frames != 0u64 && is_stinger(bus.desired) &&
+        bus.cursors[active].track != bus.desired && bus.cursors[spare].track != bus.desired
+    let choose_spare = !expedite || bus.fade_pos * 2u64 >= bus.fade_frames
+    let (angle_start, angle_end): (f64, f64) = if bus.fade_frames == 0u64 {
+        (0.0, 0.0)
+    } else {
+        let start_frames: f64 = float.from_int(bus.fade_pos)
+        let end_frames: f64 = float.from_int(bus.fade_pos + AUDIO_BLOCK_FRAMES)
+        let total: f64 = float.from_int(bus.fade_frames)
+        let end = if expedite {
+            if choose_spare {
+                HALF_PI
+            } else {
+                0.0
+            }
+        } else {
+            HALF_PI * end_frames / total
+        }
+        (HALF_PI * start_frames / total, end)
+    }
+    let start_gain = bus.volume_smoothed
+    let end_gain = bus.volume
+    let frame_count: f64 = float.from_int(AUDIO_BLOCK_FRAMES)
+    for i in 0u64 .. AUDIO_BLOCK_FRAMES {
+        let fi: f64 = float.from_int(i)
+        let volume = start_gain + (end_gain - start_gain) * float.narrow(fi / frame_count)
+        let (a, b) = if bus.fade_frames == 0u64 {
+            (1.0f32, 0.0f32)
+        } else {
+            let angle = angle_start + (angle_end - angle_start) * fi / frame_count
+            let (sin, cos) = std.float.sin_cos(angle)
+            (float.narrow(cos), float.narrow(sin))
+        }
+        for channel in 0u64 .. 2u64 {
+            let at = i * 2u64 + channel
+            let mut sample = read_f32_le(bus.pcm[active], at) * a
+            if bus.fade_frames != 0u64 {
+                sample += read_f32_le(bus.pcm[spare], at) * b
+            }
+            write_f32_le(mut stereo, at, volume * sample)
+        }
+    }
+    bus.volume_smoothed = end_gain
+    bus.active_blocks += 1u64
+    if bus.fade_frames != 0u64 {
+        bus.fade_pos += AUDIO_BLOCK_FRAMES
+        if expedite || bus.fade_pos >= bus.fade_frames {
+            if choose_spare {
+                if bus.cursors[active].track != bus.cursors[spare].track {
+                    bus.active_blocks = bus.fade_pos / AUDIO_BLOCK_FRAMES
+                }
+                bus.active = spare
+            }
+            bus.fade_frames = 0u64
+            bus.primed = 0u64
+        }
+    }
+    Ok(())
+}

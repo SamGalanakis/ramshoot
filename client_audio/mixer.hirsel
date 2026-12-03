@@ -1,25 +1,28 @@
-// Ramshoot — Spatial SFX Mixer wired directly to `hirsel.ai/miniaudio`.
-// Supports 48 kHz stereo SPSC playback ring, MIT KEMAR HRTF spatialization, exact L0/AND-mip
-// occlusion filtering, A8 Schroeder reverb, and procedural FPS sound cues.
-/// Playback sample rate in Hz for the desktop client's audio device.
 pub const AUDIO_SAMPLE_RATE: u64 = 48000u64
 
 pub const AUDIO_CHANNELS: u64 = 2u64
 
-// 20 ms block at 48 kHz — aligns 1:1 with Opus 20 ms VoIP frames.
 pub const AUDIO_BLOCK_FRAMES: u64 = 960u64
+
+pub const STEREO_BLOCK_BYTES: u64 = 7680u64
 
 pub const AUDIO_RING_FRAMES: u64 = 4096u64
 
 pub const MIXER_MAX_VOICES: u64 = 32u64
 
-pub const SFX_VOICE_SLOTS: u64 = 16u64
+pub const SFX_VOICE_SLOTS: u64 = 20u64
 
 pub const VOIP_VOICE_BASE: u64 = 24u64
 
-const TWO_PI: f64 = 6.28318530717958647692
+const SPATIAL_VOICE_BASE: u64 = 6u64
 
-/// Event-driven procedural FPS sound cue kinds.
+const STEAL_HOLD: u64 = 1920u64
+
+const STEAL_FADE: u64 = 192u64
+
+const DELAYED_CUES: u64 = 64u64
+
+/// The simple cues used by the current desktop client.
 pub type SfxKind: key + send + cross =
     SfxRifleCrack
     | SfxRpgLaunch
@@ -29,19 +32,14 @@ pub type SfxKind: key + send + cross =
     | SfxFootstep
     | SfxVehicleEngine
 
-pub type SfxVoice: send + cross {
-    active: bool,
-    kind: SfxKind,
-    spatial: bool,
-    pos_m: math3d.Vec3,
-    gain: f32,
-    occlusion_thickness: f32,
-    sample_cursor: u64,
-    duration_samples: u64,
-    rng_state: u64,
+pub type AudioMixError = AudioBackend(miniaudio.Error) | AudioMusic(MusicError)
+
+type SfxQueue {
+    voices: Inline[SfxVoice, 64],
+    write: u64,
+    count: u64,
 }
 
-/// Top-level client audio engine owning the `hirsel.ai/miniaudio` device + 3D spatial mixer.
 pub type AudioEngine {
     dev: miniaudio.Device,
     mixer: miniaudio.Mixer,
@@ -49,28 +47,27 @@ pub type AudioEngine {
     listener_dir: math3d.Vec3,
     listener_vel: math3d.Vec3,
     reverb: ReverbEnvironment,
-    sfx_voices: Inline[SfxVoice, 16],
-    next_sfx_slot: u64,
+    sfx_voices: Inline[SfxVoice, 20],
+    vehicle_voices: Inline[VehicleVoice, 4],
+    spatial_voices: List[SpatialVoice],
+    delayed: SfxQueue,
+    distant: DistantBattleBed,
+    hdr: HdrMixer,
+    music: Option[MusicBus],
     mono_scratch: Bytes,
+    bus_dry: Bytes,
+    bus_spatial: Bytes,
+    bus_distant: Bytes,
+    bus_radio: Bytes,
+    bus_music: Bytes,
     frames_pumped: u64,
+    sfx_sequence: u64,
+    rejected_voices: u64,
+    distant_events: u64,
 }
 
 fn to_ma_vec3(v: math3d.Vec3) -> miniaudio.Vec3 noalloc {
     miniaudio.Vec3(x: v.x, y: v.y, z: v.z)
-}
-
-fn empty_sfx_voice() -> SfxVoice noalloc {
-    SfxVoice(
-        active: false,
-        kind: SfxFootstep,
-        spatial: true,
-        pos_m: math3d.vec3.zero(),
-        gain: 0.0f32,
-        occlusion_thickness: 0.0f32,
-        sample_cursor: 0u64,
-        duration_samples: 0u64,
-        rng_state: 0x14004a5f7u64,
-    )
 }
 
 fn default_reverb_env() -> ReverbEnvironment noalloc {
@@ -128,8 +125,6 @@ pub fn stereo_rms(buf: Bytes, frames: u64) -> f64 {
     std.float.sqrt(sum_sq / denom)
 }
 
-/// Creates a 48 kHz stereo `AudioEngine` backed by `hirsel.ai/miniaudio`.
-/// The device opens the default PipeWire or CoreAudio output on start. Pass `true` for headless tests.
 pub fn create_audio_engine(audio_f: Foreign[miniaudio.Audio], use_null_backend: bool) -> Result[
     AudioEngine, miniaudio.Error] waits {
     let mut mixer = miniaudio.create_mixer(MIXER_MAX_VOICES)?
@@ -137,25 +132,53 @@ pub fn create_audio_engine(audio_f: Foreign[miniaudio.Audio], use_null_backend: 
         use_null_backend)?
     let zero = math3d.vec3.zero()
     let fwd = math3d.vec3.new(0.0f32, 0.0f32, -1.0f32)
-    let _ = miniaudio.set_listener(mut mixer, to_ma_vec3(zero), to_ma_vec3(fwd), to_ma_vec3(zero))
-    let _ = miniaudio.set_reverb(mut mixer, 0.0f32, 0.15f32)
-    Ok(AudioEngine(
-        dev: take dev,
-        mixer: take mixer,
-        listener_pos: zero,
-        listener_dir: fwd,
-        listener_vel: zero,
-        reverb: default_reverb_env(),
-        sfx_voices: [empty_sfx_voice(); 16],
-        next_sfx_slot: 0u64,
+    miniaudio.set_listener(mut mixer, to_ma_vec3(zero), to_ma_vec3(fwd), to_ma_vec3(zero))?
+    miniaudio.set_reverb(mut mixer, 0.0f32, 0.15f32)?
+    let mut spatial_voices: List[SpatialVoice] = list.with_capacity(MIXER_MAX_VOICES + 4u64)
+    for _ in 0u64 .. (MIXER_MAX_VOICES + 4u64) {
+        list.push(mut spatial_voices, new_spatial_voice())
+    }
+    Ok(AudioEngine(dev: take dev, mixer: take mixer, listener_pos: zero, listener_dir: fwd,
+        listener_vel: zero, reverb: default_reverb_env(), sfx_voices: [empty_sfx_voice(); 20],
+        vehicle_voices: [empty_vehicle_voice(); 4], spatial_voices: take spatial_voices,
+        delayed: SfxQueue(voices: [empty_sfx_voice(); 64], write: 0u64, count: 0u64),
+        distant: new_distant_bed(), hdr: new_hdr(), music: None,
         mono_scratch: alloc_zero_bytes(AUDIO_BLOCK_FRAMES * 4u64),
-        frames_pumped: 0u64,
-    ))
+        bus_dry: alloc_zero_bytes(STEREO_BLOCK_BYTES),
+        bus_spatial: alloc_zero_bytes(STEREO_BLOCK_BYTES),
+        bus_distant: alloc_zero_bytes(STEREO_BLOCK_BYTES),
+        bus_radio: alloc_zero_bytes(STEREO_BLOCK_BYTES),
+        bus_music: alloc_zero_bytes(STEREO_BLOCK_BYTES), frames_pumped: 0u64, sfx_sequence: 0u64,
+        rejected_voices: 0u64, distant_events: 0u64))
 }
 
 pub fn destroy_audio_engine(take eng: AudioEngine) waits {
     let AudioEngine(dev: take dev, ..) = take eng
     miniaudio.close_device(take dev)
+}
+
+pub fn engine_install_music(mut eng: AudioEngine, take bus: MusicBus) {
+    eng.music = Some(take bus)
+}
+
+pub fn engine_request_music(mut eng: AudioEngine, state: MusicState) {
+    if let Some(mut bus) = eng.music {
+        music_request(mut bus, state)
+    }
+}
+
+pub fn engine_update_music_for_match(mut eng: AudioEngine, playing: bool, our_tickets: u64,
+    their_tickets: u64, seconds_left: u64, contested: bool, combat_heat: f32) {
+    if let Some(mut bus) = eng.music {
+        music_update_match(mut bus, playing, our_tickets, their_tickets, seconds_left, contested,
+            combat_heat)
+    }
+}
+
+pub fn engine_set_music_volume(mut eng: AudioEngine, gain: f32) {
+    if let Some(mut bus) = eng.music {
+        music_set_volume(mut bus, gain)
+    }
 }
 
 pub fn engine_start(mut eng: AudioEngine) -> Result[(), miniaudio.Error] waits {
@@ -175,180 +198,363 @@ pub fn engine_update_listener(
     dir: math3d.Vec3,
     vel_mps: math3d.Vec3,
 ) -> Result[ReverbEnvironment, miniaudio.Error] {
+    let normalized = if float.gt(math3d.vec3.length_squared(dir), 0.000001f32) {
+        math3d.vec3.normalize(dir)
+    } else {
+        math3d.vec3.new(0.0f32, 0.0f32, -1.0f32)
+    }
     eng.listener_pos = pos_m
-    eng.listener_dir = dir
+    eng.listener_dir = normalized
     eng.listener_vel = vel_mps
-    miniaudio.set_listener(mut eng.mixer, to_ma_vec3(pos_m), to_ma_vec3(dir), to_ma_vec3(vel_mps))?
+    miniaudio.set_listener(mut eng.mixer, to_ma_vec3(pos_m), to_ma_vec3(normalized),
+        to_ma_vec3(vel_mps))?
     let env = probe_listener_reverb(world, pos_m, REVERB_PROBE_MAX_DIST_M)
     eng.reverb = env
     miniaudio.set_reverb(mut eng.mixer, env.reverb_wet_gain, env.decay_sec)?
     Ok(env)
 }
 
-fn sfx_duration_samples(kind: SfxKind) -> u64 noalloc {
-    match kind {
-        SfxRifleCrack => 4800u64,
-        SfxRpgLaunch => 14400u64,
-        SfxExplosion => 24000u64,
-        SfxVoxelCollapse => 36000u64,
-        SfxHitMarker => 1920u64,
-        SfxFootstep => 3840u64,
-        SfxVehicleEngine => 48000u64,
+fn clear_path() -> AcousticOcclusion noalloc {
+    AcousticOcclusion(solid_voxels: 0u32, weighted_thickness: 0.0f32, transmission: 1.0f32,
+        lowpass_cutoff_hz: OCCLUSION_MAX_CUTOFF_HZ, occluded: false)
+}
+
+fn is_dry(event: SfxEvent) -> bool noalloc {
+    match event.cue {
+        Chime(_) => true,
+        NearMiss => true,
+        Explosion(_) => false,
+        Collapse(_) => false,
+        _ => event.local,
     }
 }
 
-fn sfx_is_spatial(kind: SfxKind) -> bool noalloc {
-    match kind {
-        SfxHitMarker => false,
-        _ => true,
+fn is_step(cue: SfxCue) -> bool noalloc {
+    match cue {
+        Footstep(_) => true,
+        Landing => true,
+        _ => false,
     }
 }
 
-/// Triggers an event-driven FPS sound cue, probing exact L0/AND-mip occlusion when spatial
-/// and configuring the `hirsel.ai/miniaudio` voice's spatializer, HRTF, and LPF occlusion hook.
-pub fn engine_trigger_sfx(
-    mut eng: AudioEngine,
-    world: voxel.World,
-    mats: voxel.MaterialTable,
-    kind: SfxKind,
-    pos_m: math3d.Vec3,
-    gain: f32,
-) -> Result[AcousticOcclusion, miniaudio.Error] {
-    let slot = eng.next_sfx_slot
-    eng.next_sfx_slot = (eng.next_sfx_slot + 1u64) % SFX_VOICE_SLOTS
-    let spatial = sfx_is_spatial(kind)
-    let occ = if spatial {
-        probe_source_occlusion(world, mats, pos_m, eng.listener_pos)
-    } else {
-        AcousticOcclusion(
-            solid_voxels: 0u32,
-            weighted_thickness: 0.0f32,
-            transmission: 1.0f32,
-            lowpass_cutoff_hz: OCCLUSION_MAX_CUTOFF_HZ,
-            occluded: false,
-        )
+fn queue_voice(mut queue: SfxQueue, voice: SfxVoice) -> bool {
+    if queue.count == DELAYED_CUES {
+        return false
     }
-    let voice_pos = if spatial {
-        pos_m
-    } else {
-        eng.listener_pos
+    for i in 0u64 .. DELAYED_CUES {
+        let entry = (queue.write + i) % DELAYED_CUES
+        if !queue.voices[entry].active {
+            queue.voices[entry] = voice
+            queue.write = (entry + 1u64) % DELAYED_CUES
+            queue.count += 1u64
+            return true
+        }
     }
-    let atten: miniaudio.AttenuationModel = if spatial {
-        Inverse
-    } else {
-        NoAttenuation
+    false
+}
+
+fn dry_slot(eng: AudioEngine, cue: SfxCue) -> u64 {
+    let mut best = SFX_VOICE_SLOTS
+    let mut priority = dry_priority(cue)
+    for slot in 0u64 .. SPATIAL_VOICE_BASE {
+        let voice = eng.sfx_voices[slot]
+        if !voice.active {
+            return slot
+        }
+        let older_priority = dry_priority(voice.cue)
+        if older_priority < priority || (best != SFX_VOICE_SLOTS && older_priority == priority &&
+            voice.sample_cursor > eng.sfx_voices[best].sample_cursor) {
+            best = slot
+            priority = older_priority
+        }
     }
-    miniaudio.set_voice_spatial(
-        mut eng.mixer,
-        slot,
-        to_ma_vec3(voice_pos),
-        miniaudio.Vec3(x: 0.0f32, y: 0.0f32, z: 0.0f32),
-        1.5f32,
-        120.0f32,
-        1.0f32,
-        0.0f32,
-        atten,
-        64u64,
-    )?
-    let eff_gain = gain * occ.transmission
-    miniaudio.set_voice_flags(mut eng.mixer, slot, true, spatial, eff_gain)?
-    let _ = miniaudio.set_voice_occlusion(mut eng.mixer, slot, occ.weighted_thickness)?
-    eng.sfx_voices[slot] = SfxVoice(
-        active: true,
-        kind: kind,
-        spatial: spatial,
-        pos_m: pos_m,
-        gain: gain,
-        occlusion_thickness: occ.weighted_thickness,
-        sample_cursor: 0u64,
-        duration_samples: sfx_duration_samples(kind),
-        rng_state: 0x9e3779b97f4a7c15u64 ^ (slot * 0x100000001b3u64 + eng.frames_pumped),
-    )
+    best
+}
+
+fn spatial_slot(eng: AudioEngine, voice: SfxVoice) -> u64 {
+    let mut best = SFX_VOICE_SLOTS
+    let mut threshold = voice.score - 6.0
+    for slot in SPATIAL_VOICE_BASE .. SFX_VOICE_SLOTS {
+        let old = eng.sfx_voices[slot]
+        if !old.active {
+            return slot
+        }
+        let age: f64 = float.from_int(old.sample_cursor)
+        let rank = old.score - 5.0 * age / 48000.0
+        if old.sample_cursor >= STEAL_HOLD && float.lt(rank, threshold) {
+            best = slot
+            threshold = rank
+        }
+    }
+    best
+}
+
+fn source_spl(base: f64, distance: f64, transmission: f32, gain: f32) -> f64 noalloc {
+    base - 20.0 * std.float.log10(std.float.max(distance, 1.5)) + 20.0 * std.float.log10(
+        std.float.max(0.0001, float.widen(transmission * gain)))
+}
+
+/// Ingests a sound on the game thread. Spatial occlusion is resolved before the audio pump.
+pub fn engine_queue_cue(mut eng: AudioEngine, world: voxel.World, mats: voxel.MaterialTable,
+    event: SfxEvent) -> Result[AcousticOcclusion, miniaudio.Error] {
+    let relative = math3d.vec3.sub(event.pos_m, eng.listener_pos)
+    let distance = float.widen(math3d.vec3.length(relative))
+    let dry = is_dry(event)
+    if !dry && float.gt(distance, 55.0) {
+        let (combat, heavy) = distant_cue(event.cue)
+        if combat {
+            distant_deposit(mut eng.distant, relative, eng.listener_dir, distance, heavy)
+            eng.distant_events += 1u64
+        }
+        return Ok(clear_path())
+    }
+    if !dry && is_step(event.cue) && float.gt(distance, 22.0) {
+        return Ok(clear_path())
+    }
+    let occ = if dry {
+        clear_path()
+    } else {
+        probe_source_occlusion(world, mats, event.pos_m, eng.listener_pos)
+    }
+    let (base, bias) = cue_spl(event.cue)
+    let spl = source_spl(base, distance, occ.transmission, event.gain)
+    let score = spl + bias + (if event.enemy_aimed {
+        14.0
+    } else {
+        0.0
+    }) + (if event.dealt_damage {
+        12.0
+    } else {
+        0.0
+    })
+    let mut delay = 0u64
+    if !dry && float.gt(distance, 12.0) {
+        let samples: Result[u64, FloatError] = float.to_int(float.round(distance * 48000.0 / 343.0))
+        if let Ok(value) = samples {
+            delay = order.min(value, 19200u64)
+        }
+    }
+    eng.sfx_sequence = int.wrapping_add(eng.sfx_sequence, 1u64)
+    let mut seed = int.wrapping_add(0x14008c5f7u64, eng.sfx_sequence)
+    let jitter = 1.0 + 0.037 * next_noise(mut seed)
+    let pan: f64 = if event.local {
+        0.0
+    } else {
+        stereo_pan(relative, eng.listener_dir)
+    }
+    let voice = SfxVoice(active: true, dry: dry, cue: event.cue, pos_m: event.pos_m,
+        distance: distance, gain: float.widen(event.gain), pan: pan, spl: spl, score: score,
+        occlusion: occ.weighted_thickness, transmission: occ.transmission, sample_cursor: 0u64,
+        starts_at: eng.frames_pumped + delay, rng: seed, jitter: jitter, low: 0.0, high: 0.0,
+        air: 0.0)
+    if !queue_voice(mut eng.delayed, voice) {
+        eng.rejected_voices += 1u64
+        return Error(OutOfRange)
+    }
     Ok(occ)
 }
 
-fn next_noise_f64(mut rng: u64) -> f64 noalloc {
-    rng = int.wrapping_add(rng, 0x9e3779b97f4a7c15u64)
-    let mut z = rng
-    z = int.wrapping_mul(z ^ (z >> 30u64), 0xbf58476d1ce4e5b9u64)
-    z = int.wrapping_mul(z ^ (z >> 27u64), 0x94d049bb133111ebu64)
-    z = z ^ (z >> 31u64)
-    let mant: u64 = z & 0xFFFFu64
-    let f: f64 = float.from_int(mant)
-    (f / 32768.0) - 1.0
+pub fn engine_trigger_sfx(mut eng: AudioEngine, world: voxel.World, mats: voxel.MaterialTable,
+    kind: SfxKind, pos_m: math3d.Vec3, gain: f32) -> Result[AcousticOcclusion, miniaudio.Error] {
+    let cue = match kind {
+        SfxRifleCrack => Gunshot(AssaultRifle),
+        SfxRpgLaunch => Gunshot(RocketLauncher),
+        SfxExplosion => Explosion(HeavyBlast),
+        SfxVoxelCollapse => Collapse(200u64),
+        SfxHitMarker => Chime(ChimeHitMarker),
+        SfxFootstep => Footstep(SurfaceConcrete),
+        SfxVehicleEngine => EnginePulse,
+    }
+    let offset = math3d.vec3.sub(pos_m, eng.listener_pos)
+    let local = float.le(math3d.vec3.length_squared(offset), 1.0f32)
+    engine_queue_cue(mut eng, world, mats, SfxEvent(cue: cue, pos_m: pos_m, gain: gain,
+        local: local, enemy_aimed: false, dealt_damage: false))
 }
 
-fn synth_sfx_block(mut v: SfxVoice, mut mono_out: Bytes, frames: u64) {
-    let sr: f64 = 48000.0
-    let dur: f64 = float.from_int(v.duration_samples)
-    for i in 0u64 .. frames {
-        let cur = v.sample_cursor + i
-        if cur >= v.duration_samples {
-            write_f32_le(mut mono_out, i, 0.0f32)
-            continue
-        }
-        let fi: f64 = float.from_int(cur)
-        let t = fi / sr
-        let env = 1.0 - (fi / dur)
-        let s: f64 = match v.kind {
-            SfxRifleCrack => {
-                let n = next_noise_f64(mut v.rng_state)
-                let snap = std.float.sin(TWO_PI * 1800.0 * t)
-                (n * 0.65 + snap * 0.35) * env * env
-            },
-            SfxRpgLaunch => {
-                let n = next_noise_f64(mut v.rng_state)
-                let bass = std.float.sin(TWO_PI * 110.0 * t)
-                (n * 0.55 + bass * 0.45) * env
-            },
-            SfxExplosion => {
-                let n = next_noise_f64(mut v.rng_state)
-                let boom = std.float.sin(TWO_PI * 58.0 * t)
-                (boom * 0.65 + n * 0.35) * env * env
-            },
-            SfxVoxelCollapse => {
-                let n = next_noise_f64(mut v.rng_state)
-                let rumble = std.float.sin(TWO_PI * 42.0 * t)
-                (rumble * 0.5 + n * 0.5) * env
-            },
-            SfxHitMarker => {
-                let tone = std.float.sin(TWO_PI * 2200.0 * t) * 0.6 + std.float.sin(TWO_PI *
-                    4400.0 * t) * 0.4
-                tone * env * env
-            },
-            SfxFootstep => {
-                let thud = std.float.sin(TWO_PI * 95.0 * t)
-                thud * env * env * 0.7
-            },
-            SfxVehicleEngine => {
-                let f1 = std.float.sin(TWO_PI * 95.0 * t)
-                let f2 = std.float.sin(TWO_PI * 190.0 * t)
-                (f1 * 0.6 + f2 * 0.4) * 0.5
-            },
-        }
-        write_f32_le(mut mono_out, i, float.narrow(s))
+fn render_sfx(mut eng: AudioEngine, slot: u64, offset: u64, fade_start: u64, end: u64) {
+    let mut voice = eng.sfx_voices[slot]
+    let spatial = slot >= SPATIAL_VOICE_BASE
+    let age: f64 = float.from_int(voice.sample_cursor)
+    let hdr = if spatial {
+        hdr_gain(eng.hdr, voice.spl - 28.0 * age / 48000.0)
+    } else {
+        1.0
     }
-    v.sample_cursor += frames
-    if v.sample_cursor >= v.duration_samples {
-        v.active = false
+    if float.le(hdr, 0.0) {
+        eng.sfx_voices[slot].active = false
+        return
+    }
+    if spatial {
+        clear_pcm_bytes(mut eng.mono_scratch)
+    }
+    synth_voice(mut voice, mut eng.mono_scratch, mut eng.bus_dry, spatial, eng.reverb, hdr, offset,
+        fade_start, end)
+    if spatial {
+        spatial_mix(mut eng.spatial_voices[slot], eng.mono_scratch, mut eng.bus_spatial,
+            math3d.vec3.sub(voice.pos_m, eng.listener_pos), eng.listener_dir, voice.occlusion,
+            float.narrow(voice.gain * hdr) * voice.transmission)
+    }
+    eng.sfx_voices[slot] = voice
+}
+
+fn begin_due_voice(mut eng: AudioEngine, voice: SfxVoice) {
+    let slot = if voice.dry {
+        dry_slot(eng, voice.cue)
+    } else {
+        spatial_slot(eng, voice)
+    }
+    if slot == SFX_VOICE_SLOTS {
+        eng.rejected_voices += 1u64
+        return
+    }
+    let offset = voice.starts_at - eng.frames_pumped
+    if eng.sfx_voices[slot].active && eng.sfx_voices[slot].starts_at < eng.frames_pumped {
+        let fade_at = order.min(AUDIO_BLOCK_FRAMES - STEAL_FADE, offset)
+        render_sfx(mut eng, slot, 0u64, fade_at, fade_at + STEAL_FADE)
+    }
+    if !voice.dry {
+        spatial_reset(mut eng.spatial_voices[slot])
+    }
+    let blast = match voice.cue {
+        Explosion(_) => true,
+        Collapse(_) => true,
+        _ => false,
+    }
+    if blast && float.lt(voice.distance, 18.0) {
+        eng.hdr.blast_hold = 4u64
+        if float.lt(voice.distance, 10.0) {
+            eng.hdr.concussion_hold = 1u64
+        }
+    }
+    eng.sfx_voices[slot] = voice
+}
+
+fn mix_effects(mut eng: AudioEngine) -> Result[u64, miniaudio.Error] {
+    clear_pcm_bytes(mut eng.bus_dry)
+    let end = eng.frames_pumped + AUDIO_BLOCK_FRAMES
+    while eng.delayed.count > 0u64 {
+        let mut earliest = DELAYED_CUES
+        let mut onset = end
+        let mut score: f64 = -10000.0
+        for i in 0u64 .. DELAYED_CUES {
+            let v = eng.delayed.voices[i]
+            if v.active && (v.starts_at < onset || (earliest != DELAYED_CUES && v.starts_at ==
+                onset && float.gt(v.score, score))) {
+                earliest = i
+                onset = v.starts_at
+                score = v.score
+            }
+        }
+        if earliest == DELAYED_CUES {
+            break
+        }
+        let v = eng.delayed.voices[earliest]
+        eng.delayed.voices[earliest].active = false
+        eng.delayed.count -= 1u64
+        begin_due_voice(mut eng, v)
+    }
+    let mut top = HDR_FLOOR_DB
+    for i in 0u64 .. SFX_VOICE_SLOTS {
+        let v = eng.sfx_voices[i]
+        if v.active {
+            let (base, _) = cue_spl(v.cue)
+            if float.ge(base, 100.0) {
+                let age: f64 = float.from_int(v.sample_cursor)
+                top = std.float.max(top, v.spl - 28.0 * age / 48000.0)
+            }
+        }
+    }
+    for i in 0u64 .. 4u64 {
+        let v = eng.vehicle_voices[i]
+        if v.active {
+            top = std.float.max(top, v.spl)
+        }
+    }
+    hdr_window(mut eng.hdr, top)
+    let mut mixed = 0u64
+    for slot in 0u64 .. SFX_VOICE_SLOTS {
+        let v = eng.sfx_voices[slot]
+        if v.active {
+            let offset = if v.starts_at > eng.frames_pumped {
+                v.starts_at - eng.frames_pumped
+            } else {
+                0u64
+            }
+            render_sfx(mut eng, slot, offset, AUDIO_BLOCK_FRAMES, AUDIO_BLOCK_FRAMES)
+            mixed += 1u64
+        }
+    }
+    mix_vehicle_voices(mut eng)
+    distant_render(mut eng.distant, eng.reverb, mut eng.bus_distant)
+    eng.frames_pumped = end
+    Ok(mixed)
+}
+
+fn render_audio_buses(mut eng: AudioEngine, mut output: Bytes) -> Result[u64, AudioMixError] {
+    if list.len(output) != STEREO_BLOCK_BYTES {
+        return Error(AudioBackend(BadArg))
+    }
+    let mixed = match mix_effects(mut eng) {
+        Ok(count) => count,
+        Error(e) => return Error(AudioBackend(e)),
+    }
+    if let Error(e) = miniaudio.apply_reverb(mut eng.mixer, mut eng.bus_spatial) {
+        return Error(AudioBackend(e))
+    }
+    if eng.hdr.blast_hold == 0u64 && transient_peak(eng.bus_dry, eng.bus_spatial) {
+        eng.hdr.blast_hold = 4u64
+    }
+    radio_filter(mut eng.hdr, mut eng.bus_radio)
+    if let Some(mut music) = eng.music {
+        if let Error(e) = music_mix_block(mut music, mut eng.bus_music) {
+            return Error(AudioMusic(e))
+        }
+    }
+    master_mix(mut eng.hdr, eng.bus_dry, eng.bus_spatial, eng.bus_distant, eng.bus_radio,
+        eng.bus_music, mut output)
+    Ok(mixed)
+}
+
+/// Renders the five buses after proximity and squad Opus have been accumulated for this block.
+pub fn engine_mix_block(mut eng: AudioEngine, spatial: Bytes, radio: Bytes, mut output: Bytes) ->
+    Result[u64, AudioMixError] {
+    if list.len(spatial) != STEREO_BLOCK_BYTES || list.len(radio) != STEREO_BLOCK_BYTES {
+        return Error(AudioBackend(BadArg))
+    }
+    copy_pcm(mut eng.bus_spatial, spatial)
+    copy_pcm(mut eng.bus_radio, radio)
+    render_audio_buses(mut eng, mut output)
+}
+
+fn transient_peak(dry: Bytes, spatial: Bytes) -> bool {
+    for i in 0u64 .. (AUDIO_BLOCK_FRAMES * 2u64) {
+        let sample = read_f32_le(dry, i) + read_f32_le(spatial, i)
+        if float.gt(float.abs(sample), 0.85f32) {
+            return true
+        }
+    }
+    false
+}
+
+fn copy_pcm(mut to: Bytes, from: Bytes) {
+    for i in 0u64 .. STEREO_BLOCK_BYTES {
+        to[i] = from[i]
     }
 }
 
-/// Renders all active procedural SFX voices into `stereo_accum` (960 stereo frames).
+/// Renders through the same buses for callers that supply a single stereo accumulator.
 pub fn engine_mix_sfx_into(mut eng: AudioEngine, mut stereo_accum: Bytes) -> Result[u64,
     miniaudio.Error] {
-    let mut mixed_voices: u64 = 0u64
-    for slot in 0u64 .. SFX_VOICE_SLOTS {
-        if !eng.sfx_voices[slot].active {
-            continue
-        }
-        let mut v = eng.sfx_voices[slot]
-        synth_sfx_block(mut v, mut eng.mono_scratch, AUDIO_BLOCK_FRAMES)
-        eng.sfx_voices[slot] = v
-        let _ = miniaudio.mix_add(mut eng.mixer, slot, eng.mono_scratch, mut stereo_accum)?
-        mixed_voices += 1u64
+    if list.len(stereo_accum) != STEREO_BLOCK_BYTES {
+        return Error(BadArg)
     }
-    Ok(mixed_voices)
+    copy_pcm(mut eng.bus_spatial, stereo_accum)
+    clear_pcm_bytes(mut eng.bus_radio)
+    match render_audio_buses(mut eng, mut stereo_accum) {
+        Ok(mixed) => Ok(mixed),
+        Error(AudioBackend(err)) => Error(err),
+        Error(AudioMusic(_)) => Error(InvalidState),
+    }
 }
 
 /// Pulls frames consumed by the null-backend callback thread (for deterministic headless tests).

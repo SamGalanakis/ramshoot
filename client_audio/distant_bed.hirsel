@@ -1,0 +1,114 @@
+type DistantSector: cross {
+    rifle_rate: f64,
+    heavy_rate: f64,
+    shots: f64,
+    blasts: f64,
+}
+
+type DistantBattleBed: cross {
+    sectors: Inline[DistantSector, 8],
+    rifle_l: f64,
+    rifle_r: f64,
+    heavy_l: f64,
+    heavy_r: f64,
+    density: f64,
+    noise_low: Inline[f64, 2],
+    noise_high: Inline[f64, 2],
+    rumble: Inline[f64, 2],
+    pop: Inline[f64, 2],
+    last: Inline[f64, 4],
+    phase: Inline[f64, 2],
+    rng: u64,
+}
+
+fn new_distant_bed() -> DistantBattleBed noalloc {
+    DistantBattleBed(
+        sectors: [DistantSector(rifle_rate: 0.0, heavy_rate: 0.0, shots: 0.0, blasts: 0.0); 8],
+        rifle_l: 0.0, rifle_r: 0.0, heavy_l: 0.0, heavy_r: 0.0, density: 0.0, noise_low: [0.0; 2],
+        noise_high: [0.0; 2], rumble: [0.0; 2], pop: [0.0; 2], last: [0.0; 4], phase: [0.0; 2],
+        rng: 0x14008c5f7u64)
+}
+
+fn distant_deposit(mut bed: DistantBattleBed, relative: math3d.Vec3, direction: math3d.Vec3,
+    distance: f64, heavy: bool) {
+    let right = float.widen(relative.z * direction.x - relative.x * direction.z)
+    let front = float.widen(relative.x * direction.x + relative.z * direction.z)
+    let angle = std.float.atan2(right, front) + TWO_PI * 0.5
+    let bin: Result[u64, FloatError] = float.to_int(float.floor(angle * 8.0 / TWO_PI))
+    let Ok(i) = bin else {
+        return
+    }
+    let slot = i & 7u64
+    let weight = std.float.clamp(55.0 / distance, 0.10, 1.0)
+    if heavy {
+        bed.sectors[slot].blasts += weight
+    } else {
+        bed.sectors[slot].shots += weight
+    }
+}
+
+fn distant_render(mut bed: DistantBattleBed, env: ReverbEnvironment, mut stereo: Bytes) {
+    let mut rifle: f64 = 0.0
+    let mut heavy: f64 = 0.0
+    bed.rifle_l = 0.0
+    bed.rifle_r = 0.0
+    bed.heavy_l = 0.0
+    bed.heavy_r = 0.0
+    let pans: Inline[f64, 8] = [-0.38268343, -0.92387953, -0.92387953, -0.38268343, 0.38268343,
+        0.92387953, 0.92387953, 0.38268343]
+    for i in 0u64 .. 8u64 {
+        let mut s = bed.sectors[i]
+        s.rifle_rate += (s.shots * 50.0 - s.rifle_rate) * 0.02469009
+        s.heavy_rate += (s.blasts * 50.0 - s.heavy_rate) * 0.00829871
+        s.shots = 0.0
+        s.blasts = 0.0
+        bed.sectors[i] = s
+        rifle += s.rifle_rate
+        heavy += s.heavy_rate
+        bed.rifle_l += s.rifle_rate * (1.0 - pans[i])
+        bed.rifle_r += s.rifle_rate * (1.0 + pans[i])
+        bed.heavy_l += s.heavy_rate * (1.0 - pans[i])
+        bed.heavy_r += s.heavy_rate * (1.0 + pans[i])
+    }
+    let energy = rifle + 2.5 * heavy
+    bed.density = energy
+    let gain = std.float.clamp(std.float.log1p(energy) / 6.0, 0.0, 1.0) * (0.35 + 0.65 *
+        float.widen(env.outdoor_openness))
+    let blend = gain / std.float.max(energy, 0.0001)
+    let target: Inline[f64, 4] = [blend * bed.rifle_l, blend * bed.rifle_r, blend * bed.heavy_l *
+        2.5, blend * bed.heavy_r * 2.5]
+    let tilt = std.float.clamp(1.0 - energy / 40.0, 0.20, 1.0)
+    let rifle_high = pole(250.0 + 2150.0 * tilt)
+    let rifle_low = pole(260.0)
+    let artillery = pole(140.0)
+    let pop_chance = std.float.clamp(rifle * 0.45, 0.0, 60.0) / 48000.0
+    for frame in 0u64 .. AUDIO_BLOCK_FRAMES {
+        let u: f64 = float.from_int(frame)
+        for channel in 0u64 .. 2u64 {
+            let noise = next_noise(mut bed.rng)
+            let band = lowpass(mut bed.noise_high[channel], noise, rifle_high) - lowpass(
+                mut bed.noise_low[channel], noise, rifle_low)
+            if float.lt((next_noise(mut bed.rng) + 1.0) * 0.5, pop_chance) {
+                bed.pop[channel] = 1.0
+            }
+            bed.pop[channel] *= 0.9948
+            let bottom = lowpass(mut bed.rumble[channel], noise, artillery)
+            let f: f64 = if channel == 0u64 {
+                48.0
+            } else {
+                54.0
+            }
+            bed.phase[channel] += f / 48000.0
+            if float.ge(bed.phase[channel], 1.0) {
+                bed.phase[channel] -= 1.0
+            }
+            let r = bed.last[channel] + (target[channel] - bed.last[channel]) * u / 960.0
+            let h = bed.last[channel + 2u64] + (target[channel + 2u64] - bed.last[channel + 2u64]) *
+                u / 960.0
+            let sample = r * band * (0.24 + 0.53 * bed.pop[channel]) + h * (0.62 * bottom + 0.035 *
+                sine(1.0, bed.phase[channel]))
+            write_f32_le(mut stereo, frame * 2u64 + channel, float.narrow(sample))
+        }
+    }
+    bed.last = target
+}

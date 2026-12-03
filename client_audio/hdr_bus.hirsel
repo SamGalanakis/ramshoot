@@ -1,0 +1,145 @@
+const HDR_FLOOR_DB: f64 = 74.0
+
+const HDR_WINDOW_DB: f64 = 48.0
+
+type HdrMixer: cross {
+    top: f64,
+    blast: f64,
+    radio: f64,
+    battle: f64,
+    concussion: f64,
+    blast_hold: u64,
+    concussion_hold: u64,
+    radio_low: Inline[f64, 2],
+    radio_high: Inline[f64, 2],
+    radio_open: bool,
+    chirp: u64,
+    previous_input: Inline[f64, 2],
+    previous_output: Inline[f64, 2],
+    concussion_lp: Inline[f64, 2],
+    music_gain: f64,
+    spatial_gain: f64,
+    distant_gain: f64,
+}
+
+fn new_hdr() -> HdrMixer noalloc {
+    HdrMixer(top: HDR_FLOOR_DB, blast: 0.0, radio: 0.0, battle: 0.0, concussion: 0.0,
+        blast_hold: 0u64, concussion_hold: 0u64, radio_low: [0.0; 2], radio_high: [0.0; 2],
+        radio_open: false, chirp: 0u64, previous_input: [0.0; 2], previous_output: [0.0; 2],
+        concussion_lp: [0.0; 2], music_gain: 1.0, spatial_gain: 1.0, distant_gain: 1.0)
+}
+
+fn hdr_window(mut hdr: HdrMixer, loudest: f64) {
+    let target = std.float.max(HDR_FLOOR_DB, loudest)
+    let alpha: f64 = if float.gt(target, hdr.top) {
+        0.26485852
+    } else {
+        0.01652855
+    }
+    hdr.top += (target - hdr.top) * alpha
+}
+
+fn hdr_gain(hdr: HdrMixer, spl: f64) -> f64 noalloc {
+    let below = std.float.max(0.0, hdr.top - spl)
+    if float.ge(below, HDR_WINDOW_DB) {
+        0.0
+    } else {
+        db_gain(0.0 - below)
+    }
+}
+
+fn soft_clip(x: f64) -> f32 noalloc {
+    let mag = std.float.abs(x)
+    if float.le(mag, 0.707) {
+        return float.narrow(x)
+    }
+    let u = std.float.clamp((mag - 0.707) / 0.273, 0.0, 3.0)
+    let u2 = u * u
+    let y = 0.707 + 0.273 * u * (27.0 + u2) / (27.0 + 9.0 * u2)
+    float.narrow(if float.lt(x, 0.0) {
+        0.0 - y
+    } else {
+        y
+    })
+}
+
+fn radio_filter(mut hdr: HdrMixer, mut radio: Bytes) {
+    let active = float.gt(stereo_rms(radio, AUDIO_BLOCK_FRAMES), 0.015)
+    if active != hdr.radio_open {
+        hdr.chirp = 960u64
+        hdr.radio_open = active
+    }
+    let upper = pole(3400.0)
+    let lower = pole(300.0)
+    for i in 0u64 .. AUDIO_BLOCK_FRAMES {
+        let chirp = if hdr.chirp > 0u64 {
+            let elapsed: f64 = float.from_int(960u64 - hdr.chirp)
+            let time = elapsed / 48000.0
+            hdr.chirp -= 1u64
+            0.035 * sine(if active {
+                1320.0
+            } else {
+                910.0
+            }, time) * env_decay(time, 0.02)
+        } else {
+            0.0
+        }
+        for ch in 0u64 .. 2u64 {
+            let at = i * 2u64 + ch
+            let x = float.widen(read_f32_le(radio, at))
+            let band = lowpass(mut hdr.radio_high[ch], x, upper) - lowpass(mut hdr.radio_low[ch], x,
+                lower)
+            write_f32_le(mut radio, at, float.narrow(band + chirp))
+        }
+    }
+}
+
+fn envelope(value: f64, active: bool, attack: f64, release: f64) -> f64 noalloc {
+    if active {
+        value + (1.0 - value) * attack
+    } else {
+        value * (1.0 - release)
+    }
+}
+
+fn master_mix(mut hdr: HdrMixer, dry: Bytes, spatial: Bytes, distant: Bytes, radio: Bytes,
+    music: Bytes, mut output: Bytes) {
+    let old_music = hdr.music_gain
+    let old_spatial = hdr.spatial_gain
+    let old_distant = hdr.distant_gain
+    hdr.blast = envelope(hdr.blast, hdr.blast_hold > 0u64, 0.736403, 0.021977)
+    hdr.radio = envelope(hdr.radio, hdr.radio_open, 0.393469, 0.055541)
+    hdr.battle = envelope(hdr.battle, float.gt(hdr.top, 96.0), 0.221199, 0.032784)
+    hdr.concussion = envelope(hdr.concussion, hdr.concussion_hold > 0u64, 0.864665, 0.030301)
+    if hdr.blast_hold > 0u64 {
+        hdr.blast_hold -= 1u64
+    }
+    if hdr.concussion_hold > 0u64 {
+        hdr.concussion_hold -= 1u64
+    }
+    // Use the strongest trigger for music so coincident events never duck it past 12 dB.
+    hdr.music_gain = db_gain(
+        0.0 - std.float.max(12.0 * hdr.blast, std.float.max(9.0 * hdr.radio, 4.5 * hdr.battle)))
+    hdr.spatial_gain = db_gain(0.0 - 4.5 * hdr.blast)
+    hdr.distant_gain = db_gain(0.0 - 4.0 * hdr.radio)
+    let concussion = pole(20000.0 - 18900.0 * hdr.concussion)
+    for i in 0u64 .. AUDIO_BLOCK_FRAMES {
+        let frame: f64 = float.from_int(i)
+        let t = frame / 960.0
+        let spatial_gain = old_spatial + (hdr.spatial_gain - old_spatial) * t
+        let distant_gain = old_distant + (hdr.distant_gain - old_distant) * t
+        let music_gain = old_music + (hdr.music_gain - old_music) * t
+        for ch in 0u64 .. 2u64 {
+            let at = i * 2u64 + ch
+            let x = float.widen(read_f32_le(dry, at) + read_f32_le(radio, at)) + spatial_gain *
+                float.widen(read_f32_le(spatial, at)) + distant_gain * float.widen(
+                read_f32_le(distant, at)) + music_gain * float.widen(read_f32_le(music, at))
+            let dc = x - hdr.previous_input[ch] + 0.9976 * hdr.previous_output[ch]
+            hdr.previous_input[ch] = x
+            hdr.previous_output[ch] = dc
+            let filtered = lowpass(mut hdr.concussion_lp[ch], dc, concussion)
+            let blended = dc + hdr.concussion * (filtered - dc)
+            write_f32_le(mut output, at, soft_clip(blended))
+        }
+    }
+}

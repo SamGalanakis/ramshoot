@@ -1,0 +1,267 @@
+pub type VehicleSound: key + send + cross = JeepEngine | TankEngine | HelicopterEngine
+
+pub type VehicleAudioSource: send + cross {
+    id: u64,
+    kind: VehicleSound,
+    pos_m: math3d.Vec3,
+    velocity_mps: math3d.Vec3,
+    occupied: bool,
+    turret_speed_rad_s: f32,
+    rotor_speed_rad_s: f32,
+}
+
+type VehicleLayer: cross {
+    source: VehicleAudioSource,
+    thickness: f32,
+    transmission: f32,
+    doppler: f64,
+    phase: f64,
+    secondary: f64,
+    whine: f64,
+    filter: f64,
+    rng: u64,
+}
+
+type VehicleVoice: cross {
+    active: bool,
+    l: Inline[VehicleLayer, 2],
+    front: u64,
+    fade: u64,
+    spl: f64,
+}
+
+fn empty_vehicle_layer() -> VehicleLayer noalloc {
+    let zero = math3d.vec3.zero()
+    VehicleLayer(source: VehicleAudioSource(id: 0u64, kind: JeepEngine, pos_m: zero,
+        velocity_mps: zero, occupied: false, turret_speed_rad_s: 0.0f32, rotor_speed_rad_s: 0.0f32),
+        thickness: 0.0f32, transmission: 1.0f32, doppler: 1.0, phase: 0.0, secondary: 0.0,
+        whine: 0.0, filter: 0.0, rng: 0x14008c5f7u64)
+}
+
+fn empty_vehicle_voice() -> VehicleVoice noalloc {
+    VehicleVoice(active: false, l: [empty_vehicle_layer(); 2], front: 0u64, fade: 0u64, spl: 0.0)
+}
+
+fn selected_vehicle(eng: AudioEngine, id: u64) -> bool noalloc {
+    for slot in 0u64 .. 4u64 {
+        let v = eng.vehicle_voices[slot]
+        if v.active && v.l[v.front].source.occupied && v.l[v.front].source.id == id {
+            return true
+        }
+    }
+    false
+}
+
+fn find_vehicle(chosen: Inline[Option[VehicleAudioSource], 4], id: u64) -> u64 noalloc {
+    for i in 0u64 .. 4u64 {
+        if let Some(source) = chosen[i] {
+            if source.id == id {
+                return i
+            }
+        }
+    }
+    4u64
+}
+
+/// Updates the four nearest occupied engines, keeping current sources until a challenger is
+/// at least four meters closer. Supply the complete occupied-vehicle snapshot each update.
+pub fn engine_update_vehicles(mut eng: AudioEngine, world: voxel.World, mats: voxel.MaterialTable,
+    sources: List[VehicleAudioSource]) -> Result[(), miniaudio.Error] {
+    let mut chosen: Inline[Option[VehicleAudioSource], 4] = [None; 4]
+    let mut rank: Inline[f32, 4] = [90.0f32; 4]
+    for i in 0u64 .. list.len(sources) {
+        let source = sources[i]
+        let delta = math3d.vec3.sub(source.pos_m, eng.listener_pos)
+        let d = math3d.vec3.length(delta)
+        if !source.occupied || float.gt(d, 85.0f32) || find_vehicle(chosen, source.id) < 4u64 {
+            continue
+        }
+        let value = d - (if selected_vehicle(eng, source.id) {
+            4.0f32
+        } else {
+            0.0f32
+        })
+        for j in 0u64 .. 4u64 {
+            if float.lt(value, rank[j]) {
+                let mut k = 3u64
+                while k > j {
+                    chosen[k] = chosen[k - 1u64]
+                    rank[k] = rank[k - 1u64]
+                    k -= 1u64
+                }
+                chosen[j] = Some(source)
+                rank[j] = value
+                break
+            }
+        }
+    }
+    // Refresh existing assignments before filling the vacated slots.
+    let mut retained: Inline[bool, 4] = [false; 4]
+    for i in 0u64 .. 4u64 {
+        let voice = eng.vehicle_voices[i]
+        if voice.active && voice.l[voice.front].source.occupied {
+            let at = find_vehicle(chosen, voice.l[voice.front].source.id)
+            if at < 4u64 {
+                if let Some(source) = chosen[at] {
+                    refresh_vehicle(mut eng, world, mats, i, source, false)?
+                    chosen[at] = None
+                    retained[i] = true
+                }
+            }
+        }
+    }
+    for i in 0u64 .. 4u64 {
+        if retained[i] || eng.vehicle_voices[i].fade > 0u64 {
+            continue
+        }
+        let mut next: Option[VehicleAudioSource] = None
+        for j in 0u64 .. 4u64 {
+            if let Some(source) = chosen[j] {
+                next = Some(source)
+                chosen[j] = None
+                break
+            }
+        }
+        if let Some(source) = next {
+            refresh_vehicle(mut eng, world, mats, i, source, true)?
+        } else if eng.vehicle_voices[i].active {
+            eng.vehicle_voices[i].front = 1u64 - eng.vehicle_voices[i].front
+            eng.vehicle_voices[i].l[eng.vehicle_voices[i].front] = empty_vehicle_layer()
+            eng.vehicle_voices[i].fade = 5760u64
+        }
+    }
+    Ok(())
+}
+
+fn refresh_vehicle(mut eng: AudioEngine, world: voxel.World, mats: voxel.MaterialTable, slot: u64,
+    source: VehicleAudioSource, new_source: bool) -> Result[(), miniaudio.Error] {
+    let native_slot = 20u64 + slot
+    miniaudio.set_voice_spatial(mut eng.mixer, native_slot, to_ma_vec3(source.pos_m),
+        to_ma_vec3(source.velocity_mps), 1.5f32, 85.0f32, 1.0f32, 1.0f32, Inverse, 0u64)?
+    let pitch = miniaudio.doppler_pitch(eng.mixer, native_slot)?
+    let occ = probe_source_occlusion(world, mats, source.pos_m, eng.listener_pos)
+    if new_source {
+        let front = 1u64 - eng.vehicle_voices[slot].front
+        eng.vehicle_voices[slot].front = front
+        eng.vehicle_voices[slot].l[front] = empty_vehicle_layer()
+        eng.vehicle_voices[slot].l[front].rng = source.id
+        eng.vehicle_voices[slot].fade = 5760u64
+        let spatial = if front == 0u64 {
+            native_slot
+        } else {
+            MIXER_MAX_VOICES + slot
+        }
+        spatial_reset(mut eng.spatial_voices[spatial])
+    }
+    let lane = eng.vehicle_voices[slot].front
+    let d = float.widen(math3d.vec3.length(math3d.vec3.sub(source.pos_m, eng.listener_pos)))
+    let spl = source_spl(if source.kind == JeepEngine {
+        98.0
+    } else {
+        108.0
+    }, d, occ.transmission, 1.0f32)
+    eng.vehicle_voices[slot].l[lane].source = source
+    eng.vehicle_voices[slot].l[lane].thickness = occ.weighted_thickness
+    eng.vehicle_voices[slot].l[lane].transmission = occ.transmission
+    eng.vehicle_voices[slot].l[lane].doppler = std.float.clamp(float.widen(pitch), 0.6, 1.8)
+    eng.vehicle_voices[slot].spl = spl
+    eng.vehicle_voices[slot].active = true
+    Ok(())
+}
+
+fn advance_phase(mut phase: f64, hz: f64) -> f64 noalloc {
+    phase += hz / 48000.0
+    if float.ge(phase, 1.0) {
+        phase -= 1.0
+    }
+    phase
+}
+
+fn render_vehicle(mut layer: VehicleLayer, mut mono: Bytes, fade: u64, arriving: bool) {
+    let speed = float.widen(math3d.vec3.length(layer.source.velocity_mps))
+    let throttle = std.float.clamp(speed / 22.0, 0.0, 1.0)
+    let rotor = std.float.clamp(float.widen(float.abs(layer.source.rotor_speed_rad_s)) * 2.0 /
+        TWO_PI, 14.0, 22.0)
+    let turret = std.float.clamp(float.widen(float.abs(layer.source.turret_speed_rad_s)), 0.0, 1.0)
+    let pitch = layer.doppler
+    let pitch_map: (f64, f64, f64, f64) = match layer.source.kind {
+        JeepEngine => (45.0 + 110.0 * throttle, 2.0, 0.0, 420.0),
+        TankEngine => (30.0 + 38.0 * throttle, 1.0 + speed * 1.3, 880.0 + 470.0 * turret, 300.0),
+        HelicopterEngine => (rotor, 1950.0, 3900.0, 220.0),
+    }
+    let (main_hz, secondary_hz, whine_hz, cutoff) = pitch_map
+    let lp = pole(cutoff)
+    for i in 0u64 .. AUDIO_BLOCK_FRAMES {
+        let main = advance_phase(mut layer.phase, main_hz * pitch)
+        let second = advance_phase(mut layer.secondary, secondary_hz * pitch)
+        let whine = advance_phase(mut layer.whine, whine_hz * pitch)
+        let noise = next_noise(mut layer.rng)
+        let wave = match layer.source.kind {
+            JeepEngine => {
+                let saw = 2.0 * main - 1.0
+                let pulse: f64 = if float.lt(main, 0.28) {
+                    0.5
+                } else {
+                    -0.22
+                }
+                0.7 * lowpass(mut layer.filter, saw + pulse, lp) + 0.09 * noise * throttle
+            },
+            TankEngine => {
+                let pulse = sine(1.0, main) + 0.45 * sine(2.0, main)
+                let track = if float.lt(second, 0.08) {
+                    noise * (1.0 - 12.5 * second)
+                } else {
+                    0.0
+                }
+                0.61 * lowpass(mut layer.filter, pulse, lp) + 0.16 * track * throttle + 0.11 * sine(
+                    1.0, whine) * turret
+            },
+            HelicopterEngine => {
+                let slap = env_decay(main, 0.34)
+                let low = lowpass(mut layer.filter, noise, lp)
+                0.6 * slap * (0.25 * sine(1.0, main) + low) + 0.095 * sine(1.0, second) + 0.027 *
+                    sine(1.0, whine)
+            },
+        }
+        let fade_end = fade - order.min(fade, i)
+        let old: f64 = float.from_int(fade_end)
+        let amount = old / 5760.0
+        let gain = if arriving {
+            1.0 - amount
+        } else {
+            amount
+        }
+        write_f32_le(mut mono, i, float.narrow(wave * gain))
+    }
+}
+
+fn mix_vehicle_voices(mut eng: AudioEngine) {
+    for slot in 0u64 .. 4u64 {
+        if !eng.vehicle_voices[slot].active {
+            continue
+        }
+        let mut v = eng.vehicle_voices[slot]
+        let hdr = hdr_gain(eng.hdr, v.spl)
+        for lane in 0u64 .. 2u64 {
+            let front = lane == v.front
+            if !v.l[lane].source.occupied || (!front && v.fade == 0u64) {
+                continue
+            }
+            render_vehicle(mut v.l[lane], mut eng.mono_scratch, v.fade, front)
+            let spatial = if lane == 0u64 {
+                20u64 + slot
+            } else {
+                MIXER_MAX_VOICES + slot
+            }
+            spatial_mix(mut eng.spatial_voices[spatial], eng.mono_scratch, mut eng.bus_spatial,
+                math3d.vec3.sub(v.l[lane].source.pos_m, eng.listener_pos), eng.listener_dir,
+                v.l[lane].thickness, float.narrow(hdr) * v.l[lane].transmission)
+        }
+        v.fade -= order.min(v.fade, AUDIO_BLOCK_FRAMES)
+        if v.fade == 0u64 {
+            v.l[1u64 - v.front] = empty_vehicle_layer()
+            v.active = v.l[v.front].source.occupied
+        }
+        eng.vehicle_voices[slot] = v
+    }
+}
