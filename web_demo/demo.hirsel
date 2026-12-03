@@ -3,16 +3,35 @@ pub type Demo {
     scratch: voxel.MesherScratch,
     output: voxel.MeshOutput,
     player: physics.character.Character,
-    bodies: physics.body.BodyStore,
-    catalog: client_render.RigCatalog,
-    soldiers: client_render.SoldierAnimPool,
-    jeep: client_render.VehicleAnimPool,
-    batch: client_render.RigAnimBatch,
-    frame: client_render.RigFrame,
+    world: physics.World,
+    rubble: vehicles.RubbleRing,
+    vehicle_inputs: List[physics.vehicle.VehicleInput],
+    destruction: conquest_map.DestructionState,
+    fx: Effects,
+    time: f32,
+    eye: f32,
+    ads: f32,
+    recoil: f32,
+    weapon: u8,
+    shots: u32,
+    hits: u32,
+    blasts: u32,
+    cooldown: Inline[u16, 2],
+    rocket: bool,
+    rocket_pos: math3d.Vec3,
+    rocket_vel: math3d.Vec3,
+    flight_ticks: u32,
+    chip: voxel.VoxelCoord,
+    chip_count: u32,
+    collapsing: bool,
+    impact_pos: math3d.Vec3,
+    down_until: Inline[f32, 4],
+    health: Inline[f32, 4],
+    bot_pos: Inline[math3d.Vec3, 4],
 }
 
 fn spawn_player() -> physics.character.Character {
-    server.default_player_capsule(math3d.vec3.new(63.0f32, 7.05f32, 59.0f32), 0.0f32)
+    server.default_player_capsule(math3d.vec3.new(46.75f32, 4.05f32, 40.0f32), 0.0f32)
 }
 
 // Concrete gate at the south bridge entrance. All pieces share the world's
@@ -31,12 +50,20 @@ fn monument(mut w: voxel.World) {
 pub fn init() -> Demo {
     let mut m = conquest_map.generate_riverfront_map(1337)
     monument(mut m.world)
+    let destruction = conquest_map.new_destruction_state(m.world, m.mats)
+    let mut cfg = vehicles.physics_world_config()
+    cfg.body_capacity = vehicles.MAX_RUBBLE_CUBES
+    cfg.solver.gravity.y = -18.0f32
+    let mut world = physics.new_world(cfg)
+    let rubble = vehicles.new_rubble_ring(mut world)
     Demo(map: take m, scratch: voxel.mesher_scratch_new(), output: voxel.mesh_output_new(16384),
-        player: spawn_player(), bodies: physics.body.new_body_store(1),
-        catalog: result.unwrap(client_render.build_rig_catalog()),
-        soldiers: client_render.new_soldier_anim_pool(),
-        jeep: client_render.new_vehicle_anim_pool(), batch: client_render.new_rig_anim_batch(),
-        frame: client_render.new_rig_frame())
+        player: spawn_player(), world: take world, rubble: take rubble, vehicle_inputs: list.new(),
+        destruction: take destruction, fx: new_effects(), time: 0.0, eye: 1.55, ads: 0.0,
+        recoil: 0.0, weapon: game_rules.WPN_ASSAULT_RIFLE, shots: 0, hits: 0, blasts: 0,
+        cooldown: [0u16; 2], rocket: false, rocket_pos: math3d.vec3.zero(),
+        rocket_vel: math3d.vec3.zero(), flight_ticks: 0, chip: voxel.VoxelCoord(x: -1, y: -1,
+        z: -1), chip_count: 0, collapsing: false, impact_pos: math3d.vec3.zero(),
+        down_until: [0.0f32; 4], health: [100.0f32; 4], bot_pos: [math3d.vec3.zero(); 4])
 }
 
 pub fn mesh(mut d: Demo, x: i32, y: i32, z: i32) -> Bytes {
@@ -49,8 +76,18 @@ pub type Player: codec {
     x: f32,
     y: f32,
     z: f32,
-    yaw: f32,
-    pitch: f32
+    eye: f32,
+    speed: f32,
+    grounded: u32,
+    shots: u32,
+    hits: u32,
+    blasts: u32,
+    carved: u32,
+    rubble: u32,
+    rocket: u32,
+    dirty: u32,
+    time: f32,
+    tilt: f32
 }
 
 fn axis(keys: u32, positive: u32, negative: u32) -> i8 noalloc {
@@ -67,105 +104,415 @@ fn axis(keys: u32, positive: u32, negative: u32) -> i8 noalloc {
     a - b
 }
 
+fn patrol_point(i: u64, time: f32) -> math3d.Vec3 {
+    let (s, c) = std.float.sin_cos_f32(time * 0.48f32 + (float.from_int(i) : f32))
+    match i {
+        0u64 => math3d.vec3.new(46.75f32 + 0.22f32 * s, 4.0, 33.0f32 + 2.4f32 * c),
+        1u64 => math3d.vec3.new(53.0f32 + 1.6f32 * c, 4.0, 32.0f32 + 1.5f32 * s),
+        2u64 => math3d.vec3.new(64.0f32 + 2.8f32 * c, 7.0, 64.0f32 + 5.2f32 * s),
+        _ => math3d.vec3.new(56.7f32 + 0.4f32 * s, 4.0, 26.0f32 + 4.0f32 * c),
+    }
+}
+
+fn emit(mut d: Demo, kind: u32, p: math3d.Vec3, dir: math3d.Vec3) {
+    fx_spawn(mut d.fx, FxEvent(kind: kind, pos: p, dir: dir, time_s: d.time), d.map.world,
+        d.player.position)
+}
+
+fn flecks(mut fx: Effects, p: math3d.Vec3, t: f32, water: bool) {
+    for i in 0u32 .. 8u32 {
+        let v = math3d.vec3.new(fx_rand(mut fx) * 4.0f32 - 2.0f32, 1.5f32 + fx_rand(mut fx) *
+            3.0f32, fx_rand(mut fx) * 4.0f32 - 2.0f32)
+        let ink = if water {
+            0xcce8e7aeu32
+        } else {
+            0xff63c5ffu32
+        }
+        fx_store(mut fx, fx_particle(FX_SPARK, p, t, v, 0.38, math3d.vec3.new(0.0, -12.0, 0.0),
+            0.045, ink, i, 0.012))
+    }
+}
+
+fn damage(mut d: Demo, i: u64, amount: f32) {
+    if float.gt(d.down_until[i], d.time) {
+        return
+    }
+    d.health[i] -= amount
+    d.hits += 1u32
+    if float.le(d.health[i], 0.0f32) {
+        d.down_until[i] = d.time + 3.0f32
+        d.health[i] = 100.0f32
+    }
+}
+
+fn detonate(mut d: Demo, p: math3d.Vec3, dir: math3d.Vec3) {
+    let mat = voxel.world_material(d.map.world, conquest_map.meters_to_voxel_floor(p.x),
+        conquest_map.meters_to_voxel_floor(p.y), conquest_map.meters_to_voxel_floor(p.z))
+    let out = conquest_map.apply_weapon_explosion(mut d.map.world, mut d.destruction, d.map.mats,
+        game_rules.WPN_RPG7, p)
+    d.collapsing = true
+    d.impact_pos = p
+    d.blasts += 1u32
+    flecks(mut d.fx, p, d.time, false)
+    emit(mut d, FX_SMOKE, p, dir)
+    emit(mut d, FX_DUST, p, dir)
+    let spec = game_rules.weapon_spec(game_rules.WPN_RPG7)
+    for i in 0u64 .. 4u64 {
+        let range = math3d.vec3.length(math3d.vec3.sub(p, d.bot_pos[i]))
+        if float.lt(range, spec.carve.splash_radius_m) {
+            damage(mut d, i, spec.carve.splash_damage * (1.0f32 - range /
+                spec.carve.splash_radius_m))
+        }
+    }
+    for i in 0u32 .. order.min(out.voxels_removed, 12u32) {
+        let (s, c) = std.float.sin_cos_f32((float.from_int(i) : f32) * 2.39996f32)
+        let v = math3d.vec3.new(c * 4.0f32 - dir.x * 3.0f32, 2.0f32 + (float.from_int(i %
+            5u32) : f32), s * 4.0f32 - dir.z * 3.0f32)
+        let at = math3d.vec3.add(p, math3d.vec3.scale(v, 0.13f32))
+        let _ = vehicles.spawn_rubble_cube(mut d.rubble, mut d.world, at, v, if mat == 0u8 {
+            conquest_map.MAT_CONCRETE
+        } else {
+            mat
+        })
+    }
+}
+
+fn trace(mut d: Demo, p: math3d.Vec3, dir: math3d.Vec3, range: f32, explosive: bool) -> bool {
+    let ray = voxel.ray_fp_from_f32(p.x * 2.0f32, p.y * 2.0f32, p.z * 2.0f32, dir.x, dir.y, dir.z,
+        range * 2.0f32)
+    let hit = voxel.dda_raycast_ballistic(d.map.world, ray)
+    let dist = if hit.hit {
+        (float.from_int(hit.t_fp) : f32) / 131072.0f32
+    } else {
+        range
+    }
+    let end = math3d.vec3.add(p, math3d.vec3.scale(dir, dist))
+    let mut nearest = 1.0f32
+    let mut bot: Option[u64] = None
+    for i in 0u64 .. 4u64 {
+        if float.le(d.down_until[i], d.time) {
+            let pos = d.bot_pos[i]
+            let cap = math3d.Capsule(a: math3d.vec3.new(pos.x, pos.y + 0.29f32, pos.z),
+                b: math3d.vec3.new(pos.x, pos.y + 1.50f32, pos.z), radius: 0.29f32)
+            if let Some((t, _)) = physics.ballistics.ray_vs_capsule(p, end, cap) {
+                if float.lt(t, nearest) {
+                    nearest = t
+                    bot = Some(i)
+                }
+            }
+        }
+    }
+    let impact = math3d.vec3.lerp(p, end, nearest)
+    if !explosive {
+        let side = math3d.vec3.normalize(math3d.vec3.cross(dir, math3d.vec3.unit_y()))
+        let offset = math3d.vec3.scale(
+            math3d.vec3.add(math3d.vec3.scale(side, 0.22f32), math3d.vec3.new(0.0, -0.18, 0.0)),
+            1.0f32 - d.ads)
+        let muzzle = math3d.vec3.add(p, math3d.vec3.add(offset, math3d.vec3.scale(dir, 1.05f32)))
+        emit(mut d, FX_FLASH, muzzle, math3d.vec3.normalize(math3d.vec3.sub(impact, muzzle)))
+        // The native emitter traces the voxel page pool. End its tracer at a closer soldier.
+        if let Some(_) = bot {
+            for j in 0u64 .. FX_COMBAT {
+                let particle = d.fx.particles[j]
+                if particle.kind == FX_TRACER && float.eq(particle.birth, d.time) {
+                    d.fx.particles[j].vel = math3d.vec3.scale(math3d.vec3.sub(impact, muzzle),
+                        10.0f32)
+                }
+            }
+        }
+    }
+    if let Some(i) = bot {
+        damage(mut d, i, game_rules.weapon_damage_at(if explosive {
+            game_rules.WPN_RPG7
+        } else {
+            game_rules.WPN_ASSAULT_RIFLE
+        }, dist * nearest, HitTorso))
+        if explosive {
+            detonate(mut d, impact, dir)
+        } else {
+            flecks(mut d.fx, impact, d.time, false)
+        }
+        return true
+    }
+    if !hit.hit {
+        return false
+    }
+    let cell = voxel.VoxelCoord(x: hit.vx, y: hit.vy, z: hit.vz)
+    if explosive {
+        detonate(mut d, math3d.vec3.add(conquest_map.voxel_to_meters(hit.vx, hit.vy, hit.vz),
+            math3d.vec3.new(0.25, 0.25, 0.25)), dir)
+    } else {
+        if d.chip != cell {
+            d.chip_count = 0
+        }
+        d.chip = cell
+        d.chip_count += 1u32
+        if d.chip_count >= 4u32 {
+            let cmd = voxel.VoxelCarveCmd(op: voxel.CMD_SPHERE_CARVE, param: 1, flags: 0,
+                x: int.truncate(hit.vx), y: int.truncate(hit.vy), z: int.truncate(hit.vz), seq: 0)
+            let _ = conquest_map.apply_carve_explosion(mut d.map.world, mut d.destruction,
+                d.map.mats, cmd)
+            d.collapsing = true
+            d.impact_pos = end
+            d.chip_count = 0
+        }
+    }
+    true
+}
+
+pub fn blast_ray(mut d: Demo, ox: f32, oy: f32, oz: f32, dx: f32, dy: f32, dz: f32) {
+    d.rocket_pos = math3d.vec3.new(ox, oy, oz)
+    d.rocket_vel = math3d.vec3.scale(math3d.vec3.new(dx, dy, dz),
+        game_rules.weapon_spec(game_rules.WPN_RPG7).muzzle_velocity_mps)
+    d.rocket = true
+    d.flight_ticks = 0
+}
+
 pub fn tick(mut d: Demo, dt: f32, keys: u32, yaw: f32, pitch: f32, mode: u32) -> Player {
-    if mode == 1 {
+    d.time += dt
+    for i in 0u64 .. 4u64 {
+        if float.le(d.down_until[i], d.time) {
+            d.bot_pos[i] = patrol_point(i, d.time)
+            if float.gt(d.down_until[i], 0.0f32) {
+                d.down_until[i] = 0.0
+                let at = d.bot_pos[i]
+                flecks(mut d.fx, at, d.time, false)
+            }
+        }
+    }
+    let slot = if keys & 256u32 != 0u32 {
+        1u64
+    } else {
+        0u64
+    }
+    let weapon = if slot == 1u64 {
+        game_rules.WPN_RPG7
+    } else {
+        game_rules.WPN_ASSAULT_RIFLE
+    }
+    d.weapon = weapon
+    for i in 0u64 .. 2u64 {
+        if d.cooldown[i] > 0u16 {
+            d.cooldown[i] -= 1u16
+        }
+    }
+    if mode == 1u32 {
         let input = physics.character.CharacterInput(move_x: axis(keys, 4, 8),
-            move_y: axis(keys, 1, 2), yaw: yaw, jump: (keys & 16) != 0, sprint: false,
-            desired_stance: Stand)
-        d.player = server.step_player_capsule(d.player, input, d.map.world, d.bodies,
+            move_y: axis(keys, 1, 2), yaw: yaw, jump: keys & 16u32 != 0u32, sprint: keys & 32u32 !=
+            0u32, desired_stance: if keys & 64u32 != 0u32 {
+            Crouch
+        } else {
+            Stand
+        })
+        d.player = server.step_player_capsule(d.player, input, d.map.world, d.world.bodies,
             server.player_gravity(), dt)
         let p = d.player.position
         if float.lt(p.y, -3.0f32) || float.lt(p.x, 0.0f32) || float.gt(p.x, 128.0f32) || float.lt(
             p.z, 0.0f32) || float.gt(p.z, 128.0f32) {
             d.player = spawn_player()
         }
+        let eye = match d.player.stance {
+            Stand => 1.55f32,
+            _ => 0.98f32
+        }
+        d.eye += (eye - d.eye) * 0.25f32
+        d.ads += ((if keys & 512u32 != 0u32 {
+            1.0f32
+        } else {
+            0.0f32
+        }) - d.ads) * 0.24f32
+        d.recoil *= 0.83f32
+        if keys & 128u32 != 0u32 && d.cooldown[slot] == 0u16 && (slot == 0u64 || !d.rocket) {
+            d.shots += 1u32
+            d.cooldown[slot] = game_rules.weapon_fire_interval_ticks(weapon, 60)
+            let (sy, cy) = std.float.sin_cos_f32(yaw)
+            let (sp, cp) = std.float.sin_cos_f32(pitch + d.recoil)
+            let dir = math3d.vec3.new(sy * cp, sp, cy * cp)
+            let origin = math3d.vec3.new(p.x, p.y + d.eye, p.z)
+            if weapon == game_rules.WPN_RPG7 {
+                blast_ray(mut d, origin.x, origin.y, origin.z, dir.x, dir.y, dir.z)
+            } else {
+                let _ = trace(mut d, origin, dir, 128.0f32, false)
+            }
+            d.recoil += game_rules.weapon_shot_recoil(weapon, d.shots).pitch_deg * 0.0174533f32
+        }
+    }
+    if d.rocket {
+        d.flight_ticks += 1u32
+        let spec = game_rules.weapon_spec(game_rules.WPN_RPG7)
+        d.rocket_vel.y -= 9.81f32 * spec.gravity_scale * dt
+        let dir = math3d.vec3.normalize(d.rocket_vel)
+        let range = math3d.vec3.length(d.rocket_vel) * dt
+        let start = d.rocket_pos
+        if trace(mut d, start, dir, range, true) || d.flight_ticks >= 160u32 {
+            d.rocket = false
+        } else {
+            fx_store(mut d.fx, fx_particle(FX_SMOKE, d.rocket_pos, d.time, math3d.vec3.unit_y(),
+                0.55, math3d.vec3.zero(), 0.08, 0xad817968u32, d.flight_ticks, 0.31))
+            d.rocket_pos = math3d.vec3.add(d.rocket_pos, math3d.vec3.scale(dir, range))
+        }
+    }
+    if d.collapsing {
+        let res = conquest_map.step_destruction(mut d.map.world, mut d.destruction, 1800u64)
+        d.collapsing = !res.converged
+        // A2 can settle distant unsupported scenery in the same pass. Keep the
+        // district's 64 renderable bodies near the breach that caused the work.
+        let mut local_count = 0u8
+        for i in 0u8 .. d.destruction.collapse_spawn_count {
+            let cmd = d.destruction.collapse_spawns[i]
+            if float.lt(math3d.vec3.length_squared(math3d.vec3.sub(cmd.pos_m, d.impact_pos)),
+                144.0f32) {
+                d.destruction.collapse_spawns[local_count] = cmd
+                local_count += 1u8
+            }
+        }
+        d.destruction.collapse_spawn_count = local_count
+        let _ = vehicles.spawn_rubble_from_collapse(mut d.rubble, mut d.world, d.map.world,
+            mut d.destruction)
+    }
+    if d.rubble.live_count > 0u32 {
+        physics.step_world_after_characters(mut d.world, d.map.world, d.vehicle_inputs, dt)
+        for i in 0u32 .. vehicles.MAX_RUBBLE_CUBES {
+            if d.rubble.live[i] {
+                let body = d.rubble.bodies[i]
+                let pos = physics.body.get_transform(d.world.bodies, body).p
+                if float.gt(pos.z, 57.0f32) && float.lt(pos.z, 71.0f32) && float.le(pos.y, 2.2f32) {
+                    let v = physics.body.get_linear_velocity(d.world.bodies, body)
+                    if float.gt(pos.y - v.y * dt, 2.2f32) {
+                        flecks(mut d.fx, pos, d.time, true)
+                    }
+                }
+            }
+        }
     }
     let p = d.player.position
-    Player(x: p.x, y: p.y, z: p.z, yaw: yaw, pitch: pitch)
-}
-
-pub type Impact: codec {
-    removed: u32,
-    vx: i32,
-    vy: i32,
-    vz: i32
-}
-
-pub fn blast_ray(mut d: Demo, ox: f32, oy: f32, oz: f32, dx: f32, dy: f32, dz: f32) -> Impact {
-    let ray = voxel.ray_fp_from_f32(ox * 2.0f32, oy * 2.0f32, oz * 2.0f32, dx, dy, dz, 512.0f32)
-    let hit = voxel.dda_raycast_ballistic(d.map.world, ray)
-    let n = if hit.hit {
-        voxel.carve_sphere(mut d.map.world, hit.vx, hit.vy, hit.vz, 4)
+    Player(x: p.x, y: p.y, z: p.z, eye: d.eye, speed: math3d.vec3.length(d.player.velocity),
+        grounded: match d.player.ground_state {
+        OnGround => 1u32,
+        _ => 0u32
+    }, shots: d.shots, hits: d.hits, blasts: d.blasts,
+        carved: int.truncate(d.destruction.total_carved_voxels), rubble: d.rubble.live_count,
+        rocket: if d.rocket {
+        1u32
     } else {
         0u32
+    }, dirty: int.widen(d.destruction.dirty_count), time: d.time, tilt: d.recoil)
+}
+
+pub fn dirty_chunks(mut d: Demo) -> List[u32] {
+    let mut chunks: List[u32] = list.new()
+    while let Some(c) = conquest_map.pop_dirty_chunk(mut d.destruction) {
+        list.push(mut chunks, int.narrow(c.x + 8i32 * c.z + 64i32 * c.y))
     }
-    Impact(removed: n, vx: hit.vx, vy: hit.vy, vz: hit.vz)
+    take chunks
 }
 
-// Only the assault soldier and jeep take part in the patrol.
-pub type Geometry: codec {
-    vertices: Bytes,
-    indices: Bytes,
-    soldier_first: u32,
-    soldier_count: u32,
-    jeep_first: u32,
-    jeep_count: u32,
+pub type Sprite: codec {
+    x: f32,
+    y: f32,
+    z: f32,
+    size: f32,
+    color: u32,
+    kind: u32,
+    dx: f32,
+    dy: f32,
+    dz: f32,
+    alpha: f32
 }
 
-pub fn geometry(d: Demo) -> Geometry {
-    let soldier = option.unwrap(client_render.rig_model(d.catalog, client_render.RIG_ASSAULT))
-    let jeep = option.unwrap(client_render.rig_model(d.catalog, client_render.RIG_JEEP))
-    Geometry(vertices: clone(client_render.rig_vertex_bytes(d.catalog)),
-        indices: clone(client_render.rig_index_bytes(d.catalog)),
-        soldier_first: soldier.first_index, soldier_count: soldier.index_count,
-        jeep_first: jeep.first_index, jeep_count: jeep.index_count)
+pub fn effects(mut d: Demo) -> List[Sprite] {
+    let mut out: List[Sprite] = list.new()
+    for i in 0u64 .. FX_COMBAT {
+        let p = d.fx.particles[i]
+        if float.gt(p.life, 0.0f32) {
+            let age = d.time - p.birth
+            if float.ge(age, p.life) {
+                d.fx.particles[i].life = 0.0
+                list.push(mut d.fx.free, int.narrow(i))
+            } else {
+                let pos = math3d.vec3.add(p.pos, math3d.vec3.add(math3d.vec3.scale(p.vel, age),
+                    math3d.vec3.scale(p.accel, age * age * 0.5f32)))
+                let f = age / p.life
+                list.push(mut out, Sprite(x: pos.x, y: pos.y, z: pos.z, size: p.size + (p.end_size -
+                    p.size) * f, color: p.color, kind: p.kind, dx: p.vel.x, dy: p.vel.y,
+                    dz: p.vel.z, alpha: 1.0f32 - f))
+            }
+        }
+    }
+    if d.rocket {
+        let p = d.rocket_pos
+        list.push(mut out, Sprite(x: p.x, y: p.y, z: p.z, size: 0.10, color: 0xff657565u32, kind: 7,
+            dx: d.rocket_vel.x, dy: d.rocket_vel.y, dz: d.rocket_vel.z, alpha: 1.0))
+    }
+    for l in d.fx.candidates {
+        let age = d.time - l.birth
+        if float.lt(age, l.life) {
+            let p = math3d.vec3.add(l.pos, math3d.vec3.scale(l.vel, age))
+            list.push(mut out, Sprite(x: p.x, y: p.y, z: p.z, size: l.radius, color: 0xff52a0ffu32,
+                kind: 8, dx: 0.0, dy: 0.0, dz: 0.0, alpha: (1.0f32 - age / l.life) * l.peak))
+        }
+    }
+    take out
 }
 
-fn style(id: u32) -> client_render.ActorInstance {
-    client_render.ActorInstance(root: client_render.rig_affine(math3d.mat4.identity()),
-        primary_rgba: 0xff5e6f2fu32, accent_rgba: 0xff2ba8e3u32, emissive_rgba: 0xffffffffu32,
-        glyph_class_team_stance_flags: 0, mesh_id: 0, pose_base: 0, entity_id: id, joint_count: 0,
-        aux0: 0.0f32, aux1: 0.0f32, aux2: 0.0f32, aux3: 0.0f32)
+pub type Piece: codec {
+    x: f32,
+    y: f32,
+    z: f32,
+    vx: f32,
+    vy: f32,
+    vz: f32,
+    qx: f32,
+    qy: f32,
+    qz: f32,
+    qw: f32,
+    material: u32
 }
 
-pub type PatrolFrame: codec {
-    instances: Bytes,
-    joints: Bytes
+pub type Bot: codec {
+    x: f32,
+    y: f32,
+    z: f32,
+    yaw: f32,
+    down: u32
 }
 
-pub fn actors(mut d: Demo, time: f32) -> PatrolFrame {
-    let origin = math3d.vec3.zero()
-    let mut samples: List[client_render.SoldierAnimSample] = list.with_capacity(4)
+pub type Scene: codec {
+    time: f32,
+    walk: u32,
+    weapon: u32,
+    shots: u32,
+    ads: f32,
+    recoil: f32,
+    speed: f32,
+    bots: List[Bot],
+    pieces: List[Piece]
+}
+
+pub fn scene(d: Demo, walk: u32) -> Scene {
+    let mut bots: List[Bot] = list.new()
     for i in 0u64 .. 4u64 {
-        let phase: f32 = float.from_int(i)
-        let a = time * 0.23f32 + phase * 1.45f32
-        let (s, c) = std.float.sin_cos_f32(a)
-        let p = math3d.vec3.new(64.0f32 + c * 3.1f32, 7.0f32, 64.0f32 + s * 5.2f32)
-        list.push(mut samples, client_render.SoldierAnimSample(slot: i, entity_id: int.narrow(i +
-            1u64), generation: 1, time_s: float.widen(time), position: p, yaw: -a, pitch: 0.0f32,
-            aim: 0.0f32, class_id: game_rules.CLASS_ASSAULT, stance: game_rules.STANCE_STAND,
-            life_state: game_rules.LIFE_ALIVE, seated: false, seat: None, visible: true))
+        let p = d.bot_pos[i]
+        let ahead = patrol_point(i, d.time + 0.04f32)
+        list.push(mut bots, Bot(x: p.x, y: p.y, z: p.z,
+            yaw: physics.math.b3_atan2(p.x - ahead.x, p.z - ahead.z), down: if float.gt(
+            d.down_until[i], d.time) {
+            1u32
+        } else {
+            0u32
+        }))
     }
-    client_render.begin_rig_animation(mut d.batch)
-    client_render.prepare_soldier_animation(mut d.soldiers, samples, origin)
-    let ground = [client_render.SoldierGroundHeights(feet: [None, None]); 24]
-    for sample in samples {
-        let pose = option.unwrap(
-            client_render.soldier_animation_pose(mut d.soldiers, d.catalog, sample, ground, origin))
-        result.unwrap(client_render.append_world_animation(mut d.batch, d.catalog,
-            style(sample.entity_id), pose, false))
+    let mut pieces: List[Piece] = list.new()
+    for i in 0u32 .. vehicles.MAX_RUBBLE_CUBES {
+        if d.rubble.live[i] {
+            let xf = physics.body.get_transform(d.world.bodies, d.rubble.bodies[i])
+            let v = physics.body.get_linear_velocity(d.world.bodies, d.rubble.bodies[i])
+            list.push(mut pieces, Piece(x: xf.p.x, y: xf.p.y, z: xf.p.z, vx: v.x, vy: v.y, vz: v.z,
+                qx: xf.q.x, qy: xf.q.y, qz: xf.q.z, qw: xf.q.w,
+                material: int.widen(d.rubble.material[i])))
+        }
     }
-    let a = time * 0.19f32
-    let (s, c) = std.float.sin_cos_f32(a)
-    let vehicle = client_render.VehicleAnimSample(slot: 0, generation: 1, kind: Jeep,
-        time_s: float.widen(time), position: math3d.vec3.new(64.0f32 + 3.0f32 * c, 4.7f32, 35.0f32 +
-        6.0f32 * s), rotation: math3d.quat.from_axis_angle(math3d.vec3.unit_y(), -a),
-        destroyed: false, discontinuity: false, turret_yaw: 0.0f32, turret_pitch: 0.0f32,
-        rotor_angle: 0.0f32, he_sequence: None)
-    let pose = option.unwrap(client_render.vehicle_animation_pose(mut d.jeep, vehicle, origin))
-    result.unwrap(
-        client_render.append_world_animation(mut d.batch, d.catalog, style(5), pose, false))
-    result.unwrap(client_render.pack_animated_rig_frame(mut d.frame, d.catalog, d.batch))
-    PatrolFrame(instances: clone(client_render.rig_instance_bytes(d.frame)),
-        joints: clone(client_render.rig_pose_bytes(d.frame)))
+    Scene(time: d.time, walk: walk, weapon: int.widen(d.weapon), shots: d.shots, ads: d.ads,
+        recoil: d.recoil, speed: math3d.vec3.length(d.player.velocity), bots: take bots,
+        pieces: take pieces)
 }

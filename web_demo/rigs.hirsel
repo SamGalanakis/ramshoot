@@ -1,0 +1,128 @@
+pub type Rigs {
+    catalog: client_render.RigCatalog,
+    soldiers: client_render.SoldierAnimPool,
+    jeep: client_render.VehicleAnimPool,
+    batch: client_render.RigAnimBatch,
+    frame: client_render.RigFrame,
+    held: client_render.HeldAnimState,
+    timing: client_render.HeldReloadTiming,
+    pose_time: f32
+}
+
+pub fn init_rigs() -> Rigs {
+    Rigs(catalog: result.unwrap(client_render.build_rig_catalog()),
+        soldiers: client_render.new_soldier_anim_pool(),
+        jeep: client_render.new_vehicle_anim_pool(), batch: client_render.new_rig_anim_batch(),
+        frame: client_render.new_rig_frame(), held: client_render.new_held_anim_state(),
+        timing: client_render.new_held_reload_timing(60), pose_time: 0.0)
+}
+
+pub type Geometry: codec {
+    vertices: Bytes,
+    indices: Bytes,
+    soldier_first: u32,
+    soldier_count: u32,
+    jeep_first: u32,
+    jeep_count: u32,
+    spans: List[u32],
+}
+
+pub fn geometry(d: Rigs) -> Geometry {
+    let soldier = option.unwrap(client_render.rig_model(d.catalog, client_render.RIG_ASSAULT))
+    let jeep = option.unwrap(client_render.rig_model(d.catalog, client_render.RIG_JEEP))
+    let mut spans: List[u32] = list.new()
+    for id in [client_render.RIG_ASSAULT_RIFLE, client_render.RIG_RPG7, client_render.RIG_RUBBLE] {
+        let model = option.unwrap(client_render.rig_model(d.catalog, id))
+        list.push(mut spans, model.first_index)
+        list.push(mut spans, model.index_count)
+    }
+    Geometry(vertices: clone(client_render.rig_vertex_bytes(d.catalog)),
+        indices: clone(client_render.rig_index_bytes(d.catalog)),
+        soldier_first: soldier.first_index, soldier_count: soldier.index_count,
+        jeep_first: jeep.first_index, jeep_count: jeep.index_count, spans: take spans)
+}
+
+fn style(id: u32) -> client_render.ActorInstance {
+    client_render.ActorInstance(root: client_render.rig_affine(math3d.mat4.identity()),
+        primary_rgba: if id == 6u32 {
+        0xff40473au32
+    } else if id % 2u32 == 1u32 {
+        0xff303cacu32
+    } else {
+        0xffa05a2cu32
+    }, accent_rgba: 0xff2ba8e3u32, emissive_rgba: 0xffffffffu32, glyph_class_team_stance_flags: 0,
+        mesh_id: 0, pose_base: 0, entity_id: id, joint_count: 0, aux0: 0.0f32, aux1: 0.0f32,
+        aux2: 0.0f32, aux3: 0.0f32)
+}
+
+pub type PatrolFrame: codec {
+    instances: Bytes,
+    joints: Bytes
+}
+
+pub fn actors(mut d: Rigs, snapshot: Scene) -> PatrolFrame {
+    let time = snapshot.time
+    let origin = math3d.vec3.zero()
+    let mut samples: List[client_render.SoldierAnimSample] = list.with_capacity(4)
+    for i in 0u64 .. 4u64 {
+        let bot = snapshot.bots[i]
+        let p = math3d.vec3.new(bot.x, bot.y, bot.z)
+        list.push(mut samples, client_render.SoldierAnimSample(slot: i, entity_id: int.narrow(i +
+            1u64), generation: 1, time_s: float.widen(time), position: p, yaw: bot.yaw,
+            pitch: 0.0f32, aim: 0.0f32, class_id: game_rules.CLASS_ASSAULT,
+            stance: game_rules.STANCE_STAND, life_state: if bot.down != 0u32 {
+            game_rules.LIFE_DOWNED
+        } else {
+            game_rules.LIFE_ALIVE
+        }, seated: false, seat: None, visible: true))
+    }
+    client_render.begin_rig_animation(mut d.batch)
+    client_render.prepare_soldier_animation(mut d.soldiers, samples, origin)
+    let ground = [client_render.SoldierGroundHeights(feet: [None, None]); 24]
+    for sample in samples {
+        let pose = option.unwrap(
+            client_render.soldier_animation_pose(mut d.soldiers, d.catalog, sample, ground, origin))
+        result.unwrap(client_render.append_world_animation(mut d.batch, d.catalog,
+            style(sample.entity_id), pose, false))
+    }
+    let a = time * 0.19f32
+    let (s, c) = std.float.sin_cos_f32(a)
+    let vehicle = client_render.VehicleAnimSample(slot: 0, generation: 1, kind: Jeep,
+        time_s: float.widen(time), position: math3d.vec3.new(64.0f32 + 3.0f32 * c, 4.7f32, 35.0f32 +
+        6.0f32 * s), rotation: math3d.quat.from_axis_angle(math3d.vec3.unit_y(), -a),
+        destroyed: false, discontinuity: false, turret_yaw: 0.0f32, turret_pitch: 0.0f32,
+        rotor_angle: 0.0f32, he_sequence: None)
+    let pose = option.unwrap(client_render.vehicle_animation_pose(mut d.jeep, vehicle, origin))
+    result.unwrap(
+        client_render.append_world_animation(mut d.batch, d.catalog, style(5), pose, false))
+    for i in 0u64 .. list.len(snapshot.pieces) {
+        let p = snapshot.pieces[i]
+        let sample = client_core.RubbleRender(live: true, x: p.x, y: p.y, z: p.z, vx: p.vx,
+            vy: p.vy, vz: p.vz, material: int.narrow(p.material),
+            rotation: math3d.Quat(x: p.qx, y: p.qy, z: p.qz, w: p.qw))
+        result.unwrap(client_render.append_animated_rubble(mut d.batch, d.catalog, sample, 100u32 +
+            (int.narrow(i) : u32), origin))
+    }
+    if snapshot.walk != 0u32 {
+        let input = client_render.HeldAnimInput(generation: 1,
+            weapon_id: int.narrow(snapshot.weapon), class_id: game_rules.CLASS_ASSAULT, dt_s: time -
+            d.pose_time, remaining_reload_ticks: 0, tactical_reload: false, ads_blend: snapshot.ads,
+            base_pitch: snapshot.recoil, base_yaw: 0.0, look_yaw_delta: 0.0, look_pitch_delta: 0.0,
+            speed_mps: snapshot.speed, shot_sequence: if snapshot.shots == 0u32 {
+            None
+        } else {
+            Some(snapshot.shots)
+        }, equipment_action: 0.0, wall_obstruction: 0.0)
+        let held = option.unwrap(
+            client_render.held_animation_pose(mut d.held, d.catalog, d.timing, input))
+        result.unwrap(client_render.append_held_animation(mut d.batch, d.catalog, style(6), held))
+    }
+    d.pose_time = time
+    result.unwrap(client_render.pack_animated_rig_frame(mut d.frame, d.catalog, d.batch))
+    PatrolFrame(instances: clone(client_render.rig_instance_bytes(d.frame)),
+        joints: clone(client_render.rig_pose_bytes(d.frame)))
+}
+
+pub fn sound(_d: Rigs, index: u32) -> Bytes {
+    client_audio.render_cue(index)
+}

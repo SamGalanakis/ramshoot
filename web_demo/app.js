@@ -206,8 +206,8 @@ function formation(geometry, pose) {
 
 // Compute v2 owns its state. Copy a result only inside its begin/run/release
 // lifetime. The descriptor supplies entry IDs across compiler revisions.
-async function engine() {
-  const response = await fetch('/demo/ramshoot_demo.wasm');
+async function engine(path) {
+  const response = await fetch(path);
   if (!response.ok) throw Error('Wasm download failed');
   const { module, instance } = await WebAssembly.instantiateStreaming(response, {});
   const desc = JSON.parse(
@@ -217,13 +217,17 @@ async function engine() {
   const e = instance.exports,
     control = new Uint32Array(e.memory.buffer, e.hc_control(), 10);
   function call(name, values = [], integers = []) {
-    let status = e.hc_begin(ids.get(name), 4 * values.length, 64000000n, 14000000000n, 0n, 0n);
+    const raw = values instanceof Uint8Array;
+    const length = raw ? values.length : values.length * 4;
+    let status = e.hc_begin(ids.get(name), length, 120000000n, 24000000000n, 0n, 0n);
     if (status) throw Error(name + ' begin ' + status);
     try {
-      const input = new DataView(e.memory.buffer, control[2], 4 * values.length);
-      values.forEach((v, i) =>
-        integers.includes(i) ? input.setUint32(i * 4, v, true) : input.setFloat32(i * 4, v, true),
-      );
+      const input = new DataView(e.memory.buffer, control[2], length);
+      if (raw) new Uint8Array(e.memory.buffer, control[2], length).set(values);
+      else
+        values.forEach((v, i) =>
+          integers.includes(i) ? input.setUint32(i * 4, v, true) : input.setFloat32(i * 4, v, true),
+        );
       status = e.hc_run();
       if (status) throw Error(name + ' failed ' + status + ' / ' + control[6]);
       return new Uint8Array(e.memory.buffer, control[4], control[5]).slice();
@@ -233,6 +237,86 @@ async function engine() {
   }
   return { call, close: () => e.hc_close() };
 }
+function districtAudio(wasm) {
+  let context,
+    master,
+    enabled = false,
+    theme,
+    loadingTheme,
+    unlocked = false;
+  const bank = new Map();
+  function label() {
+    el('audio').textContent = enabled ? 'Mute' : 'Audio on';
+    el('audio').setAttribute('aria-pressed', String(enabled));
+  }
+  async function enable() {
+    const Audio = window.AudioContext || window.webkitAudioContext;
+    if (!Audio) return;
+    try {
+      if (!context) {
+        context = new Audio();
+        master = context.createGain();
+        master.connect(context.destination);
+      }
+      enabled = true;
+      master.gain.value = 0.75;
+      label();
+      await context.resume();
+      if (!theme && !loadingTheme) {
+        loadingTheme = true;
+        try {
+          const response = await fetch('/demo/theme.ogg');
+          if (!response.ok) return;
+          const buffer = await context.decodeAudioData(await response.arrayBuffer());
+          theme = context.createBufferSource();
+          theme.buffer = buffer;
+          theme.loop = true;
+          const music = context.createGain();
+          music.gain.value = 0.19;
+          theme.connect(music).connect(master);
+          theme.start();
+        } finally {
+          loadingTheme = false;
+        }
+      }
+    } catch {
+      /* Audio may be unavailable on this device. */
+    }
+  }
+  el('audio').onclick = () => {
+    unlocked = true;
+    if (enabled) {
+      enabled = false;
+      master.gain.value = 0;
+      label();
+    } else enable();
+  };
+  return {
+    gesture() {
+      if (!unlocked) {
+        unlocked = true;
+        enable();
+      }
+    },
+    play(index) {
+      if (!enabled || !context || context.state !== 'running') return;
+      if (!bank.has(index)) {
+        const bytes = wasm.call('sound', [index], [0]);
+        const samples = new Float32Array(bytes.buffer, 4);
+        const buffer = context.createBuffer(2, samples.length / 2, 48000);
+        for (let c = 0; c < 2; c++) {
+          const channel = buffer.getChannelData(c);
+          for (let i = 0; i < channel.length; i++) channel[i] = samples[2 * i + c];
+        }
+        bank.set(index, buffer);
+      }
+      const node = context.createBufferSource();
+      node.buffer = bank.get(index);
+      node.connect(master);
+      node.start();
+    },
+  };
+}
 async function exhibit() {
   const canvas = el('model'),
     stage = el('stage'),
@@ -240,14 +324,18 @@ async function exhibit() {
     walk = el('walk'),
     reset = el('reset');
   const gpu = renderer(canvas),
-    wasm = await engine();
+    [wasm, rigs] = await Promise.all([
+      engine('/demo/ramshoot_demo.wasm'),
+      engine('/demo/rigs.wasm'),
+    ]);
+  const audio = districtAudio(rigs);
   let walkMode = false,
     blend = 0,
     keys = 0,
     busy = true;
-  let yaw = -0.055,
-    pitch = -0.04,
-    player = [63, 7.05, 59],
+  let yaw = Math.PI,
+    pitch = -0.045,
+    player = [46.75, 4.05, 40],
     cam,
     last,
     t = 0,
@@ -257,6 +345,27 @@ async function exhibit() {
     movingScale = 1,
     windowFrames = 0,
     windowSeconds = 0;
+  let eyeHeight = 1.55,
+    weapon = 1,
+    firing = false,
+    tap = false,
+    ads = false,
+    hitUntil = 0,
+    tilt = 0;
+  let shots = 0,
+    hits = 0,
+    blasts = 0,
+    drag,
+    locked = false;
+  function selectWeapon(id) {
+    weapon = id;
+    el('ar').setAttribute('aria-pressed', String(id === 1));
+    el('rpg').setAttribute('aria-pressed', String(id === 2));
+    stage.dataset.weapon = String(id);
+    if (walkMode) canvas.focus({ preventScroll: true });
+  }
+  el('ar').onclick = () => selectWeapon(1);
+  el('rpg').onclick = () => selectWeapon(2);
   const marks = [
     ['A3', [49, 13, 22]],
     ['B-2', [24, 17, 40]],
@@ -276,6 +385,10 @@ async function exhibit() {
   }
   function mode(value) {
     walkMode = value;
+    firing = tap = ads = false;
+    drag = null;
+    if (!value && document.pointerLockElement === canvas) document.exitPointerLock();
+    if (value) selectWeapon(1);
     keys = 0;
     jumpQueued = false;
     physicsSeconds = 0;
@@ -283,7 +396,7 @@ async function exhibit() {
     walk.textContent = value ? 'Return to model (Esc)' : 'Walk around (WASD)';
     el('projection').textContent = value ? 'Soldier view' : 'Isometric projection';
     el('hint').textContent = value
-      ? 'Drag to look · Space to jump · Click to blast'
+      ? 'Shift sprint · C crouch · Space jump · RMB aim'
       : '⊹  Click to blast';
     if (value) canvas.focus({ preventScroll: true });
   }
@@ -294,29 +407,35 @@ async function exhibit() {
     loading.textContent = 'Assembling district…';
     if (!first) {
       wasm.close();
+      rigs.close();
       mode(false);
     }
     wasm.call('init');
+    rigs.call('init_rigs');
     if (first) {
-      const data = wasm.call('geometry');
+      const data = rigs.call('geometry');
       gpu.geometry(data);
-      formation(data, wasm.call('actors', [0]));
+      formation(data, rigs.call('actors', wasm.call('scene', [0], [0])));
     }
     for (let y = 0; y < 2; y++)
       for (let z = 0; z < 8; z++) {
         for (let x = 0; x < 8; x++) mesh(x, y, z);
         if (z % 2 === 1) await new Promise((r) => requestAnimationFrame(r));
       }
-    player = [63, 7.05, 59];
-    yaw = -0.055;
-    pitch = -0.04;
+    player = [46.75, 4.05, 40];
+    yaw = Math.PI;
+    pitch = -0.045;
     blend = 0;
-    stage.dataset.carved = '0';
+    shots = hits = blasts = t = tilt = hitUntil = 0;
+    el('hits').value = el('carved').value = '0';
+    Object.assign(stage.dataset, { hits: '0', shots: '0', rubble: '0', rocket: '0', carved: '0' });
+    eyeHeight = 1.55;
     stage.dataset.impacts = '0';
     busy = false;
     walk.disabled = reset.disabled = false;
     loading.hidden = true;
     mode(false);
+    gpu.effects(new Uint8Array(4));
     lastPatrol = -1;
   }
   await init(true);
@@ -324,18 +443,70 @@ async function exhibit() {
     const dt = Math.max(0, Math.min(0.12, (now - (last ?? now)) / 1000));
     last = now;
     if (!busy && !document.hidden) {
-      t += dt;
-      if (walkMode) {
-        physicsSeconds += dt;
-        while (physicsSeconds >= 1 / 60) {
-          physicsSeconds -= 1 / 60;
-          const input = (keys & ~16) | (jumpQueued ? 16 : 0);
-          const bytes = wasm.call('tick', [1 / 60, input, yaw, pitch, 1], [1, 4]);
-          jumpQueued = false;
-          player = Array.from(new Float32Array(bytes.buffer, 0, 3));
+      physicsSeconds += dt;
+      let dirty = false;
+      while (physicsSeconds >= 1 / 60) {
+        physicsSeconds -= 1 / 60;
+        const input =
+          (keys & ~16) |
+          (jumpQueued ? 16 : 0) |
+          (firing || tap ? 128 : 0) |
+          (weapon === 2 ? 256 : 0) |
+          (ads ? 512 : 0);
+        const bytes = wasm.call('tick', [1 / 60, input, yaw, pitch, +walkMode], [1, 4]);
+        const f = new Float32Array(bytes.buffer),
+          u = new Uint32Array(bytes.buffer);
+        player = Array.from(f.subarray(0, 3));
+        eyeHeight = f[3];
+        tilt = f[14];
+        t = f[13];
+        jumpQueued = tap = false;
+        if (u[6] > shots) audio.play(weapon === 1 ? 0 : 1);
+        if (u[7] > hits) {
+          hitUntil = t + 0.2;
+          audio.play(4);
         }
-        stage.dataset.position = player.join(',');
+        if (u[8] > blasts) {
+          audio.play(2);
+          if (u[10]) audio.play(3);
+        }
+        shots = u[6];
+        hits = u[7];
+        blasts = u[8];
+        dirty ||= u[12] > 0;
+        Object.assign(stage.dataset, {
+          position: player.join(','),
+          eye: eyeHeight,
+          speed: f[4],
+          grounded: u[5],
+          hits,
+          shots,
+          impacts: blasts,
+          carved: u[9],
+          rubble: u[10],
+          rocket: u[11],
+          seconds: t,
+        });
+        if (el('hits').value !== String(hits)) el('hits').value = hits;
+        if (el('carved').value !== String(u[9])) el('carved').value = u[9];
       }
+      if (dirty) {
+        const ids = new Uint32Array(wasm.call('dirty_chunks').buffer);
+        const affected = new Set(ids.subarray(1));
+        for (const id of ids.subarray(1)) {
+          const x = id % 8,
+            z = (id >> 3) % 8,
+            y = id >> 6;
+          // Adjacent meshes own the newly exposed face on a chunk seam.
+          if (x > 0) affected.add(id - 1);
+          if (x < 7) affected.add(id + 1);
+          if (z > 0) affected.add(id - 8);
+          if (z < 7) affected.add(id + 8);
+          affected.add(y === 0 ? id + 64 : id - 64);
+        }
+        for (const id of affected) mesh(id % 8, id >> 6, (id >> 3) % 8);
+      }
+      el('sight').classList.toggle('hit', t < hitUntil);
       blend += (Number(walkMode) - blend) * (1 - Math.exp(-dt * 6.8));
       if (Math.abs(Number(walkMode) - blend) < 0.002) blend = Number(walkMode);
       // Keep the poster sharp at rest. Lower the moving camera's fill cost
@@ -365,8 +536,12 @@ async function exhibit() {
       const aspect = w / h,
         isoEye = [165, 102, 197],
         isoF = unit(sub([64, 4, 64], isoEye)),
-        look = [Math.sin(yaw) * Math.cos(pitch), Math.sin(pitch), Math.cos(yaw) * Math.cos(pitch)];
-      const eye = mix(isoEye, add(player, [0, 1.55, 0]), blend);
+        look = [
+          Math.sin(yaw) * Math.cos(pitch + tilt),
+          Math.sin(pitch + tilt),
+          Math.cos(yaw) * Math.cos(pitch + tilt),
+        ];
+      const eye = mix(isoEye, add(player, [0, eyeHeight, 0]), blend);
       cam = camera(
         eye,
         unit(mix(isoF, look, blend)),
@@ -375,9 +550,10 @@ async function exhibit() {
         0.65 * blend,
       );
       if (t - lastPatrol >= 1 / 30 || lastPatrol < 0) {
-        gpu.patrol(wasm.call('actors', [t]));
+        gpu.patrol(rigs.call('actors', wasm.call('scene', [+walkMode], [0])));
         lastPatrol = t;
       }
+      if (shots || blasts || stage.dataset.rocket === '1') gpu.effects(wasm.call('effects'));
       gpu.draw(cam, t, moving);
       if (!stage.dataset.ready) stage.dataset.ready = 'true';
       if (blend < 0.002)
@@ -391,7 +567,10 @@ async function exhibit() {
     }
     requestAnimationFrame(frame);
   }
-  walk.onclick = () => mode(!walkMode);
+  walk.onclick = () => {
+    audio.gesture();
+    mode(!walkMode);
+  };
   reset.onclick = () => {
     if (!busy) init(false).catch(failure);
   };
@@ -406,11 +585,33 @@ async function exhibit() {
   });
   for (const type of ['pointerup', 'pointercancel', 'lostpointercapture'])
     touchPad.addEventListener(type, (e) => (keys &= ~(+e.target.dataset.bit || 0)));
-  const controls = { KeyW: 1, KeyS: 2, KeyA: 4, KeyD: 8, Space: 16 };
+  const controls = {
+    KeyW: 1,
+    KeyS: 2,
+    KeyA: 4,
+    KeyD: 8,
+    Space: 16,
+    ShiftLeft: 32,
+    ShiftRight: 32,
+    KeyC: 64,
+    ControlLeft: 64,
+    ControlRight: 64,
+  };
   window.addEventListener('keydown', (e) => {
-    if (busy || e.ctrlKey || e.altKey || e.metaKey || e.target.matches('input,textarea')) return;
+    if (
+      busy ||
+      (e.ctrlKey && !walkMode) ||
+      e.altKey ||
+      e.metaKey ||
+      e.target.matches('input,textarea')
+    )
+      return;
     if (e.code === 'Escape') {
       mode(false);
+      return;
+    }
+    if (walkMode && (e.code === 'Digit1' || e.code === 'Digit2')) {
+      selectWeapon(e.code === 'Digit1' ? 1 : 2);
       return;
     }
     if (e.code === 'KeyR') {
@@ -427,12 +628,19 @@ async function exhibit() {
     )
       return;
     e.preventDefault();
-    if (!walkMode) mode(true);
+    if (!walkMode) {
+      audio.gesture();
+      mode(true);
+    }
     if (bit === 16 && !(keys & bit)) jumpQueued = true;
     keys |= bit;
   });
   window.addEventListener('keyup', (e) => (keys &= ~(controls[e.code] || 0)));
-  window.addEventListener('blur', () => (keys = 0));
+  window.addEventListener('blur', () => {
+    keys = 0;
+    firing = tap = ads = false;
+    drag = null;
+  });
   function blast(px, py) {
     const rect = canvas.getBoundingClientRect(),
       nx = (((px - rect.left) / rect.width) * 2 - 1) * cam.aspect,
@@ -457,40 +665,66 @@ async function exhibit() {
     }
     if (hi <= lo) return;
     origin = add(origin, scale(dir, lo + 0.0001));
-    const result = new Int32Array(wasm.call('blast_ray', [...origin, ...dir]).buffer);
-    if (result[0] === 0) return;
-    stage.dataset.carved = String(+stage.dataset.carved + result[0]);
-    stage.dataset.impacts = String(+stage.dataset.impacts + 1);
-    const [vx, vy, vz] = result.slice(1);
-    // Radius four plus the mesher's one-voxel AO neighbourhood.
-    const chunks = (v, max) =>
-      Array.from({ length: max }, (_, i) => i).filter(
-        (i) => i * 32 <= v + 5 && (i + 1) * 32 > v - 5,
-      );
-    for (const x of chunks(vx, 8))
-      for (const y of chunks(vy, 2)) for (const z of chunks(vz, 8)) mesh(x, y, z);
+    wasm.call('blast_ray', [...origin, ...dir]);
+    audio.play(1);
+    stage.dataset.rocket = '1';
   }
-  let drag;
+  function look(dx, dy) {
+    yaw -= dx * 0.003;
+    pitch = Math.max(-1.45, Math.min(1.45, pitch - dy * 0.003));
+  }
+  document.addEventListener('pointerlockchange', () => {
+    const active = document.pointerLockElement === canvas;
+    if (locked && !active && walkMode) mode(false);
+    locked = active;
+  });
+  document.addEventListener('mousemove', (e) => {
+    if (locked && walkMode) look(e.movementX, e.movementY);
+  });
+  canvas.oncontextmenu = (e) => e.preventDefault();
   canvas.onpointerdown = (e) => {
-    if (busy || e.button !== 0) return;
-    drag = { id: e.pointerId, x: e.clientX, y: e.clientY, yaw, pitch, moved: false };
-    canvas.setPointerCapture(e.pointerId);
-  };
-  canvas.onpointermove = (e) => {
-    if (!drag || drag.id !== e.pointerId) return;
-    const x = e.clientX - drag.x,
-      y = e.clientY - drag.y;
-    if (Math.hypot(x, y) > 4) drag.moved = true;
-    if (walkMode && drag.moved) {
-      yaw = drag.yaw - x * 0.006;
-      pitch = Math.max(-1.45, Math.min(1.45, drag.pitch - y * 0.006));
+    if (busy) return;
+    audio.gesture();
+    if (walkMode && e.button === 2) {
+      ads = true;
+      return;
+    }
+    if (e.button !== 0) return;
+    drag = { id: e.pointerId, x: e.clientX, y: e.clientY, moved: false };
+    if (!locked) canvas.setPointerCapture(e.pointerId);
+    if (walkMode) {
+      tap = firing = true;
+      if (!locked && e.pointerType === 'mouse') {
+        try {
+          canvas.requestPointerLock?.()?.catch(() => {});
+        } catch {}
+      }
     }
   };
-  canvas.onpointerup = (e) => {
-    if (drag?.id === e.pointerId && !drag.moved && cam) blast(e.clientX, e.clientY);
-    drag = null;
+  canvas.onpointermove = (e) => {
+    if (locked || !drag || drag.id !== e.pointerId) return;
+    const dx = e.clientX - drag.x,
+      dy = e.clientY - drag.y;
+    if (dx || dy) {
+      drag.moved = true;
+      if (walkMode) look(dx, dy);
+    }
+    drag.x = e.clientX;
+    drag.y = e.clientY;
   };
-  canvas.onpointercancel = () => (drag = null);
+  document.addEventListener('pointerup', (e) => {
+    if (e.button === 2) {
+      ads = false;
+      return;
+    }
+    if (!walkMode && drag?.id === e.pointerId && !drag.moved && cam) blast(e.clientX, e.clientY);
+    firing = false;
+    drag = null;
+  });
+  canvas.onpointercancel = () => {
+    drag = null;
+    firing = tap = ads = false;
+  };
   requestAnimationFrame(frame);
 }
 function failure(e) {

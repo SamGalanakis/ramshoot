@@ -1,4 +1,4 @@
-"""Rebuild the freestanding demo and the assets compiled into server_app."""
+"""Rebuild the web demo with Hirsel, Binaryen 130 (WASM_OPT), and Node."""
 import argparse
 import base64
 import json
@@ -14,7 +14,7 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
 BRAND = ROOT / "assets" / "brand"
 HIRSEL = os.environ.get("HIRSEL", "/workspace/code/ramshoot-toolchain/CURRENT")
-PACKAGES = ["conquest_map", "game_rules", "client_render", "server"]
+PACKAGES = ["conquest_map", "game_rules", "vehicles", "client_core", "client_audio", "client_render", "server"]
 BRAND_ASSETS = [
     ("favicon.svg", "image/svg+xml", "favicon.svg"),
     ("favicon.ico", "image/x-icon", "favicon.ico"),
@@ -30,7 +30,9 @@ def pure_sources(stage):
     # Compute v2 rejects transitive capability-bearing manifests even when an
     # export never calls their host functions. Stage the shared pure source.
     for package, files, deps in [
-        ("client_render", ["rig_builder", "rig_catalog", "rig_pack", "rig_anim"], ["game_rules", "conquest_map", "math3d", "std"]),
+        ("client_render", ["rig_builder", "rig_catalog", "rig_pack", "rig_anim"], ["game_rules", "conquest_map", "math3d", "std", "client_core"]),
+        ("client_core", ["interp"], ["math3d"]),
+        ("client_audio", ["dsp", "sfx_synth", "acoustics", "mixer"], ["std", "math3d", "voxel", "game_rules", "conquest_map"]),
         ("server", ["protocol"], ["conquest_map", "voxel", "physics", "math3d", "std"]),
     ]:
         dest = stage / package
@@ -39,22 +41,42 @@ def pure_sources(stage):
         for dep in deps:
             pattern = rf'\("{dep}", (?:Path|Published|Toolchain)\((?:(?!authority:).)*authority: \[\]\)\)'
             match = re.search(pattern, source, re.S)
+            if dep == "client_core":
+                dependencies.append('("client_core", Path(package: "ramshoot.ai/client_core", major: 0, path: "../client_core", authority: []))')
+                continue
             if not match:
                 raise ValueError(f"{package}: missing pure dependency {dep}")
             dependencies.append(match[0])
         rows = [f'("{stem}.hirsel","{package}")' for stem in files]
         (dest / "hirsel.hcfg").write_text(f'''pkg_v1.Package(name:"ramshoot.ai/{package}",version:"0.1.0",min_hirsel:"0.4.4",
             charge:ChargeV1,sources:[{",".join(rows)}],dependencies:[{",".join(dependencies)}])''')
-    source = (ROOT / "server/protocol.hirsel").read_text()
-    functions = ["default_player_capsule", "player_gravity", "step_player_capsule"]
-    (stage / "server/protocol.hirsel").write_text("\n".join(
-        re.search(r"^pub fn " + name + r"\(.*?^}", source, re.M | re.S)[0] for name in functions))
+    def declarations(path, names):
+        source = (ROOT / path).read_text()
+        return "\n".join(re.search(r"^(?:pub )?(?:fn|type) " + name + r"\b.*?^}", source,
+                                    re.M | re.S)[0] for name in names)
+
+    (stage / "server/protocol.hirsel").write_text(declarations("server/protocol.hirsel",
+        ["default_player_capsule", "player_gravity", "step_player_capsule"]))
+    (stage / "client_core/interp.hirsel").write_text(declarations("client_core/interp.hirsel", ["RubbleRender"]))
+    mixer = declarations("client_audio/mixer.hirsel",
+        ["alloc_zero_bytes", "write_f32_le", "read_f32_le", "default_reverb_env"])
+    (stage / "client_audio/mixer.hirsel").write_text(mixer + (HERE / "audio_adapter.inc").read_text())
     anim = stage / "client_render/rig_anim.hirsel"
     source = anim.read_text()
-    for name in ["remote_soldier_anim_sample", "remote_vehicle_anim_sample", "rubble_animation_pose", "append_animated_rubble"]:
+    for name in ["remote_soldier_anim_sample", "remote_vehicle_anim_sample"]:
         source, count = re.subn(r"^pub fn " + name + r"\(.*?^}", "", source, flags=re.M | re.S)
         assert count == 1, name
-    anim.write_text(source)
+    palette = declarations("client_render/chunk_pool.hirsel", ["rrggbbaa_to_gfx_rgba8",
+        "pack_gfx_rgba8", "gfx_warm_concrete", "gfx_signal_red", "gfx_cobalt_blue",
+        "gfx_enamel_green", "gfx_safety_ochre", "gfx_terracotta", "gfx_ink_slate", "material_gfx_rgba8"])
+    anim.write_text(source + palette + "\n" + declarations("client_render/scene_instances.hirsel", ["pack_glyph_and_flags"]))
+    # The native FX preparer observes network/audio rings and writes GPU scene buffers.
+    # Run its particle and light emitter against the WASM world's occupancy instead.
+    fx = (ROOT / "client_app/fx.hirsel").read_text().split("fn fx_prepare(")[0]
+    fx = fx.replace("client_render.ChunkPagePool", "voxel.World").replace(
+        "client_render.pool_l0_is_solid", "voxel.world_is_solid")
+    with (stage / "web_demo/demo.hirsel").open("a") as out:
+        out.write("\n" + fx)
 
 
 def build(update_lock):
@@ -75,10 +97,38 @@ def build(update_lock):
             shutil.copyfile(stage / "hirsel.lock", HERE / "hirsel.lock")
         else:
             shutil.copyfile(HERE / "hirsel.lock", stage / "hirsel.lock")
-        subprocess.run([HIRSEL, "build", "web_demo", "--locked", "--target",
-                        "wasm32-unknown-unknown", "-o", str(stage / "demo.wasm")],
-                       cwd=stage, check=True)
-        shutil.copyfile(stage / "demo.wasm", HERE / "ramshoot_demo.wasm")
+
+        def compile_module(name):
+            raw = stage / "unoptimized.wasm"
+            output = stage / name
+            subprocess.run([HIRSEL, "build", "web_demo", "--locked", "--target",
+                            "wasm32-unknown-unknown", "-o", str(raw)], cwd=stage, check=True)
+            # Restrict Binaryen to stable browser features. Keep the compute descriptor intact.
+            optimizer = os.environ.get("WASM_OPT", "wasm-opt")
+            subprocess.run([optimizer, "--enable-multivalue", "--enable-bulk-memory",
+                            "--enable-sign-ext", "--enable-simd", "--enable-nontrapping-float-to-int",
+                            "-Oz", "--merge-similar-functions", "--outlining", "-Oz",
+                            str(raw), "-o", str(output)], check=True)
+            subprocess.run(["node", "-e", """
+                const module = new WebAssembly.Module(require('node:fs').readFileSync(process.argv[1]));
+                if (WebAssembly.Module.imports(module).length) throw Error('unexpected host imports');
+                if (!WebAssembly.Module.customSections(module, 'hirsel.compute.v2').length)
+                    throw Error('missing Hirsel compute descriptor');
+            """, str(output)], check=True)
+            if output.stat().st_size >= 2_000_000:
+                raise ValueError(f"{name} exceeds the 2 MB browser asset budget")
+
+        compile_module("ramshoot_demo.wasm")
+        manifest = stage / "web_demo/hirsel.hcfg"
+        config = manifest.read_text().replace('"web_demo.Demo"', '"web_demo.Rigs"')
+        config = re.sub(r"compute_exports: Some\(\[.*?\]\)",
+                        'compute_exports: Some(["web_demo.init_rigs","web_demo.geometry","web_demo.actors","web_demo.sound"])',
+                        config, flags=re.S)
+        manifest.write_text(config.replace("memory_pages: 2048u32", "memory_pages: 512u32"))
+        compile_module("rigs.wasm")
+        for name in ["ramshoot_demo.wasm", "rigs.wasm"]:
+            shutil.copyfile(stage / name, HERE / name)
+
 
 def hirsel_blob(data):
     encoded = base64.b64encode(zlib.compress(data, 9)).decode()
@@ -106,6 +156,9 @@ def embed():
     output.extend(["", "fn web_brand_assets() -> List[BrandAsset] {", "    ["])
     for name, mime, filename in BRAND_ASSETS:
         body = hirsel_blob((BRAND / filename).read_bytes())
+        output.append(f'        BrandAsset(name: "{name}", mime: b"{mime}", body: arc.new({body})),')
+    for name, mime in [("theme.ogg", "audio/ogg"), ("rigs.wasm", "application/wasm")]:
+        body = hirsel_blob((HERE / name).read_bytes())
         output.append(f'        BrandAsset(name: "{name}", mime: b"{mime}", body: arc.new({body})),')
     output.extend(["    ]", "}"])
     target = ROOT / "server_app/web_assets.hirsel"

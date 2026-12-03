@@ -33,11 +33,11 @@ function camera(eye, forward, aspect, ortho, perspective) {
 function renderer(canvas) {
   const gl = canvas.getContext('webgl2', { alpha: false, antialias: false });
   if (!gl) throw Error('WebGL2 is unavailable');
-  function program(vertex) {
+  function program(vertex, fragment = frag) {
     const prog = gl.createProgram();
     for (const [type, src] of [
       [gl.VERTEX_SHADER, vertex],
-      [gl.FRAGMENT_SHADER, frag],
+      [gl.FRAGMENT_SHADER, fragment],
     ]) {
       const shader = gl.createShader(type);
       gl.shaderSource(shader, src);
@@ -58,7 +58,67 @@ function renderer(canvas) {
   }
   const quads = program(quadVertex),
     actor = program(actorVertex),
-    plane = program(planeVertex);
+    plane = program(planeVertex),
+    sprite = program(spriteVertex, spriteFragment);
+  const spriteVAO = gl.createVertexArray(),
+    spriteBuffer = gl.createBuffer();
+  gl.bindVertexArray(spriteVAO);
+  gl.bindBuffer(gl.ARRAY_BUFFER, spriteBuffer);
+  for (const [loc, count, off] of [
+    [0, 4, 0],
+    [1, 4, 16],
+    [2, 1, 20],
+    [3, 4, 24],
+  ]) {
+    gl.enableVertexAttribArray(loc);
+    if (loc === 2) gl.vertexAttribIPointer(loc, 1, gl.UNSIGNED_INT, 40, off);
+    else
+      gl.vertexAttribPointer(
+        loc,
+        count,
+        loc === 1 ? gl.UNSIGNED_BYTE : gl.FLOAT,
+        loc === 1,
+        40,
+        off,
+      );
+    gl.vertexAttribDivisor(loc, 1);
+  }
+  let spriteCount = 0,
+    light = [0, 0, 0, 0],
+    lightPower = 0;
+  function effects(bytes) {
+    const v = new DataView(bytes.buffer, bytes.byteOffset);
+    spriteCount = v.getUint32(0, true);
+    const previousPower = lightPower;
+    lightPower = 0;
+    for (let i = 0; i < spriteCount; i++) {
+      const o = 4 + i * 40;
+      if (v.getUint32(o + 20, true) === 8) {
+        const power = v.getFloat32(o + 36, true);
+        if (power > lightPower) {
+          lightPower = power;
+          light = Array.from(new Float32Array(bytes.buffer, bytes.byteOffset + o, 4));
+        }
+      }
+    }
+    if (previousPower || lightPower) previous = null;
+    gl.bindBuffer(gl.ARRAY_BUFFER, spriteBuffer);
+    gl.bufferData(gl.ARRAY_BUFFER, bytes.subarray(4), gl.STREAM_DRAW);
+  }
+  function drawSprites(cam) {
+    if (!spriteCount) return;
+    gl.useProgram(sprite.prog);
+    gl.uniformMatrix4fv(sprite.vp, false, cam.matrix);
+    gl.uniform3fv(sprite.rightAxis, cam.right);
+    gl.uniform3fv(sprite.upAxis, cam.up);
+    gl.bindVertexArray(spriteVAO);
+    gl.depthMask(false);
+    gl.enable(gl.BLEND);
+    gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+    gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, spriteCount);
+    gl.disable(gl.BLEND);
+    gl.depthMask(true);
+  }
   const sun = camera([-56, 146, 140], unit([120, -140, -76]), 1, 91, 0);
   const shadow = gl.createTexture();
   gl.bindTexture(gl.TEXTURE_2D, shadow);
@@ -208,6 +268,9 @@ function renderer(canvas) {
     gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, body.subarray(vb + 8, end), gl.STATIC_DRAW);
     spans.set(0, [v.getUint32(end, true), v.getUint32(end + 4, true)]);
     spans.set(13, [v.getUint32(end + 8, true), v.getUint32(end + 12, true)]);
+    [4, 10, 16].forEach((id, i) =>
+      spans.set(id, [v.getUint32(end + 20 + i * 8, true), v.getUint32(end + 24 + i * 8, true)]),
+    );
   }
   function patrol(bytes) {
     const v = new DataView(bytes.buffer, bytes.byteOffset),
@@ -222,6 +285,8 @@ function renderer(canvas) {
     gl.uniform3fv(p.eye, cam.eye);
     gl.uniform1i(p.depthOnly, depth);
     gl.uniform1f(p.seconds, time);
+    gl.uniform4fv(p.flash, light);
+    gl.uniform1f(p.flashPower, lightPower);
     gl.uniform1i(p.shadows, 0);
     gl.uniform1i(p.lettering, 1);
   }
@@ -250,12 +315,15 @@ function renderer(canvas) {
       gl.drawElements(gl.TRIANGLES, c.indices.length, gl.UNSIGNED_INT, c.offset);
     gl.disable(gl.CULL_FACE);
   }
-  function drawActors(cam, t) {
+  function drawActors(cam, t, held) {
     if (!instances) return;
     setup(actor, cam, false, t);
+    gl.uniform1i(actor.held, held);
     gl.bindVertexArray(actorVAO);
     const v = new DataView(instances.buffer, instances.byteOffset);
     for (let i = 0; i < instances.length; i += 96) {
+      const id = v.getUint32(i + 64, true);
+      if ((id === 4 || id === 10) !== held) continue;
       gl.uniform4fv(actor.root, new Float32Array(instances.buffer, instances.byteOffset + i, 12));
       const base = v.getUint32(i + 68, true) * 12,
         count = v.getUint32(i + 76, true) * 12;
@@ -348,11 +416,17 @@ function renderer(canvas) {
     setup(plane, cam, false, time);
     gl.uniform1i(plane.water, 1);
     gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
-    drawActors(cam, time);
+    drawActors(cam, time, false);
+    drawSprites(cam);
+    if (cam.perspective > 0.63) {
+      gl.depthRange(0, 0.015);
+      drawActors(camera([0, 0, 0], [0, 0, -1], cam.aspect, 0, 0.65), time, true);
+      gl.depthRange(0, 1);
+    }
     if (moving) return;
     gl.bindFramebuffer(gl.READ_FRAMEBUFFER, animated.fb);
     gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, null);
     gl.blitFramebuffer(0, 0, width, height, 0, 0, width, height, gl.COLOR_BUFFER_BIT, gl.NEAREST);
   }
-  return { geometry, patrol, chunk, draw };
+  return { geometry, patrol, effects, chunk, draw };
 }
