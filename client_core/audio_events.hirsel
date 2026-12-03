@@ -1,0 +1,169 @@
+pub const AUDIO_EVENT_CAPACITY: u64 = 64u64
+
+pub type AudioEvent =
+    EvLocalShot(u8, math3d.Vec3)
+    | EvRemoteShot(u16, u8, math3d.Vec3, math3d.Vec3)
+    | EvNearMiss(math3d.Vec3)
+    | EvReload(u16, u8, math3d.Vec3)
+    | EvFootstep(u16, u8, math3d.Vec3)
+    | EvExplosion(u8, math3d.Vec3, f32)
+    | EvVoxelCollapse(math3d.Vec3, u32)
+    | EvHitConfirm(bool, bool, bool)
+    | EvFlagState(bool, bool, u16)
+
+pub type AudioEventRing {
+    slots: Inline[Option[AudioEvent], 64],
+    head: u64,
+    count: u64,
+    dropped: u64,
+}
+
+pub fn new_audio_event_ring() -> AudioEventRing noalloc {
+    AudioEventRing(slots: [None; 64], head: 0u64, count: 0u64, dropped: 0u64)
+}
+
+fn audio_event_push(mut ring: AudioEventRing, event: AudioEvent) noalloc {
+    if ring.count == AUDIO_EVENT_CAPACITY {
+        ring.head = (ring.head + 1u64) % AUDIO_EVENT_CAPACITY
+        ring.count -= 1u64
+        ring.dropped += 1u64
+    }
+    let tail = (ring.head + ring.count) % AUDIO_EVENT_CAPACITY
+    ring.slots[tail] = Some(event)
+    ring.count += 1u64
+}
+
+pub fn audio_event_pop(mut ring: AudioEventRing) -> Option[AudioEvent] noalloc {
+    if ring.count == 0u64 {
+        return None
+    }
+    let event = ring.slots[ring.head]
+    ring.slots[ring.head] = None
+    ring.head = (ring.head + 1u64) % AUDIO_EVENT_CAPACITY
+    ring.count -= 1u64
+    event
+}
+
+type AudioMotion {
+    pos: math3d.Vec3,
+    stride_m: f32,
+}
+
+fn empty_audio_motion() -> AudioMotion noalloc {
+    AudioMotion(pos: math3d.vec3.new(0.0f32, 0.0f32, 0.0f32), stride_m: 0.0f32)
+}
+
+fn footstep(mut ring: AudioEventRing, mut motion: AudioMotion, world: voxel.World, id: u16,
+    pos: math3d.Vec3, grounded: bool) {
+    let dx = pos.x - motion.pos.x
+    let dz = pos.z - motion.pos.z
+    let distance = float.sqrt(dx * dx + dz * dz)
+    motion.pos = pos
+    if !grounded || float.gt(distance, 2.5f32) {
+        motion.stride_m = 0.0f32
+        return
+    }
+    motion.stride_m += distance
+    if float.lt(motion.stride_m, 1.35f32) {
+        return
+    }
+    motion.stride_m -= 1.35f32
+    let mat = voxel.world_material(world, conquest_map.meters_to_voxel_floor(pos.x),
+        conquest_map.meters_to_voxel_floor(pos.y - 0.06f32),
+        conquest_map.meters_to_voxel_floor(pos.z))
+    if mat != 0u8 {
+        audio_event_push(mut ring, EvFootstep(id, mat, pos))
+    }
+}
+
+fn audio_local_input(mut s: ClientSession, prev: PredictedFrame, next: PredictedFrame) {
+    let before = prev.weapon
+    let after = next.weapon
+    let pos = next.capsule.position
+    let weapon = weapon_row_active_id(after)
+    if before.active_slot == after.active_slot && weapon_row_active_mag(after) <
+        weapon_row_active_mag(before) {
+        audio_event_push(mut s.audio, EvLocalShot(weapon, pos))
+    }
+    if before.reload_ticks_remaining == 0u16 && after.reload_ticks_remaining != 0u16 {
+        audio_event_push(mut s.audio, EvReload(s.client_id, weapon, pos))
+    }
+    let grounded = match next.capsule.ground_state {
+        OnGround => next.life_state == game_rules.LIFE_ALIVE && next.vehicle_id == 0u16,
+        _ => false,
+    }
+    footstep(mut s.audio, mut s.local_audio_motion, s.replica.map.world, s.client_id, pos, grounded)
+}
+
+fn audio_remote_snapshot(mut s: ClientSession, tick: u32) {
+    let listener = s.predictor.current.capsule.position
+    for i in 0u64 .. MAX_REMOTE_ENTITIES {
+        let id: u16 = int.narrow(i)
+        if id == s.client_id {
+            continue
+        }
+        let sample = s.net.remotes[i]
+        if sample.count == 0u8 {
+            s.remote_reloading[i] = false
+            s.remote_audio_motion[i] = empty_audio_motion()
+            continue
+        }
+        if sample.last_server_tick != tick {
+            continue
+        }
+        let state = newest_sample(sample)
+        let (fired, _, _, weapon) = server.unpack_player_event_meta(state.event_seq_type)
+        let (_, _, life, team, _) = server.unpack_player_ash(state.anim_stance_health)
+        let px: f32 = float.from_int(state.pos_x_mm)
+        let py: f32 = float.from_int(state.pos_y_mm)
+        let pz: f32 = float.from_int(state.pos_z_mm)
+        let pos = math3d.vec3.new(px * 0.001f32, py * 0.001f32, pz * 0.001f32)
+        if fired && state.vehicle_seat == 0u16 {
+            let (yaw, pitch) = netcode.types.unpack_yaw_pitch(state.yaw_pitch)
+            let (dx, dy, dz) = server.yaw_pitch_to_look(yaw, pitch)
+            let dir = math3d.vec3.new(dx, dy, dz)
+            let muzzle = math3d.vec3.new(pos.x, pos.y + server.PLAYER_EYE_HEIGHT_M, pos.z)
+            audio_event_push(mut s.audio, EvRemoteShot(id, weapon, muzzle, dir))
+            if s.predictor.seeded && team != s.hud.vm.local_team && weapon <=
+                game_rules.WPN_SIDEARM {
+                let ears = math3d.vec3.new(listener.x, listener.y + server.PLAYER_EYE_HEIGHT_M,
+                    listener.z)
+                let offset = math3d.vec3.sub(ears, muzzle)
+                let along = math3d.vec3.dot(offset, dir)
+                if float.gt(along, 0.0f32) && float.lt(along, server.MAX_RAYCAST_DIST_M) {
+                    let nearest = math3d.vec3.add(muzzle, math3d.vec3.scale(dir, along))
+                    let diff = math3d.vec3.sub(ears, nearest)
+                    if float.lt(math3d.vec3.dot(diff, diff), 12.25f32) {
+                        audio_event_push(mut s.audio, EvNearMiss(nearest))
+                    }
+                }
+            }
+        }
+        let reloading = (state.event_seq_type & server.PLAYER_EVENT_RELOADING) != 0u16
+        if reloading && !s.remote_reloading[i] {
+            audio_event_push(mut s.audio, EvReload(id, weapon, pos))
+        }
+        s.remote_reloading[i] = reloading
+        let grounded = (state.event_seq_type & server.PLAYER_EVENT_GROUNDED) != 0u16 && life ==
+            game_rules.LIFE_ALIVE && state.vehicle_seat == 0u16
+        footstep(mut s.audio, mut s.remote_audio_motion[i], s.replica.map.world, id, pos, grounded)
+    }
+}
+
+fn audio_control_event(mut s: ClientSession, ev: netcode.types.ControlEvent) {
+    if ev.kind == server.CH0_EV_EXPLOSION {
+        let radius = if ev.flags == server.EXPLOSION_TANK_HE {
+            server.TANK_HE_SPLASH_RADIUS_M
+        } else {
+            game_rules.weapon_spec(ev.flags).carve.splash_radius_m
+        }
+        audio_event_push(mut s.audio, EvExplosion(ev.flags, server.explosion_position(ev), radius))
+    } else if ev.kind == server.CH0_EV_FLAG_CAPTURED || ev.kind == server.CH0_EV_FLAG_LOST {
+        audio_event_push(mut s.audio, EvFlagState(ev.kind == server.CH0_EV_FLAG_CAPTURED,
+            (ev.flags & 15u8) == s.hud.vm.local_team, int.truncate(ev.param_a)))
+    } else if ev.actor_id == s.client_id && (ev.kind == server.CH0_EV_HIT_DAMAGE || ev.kind ==
+        server.CH0_EV_KILL || ev.kind == server.CH0_EV_DOWNED) {
+        audio_event_push(mut s.audio, EvHitConfirm((ev.flags & 16u8) != 0u8, ev.kind ==
+            server.CH0_EV_KILL, ev.kind == server.CH0_EV_DOWNED))
+    }
+}

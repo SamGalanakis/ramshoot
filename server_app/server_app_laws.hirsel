@@ -46,3 +46,248 @@ fn law_server_app_finite_run(network: Net, clk: Clock, rnd: Random, tasks: Tasks
         1000000000u64 && tick_deadline(0u64, 61u64, 60u64) == 1016666666u64)
     Ok(())
 }
+
+type LawHttpReply {
+    status: u16,
+    headers: String,
+    body: String,
+}
+
+fn loopback_http(network: Net, clk: Clock, addr: Addr, method: String, path: String,
+    data: String) -> Result[LawHttpReply, String] waits {
+    let mut request = string.from(method)
+    string.push(mut request, " ")
+    string.push(mut request, path)
+    string.push(mut request, " HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n")
+    if method == "POST" {
+        string.push(mut request, "Content-Type: application/json\r\nContent-Length: ")
+        string.push_u64(mut request, string.byte_len(data))
+        string.push(mut request, "\r\n")
+    }
+    string.push(mut request, "\r\n")
+    string.push(mut request, data)
+    let deadline = At(clk, host.mono_ns(clk) + 5000000000u64)
+    let Ok(take sock) = host.connect(network, addr, deadline) else {
+        return Error("loopback HTTP connect failed")
+    }
+    let (take reader, take writer) = net.split(take sock)
+    let mut input = take reader
+    let mut output = take writer
+    let request_bytes = string.as_bytes(request)
+    let mut offset = 0u64
+    while offset < list.len(request_bytes) {
+        let Ok(n) = host.send_pair(mut output,
+            list.slice(request_bytes, offset, list.len(request_bytes)), b"", deadline) else {
+            return Error("loopback HTTP send failed")
+        }
+        if n == 0u64 {
+            return Error("loopback HTTP connection closed while writing")
+        }
+        offset += n
+    }
+    let mut buf: Bytes = list.with_capacity(32768u64)
+    loop {
+        let Ok(n) = host.recv_bounded(mut input, mut buf, 32768u64, deadline) else {
+            return Error("loopback HTTP read failed")
+        }
+        if n == 0u64 {
+            break
+        }
+        if list.len(buf) >= 32768u64 {
+            return Error("loopback HTTP response too large")
+        }
+    }
+    let text = result.unwrap(string.from_utf8(take buf))
+    let Some((headers, content)) = std.string.split_once(text, "\r\n\r\n") else {
+        return Error("loopback HTTP response had no headers")
+    }
+    if !std.string.starts_with(headers, "HTTP/1.1 ") || string.byte_len(headers) < 12u64 {
+        return Error("loopback HTTP response status line was invalid")
+    }
+    let status: u16 = result.unwrap(int.parse(string.slice(headers, 9u64, 12u64)))
+    Ok(LawHttpReply(status: status, headers: clone(headers), body: clone(content)))
+}
+
+fn law_http_start(network: Net, clk: Clock, rnd: Random, tasks: Tasks, err: Stderr, key: Bytes) ->
+    Result[StatusHttp, String] waits {
+    let opts = result.unwrap(parse_options(["--region", "fra", "--release-base-url",
+        "https://downloads.example.test/ramshoot/latest/"]))
+    let initial = server.MatchStatus(tick: 410u32, humans: 3u16, bots: 64u16, carves: 0u64,
+        tickets_a: 942i32, tickets_b: 878i32)
+    start_status_http(network, clk, rnd, tasks, err, std.net.localhost(0u16), opts,
+        "ramshoot.hirsel.ai:27015", initial, key)
+}
+
+fn law_has(value: String, needle: String) -> bool {
+    std.string.find(value, 0u64, needle) != None
+}
+
+fn law_text(fields: LobbyFields, name: String) -> String {
+    result.unwrap(required_field(fields, name, read_json_string))
+}
+
+fn law_number(fields: LobbyFields, name: String) -> u64 {
+    result.unwrap(required_field(fields, name, std.json.read_u64))
+}
+
+fn law_verify_ticket(wire: LobbyFields, key: Bytes, squad: u64, player: String) {
+    let mac = law_text(wire, "mac_hex")
+    let mut raw: Bytes = list.with_capacity(32u64)
+    assert(std.hex.decode(mut raw, string.as_bytes(mac)) && list.len(raw) == 32u64)
+    let mut mac_bytes: Inline[u8, 32] = [0u8; 32]
+    for i in 0u64 .. 32u64 {
+        mac_bytes[i] = raw[i]
+    }
+    let ticket = fleet_control.JoinTicket(match_id: law_number(wire, "match_id"),
+        squad_id: law_number(wire, "squad_id"), player_id: law_text(wire, "player_id"),
+        issued_ms: law_number(wire, "issued_ms"), expires_ms: law_number(wire, "expires_ms"),
+        mac: mac_bytes)
+    assert(ticket.squad_id == squad && ticket.player_id == player && ticket.expires_ms -
+        ticket.issued_ms == 30000u64)
+    assert(fleet_control.verify_join_ticket(key, clone(ticket), 1u64, ticket.issued_ms))
+    assert(!fleet_control.verify_join_ticket(key, clone(ticket), 1u64, ticket.expires_ms + 1u64))
+}
+
+@test
+fn law_poster_and_lobby_list_on_loopback(network: Net, clk: Clock, rnd: Random, tasks: Tasks,
+    err: Stderr) -> Result[(), String] waits {
+    let key = b"ramshoot-http-law-fixture-key"
+    let http = law_http_start(network, clk, rnd, tasks, err, key)?
+    let ready = loopback_http(network, clk, http.addr, "GET", "/readyz", "")?
+    assert(ready.status == 200u16)
+    if let Ok(()) = channel.try_receive(http.activity) {
+        return Error("readiness extended idle")
+    }
+    let health = loopback_http(network, clk, http.addr, "GET", "/healthz", "")?
+    assert(health.status == 200u16)
+    result.unwrap(channel.try_receive(http.activity))
+    let home = loopback_http(network, clk, http.addr, "GET", "/", "")?
+    assert(home.status == 200u16 && law_has(home.headers, "text/html") && law_has(home.body,
+        "Download for Linux x86-64") && law_has(home.body,
+        "https://downloads.example.test/ramshoot/latest/SHA256SUMS.txt") && law_has(home.body,
+        "fetch('/status.json'"))
+    result.unwrap(channel.try_receive(http.activity))
+    let status = loopback_http(network, clk, http.addr, "GET", "/status.json", "")?
+    let live = result.unwrap(lobby_fields(status.body))
+    assert(status.status == 200u16 && law_number(live, "humans") == 3u64 && law_number(live,
+        "tickets_a") == 942u64)
+    result.unwrap(channel.try_receive(http.activity))
+    let servers = loopback_http(network, clk, http.addr, "GET", "/api/v1/servers", "")?
+    assert(servers.status == 200u16 && law_has(servers.body, "\"map\":\"SWISS WORKS\"") && law_has(
+        servers.body, "\"players\":67") && law_has(servers.body, "\"bots\":64") && law_has(
+        servers.body, "\"tick_hz\":120") && law_has(servers.body, "\"accepting\":true"))
+    result.unwrap(channel.try_receive(http.activity))
+    let response = loopback_http(network, clk, http.addr, "POST", "/api/v1/tickets",
+        "{\"match_id\":1,\"player_id\":\"quick\"}")?
+    assert(response.status == 200u16)
+    law_verify_ticket(result.unwrap(lobby_fields(response.body)), key, 0u64, "quick")
+    stop_status_http(take http)
+    Ok(())
+}
+
+fn law_squad_api_path(code: String, suffix: String) -> String {
+    let mut path = string.from("/api/v1/squads/")
+    string.push(mut path, code)
+    string.push(mut path, suffix)
+    take path
+}
+
+fn law_member_json(id_key: String, player: String, token: String, tail: String) -> String {
+    let mut data = string.from("{")
+    json_text(mut data, id_key, player)
+    string.push(mut data, ",")
+    json_text(mut data, "member_token", token)
+    string.push(mut data, tail)
+    string.push(mut data, "}")
+    take data
+}
+
+@test
+fn law_eight_member_deploy_and_lazy_tickets_on_loopback(network: Net, clk: Clock, rnd: Random,
+    tasks: Tasks, err: Stderr) -> Result[(), String] waits {
+    let key = b"ramshoot-http-squad-fixture-key"
+    let http = law_http_start(network, clk, rnd, tasks, err, key)?
+    let create = loopback_http(network, clk, http.addr, "POST", "/api/v1/squads",
+        "{\"leader_id\":\"lead\",\"class_id\":2,\"weapon_id\":2,\"zone\":\"fra\"}")?
+    assert(create.status == 200u16)
+    let first = result.unwrap(lobby_fields(create.body))
+    let id = law_number(first, "squad_id")
+    let invite = law_text(first, "invite_code")
+    assert(fleet_control.normalize_invite_code(invite) == Some(clone(invite)))
+    let leader_token = law_text(first, "member_token")
+    let mut roster: List[(String, String)] = [("lead", clone(leader_token))]
+    for i in 1u64 ..= 8u64 {
+        let mut player = string.from("mate")
+        string.push_u64(mut player, i)
+        let mut body = string.from("{\"class_id\":1,\"weapon_id\":1,")
+        json_text(mut body, "player_id", player)
+        string.push(mut body, ",")
+        json_text(mut body, "invite_code", invite)
+        string.push(mut body, "}")
+        let joined = loopback_http(network, clk, http.addr, "POST", "/api/v1/squads/join", body)?
+        if i == 8u64 {
+            assert(joined.status == 409u16 && law_has(joined.body, "SquadFull"))
+        } else {
+            assert(joined.status == 200u16)
+            let fields = result.unwrap(lobby_fields(joined.body))
+            assert(law_number(fields, "squad_id") == id)
+            list.push(mut roster, (take player, law_text(fields, "member_token")))
+        }
+    }
+    let mut mint_tail = string.from(",\"match_id\":1,")
+    json_number(mut mint_tail, "squad_id", id)
+    let mint_before = loopback_http(network, clk, http.addr, "POST", "/api/v1/tickets",
+        law_member_json("player_id", "lead", leader_token, mint_tail))?
+    assert(mint_before.status == 409u16)
+    let ready = loopback_http(network, clk, http.addr, "POST", law_squad_api_path(invite, ""),
+        law_member_json("player_id", "mate1", roster[1u64].1,
+        ",\"ready\":true,\"class_id\":1,\"weapon_id\":1"))?
+    assert(ready.status == 200u16 && law_has(ready.body, "\"ready_mask\":2"))
+    let deploy_path = law_squad_api_path(invite, "/deploy")
+    let forged = loopback_http(network, clk, http.addr, "POST", deploy_path,
+        law_member_json("leader_id", "lead", roster[1u64].1, ",\"match_id\":1,\"team\":2"))?
+    assert(forged.status == 403u16)
+    let deployed = loopback_http(network, clk, http.addr, "POST", deploy_path,
+        law_member_json("leader_id", "lead", leader_token, ",\"match_id\":1,\"team\":2"))?
+    assert(deployed.status == 200u16 && law_has(deployed.body, "\"pull_state\":\"pulling\"") &&
+        law_has(deployed.body, "\"deploy_order\":{\"epoch\":1"))
+    let deploy_fields = result.unwrap(lobby_fields(deployed.body))
+    let immediate = option.unwrap(map.get(deploy_fields, "ticket"))
+    law_verify_ticket(result.unwrap(lobby_fields(immediate)), key, id, "lead")
+    let read = loopback_http(network, clk, http.addr, "GET", law_squad_api_path(invite, ""), "")?
+    assert(read.status == 200u16 && !law_has(read.body, "\"member_token\"") && !law_has(read.body,
+        "\"mac_hex\""))
+    let mut query = string.from("?since_ver=")
+    string.push_u64(mut query, law_number(result.unwrap(lobby_fields(read.body)), "version"))
+    let unchanged = loopback_http(network, clk, http.addr, "GET", law_squad_api_path(invite, query),
+        "")?
+    assert(unchanged.status == 304u16 && unchanged.body == "")
+    for (player, token) in roster {
+        let response = loopback_http(network, clk, http.addr, "POST", "/api/v1/tickets",
+            law_member_json("player_id", player, token, mint_tail))?
+        assert(response.status == 200u16)
+        let minted = result.unwrap(lobby_fields(response.body))
+        assert(law_number(minted, "team") == 2u64)
+        law_verify_ticket(minted, key, id, player)
+    }
+    let leaving = loopback_http(network, clk, http.addr, "POST",
+        law_squad_api_path(invite, "/leave"),
+        law_member_json("player_id", "lead", leader_token, ""))?
+    assert(leaving.status == 200u16)
+    let promoted = loopback_http(network, clk, http.addr, "GET", law_squad_api_path(invite, ""),
+        "")?
+    assert(promoted.status == 200u16 && law_has(promoted.body, "\"leader_id\":\"mate1\"") &&
+        law_has(promoted.body, "\"ready_mask\":1"))
+    let kick_path = law_squad_api_path(invite, "/kick")
+    let forbidden = loopback_http(network, clk, http.addr, "POST", kick_path,
+        law_member_json("leader_id", "mate3", roster[3u64].1, ",\"player_id\":\"mate2\""))?
+    assert(forbidden.status == 403u16)
+    let kicked = loopback_http(network, clk, http.addr, "POST", kick_path,
+        law_member_json("leader_id", "mate1", roster[1u64].1, ",\"player_id\":\"mate2\""))?
+    assert(kicked.status == 200u16)
+    let mint_after_kick = loopback_http(network, clk, http.addr, "POST", "/api/v1/tickets",
+        law_member_json("player_id", "mate2", roster[2u64].1, mint_tail))?
+    assert(mint_after_kick.status == 403u16)
+    stop_status_http(take http)
+    Ok(())
+}

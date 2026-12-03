@@ -64,6 +64,11 @@ pub type ClientSession {
     iv: InterpView,
     hud: HudModel,
     voip: VoipHookState,
+    audio: AudioEventRing,
+    local_audio_motion: AudioMotion,
+    remote_audio_motion: Inline[AudioMotion, 254],
+    remote_reloading: Inline[bool, 254],
+    deploy_seq: u8,
     next_carve_block: u16,
     stats: SessionStats,
     tx_meta: List[UdpTx],
@@ -106,6 +111,16 @@ fn copy_packet(src: Bytes, at: u64, len: u64, mut out: Bytes) {
     for i in 0u64 .. len {
         let _ = list.push_within(mut out, src[at + i])
     }
+}
+
+pub fn begin_deploy_connection(network: Net, server_addr: Addr,
+    take ticket: fleet_control.JoinTicket, client_nonce: u64, desired_team: u8,
+    desired_class: u8) -> Result[PendingConnection, String] waits {
+    if desired_class >= game_rules.CLASS_COUNT {
+        return Error("deploy connection requires a valid class")
+    }
+    begin_connection(network, server_addr, take ticket, client_nonce, desired_team, desired_class |
+        server.CONNECT_DEPLOY_SELECT)
 }
 
 // Opens a client socket and sends the padded PKT_CHALLENGE_REQ.
@@ -259,6 +274,11 @@ pub fn finish_connection(take pc: PendingConnection, tick_hz: u32) -> Result[Cli
         iv: new_interp_view(),
         hud: take hud,
         voip: new_voip_hook_state(response.client_id),
+        audio: new_audio_event_ring(),
+        local_audio_motion: empty_audio_motion(),
+        remote_audio_motion: [empty_audio_motion(); 254],
+        remote_reloading: [false; 254],
+        deploy_seq: 0u8,
         next_carve_block: 1u16,
         stats: SessionStats(inputs_sent: 0u64, snapshots: 0u64, voip_sent: 0u64,
             voip_received: 0u64, non_snapshot_packets: 0u64, open_failures: 0u64,
@@ -319,6 +339,27 @@ pub fn session_flush_voip(mut s: ClientSession) -> Result[u64, String] waits {
     Ok(sent)
 }
 
+pub fn session_send_loadout(mut s: ClientSession, request: server.LoadoutRequest) -> Result[(),
+    String] waits {
+    if !server.encode_loadout_request(mut s.voip_tx_plain, request) {
+        return Error("loadout request exceeds packet buffer")
+    }
+    let counter = s.net.next_send_seq
+    s.net.next_send_seq += 1u64
+    let hdr = netcode.types.PacketOuterHeader(pkt_type: server.PKT_LOADOUT_REQ, conn_id: s.conn_id,
+        pkt_seq: int.truncate(counter))
+    let Ok(_) = netcode.wire.seal_packet(mut s.sealer, hdr, counter,
+        server.SERVER_MAX_DATAGRAM_BYTES, s.voip_tx_plain, s.empty_extra,
+        mut s.voip_tx_sealed) else {
+        return Error("seal_packet failed for PKT_LOADOUT_REQ")
+    }
+    send_datagram(mut s.sock, s.server_addr, s.voip_tx_sealed, mut s.tx_meta)
+}
+
+pub fn session_next_audio_event(mut s: ClientSession) -> Option[AudioEvent] noalloc {
+    audio_event_pop(mut s.audio)
+}
+
 fn step_session_input(mut net: netcode.transport.NetClient, mut predictor: MovementPredictor,
     replica: VoxelReplica, now_ns: u64, raw_cmd: netcode.types.InputCmd, off: u8, frac: u8) ->
     Result[(u32, netcode.types.InputCmd, PredictedFrame), String] {
@@ -340,8 +381,14 @@ pub fn session_send_input(mut s: ClientSession, clk: Clock, raw_cmd: netcode.typ
     Result[netcode.types.InputCmd, String] waits {
     let now_ns = host.mono_ns(clk)
     let (off, frac) = interp_report_offset(s.iv)
+    let previous = s.predictor.current
     let (seq, cmd, frame) = step_session_input(mut s.net, mut s.predictor, s.replica, now_ns,
         raw_cmd, off, frac)?
+    if let Error(_) = bound bytes 0 {
+        audio_local_input(mut s, previous, frame)
+    } {
+        s.stats.bound_refusals += 1u64
+    }
     s.hud.local_yaw_q16 = cmd.yaw_q16
     hud_apply_weapon(mut s.hud, frame.weapon)
     hud_tick(mut s.hud)
@@ -384,6 +431,7 @@ fn handle_snapshot(mut s: ClientSession, pkt_seq: u32, now_ns: u64) -> Result[()
             s.stats.clock_hard_snaps += 1u64
         },
     }
+    let newest = !s.clock_est.valid || snap_hdr.server_tick > s.clock_est.newest_tick
     clock_estimate_on_snapshot(mut s.clock_est, snap_hdr.server_tick, now_ns)
     if s.net.ch1_completed > prior_blocks && s.net.reassembler.active_block_id ==
         s.next_carve_block {
@@ -401,10 +449,35 @@ fn handle_snapshot(mut s: ClientSession, pkt_seq: u32, now_ns: u64) -> Result[()
             let removed = replica_apply_carve(mut s.replica, cmd)
             s.stats.carves_applied += 1u64
             s.stats.carved_voxels += int.widen(removed)
+            if removed != 0u32 {
+                if let Error(_) = bound bytes 0 {
+                    let pos = conquest_map.voxel_to_meters(int.widen(cmd.x), int.widen(cmd.y),
+                        int.widen(cmd.z))
+                    audio_event_push(mut s.audio, EvVoxelCollapse(pos, removed))
+                } {
+                    s.stats.bound_refusals += 1u64
+                }
+            }
         }
         s.next_carve_block = int.wrapping_add(s.next_carve_block, 1u16)
     }
     // Own-player reconciliation (allocation-free, strictly under `bound bytes 0`).
+    if newest && auth_own.teleport_seq != s.deploy_seq {
+        s.deploy_seq = auth_own.teleport_seq
+        let (_, _, _, _, _, class_id, _, _) = server.unpack_own_stance_flags(auth_own.stance_flags)
+        weapon_predictor_deploy(mut s.predictor.weapon, class_id, (auth_own.stance_flags &
+            server.OWN_LOADOUT_DMR) != 0u16)
+        s.predictor.current.weapon = weapon_predictor_row(s.predictor.weapon)
+        predictor_seed(mut s.predictor, auth_own, s.net.client_tick)
+        s.local_audio_motion = empty_audio_motion()
+    }
+    if newest {
+        if let Error(_) = bound bytes 0 {
+            audio_remote_snapshot(mut s, snap_hdr.server_tick)
+        } {
+            s.stats.bound_refusals += 1u64
+        }
+    }
     let rec = reconcile_bounded(mut s.predictor, s.replica.map.world, auth_own, s.net.client_tick)
     match rec {
         Ok(_) => {},
@@ -418,6 +491,11 @@ fn handle_snapshot(mut s: ClientSession, pkt_seq: u32, now_ns: u64) -> Result[()
             if id < MAX_REMOTE_ENTITIES {
                 s.net.remotes[id] = netcode.predict.empty_remote_interp_buffer()
             }
+        }
+        if let Error(_) = bound bytes 0 {
+            audio_control_event(mut s, ev)
+        } {
+            s.stats.bound_refusals += 1u64
         }
         hud_apply_control_event(mut s.hud, ev)
         s.stats.ch0_events += 1u64

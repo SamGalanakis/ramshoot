@@ -115,7 +115,7 @@ fn dial_squad_room(tasks: Tasks, net: Net, clock: Clock, random: Random, address
     result.unwrap(std.codec.encode(std.codec.of_u64(), mut arg, squad_id))
     let cred: runner.credential.Credential = Anonymous
     // Entry registration order in squad_register:
-    // 0:create_squad, 1:join_squad, 2:set_ready, 3:assign_match, 4:watch_squads, 5:squad_room_admit
+    // 0:create_squad, 1:join_squad_by_code, 2:set_ready, 3:deploy_squad, 4:watch_squads, 5:squad_room_admit
     runner.room_client.Dial(tasks: tasks, budget: client_budget(), net: net, address: address,
         clock: clock, random: random, keys: take keys, credential: take cred,
         socket: std.wsock.defaults(std.http_origin.native_origin()), entry: 5u32, arg: take arg,
@@ -131,42 +131,57 @@ fn law_squad_place_store_and_room(clock: Clock, random: Random, tasks: Tasks, ne
     let slots = result.unwrap(runner.table_slot("squads", code.describe(squad_table_slot)))
     let sub = result.unwrap(runner.fixture.subscribe(mut client,
         runner.fixture.query_entry(code.describe(watch_squads), take slots), (), 5000u64))
+    let alice_token = b"fixture-alice-01"
+    let bob_token = b"fixture-bob---01"
+    let alice = SquadMember(player_id: "alice", class_id: 0u8, weapon_id: 0u8,
+        token_hash: std.sha256.hash(alice_token))
+    let bob = SquadMember(player_id: "bob", class_id: 1u8, weapon_id: 1u8,
+        token_hash: std.sha256.hash(bob_token))
     let c_res = result.unwrap(runner.fixture.call(mut client,
-        runner.fixture.transact_entry(code.describe(create_squad)),
-        CreateSquadReq(squad_id: 42u64, leader_id: "alice", zone: "eu-central"), 5000u32))
+        runner.fixture.transact_entry(code.describe(create_squad)), CreateSquadReq(squad_id: 42u64,
+        zone: "eu-central", member: alice, invite_seeds: [0u32, 1u32, 2u32, 3u32], now_ms: 1000u64),
+        5000u32))
     let runner.fixture.Replied(answer: take ac, ..) = take c_res
     let Returned(Ok(_)) = take ac else {
         return Error("create_squad failed")
     }
     let j_res = result.unwrap(runner.fixture.call(mut client,
-        runner.fixture.transact_entry(code.describe(join_squad)),
-        JoinSquadReq(squad_id: 42u64, player_id: "bob", role: 1u8), 5000u32))
+        runner.fixture.transact_entry(code.describe(join_squad_by_code)),
+        JoinByCodeReq(invite_code: "22 - 222 2", member: clone(bob), now_ms: 2000u64), 5000u32))
     let runner.fixture.Replied(answer: take aj, ..) = take j_res
     let Returned(Ok(_)) = take aj else {
         return Error("join_squad failed")
     }
+    let expired = result.unwrap(runner.fixture.call(mut client,
+        runner.fixture.transact_entry(code.describe(join_squad_by_code)),
+        JoinByCodeReq(invite_code: "222-222", member: bob, now_ms: 1000u64 + INVITE_TTL_MS),
+        5000u32))
+    let runner.fixture.Replied(answer: take expiry, ..) = take expired
+    require(match take expiry {
+        Returned(Error(NotFound)) => true,
+        _ => false,
+    }, "invite must expire at the TTL boundary")?
+    let alice_access = MemberAccess(squad_id: 42u64, player_id: "alice", token: take alice_token)
     let r_res = result.unwrap(runner.fixture.call(mut client,
         runner.fixture.transact_entry(code.describe(set_ready)),
-        SetReadyReq(squad_id: 42u64, player_id: "alice", ready: true), 5000u32))
+        SetReadyReq(member: clone(alice_access), ready: true), 5000u32))
     let runner.fixture.Replied(answer: take ar, ..) = take r_res
     let Returned(Ok(_)) = take ar else {
         return Error("set_ready failed")
     }
-    let ticket = sign_join_ticket(directory_signing_key(), 101u64, 42u64, "alice", 3000u64,
-        DIRECTORY_TICKET_TTL_MS)
     let a_res = result.unwrap(runner.fixture.call(mut client,
-        runner.fixture.transact_entry(code.describe(assign_match)),
-        AssignMatchReq(squad_id: 42u64, match_id: 101u64, ticket: take ticket), 5000u32))
+        runner.fixture.transact_entry(code.describe(deploy_squad)),
+        DeployReq(leader: alice_access, match_id: 101u64, team: 2u8), 5000u32))
     let runner.fixture.Replied(answer: take aa, version: v_final) = take a_res
     let Returned(Ok(_)) = take aa else {
-        return Error("assign_match failed")
+        return Error("deploy_squad failed")
     }
     let seen = result.unwrap(runner.fixture.seen_at(mut client, sub, v_final, 5000u64))
     require(list.len(seen.rows) == 1u64, "watch_squads did not deliver squad 42")?
     let raw_row: Bytes = option.unwrap(clone(seen.rows[0].value))
     let rec: SquadRecord = result.unwrap(std.codec.decode(std.codec.of(), raw_row))
     require(
-        list.len(rec.members) == 2u64 && rec.members[0].ready && rec.assigned_match == Some(101u64),
+        list.len(rec.members) == 2u64 && rec.ready_mask == 1u8 && rec.assigned_match == Some(101u64),
         "persisted squad state did not match committed transactions")?
     // Join two real peers into Squad 42's ephemeral runner.room and exchange SquadSignal messages!
     let mut room_a: runner.room_client.Room[SquadSignal] = result.unwrap(
@@ -221,5 +236,22 @@ fn law_squad_place_store_and_room(clock: Clock, random: Random, tasks: Tasks, ne
     let _ = runner.room_client.leave(take room_b)
     runner.fixture.close(take client)
     let _ = result.unwrap(runner.fixture.end(take fx, 5000u64))
+    Ok(())
+}
+
+@test
+fn law_invite_alphabet() -> Result[(), String] {
+    assert(string.byte_len(INVITE_ALPHABET) == 30u64)
+    let mut codes: Map[String, bool] = map.new()
+    for i in 0u32 .. 30u32 {
+        let code = encode_invite_code(i)
+        assert(normalize_invite_code(code) == Some(clone(code)))
+        assert(map.get(codes, code) == None)
+        let _ = map.insert(mut codes, take code, true)
+    }
+    assert(normalize_invite_code(" wrk - 4a9 ") == Some("WRK-4A9"))
+    for bad in ["WRK-0A9", "WRK-OA9", "WRK-1A9", "WRK-IA9", "WRK-4A", "WRK-4A99", "WRK-4Ä9"] {
+        assert(normalize_invite_code(bad) == None)
+    }
     Ok(())
 }

@@ -46,6 +46,120 @@ pub const CH1_CARVES_PER_BLOCK: u64 = 8u64
 // Encrypted opaque VoIP datagram packet type (AEAD-sealed via peer Sealer/Opener).
 pub const PKT_VOIP: u8 = 8u8
 
+pub const PKT_PING_REQ: u8 = 9u8
+
+pub const PKT_PING_RESP: u8 = 10u8
+
+pub const PKT_LOADOUT_REQ: u8 = 11u8
+
+pub const PING_WIRE_BYTES: u64 = 16u64
+
+const PING_MAGIC: u16 = 0x5253u16
+
+pub const LOADOUT_WIRE_BYTES: u64 = 8u64
+
+pub const CONNECT_DEPLOY_SELECT: u8 = 128u8
+
+pub const SPAWN_HQ: u8 = 0u8
+
+pub const SPAWN_FLAG: u8 = 1u8
+
+pub const SPAWN_SQUADMATE: u8 = 2u8
+
+pub const LOADOUT_VOLUNTARY_REDEPLOY: u8 = 1u8
+
+pub type PingResponse {
+    accepting: bool,
+    echo_ts_us: u64,
+    players: u16,
+    tick_hz: u16,
+}
+
+pub type LoadoutRequest {
+    class_id: u8,
+    primary_weapon_id: u8,
+    spawn_kind: u8,
+    spawn_target_id: u16,
+    flags: u8,
+}
+
+pub fn encode_ping_request(mut out: Bytes, client_ts_us: u64) -> bool {
+    list.clear(mut out)
+    if list.capacity(out) < PING_WIRE_BYTES {
+        return false
+    }
+    assert(list.push_within(mut out, PKT_PING_REQ))
+    assert(list.push_within(mut out, 0u8))
+    push_u16_le(mut out, PING_MAGIC)
+    push_u64_le(mut out, client_ts_us)
+    push_u32_le(mut out, 0u32)
+    true
+}
+
+pub fn decode_ping_request(data: Bytes) -> Option[u64] noalloc {
+    if list.len(data) != PING_WIRE_BYTES || data[0] != PKT_PING_REQ || data[1] != 0u8 ||
+        read_u16_le(data, 2u64) != PING_MAGIC || read_u32_le(data, 12u64) != 0u32 {
+        return None
+    }
+    Some(read_u64_le(data, 4u64))
+}
+
+pub fn encode_ping_response(mut out: Bytes, response: PingResponse) -> bool {
+    list.clear(mut out)
+    if list.capacity(out) < PING_WIRE_BYTES {
+        return false
+    }
+    assert(list.push_within(mut out, PKT_PING_RESP))
+    assert(list.push_within(mut out, if response.accepting {
+        1u8
+    } else {
+        0u8
+    }))
+    push_u16_le(mut out, PING_MAGIC)
+    push_u64_le(mut out, response.echo_ts_us)
+    push_u16_le(mut out, response.players)
+    push_u16_le(mut out, response.tick_hz)
+    true
+}
+
+pub fn decode_ping_response(data: Bytes) -> Option[PingResponse] noalloc {
+    if list.len(data) != PING_WIRE_BYTES || data[0] != PKT_PING_RESP || data[1] > 1u8 ||
+        read_u16_le(data, 2u64) != PING_MAGIC {
+        return None
+    }
+    Some(PingResponse(accepting: data[1] == 1u8, echo_ts_us: read_u64_le(data, 4u64),
+        players: read_u16_le(data, 12u64), tick_hz: read_u16_le(data, 14u64)))
+}
+
+pub fn encode_loadout_request(mut out: Bytes, req: LoadoutRequest) -> bool {
+    list.clear(mut out)
+    if list.capacity(out) < LOADOUT_WIRE_BYTES {
+        return false
+    }
+    assert(list.push_within(mut out, req.class_id))
+    assert(list.push_within(mut out, req.primary_weapon_id))
+    assert(list.push_within(mut out, req.spawn_kind))
+    push_u16_le(mut out, req.spawn_target_id)
+    assert(list.push_within(mut out, req.flags))
+    push_u16_le(mut out, 0u16)
+    true
+}
+
+pub fn valid_primary_loadout(class_id: u8, weapon_id: u8) -> bool {
+    class_id < game_rules.CLASS_COUNT && (weapon_id == game_rules.class_spec(
+        class_id).primary_weapon || (class_id == game_rules.CLASS_RECON && weapon_id ==
+        game_rules.WPN_DMR))
+}
+
+pub fn decode_loadout_request(data: Bytes) -> Option[LoadoutRequest] noalloc {
+    if list.len(data) != LOADOUT_WIRE_BYTES || data[5] > LOADOUT_VOLUNTARY_REDEPLOY || read_u16_le(
+        data, 6u64) != 0u16 {
+        return None
+    }
+    Some(LoadoutRequest(class_id: data[0], primary_weapon_id: data[1], spawn_kind: data[2],
+        spawn_target_id: read_u16_le(data, 3u64), flags: data[5]))
+}
+
 pub const VOIP_MAX_PAYLOAD_BYTES: u64 = 160u64
 
 pub const VOIP_WIRE_HEADER_BYTES: u64 = 7u64
@@ -84,6 +198,8 @@ pub const CH0_EV_FLAG_CAPTURED: u8 = 3u8
 pub const CH0_EV_FLAG_LOST: u8 = 4u8
 
 pub const CH0_EV_EXPLOSION: u8 = 7u8
+
+pub const EXPLOSION_TANK_HE: u8 = vehicles.WPN_TANK_HE
 
 pub const CH0_EV_HIT_DAMAGE: u8 = 8u8
 
@@ -225,7 +341,14 @@ pub fn unpack_player_ash(ash: u16) -> (u8, u8, u8, u8, u8) noalloc {
     (hp, stance, life_state, team, class_id)
 }
 
-pub fn pack_player_event_meta(fired: bool, squad_id: u8, bleeding: bool) -> u16 noalloc {
+pub const PLAYER_EVENT_RELOADING: u16 = 8192u16
+
+pub const PLAYER_EVENT_GROUNDED: u16 = 16384u16
+
+pub const OWN_LOADOUT_DMR: u16 = 32768u16
+
+pub fn pack_player_event_meta(fired: bool, squad_id: u8, bleeding: bool, weapon_id: u8) ->
+    u16 noalloc {
     let f_bit: u16 = if fired {
         1u16
     } else {
@@ -241,10 +364,11 @@ pub fn pack_player_event_meta(fired: bool, squad_id: u8, bleeding: bool) -> u16 
     } else {
         0u16
     }
-    f_bit | (sq << 1u16) | b_bit
+    let weapon: u16 = int.widen(weapon_id & 15u8)
+    f_bit | (sq << 1u16) | b_bit | (weapon << 9u16)
 }
 
-pub fn unpack_player_event_meta(ev: u16) -> (bool, u8, bool) noalloc {
+pub fn unpack_player_event_meta(ev: u16) -> (bool, u8, bool, u8) noalloc {
     let fired = (ev & 1u16) != 0u16
     let sq_raw: u8 = int.truncate((ev >> 1u16) & 127u16)
     let squad_id = if sq_raw == 127u8 {
@@ -253,7 +377,7 @@ pub fn unpack_player_event_meta(ev: u16) -> (bool, u8, bool) noalloc {
         sq_raw
     }
     let bleeding = (ev & 256u16) != 0u16
-    (fired, squad_id, bleeding)
+    (fired, squad_id, bleeding, int.truncate((ev >> 9u16) & 15u16))
 }
 
 pub fn pack_own_stance_flags(
@@ -766,6 +890,29 @@ pub fn decode_voxel_carve_cmd(buf: Inline[u8, 4096], total_bytes: u32, at: u64) 
         z: int.truncate(zu),
         seq: seq,
     ))
+}
+
+pub fn explosion_event(seq: u16, actor: u16, weapon_id: u8, pos: math3d.Vec3) ->
+    netcode.types.ControlEvent {
+    let x = conquest_map.meters_to_voxel_floor(pos.x)
+    let y = conquest_map.meters_to_voxel_floor(pos.y)
+    let z = conquest_map.meters_to_voxel_floor(pos.z)
+    let x16: u16 = int.truncate(x)
+    let xu: u32 = int.widen(x16)
+    let y16: u16 = int.truncate(y)
+    let yu: u32 = int.widen(y16)
+    let z16: u16 = int.truncate(z)
+    let zu: u32 = int.widen(z16)
+    netcode.types.ControlEvent(seq: seq, kind: CH0_EV_EXPLOSION, flags: weapon_id, actor_id: actor,
+        target_id: 0u16, param_a: xu | (yu << 16u32), param_b: zu)
+}
+
+pub fn explosion_position(ev: netcode.types.ControlEvent) -> math3d.Vec3 {
+    let x: i16 = int.truncate(ev.param_a)
+    let y: i16 = int.truncate(ev.param_a >> 16u32)
+    let z: i16 = int.truncate(ev.param_b)
+    math3d.vec3.add(conquest_map.voxel_to_meters(int.widen(x), int.widen(y), int.widen(z)),
+        math3d.vec3.splat(conquest_map.VOXEL_SIZE_M * 0.5f32))
 }
 
 // Translates a `game_rules.CombatEvent` into a fixed 16-byte Ch 0 `netcode.types.ControlEvent`.

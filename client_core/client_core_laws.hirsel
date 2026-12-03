@@ -658,9 +658,10 @@ fn law_5_udp_capsule_tank_collapse_squad_voice_and_conquest(clk: Clock, network:
     srv.map.layout.team_a_spawns[1].pos = math3d.vec3.new(64.0f32, 6.5f32, 53.0f32)
     srv.rules.conquest.points[2].progress = 95.0f32
     let key = fleet_control.directory_signing_key()
-    let ticket_a = fleet_control.sign_join_ticket(key, match_id, 11u64, "tank", now_ms,
+    let squad_id = 11u64
+    let ticket_a = fleet_control.sign_join_ticket(key, match_id, squad_id, "tank", now_ms,
         fleet_control.DIRECTORY_TICKET_TTL_MS)
-    let ticket_b = fleet_control.sign_join_ticket(key, match_id, 12u64, "bridge", now_ms,
+    let ticket_b = fleet_control.sign_join_ticket(key, match_id, squad_id, "bridge", now_ms,
         fleet_control.DIRECTORY_TICKET_TTL_MS)
     let mut a = connect_session(network, clk, mut srv, take ticket_a, 140011u64,
         game_rules.TEAM_A_U8, game_rules.CLASS_ENGINEER, now_ms)?
@@ -874,5 +875,30 @@ fn law_5_udp_capsule_tank_collapse_squad_voice_and_conquest(clk: Clock, network:
     close_session(take a)
     close_session(take b)
     server.close_match_server(take srv)
+    Ok(())
+}
+
+@test
+fn law_audio_ring_preserves_fifo_and_counts_overflow() -> Result[(), String] {
+    let mut ring = new_audio_event_ring()
+    let position = math3d.vec3.new(2.0f32, 1.0f32, 4.0f32)
+    let outcome = bound bytes 0 {
+        for i in 0u16 .. 70u16 {
+            audio_event_push(mut ring, EvFootstep(i, conquest_map.MAT_WOOD, position))
+        }
+        assert(ring.dropped == 6u64)
+        for i in 6u16 .. 70u16 {
+            let Some(EvFootstep(id, mat, pos)) = audio_event_pop(mut ring) else {
+                fail("missing queued footstep")
+            }
+            assert(id == i && mat == conquest_map.MAT_WOOD && float.eq(pos.z, 4.0f32))
+        }
+        if let Some(_) = audio_event_pop(mut ring) {
+            fail("audio ring did not drain")
+        }
+    }
+    if let Error(_) = outcome {
+        return Error("audio ring exceeded zero bytes")
+    }
     Ok(())
 }

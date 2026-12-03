@@ -4,6 +4,8 @@ type Options {
     http_bind: Option[Addr],
     site_region: String,
     public_endpoint: Option[String],
+    release_base_url: String,
+    udp_ipv4: String,
     tick_hz: u32,
     bots: u16,
     shards: u64,
@@ -15,7 +17,7 @@ type Options {
 }
 
 const USAGE: String =
-    "ramshoot-server [--bind IP:PORT] [--udp-buffer-bytes N] [--http-bind IP:PORT] [--region NAME] [--public-endpoint HOST:PORT] [--tick-hz 60|120] [--bots 0..253] [--shards 1..8] [--max-ticks N] [--idle-shutdown-secs N] [--seed U64] [--match-id U64] [--no-fow]\n"
+    "ramshoot-server [--bind IP:PORT] [--udp-buffer-bytes N] [--http-bind IP:PORT] [--region NAME] [--public-endpoint HOST:PORT] [--release-base-url HTTPS_URL] [--tick-hz 60|120] [--bots 0..253] [--shards 1..8] [--max-ticks N] [--idle-shutdown-secs N] [--seed U64] [--match-id U64] [--no-fow]\n"
 
 const PEER_IDLE_NS: u64 = 30000000000u64
 
@@ -47,9 +49,9 @@ fn cli_error(flag: String, message: String) -> String {
 fn parse_options(argv: List[String]) -> Result[Options, String] {
     let mut opts = Options(bind_addr: Addr(ip: net.LOCALHOST_V4, port: 27015u16),
         udp_buffer_bytes: server.DEFAULT_UDP_KERNEL_BUFFER_BYTES, http_bind: None,
-        site_region: "standalone", public_endpoint: None, tick_hz: 120u32, bots: 64u16,
-        shards: 8u64, max_ticks: 0u64, idle_shutdown_secs: 0u64, seed: 0x52414d53484f4f54u64,
-        match_id: 1u64, enable_fow: true)
+        site_region: "standalone", public_endpoint: None, release_base_url: DEFAULT_RELEASE_BASE,
+        udp_ipv4: "", tick_hz: 120u32, bots: 64u16, shards: 8u64, max_ticks: 0u64,
+        idle_shutdown_secs: 0u64, seed: 0x52414d53484f4f54u64, match_id: 1u64, enable_fow: true)
     let len = list.len(argv)
     let mut i = 0u64
     while i < len {
@@ -71,6 +73,10 @@ fn parse_options(argv: List[String]) -> Result[Options, String] {
             },
             "--http-bind" => {
                 opts.http_bind = Some(parse_endpoint(flag, raw)?)
+                continue
+            },
+            "--release-base-url" => {
+                opts.release_base_url = release_base(raw)?
                 continue
             },
             "--region" => {
@@ -190,11 +196,18 @@ fn run_server(opts: Options, network: Net, clk: Clock, rnd: Random, tasks: Tasks
     err: Stderr) -> Result[server.MatchStatus, String] waits {
     let mut entropy: Bytes = list.with_capacity(16u64)
     host.random(rnd, mut entropy)
+    let key = if opts.http_bind != None {
+        let mut secret: Bytes = list.with_capacity(32u64)
+        host.random(rnd, mut secret)
+        take secret
+    } else {
+        fleet_control.directory_signing_key()
+    }
     let config = server.MatchServerConfig(match_id: opts.match_id, seed: opts.seed,
         zone: clone(opts.site_region), tick_hz: opts.tick_hz, shards: opts.shards,
         bind_addr: opts.bind_addr, udp_buffer_bytes: opts.udp_buffer_bytes,
         cookie_k0: list.word_be(entropy, 0u64), cookie_k1: list.word_be(entropy, 8u64),
-        ticket_key: fleet_control.directory_signing_key(), enable_fow: opts.enable_fow)
+        ticket_key: clone(key), enable_fow: opts.enable_fow)
     let mut srv = match server.new_match_server(network, clk, tasks, config) {
         Ok(take opened) => take opened,
         Error(cause) => {
@@ -207,14 +220,17 @@ fn run_server(opts: Options, network: Net, clk: Clock, rnd: Random, tasks: Tasks
         server.close_match_server(take srv)
         return Error("could not populate the requested bots")
     }
+    if opts.http_bind != None {
+        server.enable_direct_playtest(mut srv)
+    }
     let heartbeat = server.build_directory_heartbeat(srv, host.wall_ms(clk))
     let http = if let Some(addr) = opts.http_bind {
         let endpoint: String = match opts.public_endpoint {
             Some(endpoint) => clone(endpoint),
             None => clone(heartbeat.endpoint),
         }
-        match start_status_http(network, clk, tasks, err, addr, opts, take endpoint,
-            server.match_status(srv)) {
+        match start_status_http(network, clk, rnd, tasks, err, addr, opts, take endpoint,
+            server.match_status(srv), key) {
             Ok(take http) => Some(take http),
             Error(message) => {
                 server.close_match_server(take srv)
@@ -237,8 +253,8 @@ fn run_server(opts: Options, network: Net, clk: Clock, rnd: Random, tasks: Tasks
     let _ = stdout.write(out, line)
     let result = run_ticks(mut srv, clk, out, opts, http)
     server.close_match_server(take srv)
-    if let Some(StatusHttp(job: take job, ..)) = take http {
-        let _ = std.task.cancel_join(take job)
+    if let Some(take service) = take http {
+        stop_status_http(take service)
     }
     result
 }
@@ -305,23 +321,41 @@ fn print_error(err: Stderr, message: String) waits {
     let _ = stderr.write(err, line)
 }
 
-pub fn main(argv: Args, network: Net, clk: Clock, rnd: Random, tasks: Tasks, out: Stdout,
-    err: Stderr) -> Result[(), Exit] waits {
+pub fn main(argv: Args, environment: Env, network: Net, clk: Clock, rnd: Random, tasks: Tasks,
+    out: Stdout, err: Stderr) -> Result[(), Exit] waits {
     if args.len(argv) == 1u64 && option.unwrap(args.get(argv, 0u64)) == "--help" {
         let _ = stdout.write(out, USAGE)
         return Ok(())
     }
-    let mut arguments: List[String] = list.with_capacity(args.len(argv))
+    let mut arguments: List[String] = list.with_capacity(args.len(argv) + 2u64)
+    if let Ok(Some(value)) = env.get(environment, "RAMSHOOT_RELEASE_URL") {
+        if string.byte_len(value) != 0u64 {
+            list.push(mut arguments, "--release-base-url")
+            list.push(mut arguments, clone(value))
+        }
+    }
     for i in 0u64 .. args.len(argv) {
         list.push(mut arguments, clone(option.unwrap(args.get(argv, i))))
     }
-    let opts = match parse_options(arguments) {
+    let mut opts = match parse_options(arguments) {
         Ok(opts) => opts,
         Error(message) => {
             print_error(err, message)
             let _ = stderr.write(err, USAGE)
             return Error(Exit(status: 2u8))
         },
+    }
+    if let Ok(Some(ip)) = env.get(environment, "RAMSHOOT_UDP_IPV4") {
+        if let Ok(V4(..)) = std.net.parse_ip(ip) {
+            opts.udp_ipv4 = clone(ip)
+        } else {
+            print_error(err, "RAMSHOOT_UDP_IPV4 requires a numeric IPv4 address")
+            return Error(Exit(status: 2u8))
+        }
+    } else if let V4(..) = opts.bind_addr.ip {
+        if opts.bind_addr.ip != result.unwrap(std.net.parse_ip("0.0.0.0")) {
+            net.push_ip(mut opts.udp_ipv4, opts.bind_addr.ip)
+        }
     }
     match run_server(opts, network, clk, rnd, tasks, out, err) {
         Ok(_) => Ok(()),

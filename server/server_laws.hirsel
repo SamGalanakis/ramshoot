@@ -867,3 +867,111 @@ fn exercise_late_join(mut srv: MatchServer, network: Net, clk: Clock, match_id: 
         mut open_plain, empty_extra)?
     Ok(())
 }
+
+fn encode_entity_for_audio(event: u16) -> Bytes {
+    let mut entity = netcode.types.empty_entity_state()
+    entity.event_seq_type = event
+    let mut writer = bitpack.writer()
+    result.unwrap(netcode.wire.write_entity_record(mut writer, SERVER_MAX_ENTITIES, 3u16,
+        netcode.types.DELTA_FULL_STATE, 0u8, entity, netcode.types.empty_entity_state()))
+    bitpack.finish(take writer)
+}
+
+@test
+fn law_weapon_metadata_keeps_entity_wire_width() -> Result[(), String] {
+    for squad in [0u8, 31u8, 32u8, 63u8, game_rules.UNASSIGNED_SQUAD] {
+        let old_bits = pack_player_event_meta(true, squad, true, 0u8)
+        let old_bytes = list.len(encode_entity_for_audio(old_bits))
+        for weapon in 0u8 .. 16u8 {
+            let new_bits = pack_player_event_meta(true, squad, true, weapon)
+            assert((new_bits & 511u16) == old_bits)
+            assert(list.len(encode_entity_for_audio(new_bits)) == old_bytes)
+            let (fired, decoded_squad, bleeding, decoded_weapon) = unpack_player_event_meta(
+                new_bits)
+            assert(fired && bleeding && decoded_squad == squad && decoded_weapon == weapon)
+        }
+    }
+    Ok(())
+}
+
+@test
+fn law_udp_ping_is_size_matched_and_stateless(clk: Clock, network: Net, tasks: Tasks) -> Result[(),
+    String] waits {
+    let mut srv = result.unwrap(
+        new_match_server(network, clk, tasks, default_test_server_cfg(4u64, 5u64, false)))
+    result.unwrap(fill_bots(mut srv, 12u16))
+    let mut sock = result.unwrap(host.udp_open(network, false, TEST_CLIENT_UDP_OPTS))
+    let mut tx: Bytes = list.with_capacity(PING_WIRE_BYTES)
+    let mut meta: List[UdpTx] = list.with_capacity(1u64)
+    let mut rx: Bytes = list.with_capacity(16u64 * 1536u64)
+    let mut packets: List[UdpPacket] = list.with_capacity(16u64)
+    let start = host.mono_ns(clk)
+    assert(encode_ping_request(mut tx, start / 1000u64))
+    let _ = send_one_udp(mut sock, srv.bound_addr, tx, mut meta)?
+    let _ = server_poll_udp(mut srv, clk, host.wall_ms(clk), 50000000u64, 1u64)
+    let data = recv_one_udp(mut sock, clk, 100000000u64, mut rx, mut packets)?
+    let Some(reply) = decode_ping_response(data) else {
+        return Error("invalid ping response")
+    }
+    assert(list.len(data) == 16u64 && list.len(tx) == 16u64 && reply.accepting &&
+        reply.echo_ts_us == start / 1000u64 && reply.players == 12u16 && reply.tick_hz == 60u16)
+    assert(host.mono_ns(clk) / 1000u64 >= reply.echo_ts_us)
+    tx[2u64] = 0u8
+    let _ = send_one_udp(mut sock, srv.bound_addr, tx, mut meta)?
+    let _ = server_poll_udp(mut srv, clk, host.wall_ms(clk), 50000000u64, 1u64)
+    if let Ok(_) = recv_one_udp(mut sock, clk, 5000000u64, mut rx, mut packets) {
+        return Error("malformed ping received a reply")
+    }
+    assert(srv.last_human_udp_ns == 0u64 && srv.active_players == srv.bot_count &&
+        srv.stats.handshakes_completed == 0u64 && srv.stats.tickets_rejected == 0u64)
+    close_match_server(take srv)
+    Ok(())
+}
+
+@test
+fn law_lobby_squad_cohesion_and_sealed_loadout(clk: Clock, network: Net, tasks: Tasks) -> Result[(),
+    String] waits {
+    let key = b"ramshoot-lobby-ticket-fixture"
+    let mut cfg = default_test_server_cfg(17u64, 49u64, false)
+    cfg.ticket_key = clone(key)
+    let mut srv = result.unwrap(new_match_server(network, clk, tasks, cfg))
+    enable_direct_playtest(mut srv)
+    result.unwrap(fill_bots(mut srv, 16u16))
+    let now = host.wall_ms(clk)
+    let alpha = fleet_control.sign_join_ticket(key, 17u64, 975u64, "alpha", now, 30000u64)
+    let bravo = fleet_control.sign_join_ticket(key, 17u64, 975u64, "bravo", now, 30000u64)
+    let a = handshake_one_client(network, clk, mut srv, take alpha, 23u64, game_rules.TEAM_B_U8,
+        game_rules.CLASS_ASSAULT, now)?
+    let mut b = handshake_one_client(network, clk, mut srv, take bravo, 24u64, game_rules.TEAM_A_U8,
+        game_rules.CLASS_MEDIC, now)?
+    let ai: u64 = int.widen(a.net_cli.client_id)
+    let bi: u64 = int.widen(b.net_cli.client_id)
+    let sid = srv.rules.combatants.squad_id[ai]
+    assert(sid >= 32u8 && sid < 64u8 && srv.lobby_squad_map[int.widen(sid)] == 975u64 &&
+        srv.rules.combatants.squad_id[bi] == sid && srv.rules.combatants.team[bi] ==
+        game_rules.TEAM_B_U8)
+    let desktop = fleet_control.sign_join_ticket(fleet_control.directory_signing_key(), 17u64,
+        975u64, "desktop", now, 30000u64)
+    let direct = handshake_one_client(network, clk, mut srv, take desktop, 975u64,
+        game_rules.TEAM_B_U8, game_rules.CLASS_ASSAULT, now)?
+    assert(srv.rules.combatants.squad_id[int.widen(direct.net_cli.client_id)] != sid)
+    let mut payload: Bytes = list.with_capacity(LOADOUT_WIRE_BYTES)
+    assert(encode_loadout_request(mut payload, LoadoutRequest(class_id: game_rules.CLASS_RECON,
+        primary_weapon_id: game_rules.WPN_DMR, spawn_kind: 0u8, spawn_target_id: 0u16, flags: 0u8)))
+    let mut metadata: List[UdpTx] = list.with_capacity(1u64)
+    let _ = send_one_udp(mut b.sock, srv.bound_addr, payload, mut metadata)?
+    let _ = server_poll_udp(mut srv, clk, now, 50000000u64, 1u64)
+    assert(srv.rules.combatants.class_id[bi] == game_rules.CLASS_MEDIC)
+    let hdr = netcode.types.PacketOuterHeader(pkt_type: PKT_LOADOUT_REQ, conn_id: b.net_cli.conn_id,
+        pkt_seq: 1u32)
+    let mut sealed: Bytes = list.with_capacity(SERVER_MAX_DATAGRAM_BYTES)
+    result.unwrap(netcode.wire.seal_packet(mut b.sealer, hdr, 1u64, SERVER_MAX_DATAGRAM_BYTES,
+        payload, [], mut sealed))
+    let _ = send_one_udp(mut b.sock, srv.bound_addr, sealed, mut metadata)?
+    let _ = server_poll_udp(mut srv, clk, now, 50000000u64, 1u64)
+    assert(srv.rules.combatants.class_id[bi] == game_rules.CLASS_RECON &&
+        srv.rules.weapons.primary_id[bi] == game_rules.WPN_DMR &&
+        srv.rules.combatants.squad_id[bi] == sid)
+    close_match_server(take srv)
+    Ok(())
+}

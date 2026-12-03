@@ -123,6 +123,7 @@ pub type MatchServer {
     match_start_ns: u64,
     bound_addr: Addr,
     ticket_key: Bytes,
+    direct_playtest: bool,
     server_nonce_seq: u64,
     sock: UdpSocket,
     shard_sockets: List[Option[UdpSocket]],
@@ -131,6 +132,9 @@ pub type MatchServer {
     cookie_k1: u64,
     peers: List[netcode.transport.ServerPeer],
     peer_session: Inline[u64, 254],
+    lobby_squad_map: Inline[u64, 64],
+    lobby_players: List[String],
+    peer_deploy_seq: Inline[u8, 254],
     peer_last_udp_ns: Inline[u64, 254],
     last_human_udp_ns: u64,
     openers: List[Option[packet.Opener]],
@@ -196,7 +200,7 @@ pub type MatchServer {
     stats: ServerStats,
 }
 
-fn yaw_pitch_to_look(yaw_q16: u16, pitch_q16: i16) -> (f32, f32, f32) noalloc {
+pub fn yaw_pitch_to_look(yaw_q16: u16, pitch_q16: i16) -> (f32, f32, f32) noalloc {
     let yaw_f: f32 = float.from_int(yaw_q16)
     let pitch_f: f32 = float.from_int(pitch_q16)
     let yaw_rad = (yaw_f / 65536.0f32) * 6.283185307179586f32
@@ -300,11 +304,13 @@ pub fn new_match_server(
             start += span
         }
     }
+    let mut lobby_players: List[String] = list.with_capacity(SERVER_MAX_PLAYERS)
     let mut peers: List[netcode.transport.ServerPeer] = list.with_capacity(SERVER_MAX_PLAYERS)
     let mut openers: List[Option[packet.Opener]] = list.with_capacity(SERVER_MAX_PLAYERS)
     for i in 0u64 .. SERVER_MAX_PLAYERS {
         list.push(mut peers, netcode.transport.empty_server_peer(int.truncate(i)))
         list.push(mut openers, None)
+        list.push(mut lobby_players, "")
     }
     let map = conquest_map.generate_riverfront_map(cfg.seed)
     let destruction = conquest_map.new_destruction_state(map.world, map.mats)
@@ -370,6 +376,7 @@ pub fn new_match_server(
         match_start_ns: host.mono_ns(clk),
         bound_addr: bound_addr,
         ticket_key: clone(cfg.ticket_key),
+        direct_playtest: false,
         server_nonce_seq: cfg.cookie_k1,
         sock: take sock,
         shard_sockets: take shard_sockets,
@@ -378,6 +385,9 @@ pub fn new_match_server(
         cookie_k1: cfg.cookie_k1,
         peers: take peers,
         peer_session: [0u64; 254],
+        lobby_squad_map: [0u64; 64],
+        lobby_players: take lobby_players,
+        peer_deploy_seq: [0u8; 254],
         peer_last_udp_ns: [0u64; 254],
         last_human_udp_ns: 0u64,
         openers: take openers,
@@ -478,7 +488,7 @@ pub fn build_directory_heartbeat(srv: MatchServer, now_ms: u64) -> fleet_control
         max_players: max_p,
         tick_hz: int.truncate(srv.tick_hz),
         heartbeat_ms: now_ms,
-        accepting: srv.active_players < max_p,
+        accepting: srv.active_players - srv.bot_count < max_p,
     )
 }
 
@@ -490,6 +500,15 @@ fn player_present(srv: MatchServer, slot: u64) -> bool noalloc {
     }
 }
 
+fn remove_bot(mut srv: MatchServer, slot: u64) {
+    let _ = vehicles.exit_seat(mut srv.battlefield, int.truncate(slot))
+    game_rules.squad_leave(mut srv.rules.squads, mut srv.rules.combatants, slot)
+    srv.rules.combatants.life_state[slot] = game_rules.LIFE_DEAD
+    srv.bots[slot] = None
+    srv.bot_count -= 1u16
+    srv.active_players -= 1u16
+}
+
 pub fn fill_bots(mut srv: MatchServer, count: u16) -> Result[(), NetError] {
     let humans = srv.active_players - srv.bot_count
     if count >= 254u16 || humans + count > 254u16 {
@@ -498,12 +517,7 @@ pub fn fill_bots(mut srv: MatchServer, count: u16) -> Result[(), NetError] {
     while srv.bot_count > count {
         for slot in 0u64 .. SERVER_MAX_PLAYERS {
             if let Some(_) = srv.bots[slot] {
-                let _ = vehicles.exit_seat(mut srv.battlefield, int.truncate(slot))
-                game_rules.squad_leave(mut srv.rules.squads, mut srv.rules.combatants, slot)
-                srv.rules.combatants.life_state[slot] = game_rules.LIFE_DEAD
-                srv.bots[slot] = None
-                srv.bot_count -= 1u16
-                srv.active_players -= 1u16
+                remove_bot(mut srv, slot)
                 break
             }
         }
@@ -523,7 +537,7 @@ pub fn fill_bots(mut srv: MatchServer, count: u16) -> Result[(), NetError] {
         } else {
             game_rules.TEAM_B_U8
         }
-        place_admitted_player(mut srv, slot, team, int.truncate((rank / 2u64) % 4u64))
+        place_admitted_player(mut srv, slot, team, int.truncate((rank / 2u64) % 4u64), None)
         let home_flag = bot_home_flag(rank, team_a)
         let crew = bot_crew(rank)
         if let Some(assigned) = crew {
@@ -591,27 +605,97 @@ fn send_control_datagram(mut srv: MatchServer, to: Addr) -> bool waits {
     }
 }
 
-fn assign_player_to_team_squad(mut srv: MatchServer, slot: u64, team_u8: u8) {
-    let base: u8 = if team_u8 == game_rules.TEAM_A_U8 {
-        0u8
+fn squad_base(team: u8) -> u64 noalloc {
+    if team == game_rules.TEAM_A_U8 {
+        0u64
     } else {
-        32u8
+        32u64
     }
-    for off in 0u8 .. 32u8 {
-        if game_rules.squad_join(mut srv.rules.squads, mut srv.rules.combatants, slot, base + off) {
+}
+
+fn choose_admission_team(srv: MatchServer, requested: u8) -> u8 noalloc {
+    if requested == game_rules.TEAM_A_U8 || requested == game_rules.TEAM_B_U8 {
+        return requested
+    }
+    let mut a = 0u16
+    let mut b = 0u16
+    for i in 0u64 .. SERVER_MAX_PLAYERS {
+        if player_present(srv, i) {
+            if srv.rules.combatants.team[i] == game_rules.TEAM_A_U8 {
+                a += 1u16
+            } else {
+                b += 1u16
+            }
+        }
+    }
+    if a <= b {
+        game_rules.TEAM_A_U8
+    } else {
+        game_rules.TEAM_B_U8
+    }
+}
+
+fn find_lobby_squad(srv: MatchServer, lobby_id: u64, team: u8) -> Option[u64] noalloc {
+    for sid in 0u64 .. 64u64 {
+        if srv.lobby_squad_map[sid] == lobby_id {
+            return Some(sid)
+        }
+    }
+    let base = squad_base(team)
+    for sid in base .. base + 32u64 {
+        if srv.lobby_squad_map[sid] == 0u64 && srv.rules.squads.squads[sid].member_count == 0u8 {
+            return Some(sid)
+        }
+    }
+    for sid in base .. base + 32u64 {
+        if srv.lobby_squad_map[sid] != 0u64 {
+            continue
+        }
+        let count: u64 = int.widen(srv.rules.squads.squads[sid].member_count)
+        let mut bot_only = true
+        for i in 0u64 .. count {
+            let member: u64 = int.widen(srv.rules.squads.squads[sid].members[i])
+            bot_only = bot_only && !srv.peers[member].active
+        }
+        if bot_only {
+            return Some(sid)
+        }
+    }
+    None
+}
+
+fn bot_in_squad(srv: MatchServer, sid: u64) -> Option[u16] noalloc {
+    let count: u64 = int.widen(srv.rules.squads.squads[sid].member_count)
+    for i in 0u64 .. count {
+        let member = srv.rules.squads.squads[sid].members[i]
+        if let Some(_) = srv.bots[int.widen(member)] {
+            return Some(member)
+        }
+    }
+    None
+}
+
+fn find_bot(srv: MatchServer) -> Option[u16] noalloc {
+    for i in 0u64 .. SERVER_MAX_PLAYERS {
+        if let Some(_) = srv.bots[i] {
+            return Some(int.truncate(i))
+        }
+    }
+    None
+}
+
+fn assign_player_to_team_squad(mut srv: MatchServer, slot: u64, team: u8) {
+    let base = squad_base(team)
+    for sid in base .. base + 32u64 {
+        if srv.lobby_squad_map[sid] == 0u64 && game_rules.squad_join(mut srv.rules.squads,
+            mut srv.rules.combatants, slot, int.truncate(sid)) {
             return
         }
     }
 }
 
-fn place_admitted_player(mut srv: MatchServer, slot: u64, team_req: u8, class_req: u8) {
-    let team_u8 = if team_req == game_rules.TEAM_A_U8 || team_req == game_rules.TEAM_B_U8 {
-        team_req
-    } else if (slot & 1u64) == 0u64 {
-        game_rules.TEAM_A_U8
-    } else {
-        game_rules.TEAM_B_U8
-    }
+fn place_admitted_player(mut srv: MatchServer, slot: u64, team_u8: u8, class_req: u8,
+    lobby_squad: Option[u64]) {
     let class_u8 = if class_req < game_rules.CLASS_COUNT {
         class_req
     } else {
@@ -651,7 +735,12 @@ fn place_admitted_player(mut srv: MatchServer, slot: u64, team_req: u8, class_re
     srv.rules.combatants.assist_attacker[slot] = game_rules.INVALID_PLAYER_ID
     srv.voip_recv_talkers[slot] = [game_rules.INVALID_PLAYER_ID; 6]
     srv.voip_recv_ticks[slot] = [0u32; 6]
-    assign_player_to_team_squad(mut srv, slot, team_u8)
+    if let Some(sid) = lobby_squad {
+        assert(game_rules.squad_join(mut srv.rules.squads, mut srv.rules.combatants, slot,
+            int.truncate(sid)))
+    } else {
+        assign_player_to_team_squad(mut srv, slot, team_u8)
+    }
     game_rules.init_player_weapons(mut srv.rules.weapons, slot, class_u8)
     let init_yaw: u16 = if team_u8 == game_rules.TEAM_A_U8 {
         16384u16
@@ -677,6 +766,22 @@ fn place_admitted_player(mut srv: MatchServer, slot: u64, team_req: u8, class_re
     srv.peer_fired_this_tick[slot] = false
     srv.carve_cursors[slot] = new_carve_cursor()
     srv.peer_ever_admitted[slot] = true
+    srv.peer_deploy_seq[slot] = 0u8
+}
+
+fn handle_ping(mut srv: MatchServer, peer: Addr) waits {
+    let encoded = bound bytes 0 {
+        if let Some(ts) = decode_ping_request(srv.rx_pkt_scratch) {
+            encode_ping_response(mut srv.ctrl_tx_buf, PingResponse(accepting: srv.active_players -
+                srv.bot_count < 254u16, echo_ts_us: ts, players: srv.active_players,
+                tick_hz: int.narrow(srv.tick_hz)))
+        } else {
+            false
+        }
+    }
+    if let Ok(true) = encoded {
+        let _ = send_control_datagram(mut srv, peer)
+    }
 }
 
 fn handle_challenge_req(mut srv: MatchServer, peer: Addr, now_ns: u64) waits {
@@ -715,6 +820,12 @@ fn send_connect_reject(mut srv: MatchServer, peer: Addr, client_nonce: u64, reas
     }
 }
 
+// The shipped desktop CLI can connect directly by UDP. Its public signing key grants
+// open playtest admission only. Lobby membership requires the server's ticket key.
+pub fn enable_direct_playtest(mut srv: MatchServer) {
+    srv.direct_playtest = true
+}
+
 fn handle_connect_req(mut srv: MatchServer, peer: Addr, now_ns: u64, now_ms: u64) waits {
     let Ok(take req) = decode_connect_request(srv.rx_pkt_scratch) else {
         return
@@ -730,13 +841,64 @@ fn handle_connect_req(mut srv: MatchServer, peer: Addr, now_ns: u64, now_ms: u64
         send_connect_reject(mut srv, peer, req.client_nonce, REJECT_BAD_COOKIE)
         return
     }
-    if !fleet_control.verify_join_ticket(srv.ticket_key, clone(req.ticket), srv.match_id, now_ms) {
+    let signed = fleet_control.verify_join_ticket(srv.ticket_key, clone(req.ticket), srv.match_id,
+        now_ms)
+    if !signed && !(srv.direct_playtest && req.ticket.player_id == "desktop" &&
+        req.ticket.squad_id == req.client_nonce && fleet_control.verify_join_ticket(
+        fleet_control.directory_signing_key(), clone(req.ticket), srv.match_id, now_ms)) {
         srv.stats.tickets_rejected += 1u64
         send_connect_reject(mut srv, peer, req.client_nonce, REJECT_INVALID_TICKET)
         return
     }
     srv.last_human_udp_ns = now_ns
-    let Some(client_id) = find_free_slot(srv) else {
+    let mut team = choose_admission_team(srv, req.desired_team)
+    let mut lobby_squad: Option[u64] = None
+    let mut evict: Option[u16] = None
+    let lobby_id = if signed {
+        req.ticket.squad_id
+    } else {
+        0u64
+    }
+    if lobby_id != 0u64 {
+        let Some(sid) = find_lobby_squad(srv, lobby_id, team) else {
+            send_connect_reject(mut srv, peer, req.client_nonce, REJECT_MATCH_FULL)
+            return
+        }
+        let count: u64 = int.widen(srv.rules.squads.squads[sid].member_count)
+        for i in 0u64 .. count {
+            let member: u64 = int.widen(srv.rules.squads.squads[sid].members[i])
+            if srv.peers[member].active && srv.lobby_players[member] == req.ticket.player_id {
+                send_connect_reject(mut srv, peer, req.client_nonce, REJECT_INVALID_TICKET)
+                return
+            }
+        }
+        if count == game_rules.MAX_SQUAD_MEMBERS {
+            evict = bot_in_squad(srv, sid)
+            if evict == None {
+                send_connect_reject(mut srv, peer, req.client_nonce, REJECT_MATCH_FULL)
+                return
+            }
+        }
+        lobby_squad = Some(sid)
+        team = if sid < 32u64 {
+            game_rules.TEAM_A_U8
+        } else {
+            game_rules.TEAM_B_U8
+        }
+    }
+    let mut free = find_free_slot(srv)
+    if free == None {
+        if evict == None {
+            if let Some(sid) = lobby_squad {
+                evict = bot_in_squad(srv, sid)
+            }
+        }
+        if evict == None {
+            evict = find_bot(srv)
+        }
+        free = evict
+    }
+    let Some(client_id) = free else {
         send_connect_reject(mut srv, peer, req.client_nonce, REJECT_MATCH_FULL)
         return
     }
@@ -752,6 +914,13 @@ fn handle_connect_req(mut srv: MatchServer, peer: Addr, now_ns: u64, now_ms: u64
     }
     let _ = take _cs
     let _ = take _co
+    if let Some(bot_id) = evict {
+        remove_bot(mut srv, int.widen(bot_id))
+    }
+    if let Some(sid) = lobby_squad {
+        srv.lobby_squad_map[sid] = lobby_id
+        srv.lobby_players[slot] = clone(req.ticket.player_id)
+    }
     srv.openers[slot] = Some(take s_opener)
     let mut player = netcode.transport.empty_server_peer(client_id)
     player.active = true
@@ -769,7 +938,10 @@ fn handle_connect_req(mut srv: MatchServer, peer: Addr, now_ns: u64, now_ms: u64
         send_shard(srv.shards[shard_for_slot(srv, slot)].requests,
             Admit(id: client_id, conn_id: conn_id, addr: peer, sealer: take s_sealer))
     }
-    place_admitted_player(mut srv, slot, req.desired_team, req.desired_class)
+    place_admitted_player(mut srv, slot, team, req.desired_class & 127u8, lobby_squad)
+    if (req.desired_class & CONNECT_DEPLOY_SELECT) != 0u8 {
+        srv.rules.combatants.life_state[slot] = game_rules.LIFE_DEAD
+    }
     for vi in 0u16 .. int.narrow(srv.battlefield.slot_count) {
         netcode.fow.vis_set(mut srv.fow_engine.matrix, client_id, SERVER_VEHICLE_ENTITY_BASE + vi,
             true)
@@ -911,7 +1083,20 @@ fn relay_voip_packet(mut srv: MatchServer, speaker_slot: u64) waits {
 fn release_peer(mut srv: MatchServer, slot: u64) waits {
     let id: u16 = int.truncate(slot)
     let _ = vehicles.exit_seat(mut srv.battlefield, id)
+    let sid: u64 = int.widen(srv.rules.combatants.squad_id[slot])
     game_rules.squad_leave(mut srv.rules.squads, mut srv.rules.combatants, slot)
+    if sid < 64u64 && srv.lobby_squad_map[sid] != 0u64 {
+        let count: u64 = int.widen(srv.rules.squads.squads[sid].member_count)
+        let mut occupied = false
+        for i in 0u64 .. count {
+            let member: u64 = int.widen(srv.rules.squads.squads[sid].members[i])
+            occupied = occupied || srv.peers[member].active
+        }
+        if !occupied {
+            srv.lobby_squad_map[sid] = 0u64
+        }
+    }
+    srv.lobby_players[slot] = ""
     srv.peers[slot].active = false
     srv.openers[slot] = None
     srv.rules.combatants.life_state[slot] = game_rules.LIFE_DEAD
@@ -932,6 +1117,66 @@ pub fn expire_idle_peers(mut srv: MatchServer, now_ns: u64, idle_ns: u64) waits 
             release_peer(mut srv, slot)
         }
     }
+}
+
+fn handle_loadout(mut srv: MatchServer, slot: u64) {
+    let Some(req) = decode_loadout_request(srv.open_plain) else {
+        return
+    }
+    if !valid_primary_loadout(req.class_id, req.primary_weapon_id) {
+        return
+    }
+    let target: game_rules.SpawnTarget = if req.spawn_kind == SPAWN_HQ {
+        SpawnTeamHQ
+    } else if req.spawn_kind == SPAWN_FLAG {
+        if req.spawn_target_id > 255u16 {
+            return
+        }
+        SpawnFlag(int.narrow(req.spawn_target_id))
+    } else if req.spawn_kind == SPAWN_SQUADMATE {
+        SpawnSquadmate(req.spawn_target_id)
+    } else {
+        return
+    }
+    let previous_life = srv.rules.combatants.life_state[slot]
+    let selecting = srv.peer_deploy_seq[slot] == 0u8 && srv.peer_ack_input_tick[slot] == 0u32
+    if previous_life != game_rules.LIFE_DEAD && !selecting {
+        if req.flags == LOADOUT_VOLUNTARY_REDEPLOY && previous_life == game_rules.LIFE_ALIVE {
+            let _ = vehicles.exit_seat(mut srv.battlefield, int.truncate(slot))
+            srv.rules.combatants.life_state[slot] = game_rules.LIFE_DEAD
+            srv.rules.combatants.respawn_cooldown_ticks[slot] = int.narrow(3u32 * srv.tick_hz)
+        }
+        return
+    }
+    srv.rules.combatants.life_state[slot] = game_rules.LIFE_DEAD
+    let allowed = game_rules.validate_spawn_target(srv.rules, slot, target)
+    srv.rules.combatants.life_state[slot] = previous_life
+    let SpawnAllowed(x, y, z) = allowed else {
+        return
+    }
+    let pos = math3d.vec3.new(x, y, z)
+    let min = math3d.vec3.new(x - 0.3f32, y + 0.01f32, z - 0.3f32)
+    let max = math3d.vec3.new(x + 0.3f32, y + 1.8f32, z + 0.3f32)
+    if physics.voxel_collide.box_has_solid(srv.map.world, conquest_map.VOXEL_SIZE_M,
+        math3d.Aabb(min: min, max: max)) {
+        return
+    }
+    let _ = vehicles.exit_seat(mut srv.battlefield, int.truncate(slot))
+    srv.rules.combatants.life_state[slot] = game_rules.LIFE_DEAD
+    srv.rules.combatants.class_id[slot] = req.class_id
+    let _ = game_rules.spawn_player(mut srv.rules, slot, target)
+    let primary = game_rules.weapon_spec(req.primary_weapon_id)
+    srv.rules.weapons.primary_id[slot] = req.primary_weapon_id
+    srv.rules.weapons.primary_mag[slot] = primary.mag_size
+    srv.rules.weapons.primary_reserve[slot] = primary.reserve_max
+    srv.peer_chars[slot] = default_player_capsule(pos, capsule_yaw(srv.peer_yaw[slot]))
+    srv.peer_last_px[slot] = x
+    srv.peer_last_py[slot] = y
+    srv.peer_last_pz[slot] = z
+    srv.peer_vel_x[slot] = 0.0f32
+    srv.peer_vel_y[slot] = 0.0f32
+    srv.peer_vel_z[slot] = 0.0f32
+    srv.peer_deploy_seq[slot] = int.wrapping_add(srv.peer_deploy_seq[slot], 1u8)
 }
 
 fn handle_sealed_client_packet(mut srv: MatchServer, peer: Addr, now_ns: u64) waits {
@@ -967,6 +1212,8 @@ fn handle_sealed_client_packet(mut srv: MatchServer, peer: Addr, now_ns: u64) wa
                 ingest_peer_input(mut srv, slot, peer, now_ns, ohdr.pkt_seq)
             } else if ohdr.pkt_type == PKT_VOIP {
                 relay_voip_packet(mut srv, slot)
+            } else if ohdr.pkt_type == PKT_LOADOUT_REQ {
+                handle_loadout(mut srv, slot)
             }
         },
         Error(e) => {
@@ -1086,12 +1333,15 @@ pub fn server_poll_udp(
             list.copy_from_slice(mut srv.rx_pkt_scratch, 0u64, list.slice(srv.rx_buf, p_at, p_at +
                 p_len))
             let pkt_type = srv.rx_pkt_scratch[0]
-            if pkt_type == netcode.types.PKT_CHALLENGE_REQ {
+            if pkt_type == PKT_PING_REQ {
+                handle_ping(mut srv, p_peer)
+            } else if pkt_type == netcode.types.PKT_CHALLENGE_REQ {
                 handle_challenge_req(mut srv, p_peer, recv_ns)
             } else if pkt_type == netcode.types.PKT_CONNECT_REQ {
                 handle_connect_req(mut srv, p_peer, recv_ns, now_ms)
             } else if pkt_type == netcode.types.PKT_INPUT || pkt_type ==
-                netcode.types.PKT_DISCONNECT || pkt_type == PKT_VOIP {
+                netcode.types.PKT_DISCONNECT || pkt_type == PKT_VOIP || pkt_type ==
+                PKT_LOADOUT_REQ {
                 handle_sealed_client_packet(mut srv, p_peer, recv_ns)
             }
             total_pkts += 1u64
@@ -1361,6 +1611,13 @@ fn aim_tank_turret_from_cmd(
     let flat = float.sqrt(local_d.x * local_d.x + local_d.z * local_d.z)
     let tpitch = physics.math.b3_atan2(local_d.y, flat)
     let _ = vehicles.set_turret_aim(mut bf, slot, gunner, tyaw, tpitch)
+}
+
+fn broadcast_explosion(mut srv: MatchServer, actor: u16, weapon_id: u8, pos: math3d.Vec3) {
+    let ev = explosion_event(next_aux_ch0_seq(mut srv), actor, weapon_id, pos)
+    if queue_ch0_to_active_peers(mut srv, ev, 0u8) > 0u32 {
+        srv.stats.ch0_events_broadcast += 1u64
+    }
 }
 
 fn apply_explosion_splash(
@@ -1738,18 +1995,7 @@ fn finish_gameplay(mut srv: MatchServer, sim_now_ns: u64) -> HotTickReport {
                     }
                     apply_explosion_splash(mut srv, pid, game_rules.WPN_RPG7, res.impact_m,
                         TANK_HE_SPLASH_RADIUS_M)
-                    let ex_ev = netcode.types.ControlEvent(
-                        seq: next_aux_ch0_seq(mut srv),
-                        kind: CH0_EV_EXPLOSION,
-                        flags: srv.rules.combatants.team[pid] & 15u8,
-                        actor_id: pid16,
-                        target_id: int.truncate(vslot),
-                        param_a: int.widen(vehicles.WPN_TANK_HE),
-                        param_b: tick,
-                    )
-                    if queue_ch0_to_active_peers(mut srv, ex_ev, 0u8) > 0u32 {
-                        srv.stats.ch0_events_broadcast += 1u64
-                    }
+                    broadcast_explosion(mut srv, pid16, vehicles.WPN_TANK_HE, res.impact_m)
                 }
             }
             continue
@@ -1792,6 +2038,7 @@ fn finish_gameplay(mut srv: MatchServer, sim_now_ns: u64) -> HotTickReport {
                     record_carve(mut srv, outcome.cmd)
                 }
                 apply_explosion_splash(mut srv, pid, wpn_id, hit_pos, spec.carve.splash_radius_m)
+                broadcast_explosion(mut srv, pid16, wpn_id, hit_pos)
             }
         } else {
             // Lag-compensated hit resolution via unified 262-slot `vehicles.CombatBridge` `PoseRing`!
@@ -2040,7 +2287,17 @@ fn finish_gameplay(mut srv: MatchServer, sim_now_ns: u64) -> HotTickReport {
             srv.peer_fired_this_tick[i],
             srv.rules.combatants.squad_id[i],
             srv.rules.combatants.bleeding[i] != 0u8,
+            game_rules.active_weapon_id(srv.rules.weapons, i),
         )
+        let reload_bit = if srv.rules.weapons.reload_ticks_remaining[i] != 0u16 {
+            PLAYER_EVENT_RELOADING
+        } else {
+            0u16
+        }
+        let ground_bit = match srv.peer_chars[i].ground_state {
+            OnGround => PLAYER_EVENT_GROUNDED,
+            _ => 0u16,
+        }
         let st = netcode.types.NetEntityState(
             pos_x_mm: f32_to_mm(srv.rules.combatants.px[i]),
             pos_y_mm: f32_to_mm(srv.rules.combatants.py[i]),
@@ -2051,7 +2308,7 @@ fn finish_gameplay(mut srv: MatchServer, sim_now_ns: u64) -> HotTickReport {
             yaw_pitch: netcode.types.pack_yaw_pitch(srv.peer_yaw[i], srv.peer_pitch[i]),
             anim_stance_health: ash,
             vehicle_seat: veh_seat_u16,
-            event_seq_type: ev_meta,
+            event_seq_type: ev_meta | reload_bit | ground_bit,
         )
         srv.snapshot.entities[i] = st
     }
@@ -2238,13 +2495,17 @@ fn finish_gameplay(mut srv: MatchServer, sim_now_ns: u64) -> HotTickReport {
             vel_x_cms: entity.vel_x_cms,
             vel_y_cms: entity.vel_y_cms,
             vel_z_cms: entity.vel_z_cms,
-            stance_flags: sflags,
+            stance_flags: sflags | if srv.rules.weapons.primary_id[pid] == game_rules.WPN_DMR {
+                OWN_LOADOUT_DMR
+            } else {
+                0u16
+            },
             vehicle_id: vid,
             seat_idx: seat_idx,
             health: hp_u8,
             ammo: game_rules.active_weapon_mag(srv.rules.weapons, pid),
             fire_cooldown_ticks: cd_u8,
-            teleport_seq: 0u8,
+            teleport_seq: srv.peer_deploy_seq[pid],
             veh_pos_x_mm: vpx,
             veh_pos_y_mm: vpy,
             veh_pos_z_mm: vpz,
