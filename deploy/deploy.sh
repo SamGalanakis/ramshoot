@@ -36,7 +36,8 @@ get_ip() {
 ipv4=$(get_ip v4)
 ipv6=$(get_ip v6)
 
-fly deploy --config fly.toml --remote-only --ha=false --yes --env "RAMSHOOT_UDP_IPV4=$ipv4"
+fly deploy --config fly.toml --regions ams --remote-only --ha=false --yes \
+    --env "RAMSHOOT_UDP_IPV4=$ipv4"
 
 certs=$(fly certs list -a "$app" --json)
 if ! jq -e --arg domain "$domain" 'any(.[]; .hostname == $domain)' <<<"$certs" >/dev/null; then
