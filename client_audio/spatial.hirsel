@@ -1,64 +1,37 @@
-type SpatialVoice {
-    impulse: List[(f32, f32)],
-    fir: miniaudio.dsp.Fir,
+type SpatialFilter {
     filter: miniaudio.dsp.LowPass,
-    row: u64,
-    swap: bool,
     thickness: f32,
 }
 
-fn new_spatial_voice() -> SpatialVoice {
-    let mut impulse: List[(f32, f32)] = list.with_capacity(miniaudio.dsp.TAPS)
-    list.fill(mut impulse, miniaudio.dsp.TAPS, (0.0f32, 0.0f32))
-    SpatialVoice(impulse: take impulse, fir: miniaudio.dsp.fir(), filter: miniaudio.dsp.low_pass(),
-        row: 0xffffu64, swap: false, thickness: 0.0f32)
+fn new_spatial_filter() -> SpatialFilter noalloc {
+    SpatialFilter(filter: miniaudio.dsp.low_pass(), thickness: 0.0f32)
 }
 
-fn spatial_reset(mut v: SpatialVoice) {
-    miniaudio.dsp.clear_fir(mut v.fir)
-    v.filter = miniaudio.dsp.low_pass()
-    v.thickness = 0.0f32
+fn spatial_reset(mut eng: AudioEngine, slot: u64) -> Result[(), miniaudio.Error] {
+    eng.spatial_filters[slot] = new_spatial_filter()
+    // Re-enabling HRTF at the next mix clears the previous source's FIR history.
+    miniaudio.set_voice_flags(mut eng.mixer, slot, false, false, 0.0f32)
 }
 
-fn spatial_direction(relative: math3d.Vec3, forward: math3d.Vec3) -> (u64, bool) {
-    let flat = float.sqrt(forward.x * forward.x + forward.z * forward.z)
-    let right = if float.gt(flat, 0.00001f32) {
-        math3d.vec3.new(0.0f32 - forward.z / flat, 0.0f32, forward.x / flat)
-    } else {
-        math3d.vec3.new(1.0f32, 0.0f32, 0.0f32)
+fn spatial_mix(mut mixer: miniaudio.Mixer, slot: u64, mut occlusion: SpatialFilter, mut mono: Bytes,
+    mut stereo: Bytes, position: math3d.Vec3, thickness: f32, gain: f32) -> Result[(),
+    miniaudio.Error] {
+    // Hirsel gap: miniaudio can reset FIR history on slot reuse but has no occlusion reset.
+    if !float.eq(thickness, occlusion.thickness) {
+        let _ = miniaudio.dsp.occlude(mut occlusion.filter, thickness)
+        occlusion.thickness = thickness
     }
-    let up = math3d.vec3.cross(right, forward)
-    let x = math3d.vec3.dot(relative, right)
-    let z = math3d.vec3.dot(relative, forward)
-    let y = math3d.vec3.dot(relative, up)
-    let h = float.sqrt(x * x + z * z)
-    miniaudio.dsp.direction(std.float.atan2_f32(x, z) * 57.29578f32, std.float.atan2_f32(y, h) *
-        57.29578f32)
-}
-
-fn spatial_mix(mut v: SpatialVoice, mono: Bytes, mut stereo: Bytes, relative: math3d.Vec3,
-    forward: math3d.Vec3, thickness: f32, volume: f32) {
-    if !float.eq(thickness, v.thickness) {
-        let _ = miniaudio.dsp.occlude(mut v.filter, thickness)
-        v.thickness = thickness
-    }
-    let (row, swap) = spatial_direction(relative, forward)
-    // Hirsel gap: miniaudio.mix_add allocates the KEMAR taps per HRTF render.
-    // Reuse miniaudio's DSP with storage allocated at engine creation.
-    if v.row != row || v.swap != swap {
-        for i in 0u64 .. miniaudio.dsp.TAPS {
-            v.impulse[i] = miniaudio.dsp.tap(row, i, swap)
+    if float.gt(thickness, 0.0f32) {
+        for i in 0u64 .. AUDIO_BLOCK_FRAMES {
+            let input = read_f32_le(mono, i)
+            let filtered = miniaudio.dsp.filter(mut occlusion.filter, input)
+            write_f32_le(mut mono, i, filtered)
         }
-        v.row = row
-        v.swap = swap
     }
-    let distance = std.float.max_f32(1.5f32, math3d.vec3.length(relative))
-    let gain = volume * 1.5f32 / distance
-    for i in 0u64 .. AUDIO_BLOCK_FRAMES {
-        let input = miniaudio.dsp.filter(mut v.filter, read_f32_le(mono, i))
-        let (left, right) = miniaudio.dsp.convolve(mut v.fir, v.impulse, input)
-        let at = i * 2u64
-        write_f32_le(mut stereo, at, read_f32_le(stereo, at) + gain * left)
-        write_f32_le(mut stereo, at + 1u64, read_f32_le(stereo, at + 1u64) + gain * right)
-    }
+    let zero = to_ma_vec3(math3d.vec3.zero())
+    miniaudio.set_voice_spatial(mut mixer, slot, to_ma_vec3(position), zero, 1.5f32, 1.5f32, 1.0f32,
+        0.0f32, Inverse, 0u64)?
+    miniaudio.set_voice_flags(mut mixer, slot, true, true, gain)?
+    let _ = miniaudio.mix_add(mut mixer, slot, mono, mut stereo)?
+    Ok(())
 }

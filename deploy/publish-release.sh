@@ -3,7 +3,7 @@ set -euo pipefail
 
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
 HIRSEL=${HIRSEL:-/workspace/code/ramshoot-toolchain/CURRENT}
-repo=${RAMSHOOT_RELEASE_REPO:-hirsel-lang/ramshoot}
+repo=${RAMSHOOT_RELEASE_REPO:-SamGalanakis/ramshoot}
 
 if [[ $# != 1 || $1 == -* ]]; then
     printf 'Usage: %s <release-tag>\n' "$0" >&2

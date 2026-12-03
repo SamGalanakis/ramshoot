@@ -49,7 +49,7 @@ pub type AudioEngine {
     reverb: ReverbEnvironment,
     sfx_voices: Inline[SfxVoice, 20],
     vehicle_voices: Inline[VehicleVoice, 4],
-    spatial_voices: List[SpatialVoice],
+    spatial_filters: List[SpatialFilter],
     delayed: SfxQueue,
     distant: DistantBattleBed,
     hdr: HdrMixer,
@@ -127,20 +127,21 @@ pub fn stereo_rms(buf: Bytes, frames: u64) -> f64 {
 
 pub fn create_audio_engine(audio_f: Foreign[miniaudio.Audio], use_null_backend: bool) -> Result[
     AudioEngine, miniaudio.Error] waits {
-    let mut mixer = miniaudio.create_mixer(MIXER_MAX_VOICES)?
+    let voice_count = MIXER_MAX_VOICES + 4u64
+    let mut mixer = miniaudio.create_mixer(voice_count)?
     let dev = miniaudio.open_device(audio_f, Playback, AUDIO_CHANNELS, AUDIO_RING_FRAMES,
         use_null_backend)?
     let zero = math3d.vec3.zero()
     let fwd = math3d.vec3.new(0.0f32, 0.0f32, -1.0f32)
     miniaudio.set_listener(mut mixer, to_ma_vec3(zero), to_ma_vec3(fwd), to_ma_vec3(zero))?
     miniaudio.set_reverb(mut mixer, 0.0f32, 0.15f32)?
-    let mut spatial_voices: List[SpatialVoice] = list.with_capacity(MIXER_MAX_VOICES + 4u64)
-    for _ in 0u64 .. (MIXER_MAX_VOICES + 4u64) {
-        list.push(mut spatial_voices, new_spatial_voice())
+    let mut spatial_filters: List[SpatialFilter] = list.with_capacity(voice_count)
+    for _ in 0u64 .. voice_count {
+        list.push(mut spatial_filters, new_spatial_filter())
     }
     Ok(AudioEngine(dev: take dev, mixer: take mixer, listener_pos: zero, listener_dir: fwd,
         listener_vel: zero, reverb: default_reverb_env(), sfx_voices: [empty_sfx_voice(); 20],
-        vehicle_voices: [empty_vehicle_voice(); 4], spatial_voices: take spatial_voices,
+        vehicle_voices: [empty_vehicle_voice(); 4], spatial_filters: take spatial_filters,
         delayed: SfxQueue(voices: [empty_sfx_voice(); 64], write: 0u64, count: 0u64),
         distant: new_distant_bed(), hdr: new_hdr(), music: None,
         mono_scratch: alloc_zero_bytes(AUDIO_BLOCK_FRAMES * 4u64),
@@ -371,7 +372,8 @@ pub fn engine_trigger_sfx(mut eng: AudioEngine, world: voxel.World, mats: voxel.
         local: local, enemy_aimed: false, dealt_damage: false))
 }
 
-fn render_sfx(mut eng: AudioEngine, slot: u64, offset: u64, fade_start: u64, end: u64) {
+fn render_sfx(mut eng: AudioEngine, slot: u64, offset: u64, fade_start: u64, end: u64) -> Result[(),
+    miniaudio.Error] {
     let mut voice = eng.sfx_voices[slot]
     let spatial = slot >= SPATIAL_VOICE_BASE
     let age: f64 = float.from_int(voice.sample_cursor)
@@ -382,7 +384,7 @@ fn render_sfx(mut eng: AudioEngine, slot: u64, offset: u64, fade_start: u64, end
     }
     if float.le(hdr, 0.0) {
         eng.sfx_voices[slot].active = false
-        return
+        return Ok(())
     }
     if spatial {
         clear_pcm_bytes(mut eng.mono_scratch)
@@ -390,14 +392,15 @@ fn render_sfx(mut eng: AudioEngine, slot: u64, offset: u64, fade_start: u64, end
     synth_voice(mut voice, mut eng.mono_scratch, mut eng.bus_dry, spatial, eng.reverb, hdr, offset,
         fade_start, end)
     if spatial {
-        spatial_mix(mut eng.spatial_voices[slot], eng.mono_scratch, mut eng.bus_spatial,
-            math3d.vec3.sub(voice.pos_m, eng.listener_pos), eng.listener_dir, voice.occlusion,
-            float.narrow(voice.gain * hdr) * voice.transmission)
+        spatial_mix(mut eng.mixer, slot, mut eng.spatial_filters[slot], mut eng.mono_scratch,
+            mut eng.bus_spatial, voice.pos_m, voice.occlusion, float.narrow(voice.gain * hdr) *
+            voice.transmission)?
     }
     eng.sfx_voices[slot] = voice
+    Ok(())
 }
 
-fn begin_due_voice(mut eng: AudioEngine, voice: SfxVoice) {
+fn begin_due_voice(mut eng: AudioEngine, voice: SfxVoice) -> Result[(), miniaudio.Error] {
     let slot = if voice.dry {
         dry_slot(eng, voice.cue)
     } else {
@@ -405,15 +408,15 @@ fn begin_due_voice(mut eng: AudioEngine, voice: SfxVoice) {
     }
     if slot == SFX_VOICE_SLOTS {
         eng.rejected_voices += 1u64
-        return
+        return Ok(())
     }
     let offset = voice.starts_at - eng.frames_pumped
     if eng.sfx_voices[slot].active && eng.sfx_voices[slot].starts_at < eng.frames_pumped {
         let fade_at = order.min(AUDIO_BLOCK_FRAMES - STEAL_FADE, offset)
-        render_sfx(mut eng, slot, 0u64, fade_at, fade_at + STEAL_FADE)
+        render_sfx(mut eng, slot, 0u64, fade_at, fade_at + STEAL_FADE)?
     }
     if !voice.dry {
-        spatial_reset(mut eng.spatial_voices[slot])
+        spatial_reset(mut eng, slot)?
     }
     let blast = match voice.cue {
         Explosion(_) => true,
@@ -427,6 +430,7 @@ fn begin_due_voice(mut eng: AudioEngine, voice: SfxVoice) {
         }
     }
     eng.sfx_voices[slot] = voice
+    Ok(())
 }
 
 fn mix_effects(mut eng: AudioEngine) -> Result[u64, miniaudio.Error] {
@@ -451,7 +455,7 @@ fn mix_effects(mut eng: AudioEngine) -> Result[u64, miniaudio.Error] {
         let v = eng.delayed.voices[earliest]
         eng.delayed.voices[earliest].active = false
         eng.delayed.count -= 1u64
-        begin_due_voice(mut eng, v)
+        begin_due_voice(mut eng, v)?
     }
     let mut top = HDR_FLOOR_DB
     for i in 0u64 .. SFX_VOICE_SLOTS {
@@ -480,11 +484,11 @@ fn mix_effects(mut eng: AudioEngine) -> Result[u64, miniaudio.Error] {
             } else {
                 0u64
             }
-            render_sfx(mut eng, slot, offset, AUDIO_BLOCK_FRAMES, AUDIO_BLOCK_FRAMES)
+            render_sfx(mut eng, slot, offset, AUDIO_BLOCK_FRAMES, AUDIO_BLOCK_FRAMES)?
             mixed += 1u64
         }
     }
-    mix_vehicle_voices(mut eng)
+    mix_vehicle_voices(mut eng)?
     distant_render(mut eng.distant, eng.reverb, mut eng.bus_distant)
     eng.frames_pumped = end
     Ok(mixed)

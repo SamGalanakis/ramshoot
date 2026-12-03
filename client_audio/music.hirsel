@@ -277,8 +277,7 @@ fn music_fade_plan(bus: MusicBus, ahead: u64) -> (u64, u64, u64) {
     (cursor.track, edge, 0u64)
 }
 
-// Hirsel gap: the pinned opus_native API has no OPUS_RESET_STATE binding.
-// Re-prime each reused decoder with the packets immediately before the seek target.
+// Reset at each new seek, then warm the decoder with the packets before the target.
 fn music_prime(mut bus: MusicBus, lane: u64, track: u64, packet: u64, target: u64) -> Result[(),
     MusicError] {
     let start = if packet >= 2u64 {
@@ -287,8 +286,11 @@ fn music_prime(mut bus: MusicBus, lane: u64, track: u64, packet: u64, target: u6
         0u64
     }
     let needed = packet - start
-    if bus.cursors[lane].track != track || bus.cursors[lane].next_packet != start + bus.primed ||
-        bus.primed > needed {
+    if bus.primed == 0u64 || bus.cursors[lane].track != track || bus.cursors[lane].next_packet !=
+        start + bus.primed || bus.primed > needed {
+        if let Error(e) = opus_native.decoder_reset(mut bus.decoders[lane]) {
+            return Error(MusicDecode(e))
+        }
         bus.cursors[lane] = MusicCursor(track: track, next_packet: start)
         bus.primed = 0u64
     }

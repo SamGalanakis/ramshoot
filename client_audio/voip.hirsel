@@ -18,16 +18,16 @@ pub const VOIP_DRED_DURATION_FRAMES: i32 = 20i32
 
 pub const VOIP_DRED_MAX_RECOVER_FRAMES: u64 = 10u64
 
-pub const VOIP_DECODER_COMPLEXITY: i32 = opus_native.DECODER_COMPLEXITY_LACE
+pub const VOIP_DECODER_COMPLEXITY: i32 = opus_dnn.DECODER_COMPLEXITY_LACE
 
 pub const VOIP_MAX_TALKERS: u64 = 6u64
 
 /// 6-talker Opus 1.5.2 VoIP encoder/decoder state (DRED + LACE=6) integrated with `client_core.VoipHookState`.
 pub type VoipPipeline {
-    encoder: opus_native.Encoder,
-    decoders: List[opus_native.Decoder],
-    dred_decoder: opus_native.DredDecoder,
-    dred_state: opus_native.Dred,
+    encoder: opus_dnn.Encoder,
+    decoders: List[opus_dnn.Decoder],
+    dred_decoder: opus_dnn.DredDecoder,
+    dred_state: opus_dnn.Dred,
     slot_speaker_ids: Inline[u16, 6],
     spatial_speaker_ids: Inline[u16, 6],
     slot_last_used: Inline[u64, 6],
@@ -44,45 +44,45 @@ pub type VoipPipeline {
     total_encoded_bytes: u64,
 }
 
-pub fn create_voip_pipeline(opus_f: Foreign[opus_native.Opus]) -> Result[VoipPipeline,
-    opus_native.Error] {
-    let mut enc = opus_native.encoder(opus_f, Mono)?
-    opus_native.set_bitrate(mut enc, VOIP_TARGET_BITRATE_BPS)?
-    opus_native.set_complexity(mut enc, VOIP_COMPLEXITY)?
-    opus_native.set_fec(mut enc, false)?
-    opus_native.set_dtx(mut enc, true)?
-    opus_native.set_packet_loss_percent(mut enc, VOIP_EXPECTED_LOSS_PCT)?
-    opus_native.set_dred_duration(mut enc, VOIP_DRED_DURATION_FRAMES)?
-    let mut decoders: List[opus_native.Decoder] = list.with_capacity(VOIP_MAX_TALKERS)
+pub fn create_voip_pipeline(opus_f: Foreign[opus_dnn.Opus]) -> Result[VoipPipeline,
+    opus_dnn.Error] {
+    let mut enc = opus_dnn.encoder(opus_f, Mono)?
+    opus_dnn.set_bitrate(mut enc, VOIP_TARGET_BITRATE_BPS)?
+    opus_dnn.set_complexity(mut enc, VOIP_COMPLEXITY)?
+    opus_dnn.set_fec(mut enc, false)?
+    opus_dnn.set_dtx(mut enc, true)?
+    opus_dnn.set_packet_loss_percent(mut enc, VOIP_EXPECTED_LOSS_PCT)?
+    opus_dnn.set_dred_duration(mut enc, VOIP_DRED_DURATION_FRAMES)?
+    let mut decoders: List[opus_dnn.Decoder] = list.with_capacity(VOIP_MAX_TALKERS)
     for _ in 0u64 .. VOIP_MAX_TALKERS {
-        let mut dec = match opus_native.decoder(opus_f, Mono) {
+        let mut dec = match opus_dnn.decoder(opus_f, Mono) {
             Ok(take d) => take d,
             Error(e) => {
-                opus_native.destroy_encoder(take enc)
+                opus_dnn.destroy_encoder(take enc)
                 return Error(e)
             },
         }
-        match opus_native.set_decoder_complexity(mut dec, VOIP_DECODER_COMPLEXITY) {
+        match opus_dnn.set_decoder_complexity(mut dec, VOIP_DECODER_COMPLEXITY) {
             Ok(()) => {},
             Error(e) => {
-                opus_native.destroy_decoder(take dec)
-                opus_native.destroy_encoder(take enc)
+                opus_dnn.destroy_decoder(take dec)
+                opus_dnn.destroy_encoder(take enc)
                 return Error(e)
             },
         }
         list.push(mut decoders, take dec)
     }
-    let dred_dec = match opus_native.dred_decoder(opus_f) {
+    let dred_dec = match opus_dnn.dred_decoder(opus_f) {
         Ok(take dd) => take dd,
         Error(e) => {
-            opus_native.destroy_encoder(take enc)
+            opus_dnn.destroy_encoder(take enc)
             return Error(e)
         },
     }
-    let dred_st = match opus_native.dred(opus_f) {
+    let dred_st = match opus_dnn.dred(opus_f) {
         Ok(take ds) => take ds,
         Error(e) => {
-            opus_native.destroy_encoder(take enc)
+            opus_dnn.destroy_encoder(take enc)
             return Error(e)
         },
     }
@@ -111,7 +111,7 @@ pub fn create_voip_pipeline(opus_f: Foreign[opus_native.Opus]) -> Result[VoipPip
 pub fn destroy_voip_pipeline(take vp: VoipPipeline) {
     let VoipPipeline(encoder: take enc, decoders: take decs, dred_decoder: take dd,
         dred_state: take ds, ..) = take vp
-    opus_native.destroy_encoder(take enc)
+    opus_dnn.destroy_encoder(take enc)
     let _ = take decs
     let _ = take dd
     let _ = take ds
@@ -158,8 +158,8 @@ pub fn voip_encode_frame(
     seq: u16,
     squad: bool,
     mono_f32_pcm: Bytes,
-) -> Result[client_core.VoipFrame, opus_native.Error] {
-    let written = opus_native.encode_f32(mut vp.encoder, mono_f32_pcm, mut vp.enc_scratch)?
+) -> Result[client_core.VoipFrame, opus_dnn.Error] {
+    let written = opus_dnn.encode_f32(mut vp.encoder, mono_f32_pcm, mut vp.enc_scratch)?
     let mut payload: Inline[u8, 160] = [0u8; 160]
     let copy_len = if written > client_core.VOIP_FRAME_MAX_BYTES {
         client_core.VOIP_FRAME_MAX_BYTES
@@ -187,8 +187,8 @@ pub fn voip_capture_and_queue(
     mut hook: client_core.VoipHookState,
     mono_f32_pcm: Bytes,
     squad: bool,
-) -> Result[u64, opus_native.Error] {
-    let written = opus_native.encode_f32(mut vp.encoder, mono_f32_pcm, mut vp.enc_scratch)?
+) -> Result[u64, opus_dnn.Error] {
+    let written = opus_dnn.encode_f32(mut vp.encoder, mono_f32_pcm, mut vp.enc_scratch)?
     let mut payload: Inline[u8, 160] = [0u8; 160]
     let copy_len = if written > client_core.VOIP_FRAME_MAX_BYTES {
         client_core.VOIP_FRAME_MAX_BYTES
@@ -237,16 +237,18 @@ pub fn voip_drain_and_mix(
             let _ = list.push_within(mut vp.pkt_scratch, frame.payload[i])
         }
         let slot = resolve_speaker_slot(mut vp, frame.speaker_id)
-        let Ok(decoded_samples) = opus_native.decode_view_f32(mut vp.decoders[slot],
+        let Ok(decoded_samples) = opus_dnn.decode_view_f32(mut vp.decoders[slot],
             Some(view vp.pkt_scratch), mut vp.dec_pcm_scratch) else {
-            return Error("opus_native.decode_view_f32 failed on inbound VoIP frame")
+            return Error("opus_dnn.decode_view_f32 failed on inbound VoIP frame")
         }
         if decoded_samples != VOIP_FRAME_SAMPLES {
             return Error("unexpected decoded Opus frame sample count")
         }
         let voice_id = VOIP_VOICE_BASE + slot
         if vp.spatial_speaker_ids[slot] != frame.speaker_id {
-            spatial_reset(mut eng.spatial_voices[voice_id])
+            if let Error(_) = spatial_reset(mut eng, voice_id) {
+                return Error("miniaudio could not reset the VoIP mixer slot")
+            }
             vp.spatial_speaker_ids[slot] = frame.speaker_id
         }
         if frame.squad {
@@ -259,8 +261,11 @@ pub fn voip_drain_and_mix(
             let relative = math3d.vec3.sub(position, eng.listener_pos)
             if float.le(math3d.vec3.length_squared(relative), 1225.0f32) {
                 let occ = probe_source_occlusion(world, mats, position, eng.listener_pos)
-                spatial_mix(mut eng.spatial_voices[voice_id], vp.dec_pcm_scratch, mut spatial_accum,
-                    relative, eng.listener_dir, occ.weighted_thickness, 0.85f32 * occ.transmission)
+                if let Error(_) = spatial_mix(mut eng.mixer, voice_id,
+                    mut eng.spatial_filters[voice_id], mut vp.dec_pcm_scratch, mut spatial_accum,
+                    position, occ.weighted_thickness, 0.85f32 * occ.transmission) {
+                    return Error("miniaudio could not mix the proximity VoIP frame")
+                }
                 vp.proximity_frames_mixed += 1u64
             }
         }
@@ -288,7 +293,7 @@ pub fn voip_recover_dred_burst_f32(
     arrival_frame: client_core.VoipFrame,
     dropped_frames: u64,
     mut out_pcm: Bytes,
-) -> Result[(u64, u64), opus_native.Error] {
+) -> Result[(u64, u64), opus_dnn.Error] {
     let pkt_len: u64 = int.widen(arrival_frame.len)
     if pkt_len == 0u64 || pkt_len > client_core.VOIP_FRAME_MAX_BYTES {
         return Error(InvalidPacket)
@@ -307,7 +312,7 @@ pub fn voip_recover_dred_burst_f32(
     }
     let slot = resolve_speaker_slot(mut vp, arrival_frame.speaker_id)
     let parse_max = (recover_n + 1u64) * VOIP_FRAME_SAMPLES
-    let span = opus_native.dred_parse(vp.dred_decoder, mut vp.dred_state, view vp.pkt_scratch,
+    let span = opus_dnn.dred_parse(vp.dred_decoder, mut vp.dred_state, view vp.pkt_scratch,
         parse_max)?
     let mut recovered: u64 = 0u64
     let frame_bytes = VOIP_FRAME_SAMPLES * 4u64
@@ -316,7 +321,7 @@ pub fn voip_recover_dred_burst_f32(
         if span.available < offset {
             continue
         }
-        let samples = opus_native.decode_dred_f32(mut vp.decoders[slot], vp.dred_state, offset,
+        let samples = opus_dnn.decode_dred_f32(mut vp.decoders[slot], vp.dred_state, offset,
             mut vp.dec_pcm_scratch)?
         if samples != VOIP_FRAME_SAMPLES {
             return Error(InternalError)
@@ -335,8 +340,8 @@ pub fn voip_recover_dred_burst_f32(
 
 pub type MicLoopback {
     dev: miniaudio.Device,
-    encoder: opus_native.Encoder,
-    decoder: opus_native.Decoder,
+    encoder: opus_dnn.Encoder,
+    decoder: opus_dnn.Decoder,
     capture: Bytes,
     pending: Bytes,
     pending_frames: u64,
@@ -344,34 +349,46 @@ pub type MicLoopback {
     decoded: Bytes,
 }
 
-pub type MicLoopbackError = MicDevice(miniaudio.Error) | MicCodec(opus_native.Error)
+pub type MicLoopbackError = MicDevice(miniaudio.Error) | MicCodec(opus_dnn.Error)
 
 /// Opens a mono capture device for the lobby's mic test and runs it through the radio codec.
-pub fn open_mic_loopback(audio: Foreign[miniaudio.Audio], opus: Foreign[opus_native.Opus],
+pub fn open_mic_loopback(audio: Foreign[miniaudio.Audio], opus: Foreign[opus_dnn.Opus],
     null_backend: bool) -> Result[MicLoopback, MicLoopbackError] waits {
     let mut device = match miniaudio.open_device(audio, Duplex, 1u64, AUDIO_RING_FRAMES,
         null_backend) {
         Ok(take dev) => take dev,
         Error(e) => return Error(MicDevice(e)),
     }
-    let mut enc = match opus_native.encoder(opus, Mono) {
+    let mut enc = match opus_dnn.encoder(opus, Mono) {
         Ok(take value) => take value,
         Error(e) => return Error(MicCodec(e)),
     }
-    if let Error(e) = opus_native.set_bitrate(mut enc, VOIP_TARGET_BITRATE_BPS) {
+    if let Error(e) = opus_dnn.set_bitrate(mut enc, VOIP_TARGET_BITRATE_BPS) {
         return Error(MicCodec(e))
     }
-    let dec = match opus_native.decoder(opus, Mono) {
+    let dec = match opus_dnn.decoder(opus, Mono) {
         Ok(take value) => take value,
         Error(e) => return Error(MicCodec(e)),
+    }
+    let capture = alloc_zero_bytes(AUDIO_BLOCK_FRAMES * 4u64)
+    let mut packet = alloc_zero_bytes(1275u64)
+    // Hirsel gap: the contained Opus loan area grows on its first PCM call.
+    // Reserve it before starting capture, without advancing the live encoder.
+    let mut warmup = match opus_dnn.encoder(opus, Mono) {
+        Ok(take value) => take value,
+        Error(e) => return Error(MicCodec(e)),
+    }
+    let reserved = opus_dnn.encode_f32(mut warmup, capture, mut packet)
+    opus_dnn.destroy_encoder(take warmup)
+    if let Error(e) = reserved {
+        return Error(MicCodec(e))
     }
     if let Error(e) = miniaudio.start_device(mut device) {
         return Error(MicDevice(e))
     }
-    Ok(MicLoopback(dev: take device, encoder: take enc, decoder: take dec,
-        capture: alloc_zero_bytes(AUDIO_BLOCK_FRAMES * 4u64),
+    Ok(MicLoopback(dev: take device, encoder: take enc, decoder: take dec, capture: take capture,
         pending: alloc_zero_bytes(AUDIO_BLOCK_FRAMES * 8u64), pending_frames: 0u64,
-        packet: alloc_zero_bytes(1275u64), decoded: alloc_zero_bytes(AUDIO_BLOCK_FRAMES * 4u64)))
+        packet: take packet, decoded: alloc_zero_bytes(AUDIO_BLOCK_FRAMES * 4u64)))
 }
 
 pub fn close_mic_loopback(take loopback: MicLoopback) waits {
@@ -400,12 +417,12 @@ pub fn mix_mic_loopback(mut loopback: MicLoopback, mut radio: Bytes) -> Result[u
         }
     }
     let frame_bytes = AUDIO_BLOCK_FRAMES * 4u64
-    let packet = match opus_native.encode_f32(mut loopback.encoder,
+    let packet = match opus_dnn.encode_f32(mut loopback.encoder,
         list.slice(loopback.pending, 0u64, frame_bytes), mut loopback.packet) {
         Ok(n) => n,
         Error(e) => return Error(MicCodec(e)),
     }
-    let decoded = match opus_native.decode_view_f32(mut loopback.decoder,
+    let decoded = match opus_dnn.decode_view_f32(mut loopback.decoder,
         Some(list.slice(loopback.packet, 0u64, packet)), mut loopback.decoded) {
         Ok(n) => n,
         Error(e) => return Error(MicCodec(e)),
