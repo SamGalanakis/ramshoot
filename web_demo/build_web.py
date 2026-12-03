@@ -57,6 +57,9 @@ def pure_sources(stage):
 
     (stage / "server/protocol.hirsel").write_text(declarations("server/protocol.hirsel",
         ["default_player_capsule", "player_gravity", "step_player_capsule"]))
+    ray_limit = re.search(r"^pub const MAX_RAYCAST_DIST_M:.*$", (ROOT / "server/match_server.hirsel").read_text(), re.M)[0]
+    with (stage / "server/protocol.hirsel").open("a") as out:
+        out.write("\n" + ray_limit + "\n")
     (stage / "client_core/interp.hirsel").write_text(declarations("client_core/interp.hirsel", ["RubbleRender"]))
     mixer = declarations("client_audio/mixer.hirsel",
         ["alloc_zero_bytes", "write_f32_le", "read_f32_le", "default_reverb_env"])
@@ -69,10 +72,11 @@ def pure_sources(stage):
     palette = declarations("client_render/chunk_pool.hirsel", ["rrggbbaa_to_gfx_rgba8",
         "pack_gfx_rgba8", "gfx_warm_concrete", "gfx_signal_red", "gfx_cobalt_blue",
         "gfx_enamel_green", "gfx_safety_ochre", "gfx_terracotta", "gfx_ink_slate", "material_gfx_rgba8"])
-    anim.write_text(source + palette + "\n" + declarations("client_render/scene_instances.hirsel", ["pack_glyph_and_flags"]))
+    anim.write_text(source + palette + "\n" + declarations("client_render/scene_instances.hirsel", ["pack_glyph_and_flags", "soldier_primary_rgba8", "soldier_accent_rgba8"]))
     # The native FX preparer observes network/audio rings and writes GPU scene buffers.
     # Run its particle and light emitter against the WASM world's occupancy instead.
     fx = (ROOT / "client_app/fx.hirsel").read_text().split("fn fx_prepare(")[0]
+    fx = fx.replace("server.EXPLOSION_TANK_HE", "vehicles.WPN_TANK_HE")
     fx = fx.replace("client_render.ChunkPagePool", "voxel.World").replace(
         "client_render.pool_l0_is_solid", "voxel.world_is_solid")
     with (stage / "web_demo/demo.hirsel").open("a") as out:
@@ -112,6 +116,10 @@ def build(update_lock):
             if name == "ramshoot_demo.wasm":
                 # Reloop the size-optimized module to fold the compiler's nested branches.
                 subprocess.run([optimizer, *features, "--flatten", "--rereloop", *passes,
+                                str(output), "-o", str(output)], check=True)
+                # Fold repeated checked loads exposed by the relooped simulation.
+                subprocess.run([optimizer, *features, "--flatten", "--rereloop", "--local-cse",
+                                "--simplify-locals", *passes[1:], *passes[1:],
                                 str(output), "-o", str(output)], check=True)
             subprocess.run(["node", "-e", """
                 const module = new WebAssembly.Module(require('node:fs').readFileSync(process.argv[1]));
@@ -154,7 +162,7 @@ def embed():
             output.append(f"    append_release_link(mut html, base, {asset})")
     output.extend(["    string.into_bytes(take html)", "}"])
     javascript = b"\n".join((HERE / name).read_bytes() for name in
-                             ["shaders.js", "renderer.js", "app.js"])
+                             ["shaders.js", "renderer.js", "arena.js", "app.js"])
     for name, data in [("web_script", javascript), ("web_wasm", (HERE / "ramshoot_demo.wasm").read_bytes())]:
         output.extend(["", f"fn {name}() -> Bytes {{", f"    {hirsel_blob(data)}", "}"])
     output.extend(["", "fn web_brand_assets() -> List[BrandAsset] {", "    ["])

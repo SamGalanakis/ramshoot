@@ -298,11 +298,18 @@ function districtAudio() {
         enable();
       }
     },
-    play(index) {
+    play(index, relative) {
       if (!enabled || !context || context.state !== 'running') return;
       const node = context.createBufferSource();
       node.buffer = bank.get(index);
-      node.connect(master);
+      if (!node.buffer) return;
+      if (relative) {
+        const gain = context.createGain();
+        gain.gain.value = Math.min(1, 10 / Math.max(1, relative.distance));
+        const pan = context.createStereoPanner();
+        pan.pan.value = relative.pan;
+        node.connect(pan).connect(gain).connect(master);
+      } else node.connect(master);
       node.start();
     },
   };
@@ -357,7 +364,81 @@ async function exhibit() {
     lockRequest = 0,
     reloadQueued = false,
     previousReload = 0;
-  let touchAim = false;
+  let touchAim = false,
+    dead = false,
+    arenaHits = 0,
+    spawn = null;
+  let peerBlasts = [],
+    peerFires = [];
+  function setDead(value) {
+    dead = value;
+    stage.dataset.down = String(value);
+    el('respawning').hidden = !value;
+    if (value) {
+      firing = tap = ads = jumpQueued = reloadQueued = false;
+      keys = 0;
+      rays.length = 0;
+    }
+  }
+  function received(event) {
+    if (event.t === 'welcome' || event.t === 'reset') {
+      peerBlasts = (event.blasts || []).slice();
+      peerFires = [];
+      arenaHits = 0;
+      setDead(false);
+      // The first seat keeps the original walk-through. Other seats have
+      // separate starts so two capsules never occupy the same spot on entry.
+      const id = event.id;
+      const self = event.players?.find((p) => p.id === id);
+      spawn =
+        id === 1 ? null : id === 2 ? [46.75, 4.05, 44] : self ? [self.x, self.y, self.z] : null;
+      if (!busy) init(false).catch(failure);
+    } else if (event.t === 'offline') {
+      setDead(false);
+      peerFires = [];
+    } else if (event.t === 'snap' && dead) {
+      const me = event.players.find((p) => p.id === arena.seat.id);
+      if (me?.alive) {
+        spawn = [me.x, me.y, me.z];
+        yaw = me.yaw;
+        pitch = me.pitch;
+        setDead(false);
+      }
+    } else if (event.t === 'hit') {
+      if (event.attacker === arena.seat.id) {
+        arenaHits = event.hits;
+        hitUntil = t + 0.25;
+        audio.play(4);
+      }
+      if (event.target === arena.seat.id) setDead(true);
+    } else if (event.t === 'blast') peerBlasts.push(event);
+    else if (event.t === 'fire' && !document.hidden) {
+      if (peerFires.length < 48) peerFires.push(event);
+      if (cam) {
+        const rel = sub([event.ox, event.oy, event.oz], cam.eye);
+        const distance = Math.hypot(...rel);
+        audio.play(event.w, {
+          distance,
+          pan: Math.max(-1, Math.min(1, dot(rel, cam.right) / Math.max(1, distance))),
+        });
+      }
+    }
+  }
+  const arena = joinArena(received, () => {
+    if (busy || dead || spawn) return null;
+    return {
+      m: +walkMode,
+      x: player[0],
+      y: player[1],
+      z: player[2],
+      yaw,
+      pitch,
+      st: +(eyeHeight < 1.25),
+      sp: +!!(keys & 32),
+      w: weapon - 1,
+      rl: +(previousReload > 0),
+    };
+  });
   function syncSight() {
     stage.dataset.aim =
       walkMode &&
@@ -452,6 +533,7 @@ async function exhibit() {
     jumpQueued = false;
     physicsSeconds = 0;
     stage.dataset.walk = value;
+    arena.publish();
     const touch = matchMedia('(pointer: coarse)').matches;
     if (value) {
       walk.textContent = touch ? 'Return to model' : 'Return to model (Esc)';
@@ -491,6 +573,7 @@ async function exhibit() {
       failure(Error(event.message));
     };
     worker.onmessage = ({ data }) => {
+      for (const event of data.events) arena.send(event);
       snapshots.push(data);
       if (!data.more) singleStep = performance.now() - solveStarted > 1000 / 60;
     };
@@ -579,7 +662,7 @@ async function exhibit() {
             rocket: u[11],
             seconds: t,
           });
-          if (el('hits').value !== String(hits)) el('hits').value = hits;
+          if (el('hits').value !== String(hits + arenaHits)) el('hits').value = hits + arenaHits;
           if (el('carved').value !== String(u[9])) el('carved').value = u[9];
         }
         for (const [id, bytes] of meshes) gpu.chunk(id, bytes.subarray(4));
@@ -597,14 +680,20 @@ async function exhibit() {
         solveStarted = performance.now();
         worker.postMessage({
           steps,
-          input,
-          once,
+          input: dead ? 0 : input,
+          once: dead ? 0 : once,
           yaw,
           pitch,
-          walk: +walkMode,
+          walk: +(walkMode && !dead),
+          spawn,
+          peers: arena.sample(performance.now()),
+          fires: peerFires.splice(0),
+          blast: peerBlasts.shift(),
           weapon,
           rays: rays.splice(0),
         });
+        if (spawn) player = spawn;
+        spawn = null;
         jumpQueued = tap = reloadQueued = false;
         pending = true;
       }
@@ -679,7 +768,9 @@ async function exhibit() {
     }
   };
   reset.onclick = () => {
-    if (!busy) init(false).catch(failure);
+    if (busy) return;
+    if (arena.seat) arena.send({ t: 'reset' });
+    else received({ t: 'reset', id: 1 });
   };
   const touchPad = el('touchpad');
   touchPad.addEventListener('pointerdown', (e) => {
@@ -797,7 +888,7 @@ async function exhibit() {
   });
   canvas.oncontextmenu = (e) => e.preventDefault();
   canvas.onpointerdown = (e) => {
-    if (busy) return;
+    if (busy || dead) return;
     audio.gesture();
     if (walkMode && e.button === 2) {
       ads = true;

@@ -33,7 +33,7 @@ function camera(eye, forward, aspect, ortho, perspective) {
 function renderer(canvas) {
   const gl = canvas.getContext('webgl2', { alpha: false, antialias: false });
   if (!gl) throw Error('WebGL2 is unavailable');
-  function program(vertex, fragment = frag) {
+  function program(vertex, fragment = sceneFragment()) {
     const prog = gl.createProgram();
     for (const [type, src] of [
       [gl.VERTEX_SHADER, vertex],
@@ -58,7 +58,7 @@ function renderer(canvas) {
   }
   const depthPass = program(depthVertex, depthFragment),
     quads = program(quadVertex),
-    actor = program(actorVertex),
+    actor = program(actorVertex, sceneFragment(true)),
     viewmodel = program(actorVertex, heldFragment),
     plane = program(planeVertex),
     sprite = program(spriteVertex, spriteFragment);
@@ -239,6 +239,23 @@ function renderer(canvas) {
   gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, labels);
   sampleParams();
 
+  const numbers = document.createElement('canvas');
+  numbers.width = 6 * 64;
+  numbers.height = 5 * 64;
+  const ink = numbers.getContext('2d');
+  ink.font = 'bold 42px sans-serif';
+  ink.textAlign = 'center';
+  ink.textBaseline = 'middle';
+  ink.fillStyle = '#fff';
+  for (let i = 0; i < 30; i++)
+    ink.fillText(String(i + 1).padStart(2, '0'), (i % 6) * 64 + 32, Math.floor(i / 6) * 64 + 34);
+  gl.activeTexture(gl.TEXTURE4);
+  gl.bindTexture(gl.TEXTURE_2D, gl.createTexture());
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, numbers);
+  sampleParams();
+  gl.useProgram(actor.prog);
+  gl.uniform1i(actor.numbers, 4);
+
   // Expand a greedy Quad8 only when its chunk changes. Ordinary indexed
   // triangles keep software WebGL implementations off the per-instance path.
   const chunks = new Map(),
@@ -375,11 +392,13 @@ function renderer(canvas) {
     }
     gl.enableVertexAttribArray(2);
     gl.vertexAttribIPointer(2, 1, gl.UNSIGNED_INT, 32, 24);
+    gl.enableVertexAttribArray(3);
+    gl.vertexAttribIPointer(3, 1, gl.UNSIGNED_INT, 32, 28);
     gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, gl.createBuffer());
     gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, body.subarray(vb + 8, end), gl.STATIC_DRAW);
     spans.set(0, [v.getUint32(end, true), v.getUint32(end + 4, true)]);
     spans.set(13, [v.getUint32(end + 8, true), v.getUint32(end + 12, true)]);
-    [4, 10, 16].forEach((id, i) =>
+    [4, 10, 16, 1, 2, 3].forEach((id, i) =>
       spans.set(id, [v.getUint32(end + 20 + i * 8, true), v.getUint32(end + 24 + i * 8, true)]),
     );
   }
@@ -460,7 +479,13 @@ function renderer(canvas) {
       const id = v.getUint32(i + 64, true);
       if ((id === 4 || id === 10) !== held) continue;
       const start = i / 4;
-      if (id === 16 && previousRoots && start + 12 <= previousRoots.length && poseBlend < 1) {
+      if (
+        id === 16 &&
+        previousRoots &&
+        start + 24 <= previousRoots.length &&
+        previousRoots[start + 18] === rootRows[start + 18] &&
+        poseBlend < 1
+      ) {
         // Consecutive rigid poses differ by one or two fixed steps. Rebuild an
         // orthonormal basis after blending so a tumbling cube retains its size.
         for (let k = 0; k < 12; k++)
@@ -499,7 +524,8 @@ function renderer(canvas) {
         instances[i + 53] / 255,
         instances[i + 54] / 255,
       );
-      const [first, length] = spans.get(v.getUint32(i + 64, true));
+      if (!held) gl.uniform1i(actor.number, instances[i + 60]);
+      const [first, length] = spans.get(id);
       gl.drawElements(gl.TRIANGLES, length, gl.UNSIGNED_SHORT, first * 2);
     }
   }

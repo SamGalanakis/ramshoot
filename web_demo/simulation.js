@@ -1,8 +1,12 @@
 let wasm, rigs;
 const dt = 1 / 60;
+let shotCount = 0,
+  hadPeers = false,
+  effectUntil = 0;
 let lastPose = -1,
   flying = false,
   batchSize = 0;
+const events = [];
 const pendingMeshes = new Set(),
   rays = [];
 function mesh(id) {
@@ -41,7 +45,10 @@ function publish(states, meshes, scene, effects, weapon, more) {
   const pose = scene && rigs.call('actors', scene);
   if (pose) buffers.push(pose.buffer);
   if (effects) buffers.push(effects.buffer);
-  self.postMessage({ states, meshes, pose, effects, weapon, more }, buffers);
+  self.postMessage(
+    { states, meshes, pose, effects, weapon, more, events: events.splice(0) },
+    buffers,
+  );
 }
 
 async function simulate(data) {
@@ -68,13 +75,42 @@ async function simulate(data) {
     self.postMessage({ meshes, ...assets }, buffers);
     return;
   }
+  if (data.spawn) wasm.call('respawn', data.spawn);
+  const peers = data.peers;
+  if (peers.length || hadPeers) {
+    // List[Peer] in the compute codec, shared by collision and animation.
+    const words = new Uint32Array(1 + peers.length * 9);
+    const floats = new Float32Array(words.buffer);
+    words[0] = peers.length;
+    peers.forEach((p, index) => {
+      const i = 1 + index * 9;
+      words[i] = p.id;
+      floats.set([p.x, p.y, p.z, p.yaw, p.pitch], i + 1);
+      words.set([p.team, p.cls, p.st], i + 6);
+    });
+    wasm.call('population', new Uint8Array(words.buffer));
+  }
+  hadPeers = peers.length > 0;
+  if (data.blast) {
+    const { vx, vy, vz, r, w } = data.blast;
+    wasm.call('peer_blast', [vx, vy, vz, r, w], [0, 1, 2, 3, 4]);
+  }
+  for (const f of data.fires) {
+    wasm.call('peer_fire', [f.ox, f.oy, f.oz, f.dx, f.dy, f.dz, f.w], [6]);
+    effectUntil = lastPose + 2;
+  }
   rays.push(...data.rays);
   const states = [];
   let dirty = false,
     activeEffects = false,
     time;
   for (let i = 0; i < data.steps; i++) {
-    if (!flying && rays.length) wasm.call('blast_ray', rays.shift());
+    if (!flying && rays.length) {
+      const ray = rays.shift();
+      wasm.call('blast_ray', ray);
+      const [ox, oy, oz, dx, dy, dz] = ray;
+      events.push({ t: 'fire', ox, oy, oz, dx, dy, dz, w: 1 });
+    }
     const detonated = wasm.call(
       'advance',
       [dt, data.input | (i === 0 ? data.once : 0), data.yaw, data.pitch, data.walk],
@@ -98,10 +134,31 @@ async function simulate(data) {
     wasm.call('step_rubble', [dt]);
     const state = wasm.call('player'),
       u = new Uint32Array(state.buffer);
+    const f = new Float32Array(state.buffer);
+    if (u[6] !== shotCount) {
+      shotCount = u[6];
+      const cp = Math.cos(f[17]);
+      events.push({
+        t: 'fire',
+        w: data.weapon - 1,
+        ox: f[0],
+        oy: f[1] + f[3],
+        oz: f[2],
+        dx: Math.sin(data.yaw) * cp,
+        dy: Math.sin(f[17]),
+        dz: Math.cos(data.yaw) * cp,
+      });
+    }
+    // A rifle shot can land on the step an earlier rocket detonates.
+    for (let w = 0; w <= 1; w++) {
+      const [target, vx, vy, vz, r] = u.subarray(18 + w * 5, 23 + w * 5);
+      if (target) events.push({ t: 'hit', target, w });
+      if (r) events.push({ t: 'blast', vx, vy, vz, r, w });
+    }
     states.push(state);
     dirty ||= u[12] > 0;
     flying = u[11] > 0;
-    activeEffects ||= !!(u[6] || u[8] || flying);
+    activeEffects ||= !!(u[6] || u[8] || flying || effectUntil > f[13]);
     time = new Float32Array(state.buffer)[13];
   }
   if (dirty) collectDirty();

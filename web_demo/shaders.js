@@ -31,7 +31,8 @@ const actorVertex =
   varyings +
   `
 layout(location=0) in vec3 localPos; layout(location=1) in vec3 localNormal;
-layout(location=2) in uint tag;
+layout(location=2) in uint tag; layout(location=3) in uint packedUV;
+uniform int number; out vec2 packUV;
 uniform bool held; uniform vec4 root[3],joint[48]; uniform vec3 primary,accent;
 vec3 transformRows(vec4 p,vec4 a,vec4 b,vec4 c){return vec3(dot(p,a),dot(p,b),dot(p,c));}
 void main(){int j=int(tag&255u)*3; int s=int((tag>>8u)&255u);
@@ -40,7 +41,10 @@ void main(){int j=int(tag&255u)*3; int s=int((tag>>8u)&255u);
  world=transformRows(vec4(p,1),root[0],root[1],root[2]);
  normal=normalize(transformRows(vec4(n,0),root[0],root[1],root[2]));
  color=s==0?primary:s==1?accent:s==3?vec3(.89,.87,.79):s==4?vec3(.79,.66,.56):s==6?vec3(.53):vec3(.19,.21,.21);
- material=held?21:20;ao=1.;gl_Position=vp*vec4(world,1);
+ bool patchFace=((tag>>16u)&255u)==1u && number>0;
+ vec2 uv=vec2(packedUV&65535u,packedUV>>16u)/65535.;
+ packUV=(vec2((number-1)%6,(number-1)/6)+uv)/vec2(6,5);
+ material=patchFace?22:held?21:20;ao=1.;gl_Position=vp*vec4(world,1);
 }`;
 const heldFragment =
   shaderHead +
@@ -68,10 +72,11 @@ uniform bool useTerrainDepth;
 void clipTerrain(){
  if(useTerrainDepth && gl_FragCoord.z>=texelFetch(terrainDepth,ivec2(gl_FragCoord.xy),0).r) discard;
 }`;
-const frag =
+const sceneFragment = (backplates = false) =>
   shaderHead +
   terrainOcclusion +
   `
+${backplates ? 'in vec2 packUV; uniform sampler2D numbers;' : ''}
 in vec3 world,normal,color;in float ao;flat in int material;
 uniform highp sampler2DShadow shadows;uniform sampler2D lettering;
 uniform vec4 flash;uniform float flashPower;uniform mat4 sunVP;uniform vec3 eye;uniform float seconds;
@@ -98,6 +103,7 @@ float stamp(vec2 uv,int row){
 }
 void main(){clipTerrain();
  float vis=sun();vec3 c=color;vec2 uv=abs(normal.y)>.5?world.xz:abs(normal.x)>.5?world.zy:world.xy;
+ ${backplates ? 'if(material==22)c=mix(c,vec3(.98,.95,.85),texture(numbers,packUV).a);' : ''}
  float grain=trixel(uv);float diffuse=max(dot(normal,sunlight),0.);
  if(material==15){
   vec3 paper=mix(vec3(.76,.73,.67),vec3(248,241,229)/255.,vis);
@@ -123,7 +129,7 @@ void main(){clipTerrain();
   vec2 edge=min(fract(t),1.-fract(t));vec2 pix=max(fwidth(t),vec2(.006));
   c*=1.-.14*(1.-smoothstep(0.,1.,min(edge.x/pix.x,edge.y/pix.y)))*(1.-smoothstep(.2,1.,max(pix.x,pix.y)));
  }
- if(material!=20&&abs(normal.z)>.9){
+ if(material<20&&abs(normal.z)>.9){
   float label=0.;
   if(world.z>78.4&&world.z<80.1)label=stamp(vec2((world.x-61.)/12.5,(10.5-world.y)/2.),0);
   if(world.z>27.9&&world.z<28.1)label=max(label,stamp(vec2((world.x-42.5)/12.,(8.95-world.y)/1.4),1));

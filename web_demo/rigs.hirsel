@@ -31,7 +31,8 @@ pub fn geometry(d: Rigs) -> Geometry {
     let soldier = option.unwrap(client_render.rig_model(d.catalog, client_render.RIG_ASSAULT))
     let jeep = option.unwrap(client_render.rig_model(d.catalog, client_render.RIG_JEEP))
     let mut spans: List[u32] = list.new()
-    for id in [client_render.RIG_ASSAULT_RIFLE, client_render.RIG_RPG7, client_render.RIG_RUBBLE] {
+    for id in [client_render.RIG_ASSAULT_RIFLE, client_render.RIG_RPG7, client_render.RIG_RUBBLE,
+        client_render.RIG_MEDIC, client_render.RIG_ENGINEER, client_render.RIG_RECON] {
         let model = option.unwrap(client_render.rig_model(d.catalog, id))
         list.push(mut spans, model.first_index)
         list.push(mut spans, model.index_count)
@@ -63,8 +64,9 @@ pub type PatrolFrame: codec {
 pub fn actors(mut d: Rigs, snapshot: Scene) -> PatrolFrame {
     let time = snapshot.time
     let origin = math3d.vec3.zero()
-    let mut samples: List[client_render.SoldierAnimSample] = list.with_capacity(4)
-    for i in 0u64 .. 4u64 {
+    let mut samples: List[client_render.SoldierAnimSample] = list.with_capacity(
+        list.len(snapshot.bots) + list.len(snapshot.peers))
+    for i in 0u64 .. list.len(snapshot.bots) {
         let bot = snapshot.bots[i]
         let p = math3d.vec3.new(bot.x, bot.y, bot.z)
         list.push(mut samples, client_render.SoldierAnimSample(slot: i, entity_id: int.narrow(i +
@@ -76,14 +78,33 @@ pub fn actors(mut d: Rigs, snapshot: Scene) -> PatrolFrame {
             game_rules.LIFE_ALIVE
         }, seated: false, seat: None, visible: true))
     }
+    for peer in snapshot.peers {
+        // The catalog faces -Z. The browser camera faces +Z at yaw zero.
+        list.push(mut samples, client_render.SoldierAnimSample(slot: 4u64 + int.widen(peer.id),
+            entity_id: 32u32 + peer.id, generation: 1, time_s: float.widen(time),
+            position: math3d.vec3.new(peer.x, peer.y, peer.z), yaw: math3d.FRAC_PI_2 - peer.yaw,
+            pitch: peer.pitch, aim: 0.0f32, class_id: int.narrow(peer.cls),
+            stance: int.narrow(peer.stance), life_state: game_rules.LIFE_ALIVE, seated: false,
+            seat: None, visible: true))
+    }
     client_render.begin_rig_animation(mut d.batch)
     client_render.prepare_soldier_animation(mut d.soldiers, samples, origin)
     let ground = [client_render.SoldierGroundHeights(feet: [None, None]); 24]
-    for sample in samples {
+    for i in 0u64 .. list.len(samples) {
+        let sample = samples[i]
         let pose = option.unwrap(
             client_render.soldier_animation_pose(mut d.soldiers, d.catalog, sample, ground, origin))
-        result.unwrap(client_render.append_world_animation(mut d.batch, d.catalog,
-            style(sample.entity_id), pose, false))
+        let mut appearance = style(sample.entity_id)
+        if i >= list.len(snapshot.bots) {
+            let peer = snapshot.peers[i - list.len(snapshot.bots)]
+            appearance.primary_rgba = client_render.soldier_primary_rgba8(int.narrow(peer.team +
+                1u32))
+            appearance.accent_rgba = client_render.soldier_accent_rgba8(sample.class_id)
+            appearance.glyph_class_team_stance_flags = client_render.pack_glyph_and_flags(
+                int.narrow(peer.id), sample.class_id, int.narrow(peer.team), 0)
+        }
+        result.unwrap(
+            client_render.append_world_animation(mut d.batch, d.catalog, appearance, pose, false))
     }
     let a = time * 0.19f32
     let (s, c) = std.float.sin_cos_f32(a)

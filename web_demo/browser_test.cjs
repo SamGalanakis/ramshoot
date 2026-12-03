@@ -5,6 +5,13 @@ const fs = require('node:fs/promises');
 const path = require('node:path');
 const { chromium } = require('playwright');
 
+// Playwright's Node request client does not inherit Chromium's TLS host mapping.
+function fetchScript(route) {
+  const local = process.env.RAMSHOOT_TEST_BACKEND;
+  const path = new URL(route.request().url()).pathname;
+  return route.fetch(local ? { url: new URL(path, local).href } : {});
+}
+
 // Observe the same codec results the renderer consumes. Capture an animation
 // frame after it is drawn so screenshot latency cannot miss a 55 ms flash.
 function instrument() {
@@ -289,7 +296,7 @@ async function profileBlasts(page, url, directory) {
     if (m.type() === 'error') errors.push(m.text());
   });
   await page.context().route('**/demo/simulation.js', async (route) => {
-    const response = await route.fetch();
+    const response = await fetchScript(route);
     let script = await response.text();
     script = script.replace(
       '  return { call, close:',
@@ -320,7 +327,7 @@ async function profileBlasts(page, url, directory) {
     await route.fulfill({ response, body: script });
   });
   await page.route('**/demo/app.js', async (route) => {
-    const response = await route.fetch();
+    const response = await fetchScript(route);
     let script = await response.text();
     script = script.replace(
       '  return { geometry, patrol, effects, chunk, draw };',
@@ -422,7 +429,7 @@ async function verify(page, url, directory) {
   const canvas = page.locator('#model');
   await page.addInitScript(instrument);
   await page.context().route('**/demo/simulation.js', async (route) => {
-    const response = await route.fetch();
+    const response = await fetchScript(route);
     const script = (await response.text()).replace(
       '  const pose = scene &&',
       '  if (scene) self.postMessage({proofScene: scene});\n  const pose = scene &&',
