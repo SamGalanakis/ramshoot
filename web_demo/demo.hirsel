@@ -1,0 +1,171 @@
+pub type Demo {
+    map: conquest_map.GeneratedMap,
+    scratch: voxel.MesherScratch,
+    output: voxel.MeshOutput,
+    player: physics.character.Character,
+    bodies: physics.body.BodyStore,
+    catalog: client_render.RigCatalog,
+    soldiers: client_render.SoldierAnimPool,
+    jeep: client_render.VehicleAnimPool,
+    batch: client_render.RigAnimBatch,
+    frame: client_render.RigFrame,
+}
+
+fn spawn_player() -> physics.character.Character {
+    server.default_player_capsule(math3d.vec3.new(63.0f32, 7.05f32, 59.0f32), 0.0f32)
+}
+
+// Concrete gate at the south bridge entrance. All pieces share the world's
+// occupancy, so the lettering, the supports and their shadows erode together.
+fn box(mut w: voxel.World, x: i32, y: i32, z: i32, width: i32, height: i32, depth: i32) {
+    let _ = voxel.world_fill_box(mut w, voxel.VoxelCoord(x: x, y: y, z: z), voxel.VoxelCoord(x: x +
+        width, y: y + height, z: z + depth), conquest_map.MAT_CONCRETE)
+}
+
+fn monument(mut w: voxel.World) {
+    box(mut w, 122, 8, 157, 3, 11, 3)
+    box(mut w, 144, 8, 157, 3, 11, 3)
+    box(mut w, 122, 17, 157, 25, 4, 3)
+}
+
+pub fn init() -> Demo {
+    let mut m = conquest_map.generate_riverfront_map(1337)
+    monument(mut m.world)
+    Demo(map: take m, scratch: voxel.mesher_scratch_new(), output: voxel.mesh_output_new(16384),
+        player: spawn_player(), bodies: physics.body.new_body_store(1),
+        catalog: result.unwrap(client_render.build_rig_catalog()),
+        soldiers: client_render.new_soldier_anim_pool(),
+        jeep: client_render.new_vehicle_anim_pool(), batch: client_render.new_rig_anim_batch(),
+        frame: client_render.new_rig_frame())
+}
+
+pub fn mesh(mut d: Demo, x: i32, y: i32, z: i32) -> Bytes {
+    voxel.mesh_world_chunk(d.map.world, voxel.ChunkCoord(x: x, y: y, z: z), d.map.mats, false,
+        mut d.scratch, mut d.output)
+    clone(d.output.quad8_bytes)
+}
+
+pub type Player: codec {
+    x: f32,
+    y: f32,
+    z: f32,
+    yaw: f32,
+    pitch: f32
+}
+
+fn axis(keys: u32, positive: u32, negative: u32) -> i8 noalloc {
+    let a: i8 = if (keys & positive) != 0 {
+        127
+    } else {
+        0
+    }
+    let b: i8 = if (keys & negative) != 0 {
+        127
+    } else {
+        0
+    }
+    a - b
+}
+
+pub fn tick(mut d: Demo, dt: f32, keys: u32, yaw: f32, pitch: f32, mode: u32) -> Player {
+    if mode == 1 {
+        let input = physics.character.CharacterInput(move_x: axis(keys, 4, 8),
+            move_y: axis(keys, 1, 2), yaw: yaw, jump: (keys & 16) != 0, sprint: false,
+            desired_stance: Stand)
+        d.player = server.step_player_capsule(d.player, input, d.map.world, d.bodies,
+            server.player_gravity(), dt)
+        let p = d.player.position
+        if float.lt(p.y, -3.0f32) || float.lt(p.x, 0.0f32) || float.gt(p.x, 128.0f32) || float.lt(
+            p.z, 0.0f32) || float.gt(p.z, 128.0f32) {
+            d.player = spawn_player()
+        }
+    }
+    let p = d.player.position
+    Player(x: p.x, y: p.y, z: p.z, yaw: yaw, pitch: pitch)
+}
+
+pub type Impact: codec {
+    removed: u32,
+    vx: i32,
+    vy: i32,
+    vz: i32
+}
+
+pub fn blast_ray(mut d: Demo, ox: f32, oy: f32, oz: f32, dx: f32, dy: f32, dz: f32) -> Impact {
+    let ray = voxel.ray_fp_from_f32(ox * 2.0f32, oy * 2.0f32, oz * 2.0f32, dx, dy, dz, 512.0f32)
+    let hit = voxel.dda_raycast_ballistic(d.map.world, ray)
+    let n = if hit.hit {
+        voxel.carve_sphere(mut d.map.world, hit.vx, hit.vy, hit.vz, 4)
+    } else {
+        0u32
+    }
+    Impact(removed: n, vx: hit.vx, vy: hit.vy, vz: hit.vz)
+}
+
+// Only the assault soldier and jeep take part in the patrol.
+pub type Geometry: codec {
+    vertices: Bytes,
+    indices: Bytes,
+    soldier_first: u32,
+    soldier_count: u32,
+    jeep_first: u32,
+    jeep_count: u32,
+}
+
+pub fn geometry(d: Demo) -> Geometry {
+    let soldier = option.unwrap(client_render.rig_model(d.catalog, client_render.RIG_ASSAULT))
+    let jeep = option.unwrap(client_render.rig_model(d.catalog, client_render.RIG_JEEP))
+    Geometry(vertices: clone(client_render.rig_vertex_bytes(d.catalog)),
+        indices: clone(client_render.rig_index_bytes(d.catalog)),
+        soldier_first: soldier.first_index, soldier_count: soldier.index_count,
+        jeep_first: jeep.first_index, jeep_count: jeep.index_count)
+}
+
+fn style(id: u32) -> client_render.ActorInstance {
+    client_render.ActorInstance(root: client_render.rig_affine(math3d.mat4.identity()),
+        primary_rgba: 0xff5e6f2fu32, accent_rgba: 0xff2ba8e3u32, emissive_rgba: 0xffffffffu32,
+        glyph_class_team_stance_flags: 0, mesh_id: 0, pose_base: 0, entity_id: id, joint_count: 0,
+        aux0: 0.0f32, aux1: 0.0f32, aux2: 0.0f32, aux3: 0.0f32)
+}
+
+pub type PatrolFrame: codec {
+    instances: Bytes,
+    joints: Bytes
+}
+
+pub fn actors(mut d: Demo, time: f32) -> PatrolFrame {
+    let origin = math3d.vec3.zero()
+    let mut samples: List[client_render.SoldierAnimSample] = list.with_capacity(4)
+    for i in 0u64 .. 4u64 {
+        let phase: f32 = float.from_int(i)
+        let a = time * 0.23f32 + phase * 1.45f32
+        let (s, c) = std.float.sin_cos_f32(a)
+        let p = math3d.vec3.new(64.0f32 + c * 3.1f32, 7.0f32, 64.0f32 + s * 5.2f32)
+        list.push(mut samples, client_render.SoldierAnimSample(slot: i, entity_id: int.narrow(i +
+            1u64), generation: 1, time_s: float.widen(time), position: p, yaw: -a, pitch: 0.0f32,
+            aim: 0.0f32, class_id: game_rules.CLASS_ASSAULT, stance: game_rules.STANCE_STAND,
+            life_state: game_rules.LIFE_ALIVE, seated: false, seat: None, visible: true))
+    }
+    client_render.begin_rig_animation(mut d.batch)
+    client_render.prepare_soldier_animation(mut d.soldiers, samples, origin)
+    let ground = [client_render.SoldierGroundHeights(feet: [None, None]); 24]
+    for sample in samples {
+        let pose = option.unwrap(
+            client_render.soldier_animation_pose(mut d.soldiers, d.catalog, sample, ground, origin))
+        result.unwrap(client_render.append_world_animation(mut d.batch, d.catalog,
+            style(sample.entity_id), pose, false))
+    }
+    let a = time * 0.19f32
+    let (s, c) = std.float.sin_cos_f32(a)
+    let vehicle = client_render.VehicleAnimSample(slot: 0, generation: 1, kind: Jeep,
+        time_s: float.widen(time), position: math3d.vec3.new(64.0f32 + 3.0f32 * c, 4.7f32, 35.0f32 +
+        6.0f32 * s), rotation: math3d.quat.from_axis_angle(math3d.vec3.unit_y(), -a),
+        destroyed: false, discontinuity: false, turret_yaw: 0.0f32, turret_pitch: 0.0f32,
+        rotor_angle: 0.0f32, he_sequence: None)
+    let pose = option.unwrap(client_render.vehicle_animation_pose(mut d.jeep, vehicle, origin))
+    result.unwrap(
+        client_render.append_world_animation(mut d.batch, d.catalog, style(5), pose, false))
+    result.unwrap(client_render.pack_animated_rig_frame(mut d.frame, d.catalog, d.batch))
+    PatrolFrame(instances: clone(client_render.rig_instance_bytes(d.frame)),
+        joints: clone(client_render.rig_pose_bytes(d.frame)))
+}

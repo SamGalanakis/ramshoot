@@ -6,7 +6,9 @@ type StatusIdentity: shareable + send {
     udp_ipv4: String,
     tick_hz: u32,
     match_id: u64,
-    poster: Bytes,
+    poster: Arc[Bytes],
+    script: Arc[Bytes],
+    wasm: Arc[Bytes],
 }
 
 type StatusState: send {
@@ -63,12 +65,30 @@ fn health_route(_req: std.http.Request, _scratch: Region, mut _body: std.http.Re
 fn poster_route(_req: std.http.Request, _scratch: Region, mut _body: std.http.Responder,
     state: StatusState) -> Result[std.http.Outcome, std.http.HandlerError] {
     let _ = channel.try_send(state.activity, ())
-    let mut reply = std.http.response(200u16, clone(state.identity.poster), false)?
+    let mut reply = std.http.response_shared(200u16, arc.share(state.identity.poster), false)?
     std.http.header(mut reply, b"Content-Type", b"text/html; charset=utf-8")?
     std.http.header(mut reply, b"Cache-Control", b"no-store")?
     std.http.header(mut reply, b"Content-Security-Policy",
-        b"default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'")?
+        b"default-src 'none'; style-src 'unsafe-inline'; script-src 'self' 'wasm-unsafe-eval'; img-src data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'")?
     Ok(Reply(take reply))
+}
+
+fn asset_reply(take asset: Arc[Bytes], take mime: Bytes) -> Result[std.http.Outcome,
+    std.http.HandlerError] {
+    let mut reply = std.http.response_shared(200u16, take asset, false)?
+    std.http.header(mut reply, b"Content-Type", take mime)?
+    std.http.header(mut reply, b"Cache-Control", b"public, max-age=0, must-revalidate")?
+    Ok(Reply(take reply))
+}
+
+fn script_route(_req: std.http.Request, _scratch: Region, mut _body: std.http.Responder,
+    state: StatusState) -> Result[std.http.Outcome, std.http.HandlerError] {
+    asset_reply(arc.share(state.identity.script), b"application/javascript")
+}
+
+fn wasm_route(_req: std.http.Request, _scratch: Region, mut _body: std.http.Responder,
+    state: StatusState) -> Result[std.http.Outcome, std.http.HandlerError] {
+    asset_reply(arc.share(state.identity.wasm), b"application/wasm")
 }
 
 fn listing(state: StatusState, live: server.MatchStatus) -> fleet_control.MatchListing {
@@ -157,6 +177,9 @@ fn start_status_http(network: Net, clk: Clock, rnd: Random, tasks: Tasks, err: S
     result.unwrap(std.router.add(mut builder, "GET", "/healthz", std.router.raw(health_route)))
     result.unwrap(std.router.add(mut builder, "GET", "/status.json", std.router.raw(status_route)))
     result.unwrap(std.router.add(mut builder, "GET", "/", std.router.raw(poster_route)))
+    result.unwrap(std.router.add(mut builder, "GET", "/demo/app.js", std.router.raw(script_route)))
+    result.unwrap(
+        std.router.add(mut builder, "GET", "/demo/ramshoot_demo.wasm", std.router.raw(wasm_route)))
     for method in ["GET", "POST"] {
         result.unwrap(
             std.router.add(mut builder, method, "/api/v1/{path...}", std.router.raw(lobby_route)))
@@ -170,7 +193,8 @@ fn start_status_http(network: Net, clk: Clock, rnd: Random, tasks: Tasks, err: S
     let snapshot = latest.new(arc.new(initial))
     let identity = arc.new(StatusIdentity(site_region: clone(opts.site_region),
         endpoint: take endpoint, udp_ipv4: clone(opts.udp_ipv4), tick_hz: opts.tick_hz,
-        match_id: opts.match_id, poster: build_poster(opts.release_base_url)))
+        match_id: opts.match_id, poster: arc.new(build_poster(opts.release_base_url)),
+        script: arc.new(web_script()), wasm: arc.new(web_wasm())))
     let (take activity_tx, take activity_rx): (Sender[()], Receiver[()]) = channel.new(1u64)
     let state = StatusState(snapshot: latest.handle(snapshot), identity: take identity,
         activity: take activity_tx, lobby: take calls, clock: clk, random: rnd)

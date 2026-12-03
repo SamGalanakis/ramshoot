@@ -55,8 +55,14 @@ type LawHttpReply {
     body: String,
 }
 
-fn loopback_http(network: Net, clk: Clock, addr: Addr, method: String, path: String,
-    data: String) -> Result[LawHttpReply, String] waits {
+type LawWireReply {
+    status: u16,
+    headers: String,
+    body: Bytes
+}
+
+fn loopback_wire(network: Net, clk: Clock, addr: Addr, method: String, path: String, data: String,
+    limit: u64) -> Result[LawWireReply, String] waits {
     let mut request = string.from(method)
     string.push(mut request, " ")
     string.push(mut request, path)
@@ -87,27 +93,41 @@ fn loopback_http(network: Net, clk: Clock, addr: Addr, method: String, path: Str
         }
         offset += n
     }
-    let mut buf: Bytes = list.with_capacity(32768u64)
+    let mut buf: Bytes = list.with_capacity(limit)
     loop {
-        let Ok(n) = host.recv_bounded(mut input, mut buf, 32768u64, deadline) else {
+        if list.len(buf) >= limit {
+            return Error("loopback HTTP response too large")
+        }
+        let Ok(n) = host.recv_bounded(mut input, mut buf, order.min(32768u64, limit - list.len(
+            buf)), deadline) else {
             return Error("loopback HTTP read failed")
         }
         if n == 0u64 {
             break
         }
-        if list.len(buf) >= 32768u64 {
-            return Error("loopback HTTP response too large")
-        }
     }
-    let text = result.unwrap(string.from_utf8(take buf))
-    let Some((headers, content)) = std.string.split_once(text, "\r\n\r\n") else {
+    let mut at = 0u64
+    while at + 4u64 <= list.len(buf) && (list.word_le(buf, at) : u32) != 0x0a0d0a0du32 {
+        at += 1u64
+    }
+    if at + 4u64 > list.len(buf) {
         return Error("loopback HTTP response had no headers")
     }
+    let headers = result.unwrap(string.from_utf8(clone(list.slice(buf, 0u64, at))))
+    let content: Bytes = clone(list.slice(buf, at + 4u64, list.len(buf)))
     if !std.string.starts_with(headers, "HTTP/1.1 ") || string.byte_len(headers) < 12u64 {
         return Error("loopback HTTP response status line was invalid")
     }
     let status: u16 = result.unwrap(int.parse(string.slice(headers, 9u64, 12u64)))
-    Ok(LawHttpReply(status: status, headers: clone(headers), body: clone(content)))
+    Ok(LawWireReply(status: status, headers: take headers, body: take content))
+}
+
+fn loopback_http(network: Net, clk: Clock, addr: Addr, method: String, path: String,
+    data: String) -> Result[LawHttpReply, String] waits {
+    let reply = loopback_wire(network, clk, addr, method, path, data, 32768u64)?
+    let LawWireReply(status, headers: take headers, body: take body) = take reply
+    Ok(LawHttpReply(status: status, headers: take headers,
+        body: result.unwrap(string.from_utf8(take body))))
 }
 
 fn law_http_start(network: Net, clk: Clock, rnd: Random, tasks: Tasks, err: Stderr, key: Bytes) ->
@@ -151,6 +171,25 @@ fn law_verify_ticket(wire: LobbyFields, key: Bytes, squad: u64, player: String) 
 }
 
 @test
+fn law_browser_assets_on_loopback(network: Net, clk: Clock, rnd: Random, tasks: Tasks,
+    err: Stderr) -> Result[(), String] waits {
+    let http = law_http_start(network, clk, rnd, tasks, err, b"ramshoot-http-law-fixture-key")?
+    let script = loopback_wire(network, clk, http.addr, "GET", "/demo/app.js", "", 131072u64)?
+    assert(script.status == 200u16 && law_has(script.headers, "application/javascript") && law_has(
+        script.headers, "must-revalidate"))
+    let js = result.unwrap(string.from_utf8(clone(script.body)))
+    assert(law_has(js, "fetch('/status.json'") && law_has(js, "WebAssembly.instantiateStreaming"))
+    let wasm = loopback_wire(network, clk, http.addr, "GET", "/demo/ramshoot_demo.wasm", "",
+        2097152u64)?
+    assert(wasm.status == 200u16 && law_has(wasm.headers, "application/wasm") && law_has(
+        wasm.headers, "must-revalidate"))
+    assert(list.len(wasm.body) > 8u64 && (list.word_le(wasm.body, 0u64) : u32) == 0x6d736100u32 &&
+        (list.word_le(wasm.body, 4u64) : u32) == 1u32)
+    stop_status_http(take http)
+    Ok(())
+}
+
+@test
 fn law_poster_and_lobby_list_on_loopback(network: Net, clk: Clock, rnd: Random, tasks: Tasks,
     err: Stderr) -> Result[(), String] waits {
     let key = b"ramshoot-http-law-fixture-key"
@@ -167,7 +206,7 @@ fn law_poster_and_lobby_list_on_loopback(network: Net, clk: Clock, rnd: Random, 
     assert(home.status == 200u16 && law_has(home.headers, "text/html") && law_has(home.body,
         "Download for Linux x86-64") && law_has(home.body,
         "https://downloads.example.test/ramshoot/latest/SHA256SUMS.txt") && law_has(home.body,
-        "fetch('/status.json'"))
+        "/demo/app.js"))
     result.unwrap(channel.try_receive(http.activity))
     let status = loopback_http(network, clk, http.addr, "GET", "/status.json", "")?
     let live = result.unwrap(lobby_fields(status.body))
