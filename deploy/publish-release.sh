@@ -42,8 +42,10 @@ SH
 chmod +x "$stage/play-ramshoot.sh"
 
 install -Dm644 assets/music.rsopus "$stage/assets/music.rsopus"
+install -Dm644 assets/brand/icon-256.png "$stage/assets/brand/icon-256.png"
+install -Dm644 assets/brand/ramshoot.desktop.example "$stage/assets/brand/ramshoot.desktop.example"
 tar -czf "$stage/$bundle.tar.gz" -C "$stage" \
-    ramshoot-client ramshoot-server play-ramshoot.sh assets/music.rsopus libexec
+    ramshoot-client ramshoot-server play-ramshoot.sh assets libexec
 (
     cd -- "$stage"
     sha256sum "$bundle.tar.gz" > SHA256SUMS.txt

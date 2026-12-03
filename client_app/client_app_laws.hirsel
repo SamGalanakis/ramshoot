@@ -138,6 +138,7 @@ fn law_headless_live_udp_solo_60_frames(graphics: Foreign[gfx.Gfx], playback: Fo
         } else {
             0u16
         }
+        input_key(mut input, 46u32, frame >= 38u64 && frame < 49u64)
         input.movement = if frame >= 30u64 {
             KEY_RIGHT
         } else {
@@ -152,12 +153,28 @@ fn law_headless_live_udp_solo_60_frames(graphics: Foreign[gfx.Gfx], playback: Fo
         }
         let begin_ns = host.mono_ns(clk)
         require(gfx_result(gpu_begin(mut gpu, clk))?, "headless frame did not begin")?
-        let cam = camera_for(game.session, input, gpu)
+        let cam = camera_for(mut game, input, gpu, frame * 16666667u64)
         tick_audio_bridge(mut audio, mut game.session, cam, MatchMusic, default_mixer_volumes(),
             begin_ns, 600u64)?
         render_game_hud(mut hud, mut game.session, input, gpu)?
         render_match(mut gpu, mut game, mut pool, mut input, hud.ctx.draw_list, true, clk, cam,
             begin_ns)?
+        if frame == 38u64 || frame == 48u64 || frame == 59u64 {
+            let eye = gpu.encoder.camera_ubo_f32[61u64] + gpu.encoder.cam_chunk_origin_m.y -
+                game.session.predictor.current.capsule.position.y
+            if frame == 38u64 {
+                require(float.gt(eye, 0.98f32) && float.lt(eye, 1.55f32),
+                    "first crouched frame must latch an eye between crouched and standing")?
+            } else {
+                let expected = if frame == 48u64 {
+                    0.98f32
+                } else {
+                    1.55f32
+                }
+                require(float.lt(float.abs(eye - expected), 0.001f32),
+                    "late-latched camera must settle at the authoritative stance height")?
+            }
+        }
         renderable_bots = order.max(renderable_bots, game.session.iv.count)
         published += 1u64
     }
@@ -200,7 +217,27 @@ fn law_headless_live_udp_solo_60_frames(graphics: Foreign[gfx.Gfx], playback: Fo
         "live carve must replace and upload resident pages")?
     require(audio.frames_played > 0u64, "mixed audio must feed the playback device")?
     close_audio_bridge(take audio)
-    close_match(take game)
+    // Stop the real UDP server and advance the presentation clock across the timeout.
+    let Some(take srv) = replace(mut game.solo, None) else {
+        return Error("missing loopback server to stop")
+    }
+    server.close_match_server(take srv)
+    let expired = game.session.clock_est.newest_recv_ns + 5000000000u64
+    let mut flow = new_lobby_flow("test player")
+    flow.screen = Playing
+    flow.return_tab = Servers
+    let mut lobby = new_desktop_lobby(take flow, Some(take game))
+    recover_stalled_match(mut lobby, expired - 1000000u64)
+    require(lobby_pointer_locked(lobby.flow.screen), "a short stall must keep the match open")?
+    recover_stalled_match(mut lobby, expired)
+    let Lobby(Servers) = lobby.flow.screen else {
+        return Error("a stale remote match must return to the server list")
+    }
+    let None = view lobby.game else {
+        return Error("a stale remote session must close before a player can rejoin")
+    }
+    require(lobby.flow.model.notice == "SERVER TIMEOUT (5000 MS). JOIN AGAIN.",
+        "the lobby must show the snapshot age and a way to rejoin")?
     Ok(())
 }
 
