@@ -1,5 +1,11 @@
 const STATUS_CONNECTIONS: u64 = 16u64
 
+type BrandAsset: shareable + send {
+    name: String,
+    mime: Bytes,
+    body: Arc[Bytes],
+}
+
 type StatusIdentity: shareable + send {
     site_region: String,
     endpoint: String,
@@ -9,6 +15,7 @@ type StatusIdentity: shareable + send {
     poster: Arc[Bytes],
     script: Arc[Bytes],
     wasm: Arc[Bytes],
+    brand: List[BrandAsset],
 }
 
 type StatusState: send {
@@ -69,7 +76,7 @@ fn poster_route(_req: std.http.Request, _scratch: Region, mut _body: std.http.Re
     std.http.header(mut reply, b"Content-Type", b"text/html; charset=utf-8")?
     std.http.header(mut reply, b"Cache-Control", b"no-store")?
     std.http.header(mut reply, b"Content-Security-Policy",
-        b"default-src 'none'; style-src 'unsafe-inline'; script-src 'self' 'wasm-unsafe-eval'; img-src data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'")?
+        b"default-src 'none'; style-src 'unsafe-inline'; script-src 'self' 'wasm-unsafe-eval'; img-src 'self' data:; manifest-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'")?
     Ok(Reply(take reply))
 }
 
@@ -89,6 +96,20 @@ fn script_route(_req: std.http.Request, _scratch: Region, mut _body: std.http.Re
 fn wasm_route(_req: std.http.Request, _scratch: Region, mut _body: std.http.Responder,
     state: StatusState) -> Result[std.http.Outcome, std.http.HandlerError] {
     asset_reply(arc.share(state.identity.wasm), b"application/wasm")
+}
+
+fn brand_route(req: std.http.Request, _scratch: Region, mut _body: std.http.Responder,
+    state: StatusState) -> Result[std.http.Outcome, std.http.HandlerError] {
+    let parts = std.http.segments(req)
+    let name = parts[list.len(parts) - 1u64]
+    for asset in state.identity.brand {
+        if asset.name == name {
+            return asset_reply(arc.share(asset.body), clone(asset.mime))
+        }
+    }
+    let mut reply = std.http.response(404u16, b"not found\n", false)?
+    std.http.content_type(mut reply, TextPlain)?
+    Ok(Reply(take reply))
 }
 
 fn listing(state: StatusState, live: server.MatchStatus) -> fleet_control.MatchListing {
@@ -180,6 +201,8 @@ fn start_status_http(network: Net, clk: Clock, rnd: Random, tasks: Tasks, err: S
     result.unwrap(std.router.add(mut builder, "GET", "/demo/app.js", std.router.raw(script_route)))
     result.unwrap(
         std.router.add(mut builder, "GET", "/demo/ramshoot_demo.wasm", std.router.raw(wasm_route)))
+    result.unwrap(std.router.add(mut builder, "GET", "/icons/{name}", std.router.raw(brand_route)))
+    result.unwrap(std.router.add(mut builder, "GET", "/favicon.ico", std.router.raw(brand_route)))
     for method in ["GET", "POST"] {
         result.unwrap(
             std.router.add(mut builder, method, "/api/v1/{path...}", std.router.raw(lobby_route)))
@@ -194,7 +217,7 @@ fn start_status_http(network: Net, clk: Clock, rnd: Random, tasks: Tasks, err: S
     let identity = arc.new(StatusIdentity(site_region: clone(opts.site_region),
         endpoint: take endpoint, udp_ipv4: clone(opts.udp_ipv4), tick_hz: opts.tick_hz,
         match_id: opts.match_id, poster: arc.new(build_poster(opts.release_base_url)),
-        script: arc.new(web_script()), wasm: arc.new(web_wasm())))
+        script: arc.new(web_script()), wasm: arc.new(web_wasm()), brand: web_brand_assets()))
     let (take activity_tx, take activity_rx): (Sender[()], Receiver[()]) = channel.new(1u64)
     let state = StatusState(snapshot: latest.handle(snapshot), identity: take identity,
         activity: take activity_tx, lobby: take calls, clock: clk, random: rnd)
