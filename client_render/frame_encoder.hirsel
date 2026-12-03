@@ -142,6 +142,13 @@ pub type RenderResourceIds: cross {
     camera_ubo_offset: u32,
     quad_index_buf_id: u32,
     mesh_vertex_buf_id: u32,
+    light_buf_id: u32,
+    fx_buf_id: u32,
+    fx_indices_id: u32,
+    fx_contacts_id: u32,
+    pso_fx_solid: u32,
+    pso_fx_alpha: u32,
+    pose_buf_id: u32,
     instance_buf_id: u32,
     mesh_index_buf_id: u32,
     material_lut_buf_id: u32,
@@ -187,6 +194,13 @@ pub fn default_resource_ids() -> RenderResourceIds noalloc {
         camera_ubo_offset: 0u32,
         quad_index_buf_id: 7u32,
         mesh_vertex_buf_id: 14u32,
+        light_buf_id: 35u32,
+        fx_buf_id: 36u32,
+        fx_indices_id: 37u32,
+        fx_contacts_id: 38u32,
+        pso_fx_solid: 39u32,
+        pso_fx_alpha: 40u32,
+        pose_buf_id: 34u32,
         instance_buf_id: 8u32,
         mesh_index_buf_id: 9u32,
         material_lut_buf_id: 10u32,
@@ -244,6 +258,9 @@ pub type FrameEncoderState {
     frame_bytes: Bytes,
     sun_blocks: Bytes,
     scene_time: f32,
+    fx_solid_count: u32,
+    fx_alpha_count: u32,
+    light_count: u32,
     draw_viewmodel: bool,
     local_body: Option[client_core.RemoteRender],
     camera_ubo_bytes: Bytes,
@@ -278,6 +295,9 @@ pub fn new_frame_encoder(res: RenderResourceIds) -> FrameEncoderState {
         frame_bytes: list.with_capacity(160u64),
         sun_blocks: list.with_capacity(BLOCK_DESC_CAP_BLOCKS * BLOCK_DESC_BYTES),
         scene_time: 0.0f32,
+        fx_solid_count: 0u32,
+        fx_alpha_count: 0u32,
+        light_count: 0u32,
         draw_viewmodel: true,
         local_body: None,
         camera_ubo_bytes: take cam_bytes,
@@ -392,7 +412,8 @@ fn write_camera(mut fe: FrameEncoderState, yaw: f32, pitch: f32, eye: math3d.Vec
     list.clear(mut fe.camera_ubo_bytes)
     put_mat4(mut fe.camera_ubo_bytes, vp)
     put_mat4(mut fe.camera_ubo_bytes, option.unwrap(math3d.mat4.inverse(vp)))
-    put_mat4(mut fe.camera_ubo_bytes, proj)
+    put_mat4(mut fe.camera_ubo_bytes,
+        camera_projection(fe.last_fov_y_deg, fe.last_aspect, HELD_NEAR_PLANE_M, fe.last_z_far))
     put_basis(mut fe.camera_ubo_bytes, right, 0.0f32)
     put_basis(mut fe.camera_ubo_bytes, math3d.vec3.cross(right, forward), 0.0f32)
     put_basis(mut fe.camera_ubo_bytes, forward, 0.0f32)
@@ -417,19 +438,18 @@ fn write_frame(mut fe: FrameEncoderState, light: math3d.Vec3, scene: SceneBuffer
     let texel = 224.0f32 / 2048.0f32
     let rx = float.round(math3d.vec3.dot(center, r) / texel) * texel
     let uy = float.round(math3d.vec3.dot(center, u) / texel) * texel
-    // All current actor vertices lie in the model-local unit box. The sum of the
-    // transformed half-axis lengths bounds every animated orientation in that box.
     let mut half_span = 128.0f32
     let center_rel = math3d.vec3.sub(center, origin)
-    for i in 0u64 .. list.len(scene.instances) {
-        let model = scene.instances[i].model
-        let delta = math3d.vec3.sub(math3d.mat4.transform_point(model, math3d.vec3.zero()),
-            center_rel)
+    for i in 0u64 .. list.len(scene.batch.roots) {
+        let actor = scene.batch.roots[i].actor
+        if actor.mesh_id >= RIG_ASSAULT_RIFLE && actor.mesh_id <= RIG_C4 {
+            continue
+        }
+        let rows = actor.root.rows
+        let delta = math3d.vec3.sub(point(rows[3], rows[7], rows[11]), center_rel)
         let z = float.abs(math3d.vec3.dot(delta, light))
-        let radius = math3d.vec3.length(
-            math3d.mat4.transform_direction(model, math3d.vec3.unit_x())) + math3d.vec3.length(
-            math3d.mat4.transform_direction(model, math3d.vec3.unit_y())) + math3d.vec3.length(
-            math3d.mat4.transform_direction(model, math3d.vec3.unit_z()))
+        // Covers the largest posed helicopter and its swept blades.
+        let radius = 12.0f32
         if float.gt(z + radius, half_span) && float.le(float.abs(math3d.vec3.dot(delta, r)),
             112.1f32 + radius) && float.le(float.abs(math3d.vec3.dot(delta, u)), 112.1f32 +
             radius) {
@@ -449,9 +469,9 @@ fn write_frame(mut fe: FrameEncoderState, light: math3d.Vec3, scene: SceneBuffer
     put_basis(mut fe.frame_bytes, light, span)
     put_basis(mut fe.frame_bytes, math3d.vec3.new(1.0f32, 0.92f32, 0.78f32), 1.05f32)
     put_basis(mut fe.frame_bytes, math3d.vec3.new(128.0f32, 1.0f32 / 2048.0f32, 0.5f32), 0.0014f32)
-    let ids: Inline[u32, 8] = [fe.res.shadow_tex_id, 0u32, fe.res.material_lut_buf_id,
-        fe.res.sdf_decal_atlas_tex_id, 0u32, fe.res.occupancy_buf_id, fe.res.roof_buf_id,
-        fe.res.decal_buf_id]
+    let ids: Inline[u32, 8] = [fe.res.shadow_tex_id, fe.res.light_buf_id,
+        fe.res.material_lut_buf_id, fe.res.sdf_decal_atlas_tex_id, fe.light_count,
+        fe.res.occupancy_buf_id, fe.res.roof_buf_id, fe.res.decal_buf_id]
     for i in 0u64 .. 8u64 {
         put_u32_le_within(mut fe.frame_bytes, ids[i])
     }
@@ -801,45 +821,6 @@ pub fn cmd_draw_sdf_decals(
     put_u32_le_within(mut buf, sampler_id)
 }
 
-// Matches `hirsel.ai/gfx@8f09127` `cmd.hirsel::draw_mesh_instances` byte-for-byte:
-// `BIND_GRAPHICS`, `PUSH_CONST` (vertex stage, offset 0, 32-byte `MeshPush`),
-// `BIND_INDEX`, and `DRAW_INDEXED`.
-pub fn cmd_draw_mesh_instances(
-    mut buf: Bytes,
-    pso_id: u32,
-    vertex_buf_id: u32,
-    instance_buf_id: u32,
-    camera_ubo_buf_id: u32,
-    camera_ubo_offset: u32,
-    index_buf_id: u32,
-    index_offset: u64,
-    index_type: u32,
-    index_count: u32,
-    instance_count: u32,
-    first_instance: u32,
-    sun_x: f32,
-    sun_y: f32,
-    sun_z: f32,
-    ambient: f32,
-) noalloc {
-    cmd_bind_graphics(mut buf, pso_id)
-    put_u16_le_within(mut buf, HGFX_OP_PUSH_CONST)
-    put_u16_le_within(mut buf, 40u16)
-    put_u16_le_within(mut buf, HGFX_STAGE_VERTEX)
-    let _ = list.push_within(mut buf, 0u8)
-    let _ = list.push_within(mut buf, 32u8)
-    put_u32_le_within(mut buf, vertex_buf_id)
-    put_u32_le_within(mut buf, instance_buf_id)
-    put_u32_le_within(mut buf, camera_ubo_buf_id)
-    put_u32_le_within(mut buf, camera_ubo_offset)
-    put_f32_le_within(mut buf, sun_x)
-    put_f32_le_within(mut buf, sun_y)
-    put_f32_le_within(mut buf, sun_z)
-    put_f32_le_within(mut buf, ambient)
-    cmd_bind_index(mut buf, index_buf_id, index_offset, index_type)
-    cmd_draw_indexed(mut buf, index_count, instance_count, 0u32, 0i32, first_instance)
-}
-
 fn clamp_scissor_i32(v: f32, hi: i32) -> i32 noalloc {
     let r: Result[i32, FloatError] = float.to_int(float.floor(v))
     let iv = match r {
@@ -898,22 +879,34 @@ fn bind_game(mut fe: FrameEncoderState, pso: u32, a: u32, b: u32, c: u32, mode: 
         fe.push_scratch)
 }
 
-fn draw_actors(mut fe: FrameEncoderState, sb: SceneBuffers, pso: u32, mode: u32, soldiers: u32) {
+fn draw_actors(mut fe: FrameEncoderState, sb: SceneBuffers, pso: u32, mode: u32) {
     let r = fe.res
-    bind_game(mut fe, pso, r.mesh_vertex_buf_id, r.instance_buf_id, 0u32, mode)
-    cmd_bind_index(mut fe.cmd_buf, fe.res.mesh_index_buf_id, 0u64, HGFX_INDEX_U16)
-    if soldiers > 0u32 {
-        cmd_draw_indexed(mut fe.cmd_buf, 96u32, soldiers, 0u32, 0i32, sb.soldier_first)
-    }
-    if sb.vehicle_count > 0u32 {
-        cmd_draw_indexed(mut fe.cmd_buf, 144u32, sb.vehicle_count, 96u32, 0i32, sb.vehicle_first)
-    }
-    if sb.rubble_count > 0u32 {
-        if mode == 0u32 {
-            bind_game(mut fe, pso, r.mesh_vertex_buf_id, r.instance_buf_id, 0u32, 3u32)
+    bind_game(mut fe, pso, r.mesh_vertex_buf_id, r.instance_buf_id, r.pose_buf_id, mode)
+    cmd_bind_index(mut fe.cmd_buf, r.mesh_index_buf_id, 0u64, HGFX_INDEX_U16)
+    for id in 0u32 .. 17u32 {
+        let held = id >= RIG_ASSAULT_RIFLE && id <= RIG_C4
+        if held != (mode == 2u32) {
+            continue
         }
-        cmd_draw_indexed(mut fe.cmd_buf, 36u32, sb.rubble_count, 240u32, 0i32, sb.rubble_first)
+        let span = option.unwrap(rig_draw_span(sb.rig, id))
+        let count = if mode == 0u32 {
+            rig_camera_bucket_count(span)
+        } else {
+            span.bucket_count
+        }
+        if count > 0u32 {
+            cmd_draw_indexed(mut fe.cmd_buf, span.index_count, count, span.first_index, 0i32,
+                span.bucket_start)
+        }
     }
+}
+
+pub fn prepare_scene(mut fe: FrameEncoderState, pool: ChunkPagePool, mut sb: SceneBuffers,
+    cam: CameraParams, iv: client_core.InterpView, wpn: game_rules.WeaponStateRow) -> Result[(),
+    RigPackError] {
+    fe.cam_chunk = camera_chunk_for_pos(cam.pos_m)
+    fe.cam_chunk_origin_m = chunk_origin_meters(fe.cam_chunk)
+    scene_animate(mut sb, pool, fe, cam, iv, wpn)
 }
 
 pub fn encode_frame(
@@ -928,10 +921,24 @@ pub fn encode_frame(
     render_w: u16,
     render_h: u16,
 ) -> u64 {
+    if let Error(_) = prepare_scene(mut fe, pool, mut sb, cam, iv, wpn) {
+        return 0u64
+    }
+    encode_prepared_frame(mut fe, pool, mut sb, cam, layout, hud_dl, render_w, render_h)
+}
+
+pub fn encode_prepared_frame(
+    mut fe: FrameEncoderState,
+    pool: ChunkPagePool,
+    mut sb: SceneBuffers,
+    cam: CameraParams,
+    layout: conquest_map.ConquestMapLayout,
+    hud_dl: ui_im.DrawList,
+    render_w: u16,
+    render_h: u16,
+) -> u64 {
     list.clear(mut fe.cmd_buf)
     // 1. Camera-chunk integer subtraction + reverse-Z view-projection + widened cull frustum.
-    fe.cam_chunk = camera_chunk_for_pos(cam.pos_m)
-    fe.cam_chunk_origin_m = chunk_origin_meters(fe.cam_chunk)
     fe.last_fov_y_deg = cam.fov_y_deg
     fe.last_aspect = cam.aspect
     fe.last_z_near = cam.z_near
@@ -947,7 +954,7 @@ pub fn encode_frame(
     let wide_deg = cam.fov_y_deg + cam.cull_widen_rad * (180.0f32 / math3d.PI) * 2.0f32
     let wide_vp = compute_reverse_z_view_proj(cam_local, cam.yaw_rad, cam.pitch_rad, wide_deg,
         cam.aspect, cam.z_near, cam.z_far)
-    // 2. Build camera-chunk-relative voxel BlockDescs, 64 B instanced meshes & 80 B SDF decals.
+    // Stage camera-relative block descriptors and projected sign records.
     //    `hud_dl.vertices` (24 B/vert) passes straight through to `gfx@8f09127` with zero repack.
     let (block_count, camera_overflow) = emit_block_descs(pool, fe.cam_chunk, None,
         mut fe.block_desc_bytes)
@@ -956,22 +963,7 @@ pub fn encode_frame(
     }
     fe.block_count = block_count
     write_cull_uniforms(mut fe, wide_vp, cam_local, block_count)
-    scene_begin_frame(mut sb)
-    let _ = scene_pack_soldiers(mut sb, iv, fe.cam_chunk_origin_m)
-    let mut sun_soldiers = sb.soldier_count
-    if let Some(body) = fe.local_body {
-        if (int.widen(sun_soldiers) : u64) < MAX_SOLDIER_INSTANCES && body.life_state !=
-            game_rules.LIFE_DEAD {
-            if push_instance_checked(mut sb, soldier_instance(body, fe.cam_chunk_origin_m)) {
-                sun_soldiers += 1u32
-            }
-        }
-    }
-    let _ = scene_pack_vehicles_and_rubble(mut sb, iv, fe.cam_chunk_origin_m)
     write_frame(mut fe, light, sb)
-    if fe.draw_viewmodel {
-        let _ = scene_pack_viewmodel(mut sb, wpn, math3d.vec3.zero(), 0.0f32, 0.0f32)
-    }
     let _ = scene_pack_sdf_decals(mut sb, layout, fe.cam_chunk_origin_m)
     scene_finalize_uploads(mut sb)
     fe.ui_vertex_count = hud_dl.vertex_count
@@ -1013,7 +1005,7 @@ pub fn encode_frame(
         cmd_bind_index(mut fe.cmd_buf, r.quad_index_buf_id, 0u64, HGFX_INDEX_U16)
         cmd_draw_indexed(mut fe.cmd_buf, 6u32, sun_count * 64u32, 0u32, 0i32, 0u32)
     }
-    draw_actors(mut fe, sb, r.pso_mesh_sun, 1u32, sun_soldiers)
+    draw_actors(mut fe, sb, r.pso_mesh_sun, 1u32)
     cmd_end_render(mut fe.cmd_buf)
     cmd_barrier(mut fe.cmd_buf, HGFX_BARRIER_RENDER_TO_SAMPLED, 0u32, 0u32, 0u32, 0u32)
     let flags_3d = pack_render_flags(
@@ -1042,9 +1034,8 @@ pub fn encode_frame(
     bind_game(mut fe, r.pso_sky, 0u32, 0u32, 0u32, 0u32)
     cmd_bind_index(mut fe.cmd_buf, r.quad_index_buf_id, 0u64, HGFX_INDEX_U16)
     cmd_draw_indexed(mut fe.cmd_buf, 3u32, 1u32, 0u32, 0i32, 0u32)
-    bind_game(mut fe, r.pso_clouds, r.clouds_buf_id, r.mesh_vertex_buf_id, 0u32, 0u32)
-    cmd_bind_index(mut fe.cmd_buf, r.mesh_index_buf_id, 0u64, HGFX_INDEX_U16)
-    cmd_draw_indexed(mut fe.cmd_buf, 36u32, 128u32, 240u32, 0i32, 0u32)
+    bind_game(mut fe, r.pso_clouds, r.clouds_buf_id, 0u32, 0u32, 0u32)
+    cmd_draw_indexed(mut fe.cmd_buf, 6u32, 768u32, 0u32, 0i32, 0u32)
     depth_band(mut fe.cmd_buf, render_w, render_h, 0.01f32, 0.88f32)
     cmd_bind_index(mut fe.cmd_buf, r.quad_index_buf_id, 0u64, HGFX_INDEX_U16)
     if block_count > 0u32 {
@@ -1052,16 +1043,21 @@ pub fn encode_frame(
             r.sign_masks_buf_id, 0u32)
         cmd_draw_indexed_indirect(mut fe.cmd_buf, r.indirect_buf_id, 0u64, 1u32, 20u32)
     }
-    draw_actors(mut fe, sb, r.pso_instanced_mesh, 0u32, sb.soldier_count)
+    draw_actors(mut fe, sb, r.pso_instanced_mesh, 0u32)
     bind_game(mut fe, r.pso_water, 0u32, 0u32, 0u32, 0u32)
     cmd_bind_index(mut fe.cmd_buf, r.quad_index_buf_id, 0u64, HGFX_INDEX_U16)
     cmd_draw_indexed(mut fe.cmd_buf, 6u32, 1u32, 0u32, 0i32, 0u32)
+    if fe.fx_solid_count > 0u32 {
+        bind_game(mut fe, r.pso_fx_solid, r.fx_buf_id, r.fx_indices_id, r.fx_contacts_id, 1u32)
+        cmd_draw_indexed(mut fe.cmd_buf, 6u32, fe.fx_solid_count * 6u32, 0u32, 0i32, 0u32)
+    }
+    if fe.fx_alpha_count > 0u32 {
+        bind_game(mut fe, r.pso_fx_alpha, r.fx_buf_id, r.fx_indices_id, r.fx_contacts_id, 0u32)
+        cmd_draw_indexed(mut fe.cmd_buf, 6u32, fe.fx_alpha_count, 0u32, 0i32, fe.fx_solid_count)
+    }
     if sb.viewmodel_count > 0u32 {
         depth_band(mut fe.cmd_buf, render_w, render_h, 0.90f32, 1.0f32)
-        bind_game(mut fe, r.pso_instanced_mesh, r.mesh_vertex_buf_id, r.instance_buf_id, 0u32, 2u32)
-        cmd_bind_index(mut fe.cmd_buf, r.mesh_index_buf_id, 0u64, HGFX_INDEX_U16)
-        cmd_draw_indexed(mut fe.cmd_buf, 72u32, sb.viewmodel_count, 276u32, 0i32,
-            sb.viewmodel_first)
+        draw_actors(mut fe, sb, r.pso_instanced_mesh, 2u32)
     }
     cmd_end_render(mut fe.cmd_buf)
     // 3c. 2D `client_hud` `ui_im` Overlay Pass (`shaders/ui_im.slang`, `UiPush` 32 B).
@@ -1331,8 +1327,10 @@ pub fn frame_digest_sha256(fe: FrameEncoderState, sb: SceneBuffers, hud_dl: ui_i
     std.sha256.add(mut h, fe.cull_ubo_bytes, 0u64, list.len(fe.cull_ubo_bytes))
     sha_u64_le(mut h, list.len(fe.block_desc_bytes))
     std.sha256.add(mut h, fe.block_desc_bytes, 0u64, list.len(fe.block_desc_bytes))
-    sha_u64_le(mut h, list.len(sb.instance_bytes))
-    std.sha256.add(mut h, sb.instance_bytes, 0u64, list.len(sb.instance_bytes))
+    sha_u64_le(mut h, sb.rig.pose_len)
+    std.sha256.add(mut h, sb.rig.pose_bytes, 0u64, sb.rig.pose_len)
+    sha_u64_le(mut h, sb.rig.instance_len)
+    std.sha256.add(mut h, sb.rig.instance_bytes, 0u64, sb.rig.instance_len)
     sha_u64_le(mut h, list.len(sb.decal_bytes))
     std.sha256.add(mut h, sb.decal_bytes, 0u64, list.len(sb.decal_bytes))
     sha_u64_le(mut h, list.len(hud_dl.vertices))

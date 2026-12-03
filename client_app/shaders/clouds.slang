@@ -28,12 +28,15 @@ CloudVsOut vs_clouds(
     CloudVsOut o;
     CameraUbo256 cam = g_heap.buffers[NonUniformResourceIndex(g_pc.camera_buf_id)].Load<CameraUbo256>(0u);
     FrameUbo160 frame = g_heap.buffers[NonUniformResourceIndex(g_pc.frame_buf_id)].Load<FrameUbo160>(0u);
-    RWByteAddressBuffer verts = g_heap.buffers[NonUniformResourceIndex(g_pc.stream_b_id)];
+
     RWByteAddressBuffer boxes = g_heap.buffers[NonUniformResourceIndex(g_pc.stream_a_id)];
 
-    float3 v_pos = verts.Load<float3>(vertex_id * 24u);
-    float3 v_nrm = verts.Load<float3>(vertex_id * 24u + 12u);
-    CloudBox32 box = boxes.Load<CloudBox32>(instance_id * 32u);
+    uint face = instance_id % 6u;
+    float2 uv = float2(vertex_id == 1 || vertex_id == 2 ? 1 : 0, vertex_id >= 2 ? 1 : 0) - 0.5;
+    float side = (face & 1u) != 0 ? 1.0 : -1.0;
+    float3 v_nrm = face < 2 ? float3(side,0,0) : (face < 4 ? float3(0,side,0) : float3(0,0,side));
+    float3 v_pos = v_nrm * 0.5 + (face < 2 ? float3(0,uv) : (face < 4 ? float3(uv.x,0,uv.y) : float3(uv,0)));
+    CloudBox32 box = boxes.Load<CloudBox32>((instance_id / 6u) * 32u);
 
     float t = frame.origin_and_time.w;
     float2 drift = float2(0.7, 0.12) * t;

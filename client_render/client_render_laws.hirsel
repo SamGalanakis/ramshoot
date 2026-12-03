@@ -29,7 +29,7 @@ fn require(cond: bool, msg: String) -> Result[(), String] {
 
 fn build_254_interp_view(layout: conquest_map.ConquestMapLayout) -> client_core.InterpView {
     let mut iv = client_core.new_interp_view()
-    for i in 0u64 .. MAX_SOLDIER_INSTANCES {
+    for i in 0u64 .. RIG_SOLDIER_SLOTS {
         let fi: f32 = float.from_int(i)
         let row: f32 = float.from_int(i / 16u64)
         let col: f32 = float.from_int(i % 16u64)
@@ -157,13 +157,14 @@ fn build_hud_inputs(layout: conquest_map.ConquestMapLayout) -> client_core.HudMo
     take hm
 }
 
-fn mat4_is_finite(m: math3d.Mat4) -> bool {
-    math3d.mat4.is_finite(m)
-}
-
-fn instance_is_finite(inst: MeshInstance) -> bool {
-    mat4_is_finite(inst.model) && std.float.is_finite_f32(inst.aux0) && std.float.is_finite_f32(
-        inst.aux1) && std.float.is_finite_f32(inst.aux2) && std.float.is_finite_f32(inst.aux3)
+fn instance_is_finite(inst: ActorInstance) -> bool {
+    for i in 0u64 .. 12u64 {
+        if !std.float.is_finite_f32(inst.root.rows[i]) {
+            return false
+        }
+    }
+    std.float.is_finite_f32(inst.aux0) && std.float.is_finite_f32(inst.aux1) &&
+        std.float.is_finite_f32(inst.aux2) && std.float.is_finite_f32(inst.aux3)
 }
 
 fn decal_is_finite(d: SdfDecalRecord) -> bool {
@@ -347,6 +348,8 @@ fn law_2_full_254p_scene_60_frames_zero_alloc_and_late_latch(out: Stdout) -> Res
     let offscreen_tex_id = 6u32
     resources.output_tex_id = offscreen_tex_id
     let mut fe = new_frame_encoder(resources)
+    fe.local_body = Some(iv.entities[253])
+    iv.count = 253u8
     // Warm up HUD renderer once outside bound (matches client_hud Law 1).
     client_hud.render_hud_frame(mut hud_r, hm.vm, map.layout, 1920.0f32, 1080.0f32)
     // Verify reverse-Z projection polarity explicitly: -z_near -> NDC z=1.0, -z_far -> NDC z=0.0.
@@ -390,6 +393,7 @@ fn law_2_full_254p_scene_60_frames_zero_alloc_and_late_latch(out: Stdout) -> Res
         wpn_row = client_core.weapon_predictor_row(wp)
         client_core.hud_apply_weapon(mut hm, wpn_row)
         hm.vm.scoreboard_open = (f % 4u32) != 3u32
+        fe.scene_time = ff / 60.0f32
         iv.vehicles[2].rotor_angle_rad = ff * (18.0f32 / 60.0f32)
         iv.entities[0].x += 0.05f32
         let enc_res = bound bytes 0 {
@@ -429,6 +433,8 @@ fn law_2_full_254p_scene_60_frames_zero_alloc_and_late_latch(out: Stdout) -> Res
         let mut published = false
         let mut bands = 0u32
         let mut paint_bound = false
+        let mut sun_soldiers = 0u32
+        let mut camera_soldiers = 0u32
         let mut last_pso = 0u32
         while offset < cmd_len {
             let opcode: u16 = list.word_le(fe.cmd_buf, offset)
@@ -469,12 +475,37 @@ fn law_2_full_254p_scene_60_frames_zero_alloc_and_late_latch(out: Stdout) -> Res
             if opcode == HGFX_OP_BIND_GRAPHICS {
                 last_pso = list.word_le(fe.cmd_buf, offset + 4u64)
             }
+            if opcode == HGFX_OP_DRAW_INDEXED && (last_pso == resources.pso_mesh_sun || last_pso ==
+                resources.pso_instanced_mesh) {
+                let first: u32 = list.word_le(fe.cmd_buf, offset + 12u64)
+                let n: u32 = list.word_le(fe.cmd_buf, offset + 8u64)
+                for id in 0u32 .. 4u32 {
+                    let span = option.unwrap(rig_draw_span(sb.rig, id))
+                    if first == span.first_index {
+                        let sun = last_pso == resources.pso_mesh_sun
+                        require(n == (if sun {
+                            span.bucket_count
+                        } else {
+                            rig_camera_bucket_count(span)
+                        }) && (list.word_le(fe.cmd_buf, offset + 20u64) : u32) ==
+                            span.bucket_start && (list.word_le(fe.cmd_buf, offset + 4u64) : u32) ==
+                            span.index_count, "draw does not match soldier bucket")?
+                        if sun {
+                            sun_soldiers += n
+                        } else {
+                            camera_soldiers += n
+                        }
+                    }
+                }
+            }
             if opcode == HGFX_OP_PUSH_CONST && last_pso == resources.pso_voxel_opaque {
                 paint_bound = size == 40u16 && (list.word_le(fe.cmd_buf, offset + 24u64) : u32) ==
                     resources.sign_masks_buf_id
             }
             offset += int.widen(size)
         }
+        require(sun_soldiers == 254u32 && camera_soldiers == 253u32,
+            "self must cast a shadow and stay out of first-person draws")?
         require(bands == 4u32, "expected four viewport depth ranges")?
         require(sv.dispatches == 1u32 && sv.draws_indirect == 1u32,
             "frame must emit P4 compute cull dispatch + paged indirect voxel draw")?
@@ -486,9 +517,7 @@ fn law_2_full_254p_scene_60_frames_zero_alloc_and_late_latch(out: Stdout) -> Res
         // Verify full scene counts on frame 0 and frame 59.
         if f == 0u32 || f == 59u32 {
             require(sb.soldier_count == 254u32, "all 254 soldiers must be packed")?
-            // 3 vehicles: Jeep (1) + Tank hull+turret (2) + Heli hull+rotor (2) = 5 vehicle instances.
-            require(sb.vehicle_count == 5u32,
-                "Jeep + Tank(hull+turret) + Heli(hull+rotor) must emit 5 vehicle instances")?
+            require(sb.vehicle_count == 3u32, "three articulated vehicle roots required")?
             require(sb.rubble_count == 12u32, "12 active Box3D rubble cubes must be packed")?
             require(sb.viewmodel_count == 1u32, "first-person weapon viewmodel must be packed")?
             require(sb.decal_count == 16u32, "all 16 SDF stencil decals must be packed")?
@@ -497,21 +526,22 @@ fn law_2_full_254p_scene_60_frames_zero_alloc_and_late_latch(out: Stdout) -> Res
             let mut team_a_seen: u32 = 0u32
             let mut team_b_seen: u32 = 0u32
             for si in 0u64 .. 254u64 {
-                let inst = sb.instances[si]
+                let inst = option.unwrap(unpack_actor_instance(sb.rig.instance_bytes, si *
+                    ACTOR_INSTANCE_BYTES))
                 require(instance_is_finite(inst), "soldier transform/aux contains NaN or Inf")?
-                let bp = inst.glyph_and_flags & 0xFFu32
+                let bp = inst.glyph_class_team_stance_flags & 0xFFu32
                 require(bp >= 1u32 && bp <= 99u32, "soldier backplate glyph ID must be in 01..99")?
-                if inst.mesh_id == MESH_SOLDIER_ASSAULT {
+                if inst.mesh_id == RIG_ASSAULT {
                     class_seen[0] += 1u32
-                } else if inst.mesh_id == MESH_SOLDIER_MEDIC {
+                } else if inst.mesh_id == RIG_MEDIC {
                     class_seen[1] += 1u32
                     require(inst.accent_rgba == gfx_enamel_green(),
                         "Medic silhouette must carry Enamel Green armband accent")?
-                } else if inst.mesh_id == MESH_SOLDIER_ENGINEER {
+                } else if inst.mesh_id == RIG_ENGINEER {
                     class_seen[2] += 1u32
                     require(inst.accent_rgba == gfx_safety_ochre(),
                         "Engineer silhouette must carry Safety Ochre hard-hat accent")?
-                } else if inst.mesh_id == MESH_SOLDIER_RECON {
+                } else if inst.mesh_id == RIG_RECON {
                     class_seen[3] += 1u32
                 } else {
                     return Error("unexpected soldier mesh_id")
@@ -527,13 +557,17 @@ fn law_2_full_254p_scene_60_frames_zero_alloc_and_late_latch(out: Stdout) -> Res
             require(team_a_seen == 127u32 && team_b_seen == 127u32,
                 "Team A Cobalt and Team B Signal Red must each have 127 soldiers")?
             // Verify every instance (vehicles, rubble, viewmodel) and every SDF decal is finite.
-            for ii in 0u64 .. list.len(sb.instances) {
-                require(instance_is_finite(sb.instances[ii]), "scene instance has NaN/Inf")?
-                if sb.instances[ii].mesh_id == MESH_VEHICLE_HELI_ROTOR {
+            for ii in 0u64 .. (sb.rig.instance_len / ACTOR_INSTANCE_BYTES) {
+                let actor = option.unwrap(unpack_actor_instance(sb.rig.instance_bytes, ii *
+                    ACTOR_INSTANCE_BYTES))
+                require(instance_is_finite(actor), "nonfinite actor")?
+                if actor.mesh_id == RIG_HELI {
+                    let rotor = read_pose_joint(sb.rig.pose_bytes, (int.widen(actor.pose_base +
+                        2u32) : u64) * POSE_JOINT_BYTES)
                     if f == 0u32 {
-                        rotor_angle_f0 = sb.instances[ii].aux1
+                        rotor_angle_f0 = rotor.rows[0]
                     } else {
-                        rotor_angle_f59 = sb.instances[ii].aux1
+                        rotor_angle_f59 = rotor.rows[0]
                     }
                 }
             }
@@ -549,13 +583,13 @@ fn law_2_full_254p_scene_60_frames_zero_alloc_and_late_latch(out: Stdout) -> Res
     require(!float.eq(rotor_angle_f0, rotor_angle_f59),
         "Heli rotor transform must spin deterministically across frames")?
     // Verify Tank turret transform differs cleanly from Tank hull transform.
-    let v_base: u64 = int.widen(sb.vehicle_first)
-    let tank_hull = sb.instances[v_base + 1u64]
-    let tank_turret = sb.instances[v_base + 2u64]
-    require(tank_hull.mesh_id == MESH_VEHICLE_TANK_HULL && tank_turret.mesh_id ==
-        MESH_VEHICLE_TANK_TURRET, "tank hull and independent turret instances must be adjacent")?
-    require(!math3d.mat4.bits_eq(tank_hull.model, tank_turret.model),
-        "aimed Tank turret transform must differ from Tank hull transform")?
+    let tank = option.unwrap(rig_draw_span(sb.rig, RIG_TANK))
+    let actor = option.unwrap(unpack_actor_instance(sb.rig.instance_bytes,
+        (int.widen(tank.bucket_start) : u64) * ACTOR_INSTANCE_BYTES))
+    let base: u64 = int.widen(actor.pose_base)
+    let hull = read_pose_joint(sb.rig.pose_bytes, base * POSE_JOINT_BYTES)
+    let turret = read_pose_joint(sb.rig.pose_bytes, (base + 1u64) * POSE_JOINT_BYTES)
+    require(!float.eq(hull.rows[0], turret.rows[0]), "turret must rotate independently")?
     // Verify A6 late-latched camera update changes ONLY the 64-byte camera UBO (never cmd_buf!).
     let mut cmd_before: Bytes = list.with_capacity(list.len(fe.cmd_buf))
     list.append(mut cmd_before, fe.cmd_buf)
@@ -589,7 +623,7 @@ fn law_2_full_254p_scene_60_frames_zero_alloc_and_late_latch(out: Stdout) -> Res
     string.push(mut line, "law_2 254p_60f: 0 refusals, max_cmd_bytes=")
     string.push_u64(mut line, max_cmd_bytes)
     string.push(mut line, " instances=")
-    string.push_u64(mut line, list.len(sb.instances))
+    string.push_u64(mut line, (sb.rig.instance_len / ACTOR_INSTANCE_BYTES))
     string.push(mut line, " decals=")
     string.push_u64(mut line, int.widen(sb.decal_count))
     string.push(mut line, " ui_verts24b=")
@@ -659,40 +693,7 @@ fn law_3_determinism_and_hgfx_abi_byte_layout_pin() -> Result[(), String] {
     }
     require(float.eq(d_dec.origin_x, 1.5f32) && float.eq(d_dec.u0, 0.25f32) && float.eq(d_dec.v1,
         1.00f32) && d_dec.color_rgba == gfx_signal_red(), "SdfDecal round-trip mismatch")?
-    // 3. MeshInstance exact 64-byte (16 u32 words) ABI pin vs `gfx@8f09127` (`docs/layouts.md#mesh`).
-    let mut inst_bytes: Bytes = list.with_capacity(INSTANCE_RECORD_BYTES)
-    let mut inst_words: List[u32] = list.with_capacity(INSTANCE_RECORD_WORDS)
-    let inst_model = math3d.mat4.from_trs(math3d.vec3.new(10.0f32, 20.0f32, 30.0f32),
-        math3d.quat.identity(), math3d.vec3.new(2.0f32, 3.0f32, 4.0f32))
-    let inst_in = MeshInstance(
-        model: inst_model,
-        primary_rgba: gfx_cobalt_blue(),
-        accent_rgba: gfx_enamel_green(),
-        mesh_id: MESH_SOLDIER_MEDIC,
-        glyph_and_flags: pack_glyph_and_flags(42u8, game_rules.CLASS_MEDIC, 1u8, INST_FLAG_NONE),
-        aux0: 0.1f32,
-        aux1: 1.0f32,
-        aux2: 0.75f32,
-        aux3: 0.0f32,
-    )
-    append_instance_64b(mut inst_bytes, mut inst_words, inst_in)
-    require(list.len(inst_bytes) == 64u64 && list.len(inst_words) == 16u64,
-        "MeshInstance must be exactly 64 bytes / 16 u32 words")?
-    let r0_x = float.from_bits32(list.word_le(inst_bytes, 0u64))
-    let r0_w = float.from_bits32(list.word_le(inst_bytes, 12u64))
-    let r1_y = float.from_bits32(list.word_le(inst_bytes, 20u64))
-    let r1_w = float.from_bits32(list.word_le(inst_bytes, 28u64))
-    let r2_z = float.from_bits32(list.word_le(inst_bytes, 40u64))
-    let r2_w = float.from_bits32(list.word_le(inst_bytes, 44u64))
-    let m_col: u32 = list.word_le(inst_bytes, 48u64)
-    let m_pad0: u32 = list.word_le(inst_bytes, 52u64)
-    let m_pad1: u32 = list.word_le(inst_bytes, 56u64)
-    let m_pad2: u32 = list.word_le(inst_bytes, 60u64)
-    require(float.eq(r0_x, 2.0f32) && float.eq(r0_w, 10.0f32) && float.eq(r1_y, 3.0f32) && float.eq(
-        r1_w, 20.0f32) && float.eq(r2_z, 4.0f32) && float.eq(r2_w, 30.0f32),
-        "MeshInstance 3x4 affine rows (0/16/32) mismatch")?
-    require(m_col == gfx_cobalt_blue() && m_pad0 == 0u32 && m_pad1 == 0u32 && m_pad2 == 0u32,
-        "MeshInstance color @ 48 and pad @ 52..64 mismatch")?
+    law_rig_instance_and_pose_byte_roundtrip()?
     // 3b. Pin `voxel@b2c69e9f` +/-Y UV alignment: a 3x1x1 solid bar along +X must emit width=3,
     //     height=1 on both +Y (dir 0) and -Y (dir 1), matching `gfx@8f09127` `docs/layouts.md#quad8`.
     let mut w_uv = voxel.world_new()
@@ -736,25 +737,24 @@ fn law_3_determinism_and_hgfx_abi_byte_layout_pin() -> Result[(), String] {
     require(cp_src == 7u32 && cp_dst == 9u32 && cp_pad == 0u32 && cp_soff == 4096u64 && cp_doff ==
         8192u64 && cp_sz == 16384u64,
         "OP_COPY_BUFFER offsets must match gfx@8f09127 (pad@12, src_off@16, dst_off@24, size@32)")?
-    // 4b. Pin `cmd_draw_mesh_instances` (BIND_GRAPHICS 8 + PUSH_CONST 40 + BIND_INDEX 24 + DRAW_INDEXED 24 = 96 B),
-    //     OP_DRAW_SDF_DECALS (48 B), OP_DISPATCH_INDIRECT (16 B),
-    //     OP_DRAW_INDEXED_INDIRECT_COUNT (40 B), OP_COPY_TEXTURE_TO_BUFFER (32 B).
-    let mut mesh_cmd: Bytes = list.with_capacity(128u64)
-    cmd_draw_mesh_instances(mut mesh_cmd, 3u32, 14u32, 8u32, 6u32, 0u32, 9u32, 192u64,
-        HGFX_INDEX_U16, 144u32, 5u32, 254u32, 0.45f32, 0.80f32, 0.39f32, 0.38f32)
-    require(list.len(mesh_cmd) == 96u64,
-        "cmd_draw_mesh_instances must emit 96 bytes (8 + 40 + 24 + 24)")?
-    let Ok(sv_mesh) = validate_hgfx_stream(mesh_cmd) else {
-        return Error("cmd_draw_mesh_instances failed stream validation")
+    // Assert the push, index buffer and nonzero catalog offsets used by the game mesh pass.
+    let mut probe = new_frame_encoder(default_resource_ids())
+    let ids = probe.res
+    bind_game(mut probe, ids.pso_instanced_mesh, ids.mesh_vertex_buf_id, ids.instance_buf_id,
+        ids.pose_buf_id, 2u32)
+    cmd_bind_index(mut probe.cmd_buf, ids.mesh_index_buf_id, 0u64, HGFX_INDEX_U16)
+    cmd_draw_indexed(mut probe.cmd_buf, 144u32, 5u32, 276u32, 0i32, 254u32)
+    let mesh_cmd = view probe.cmd_buf
+    let Ok(stats) = validate_hgfx_stream(mesh_cmd) else {
+        return Error("invalid rigid draw stream")
     }
-    require(sv_mesh.packet_count == 4u32 && sv_mesh.push_consts == 1u32 && sv_mesh.draws_indexed ==
-        1u32, "cmd_draw_mesh_instances must emit 4 valid packets")?
-    let mp_stage: u16 = list.word_le(mesh_cmd, 12u64)
-    let mp_len = mesh_cmd[15u64]
-    let mp_vbuf: u32 = list.word_le(mesh_cmd, 16u64)
-    let mp_ibuf: u32 = list.word_le(mesh_cmd, 20u64)
-    require(mp_stage == HGFX_STAGE_VERTEX && mp_len == 32u8 && mp_vbuf == 14u32 && mp_ibuf == 8u32,
-        "MeshPush header/buffer offsets mismatch gfx@8f09127")?
+    require(list.len(mesh_cmd) == 96u64 && stats.packet_count == 4u32 && stats.draws_indexed ==
+        1u32 && (list.word_le(mesh_cmd, 12u64) : u16) == (HGFX_STAGE_VERTEX |
+        HGFX_STAGE_FRAGMENT) && mesh_cmd[15] == 32u8 && (list.word_le(mesh_cmd, 24u64) : u32) ==
+        ids.mesh_vertex_buf_id && (list.word_le(mesh_cmd, 28u64) : u32) == ids.instance_buf_id &&
+        (list.word_le(mesh_cmd, 32u64) : u32) == ids.pose_buf_id && (list.word_le(mesh_cmd,
+        36u64) : u32) == 2u32 && (list.word_le(mesh_cmd, 84u64) : u32) == 276u32 && (list.word_le(
+        mesh_cmd, 92u64) : u32) == 254u32, "game mesh packet layout or bucket offsets changed")?
     let mut extra_cmds: Bytes = list.with_capacity(256u64)
     cmd_draw_sdf_decals(mut extra_cmds, 4u32, 11u32, 3u32, 6u32, 0u32, 7u32, 0u32, 16u32, 1.0f32,
         2.0f32, 0u32)

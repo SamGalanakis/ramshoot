@@ -335,3 +335,19 @@ public Trixel surface_trixel(float2 uv) {
     tri.fade = 1.0 - smoothstep(0.35, 1.15, max(length(fwidth(grid)), 1e-4));
     return tri;
 }
+
+[ForceInline]
+public float3 combat_light(RWByteAddressBuffer lights, uint count, float3 p, float3 n, float wrap) {
+    float3 sum = 0;
+    for (uint j = 0; j < min(count,8u); ++j) {
+        float4 center = lights.Load<float4>(j * 32);
+        float3 delta = center.xyz - p;
+        float d2 = dot(delta,delta), u = d2 / (center.w * center.w);
+        if (u >= 1) continue;
+        float fall = 1 - u*u;
+        float4 color = lights.Load<float4>(j * 32 + 16);
+        sum += color.rgb * color.w * fall * fall / max(d2,.16) *
+            lerp(saturate(dot(n,delta * rsqrt(max(d2,1e-5)))),1,wrap);
+    }
+    return sum;
+}

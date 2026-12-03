@@ -389,6 +389,14 @@ fn render_match(mut gpu: Gpu, mut game: Match, mut pool: client_render.ChunkPage
     body.z = prediction.capsule.position.z
     body.yaw_q16 = prediction.cmd.yaw_q16
     body.pitch_q16 = prediction.cmd.pitch_q16
+    body.health = game.session.hud.vm.health
+    gpu.scene.speed_mps = math3d.vec3.length(
+        math3d.vec3.new(prediction.capsule.velocity.x, 0.0f32, prediction.capsule.velocity.z))
+    gpu.scene.equipment_action = if prediction.cmd.buttons & netcode.types.BTN_FIRE != 0u16 {
+        1.0f32
+    } else {
+        0.0f32
+    }
     body.life_state = prediction.life_state
     body.stance = game.session.hud.vm.stance
     body.class_id = game.session.hud.vm.class_id
@@ -408,12 +416,26 @@ fn render_match(mut gpu: Gpu, mut game: Match, mut pool: client_render.ChunkPage
     gfx_result(gpu_submit(mut gpu, clk, yaw, pitch, cam.pos_m, begin_ns))
 }
 
+fn advance_presented_match(mut game: Match, mut gpu: Gpu, clk: Clock,
+    cmd: netcode.types.InputCmd) -> Result[(), String] waits {
+    let before = game.session.audio.count + game.session.audio.dropped
+    advance_match(mut game, clk, cmd)?
+    if let Error(_) = bound bytes 0 {
+        fx_observe(mut gpu.fx, mut gpu.scene, game.session, before)
+    } {
+        return Error("visual event journal exceeded its allocation bound")
+    }
+    Ok(())
+}
+
 fn run_match(mut game: Match, mut gpu: Gpu, mut audio: Audio, mut pool: client_render.ChunkPagePool,
     clk: Clock, limit: Option[u64]) -> Result[u64, String] waits {
     seed_pages(mut pool, game.session.replica.map)?
     gfx_result(gpu_upload_pages(mut gpu, mut pool))?
     let mut hud = client_hud.new_hud_renderer()
     let mut input = new_input()
+    gpu.scene.tick_hz = game.session.tick_hz
+    gpu.scene.timing = client_render.new_held_reload_timing(game.session.tick_hz)
     let mut submitted = 0u64
     let mut next_tick = host.mono_ns(clk)
     loop {
@@ -425,7 +447,7 @@ fn run_match(mut game: Match, mut gpu: Gpu, mut audio: Audio, mut pool: client_r
         }
         let now = host.mono_ns(clk)
         while next_tick <= now {
-            advance_match(mut game, clk, input_command(input))?
+            advance_presented_match(mut game, mut gpu, clk, input_command(input))?
             next_tick += client_core.session_next_tick_dt_ns(game.session)
             if let Some(_) = game.solo {
                 // Solo runs exactly one authoritative tick for each local frame.

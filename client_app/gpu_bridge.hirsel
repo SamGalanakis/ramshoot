@@ -29,6 +29,14 @@ type Gpu {
     quad_index: gfx.Buffer,
     mesh_vertex: gfx.Buffer,
     instances: gfx.Buffer,
+    poses: gfx.Buffer,
+    lights: gfx.Buffer,
+    fx_records: gfx.Buffer,
+    fx_indices: gfx.Buffer,
+    fx_contacts: gfx.Buffer,
+    fx_solid: gfx.Pipeline,
+    fx_alpha: gfx.Pipeline,
+    fx: Effects,
     mesh_index: gfx.Buffer,
     palette: gfx.Buffer,
     decals: gfx.Buffer,
@@ -178,6 +186,16 @@ fn new_gpu(grant: Foreign[gfx.Gfx], width: u32, height: u32, headless: bool, cap
         format, gfx.FORMAT_D32_FLOAT, 4u32, depth_flags, 32u32)?
     let take water = graphics_pipeline(mut ctx, shader_water_vs(metal), shader_water_fs(metal),
         format, gfx.FORMAT_D32_FLOAT, 4u32, depth_flags, 32u32)?
+    let vs_fx = shader_fx_vs(metal)
+    let fs_fx = shader_fx_fs(metal)
+    let take fx_solid = graphics_pipeline(mut ctx, vs_fx, fs_fx, format, gfx.FORMAT_D32_FLOAT, 4u32,
+        depth_flags, 32u32)?
+    let take fx_alpha = graphics_pipeline(mut ctx, vs_fx, fs_fx, format, gfx.FORMAT_D32_FLOAT, 4u32,
+        gfx.PSO_DEPTH_TEST | gfx.PSO_REVERSE_Z | gfx.PSO_BLEND_ENABLE, 32u32)?
+    let take lights = gfx.create_buffer(mut ctx, 256u64, STORAGE_UPLOAD)?
+    let take fx_records = gfx.create_buffer(mut ctx, FX_SLOTS * 64u64, STORAGE_UPLOAD)?
+    let take fx_indices = gfx.create_buffer(mut ctx, FX_SLOTS * 4u64, STORAGE_UPLOAD)?
+    let take fx_contacts = gfx.create_buffer(mut ctx, FX_SLOTS * 8u64, STORAGE_UPLOAD)?
     let take frame = gfx.create_buffer(mut ctx, 160u64, STORAGE_UPLOAD)?
     let take sun_blocks = gfx.create_buffer(mut ctx, client_render.BLOCK_DESC_CAP_BLOCKS *
         client_render.BLOCK_DESC_BYTES, STORAGE_UPLOAD)?
@@ -201,12 +219,14 @@ fn new_gpu(grant: Foreign[gfx.Gfx], width: u32, height: u32, headless: bool, cap
     let take camera = gfx.create_buffer(mut ctx, client_render.CAMERA_UBO_BYTES, STORAGE_UPLOAD |
         gfx.USAGE_UNIFORM)?
     let take quad_index = gfx.create_buffer(mut ctx, 12u64, INDEX_UPLOAD)?
-    let mesh_vertices = mesh_vertex_bytes()
-    let mesh_indices = mesh_index_bytes()
-    let take mesh_vertex = gfx.create_buffer(mut ctx, list.len(mesh_vertices), STORAGE_UPLOAD)?
-    let take mesh_index = gfx.create_buffer(mut ctx, list.len(mesh_indices), INDEX_UPLOAD)?
-    let take instances = gfx.create_buffer(mut ctx, client_render.MAX_SCENE_INSTANCES *
-        client_render.INSTANCE_RECORD_BYTES, STORAGE_UPLOAD)?
+    let mut scene = client_render.new_scene_buffers()
+    let take mesh_vertex = gfx.create_buffer(mut ctx,
+        list.len(client_render.rig_vertex_bytes(scene.catalog)), STORAGE_UPLOAD)?
+    let take mesh_index = gfx.create_buffer(mut ctx,
+        list.len(client_render.rig_index_bytes(scene.catalog)), INDEX_UPLOAD)?
+    let take instances = gfx.create_buffer(mut ctx, client_render.MAX_RIG_ACTOR_BYTES,
+        STORAGE_UPLOAD)?
+    let take poses = gfx.create_buffer(mut ctx, client_render.MAX_RIG_POSE_BYTES, STORAGE_UPLOAD)?
     let take palette = gfx.create_buffer(mut ctx, client_render.MATERIAL_LUT_BYTES, STORAGE_UPLOAD)?
     let take decals = gfx.create_buffer(mut ctx, client_render.MAX_SDF_DECALS *
         client_render.SDF_DECAL_BYTES, STORAGE_UPLOAD)?
@@ -222,8 +242,8 @@ fn new_gpu(grant: Foreign[gfx.Gfx], width: u32, height: u32, headless: bool, cap
         1u32)?
     gfx.upload_u8(mut ctx, quad_index, 0u64, [0u8, 0u8, 1u8, 0u8, 2u8, 0u8, 0u8, 0u8, 2u8, 0u8, 3u8,
         0u8])?
-    gfx.upload_u8(mut ctx, mesh_vertex, 0u64, mesh_vertices)?
-    gfx.upload_u8(mut ctx, mesh_index, 0u64, mesh_indices)?
+    gfx.upload_u8(mut ctx, mesh_vertex, 0u64, client_render.rig_vertex_bytes(scene.catalog))?
+    gfx.upload_u8(mut ctx, mesh_index, 0u64, client_render.rig_index_bytes(scene.catalog))?
     gfx.upload_u8(mut ctx, palette, 0u64, pool.material_lut.gpu_palette_bytes)?
     gfx.upload_texture_u8(mut ctx, decal_atlas, 0u32, 0u32, stencil_atlas_bytes())?
     let mut bitmap: Bytes = list.with_capacity(32768u64)
@@ -235,7 +255,10 @@ fn new_gpu(grant: Foreign[gfx.Gfx], width: u32, height: u32, headless: bool, cap
         indirect_buf_id: gfx.buffer_id(indirect), cull_ubo_buf_id: gfx.buffer_id(cull),
         camera_ubo_buf_id: gfx.buffer_id(camera), camera_ubo_offset: 0u32,
         quad_index_buf_id: gfx.buffer_id(quad_index), mesh_vertex_buf_id: gfx.buffer_id(
-        mesh_vertex), instance_buf_id: gfx.buffer_id(instances),
+        mesh_vertex), light_buf_id: gfx.buffer_id(lights), fx_buf_id: gfx.buffer_id(fx_records),
+        fx_indices_id: gfx.buffer_id(fx_indices), fx_contacts_id: gfx.buffer_id(fx_contacts),
+        pso_fx_solid: gfx.pipeline_id(fx_solid), pso_fx_alpha: gfx.pipeline_id(fx_alpha),
+        pose_buf_id: gfx.buffer_id(poses), instance_buf_id: gfx.buffer_id(instances),
         mesh_index_buf_id: gfx.buffer_id(mesh_index), material_lut_buf_id: gfx.buffer_id(palette),
         decal_buf_id: gfx.buffer_id(decals), ui_vertex_buf_id: gfx.buffer_id(ui_vertex),
         ui_index_buf_id: gfx.buffer_id(ui_index), msaa_color_tex_id: gfx.texture_id(targets.color),
@@ -256,16 +279,18 @@ fn new_gpu(grant: Foreign[gfx.Gfx], width: u32, height: u32, headless: bool, cap
     Ok(Gpu(ctx: take ctx, surface: surface, headless: headless, targets: take targets,
         quad_pool: take quad_pool, blocks: take blocks, visible: take visible,
         indirect: take indirect, cull: take cull, camera: take camera, quad_index: take quad_index,
-        mesh_vertex: take mesh_vertex, instances: take instances, mesh_index: take mesh_index,
-        palette: take palette, decals: take decals, ui_vertex: take ui_vertex,
-        ui_index: take ui_index, decal_atlas: take decal_atlas, font: take font, solid: take solid,
-        voxel_cull: take voxel_cull, voxel_opaque: take voxel_opaque, meshes: take meshes,
-        voxel_sun: take voxel_sun, mesh_sun: take mesh_sun, sky: take sky, cloud: take cloud,
-        water: take water, shadow: take shadow, shadow_depth: take shadow_depth, map_seed: None,
-        frame: take frame, sun_blocks: take sun_blocks, occupancy: take occupancy,
-        has_initial_occupancy: false, roof: take roof, sign_masks: take sign_masks,
-        clouds: take clouds, ui: take ui, encoder: client_render.new_frame_encoder(ids),
-        scene: client_render.new_scene_buffers(), latch: take latch,
+        mesh_vertex: take mesh_vertex, instances: take instances, poses: take poses,
+        lights: take lights, fx_records: take fx_records, fx_indices: take fx_indices,
+        fx_contacts: take fx_contacts, fx_solid: take fx_solid, fx_alpha: take fx_alpha,
+        fx: new_effects(), mesh_index: take mesh_index, palette: take palette, decals: take decals,
+        ui_vertex: take ui_vertex, ui_index: take ui_index, decal_atlas: take decal_atlas,
+        font: take font, solid: take solid, voxel_cull: take voxel_cull,
+        voxel_opaque: take voxel_opaque, meshes: take meshes, voxel_sun: take voxel_sun,
+        mesh_sun: take mesh_sun, sky: take sky, cloud: take cloud, water: take water,
+        shadow: take shadow, shadow_depth: take shadow_depth, map_seed: None, frame: take frame,
+        sun_blocks: take sun_blocks, occupancy: take occupancy, has_initial_occupancy: false,
+        roof: take roof, sign_masks: take sign_masks, clouds: take clouds, ui: take ui,
+        encoder: client_render.new_frame_encoder(ids), scene: take scene, latch: take latch,
         uploads: list.with_capacity(client_render.PAGE_BYTES),
         pacer: gfx.pacer.init(16666667u64, 1000000u64), submitted_ns: 0u64, uploaded_pages: 0u64))
 }
@@ -347,8 +372,18 @@ fn gpu_encode(mut gpu: Gpu, pool: client_render.ChunkPagePool, cam: client_rende
     let rw = gpu.targets.width
     let rh = gpu.targets.height
     let encoded = bound bytes 0 {
-        let n = client_render.encode_frame(mut gpu.encoder, pool, mut gpu.scene, cam, iv, weapon,
-            layout, hud, rw, rh)
+        let prepared = client_render.prepare_scene(mut gpu.encoder, pool, mut gpu.scene, cam, iv,
+            weapon)
+        fx_prepare(mut gpu.fx, pool, cam, gpu.scene, gpu.encoder.scene_time)
+        gpu.encoder.fx_solid_count = gpu.fx.solid_count
+        gpu.encoder.fx_alpha_count = gpu.fx.alpha_count
+        gpu.encoder.light_count = gpu.fx.light_count
+        let n = if let Ok(()) = prepared {
+            client_render.encode_prepared_frame(mut gpu.encoder, pool, mut gpu.scene, cam, layout,
+                hud, rw, rh)
+        } else {
+            0u64
+        }
         if let Some(readback) = gpu.targets.readback {
             client_render.cmd_barrier(mut gpu.encoder.cmd_buf,
                 client_render.HGFX_BARRIER_RENDER_TO_TRANSFER, 0u32, 0u32, 0u32, 0u32)
@@ -370,21 +405,36 @@ fn gpu_encode(mut gpu: Gpu, pool: client_render.ChunkPagePool, cam: client_rende
         gfx.upload_u32(mut gpu.ctx, gpu.sign_masks, 0u64, sign_chunk_masks(layout))?
         gpu.map_seed = Some(layout.seed)
     }
-    gfx.upload_u8(mut gpu.ctx, gpu.frame, 0u64, gpu.encoder.frame_bytes)?
-    gfx.upload_u8(mut gpu.ctx, gpu.sun_blocks, 0u64, gpu.encoder.sun_blocks)?
-    gfx.upload_u8(mut gpu.ctx, gpu.blocks, 0u64, gpu.encoder.block_desc_bytes)?
-    gfx.upload_u8(mut gpu.ctx, gpu.cull, 0u64, gpu.encoder.cull_ubo_bytes)?
-    gfx.upload_u8(mut gpu.ctx, gpu.instances, 0u64, gpu.scene.instance_bytes)?
-    gfx.upload_u8(mut gpu.ctx, gpu.decals, 0u64, gpu.scene.decal_bytes)?
-    gfx.upload_u8(mut gpu.ctx, gpu.ui_vertex, 0u64, hud.vertices)?
-    gfx.upload_u8(mut gpu.ctx, gpu.ui_index, 0u64, hud.indices)?
     let sent = bound bytes 0 {
-        gfx.frame_encode(mut gpu.ctx, gpu.encoder.cmd_buf)
+        upload_frame(mut gpu, hud)
     }
     match take sent {
         Ok(result) => result,
         Error(_) => Error(gfx.error_for_code(gfx.ERR_OOM)),
     }
+}
+
+fn upload_frame(mut gpu: Gpu, hud: ui_im.DrawList) -> Result[(), gfx.GfxError] waits {
+    gfx.upload_u8(mut gpu.ctx, gpu.lights, 0u64, gpu.fx.lights)?
+    if gpu.fx.solid_count + gpu.fx.alpha_count > 0u32 {
+        gfx.upload_u8(mut gpu.ctx, gpu.fx_records, 0u64, gpu.fx.records)?
+        gfx.upload_u32(mut gpu.ctx, gpu.fx_indices, 0u64,
+            list.slice(gpu.fx.indices, 0u64, int.widen(gpu.fx.solid_count + gpu.fx.alpha_count)))?
+        if gpu.fx.solid_count > 0u32 {
+            gfx.upload_u8(mut gpu.ctx, gpu.fx_contacts, 0u64, gpu.fx.contacts)?
+        }
+    }
+    gfx.upload_u8(mut gpu.ctx, gpu.frame, 0u64, gpu.encoder.frame_bytes)?
+    gfx.upload_u8(mut gpu.ctx, gpu.sun_blocks, 0u64, gpu.encoder.sun_blocks)?
+    gfx.upload_u8(mut gpu.ctx, gpu.blocks, 0u64, gpu.encoder.block_desc_bytes)?
+    gfx.upload_u8(mut gpu.ctx, gpu.cull, 0u64, gpu.encoder.cull_ubo_bytes)?
+    gfx.upload_u8(mut gpu.ctx, gpu.instances, 0u64, client_render.rig_instance_bytes(
+        gpu.scene.rig))?
+    gfx.upload_u8(mut gpu.ctx, gpu.poses, 0u64, client_render.rig_pose_bytes(gpu.scene.rig))?
+    gfx.upload_u8(mut gpu.ctx, gpu.decals, 0u64, gpu.scene.decal_bytes)?
+    gfx.upload_u8(mut gpu.ctx, gpu.ui_vertex, 0u64, hud.vertices)?
+    gfx.upload_u8(mut gpu.ctx, gpu.ui_index, 0u64, hud.indices)?
+    gfx.frame_encode(mut gpu.ctx, gpu.encoder.cmd_buf)
 }
 
 fn gpu_submit(mut gpu: Gpu, clk: Clock, yaw: f32, pitch: f32, pos: math3d.Vec3, begin_ns: u64) ->

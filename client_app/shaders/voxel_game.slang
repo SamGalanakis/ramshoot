@@ -327,7 +327,7 @@ float4 fs_voxel_main(VoxelMainVsOut i) : SV_Target0 {
     float sun_fade = smoothstep(0.0, 0.08, ndotl_geo);
     float sun_diff = sun_vis * sun_fade * max(dot(n_shade, L), 0.0);
 
-    float3 lit_rgb = albedo * (bounce + sun_diff * frame.sun_color_and_intensity.rgb * frame.sun_color_and_intensity.w);
+    float3 lit_rgb = albedo * (combat_light(g_heap.buffers[NonUniformResourceIndex(frame.tex_and_buf_ids0.y)],frame.counts_and_buf_ids1.x,i.p_rel,n_shade,0) + bounce + sun_diff * frame.sun_color_and_intensity.rgb * frame.sun_color_and_intensity.w);
 
     // Projected canal-wall caustics in a 0.35 m band above the y=2.2 m waterline.
     if (p_abs.z >= 56.5 && p_abs.z <= 71.5 && p_abs.y >= 2.2 && p_abs.y <= 2.55 && abs(n_geo.y) < 0.5 && sun_vis > 0.0) {

@@ -1,0 +1,482 @@
+const FX_LOCAL_FIRE: u32 = 7u32
+
+const FX_SLOTS: u64 = 2048u64
+
+const FX_COMBAT: u64 = 2040u64
+
+const FX_FLASH: u32 = 0u32
+
+const FX_TRACER: u32 = 1u32
+
+const FX_SPARK: u32 = 2u32
+
+const FX_DUST: u32 = 3u32
+
+const FX_SMOKE: u32 = 4u32
+
+const FX_BRASS: u32 = 5u32
+
+const FX_ROTOR: u32 = 6u32
+
+type FxParticle: cross {
+    pos: math3d.Vec3,
+    birth: f32,
+    vel: math3d.Vec3,
+    life: f32,
+    accel: math3d.Vec3,
+    size: f32,
+    color: u32,
+    kind: u32,
+    seed: u32,
+    end_size: f32,
+    plane: f32,
+    hit: f32,
+}
+
+type FxLight: cross {
+    pos: math3d.Vec3,
+    vel: math3d.Vec3,
+    birth: f32,
+    life: f32,
+    color: math3d.Vec3,
+    radius: f32,
+    peak: f32,
+    key: u32,
+}
+
+type FxEvent: cross {
+    kind: u32,
+    pos: math3d.Vec3,
+    dir: math3d.Vec3,
+    time_s: f32,
+}
+
+type Effects {
+    particles: List[FxParticle],
+    candidates: List[FxLight],
+    events: List[FxEvent],
+    records: Bytes,
+    indices: List[u32],
+    contacts: Bytes,
+    lights: Bytes,
+    bins: Inline[u8, 2048],
+    area: Inline[f32, 2048],
+    free: List[u32],
+    eye: math3d.Vec3,
+    seed: u32,
+    serial: u32,
+    solid_count: u32,
+    alpha_count: u32,
+    light_count: u32,
+    dropped: u64,
+}
+
+fn fx_particle(kind: u32, p: math3d.Vec3, t: f32, v: math3d.Vec3, life: f32, a: math3d.Vec3,
+    size: f32, color: u32, seed: u32, end_size: f32) -> FxParticle noalloc {
+    FxParticle(pos: p, birth: t, vel: v, life: life, accel: a, size: size, color: color, kind: kind,
+        seed: seed, end_size: end_size, plane: 0.0f32, hit: -1.0f32)
+}
+
+fn new_effects() -> Effects {
+    let zero = math3d.vec3.zero()
+    let mut particles: List[FxParticle] = list.with_capacity(FX_SLOTS)
+    list.fill(mut particles, FX_SLOTS,
+        fx_particle(FX_FLASH, zero, 0.0f32, zero, 0.0f32, zero, 0.0f32, 0u32, 0u32, 0.0f32))
+    let mut indices: List[u32] = list.with_capacity(FX_SLOTS)
+    list.fill(mut indices, FX_SLOTS, 0u32)
+    let mut free: List[u32] = list.with_capacity(FX_COMBAT)
+    for i in 0u64 .. FX_COMBAT {
+        list.push(mut free, int.narrow(FX_COMBAT - 1u64 - i))
+    }
+    Effects(particles: take particles, candidates: list.with_capacity(1024u64),
+        events: list.with_capacity(512u64), records: client_audio.alloc_zero_bytes(FX_SLOTS *
+        64u64), indices: take indices, contacts: client_audio.alloc_zero_bytes(FX_SLOTS * 8u64),
+        lights: client_audio.alloc_zero_bytes(256u64), bins: [255u8; 2048], area: [0.0f32; 2048],
+        free: take free, eye: zero, seed: 17011u32, serial: 0u32, solid_count: 0u32,
+        alpha_count: 0u32, light_count: 0u32, dropped: 0u64)
+}
+
+fn fx_queue(mut fx: Effects, kind: u32, pos: math3d.Vec3, dir: math3d.Vec3, t: f32) noalloc {
+    if !list.push_within(mut fx.events, FxEvent(kind: kind, pos: pos, dir: dir, time_s: t)) {
+        fx.dropped += 1u64
+    }
+}
+
+fn fx_rand(mut fx: Effects) -> f32 noalloc {
+    fx.seed = int.wrapping_add(int.wrapping_mul(fx.seed, 1664525u32), 1013904223u32)
+    (float.from_int(fx.seed >> 8u32) : f32) / 16777216.0f32
+}
+
+fn fx_priority(kind: u32) -> u32 noalloc {
+    if kind == FX_FLASH || kind == FX_TRACER || kind == FX_ROTOR {
+        2u32
+    } else if kind == FX_SMOKE || kind == FX_DUST {
+        0u32
+    } else {
+        1u32
+    }
+}
+
+fn fx_store(mut fx: Effects, p: FxParticle) noalloc {
+    if let Some(slot) = list.pop(mut fx.free) {
+        fx.particles[int.widen(slot)] = p
+        return
+    }
+    // Preserve near flashes and tracers. Equal priority and distance preserves the older slot.
+    let mut lowest = fx_priority(p.kind)
+    let mut farthest = math3d.vec3.length_squared(math3d.vec3.sub(p.pos, fx.eye))
+    let mut victim: Option[u64] = None
+    for i in 0u64 .. FX_COMBAT {
+        let old = fx.particles[i]
+        let priority = fx_priority(old.kind)
+        let d = math3d.vec3.length_squared(math3d.vec3.sub(old.pos, fx.eye))
+        if priority < lowest || (priority == lowest && float.gt(d, farthest)) {
+            lowest = priority
+            farthest = d
+            victim = Some(i)
+        }
+    }
+    if let Some(i) = victim {
+        fx.particles[i] = p
+    }
+    fx.dropped += 1u64
+}
+
+fn fx_light(mut fx: Effects, p: math3d.Vec3, v: math3d.Vec3, t: f32, life: f32, color: math3d.Vec3,
+    radius: f32, peak: f32, eye: math3d.Vec3) noalloc {
+    fx.serial = int.wrapping_add(fx.serial, 1u32)
+    let light = FxLight(pos: p, vel: v, birth: t, life: life, color: color, radius: radius,
+        peak: peak, key: fx.serial)
+    for i in 0u64 .. list.len(fx.candidates) {
+        let l = fx.candidates[i]
+        if float.ge(t, l.birth + l.life) {
+            fx.candidates[i] = light
+            return
+        }
+    }
+    if list.push_within(mut fx.candidates, light) {
+        return
+    }
+    let mut far = math3d.vec3.length_squared(math3d.vec3.sub(eye, p))
+    let mut victim: Option[u64] = None
+    for i in 0u64 .. list.len(fx.candidates) {
+        let old = fx.candidates[i]
+        let center = math3d.vec3.add(old.pos, math3d.vec3.scale(old.vel, t - old.birth))
+        let d = math3d.vec3.length_squared(math3d.vec3.sub(eye, center))
+        if float.gt(d, far) {
+            far = d
+            victim = Some(i)
+        }
+    }
+    if let Some(i) = victim {
+        fx.candidates[i] = light
+    }
+    fx.dropped += 1u64
+}
+
+fn fx_cell_solid(pool: client_render.ChunkPagePool, p: math3d.Vec3) -> bool noalloc {
+    client_render.pool_l0_is_solid(pool, conquest_map.meters_to_voxel_floor(p.x),
+        conquest_map.meters_to_voxel_floor(p.y), conquest_map.meters_to_voxel_floor(p.z))
+}
+
+fn fx_spawn(mut fx: Effects, e: FxEvent, pool: client_render.ChunkPagePool, eye: math3d.Vec3) {
+    let zero = math3d.vec3.zero()
+    let gravity = math3d.vec3.new(0.0f32, -9.81f32, 0.0f32)
+    let shot = e.kind == FX_FLASH
+    let blast = e.kind == FX_SMOKE
+    let mut impact = e.pos
+    let mut hit = !shot
+    if shot {
+        for step in 1u32 .. 129u32 {
+            let d: f32 = float.from_int(step)
+            impact = math3d.vec3.add(e.pos, math3d.vec3.scale(e.dir, d * 0.25f32))
+            if fx_cell_solid(pool, impact) {
+                impact = math3d.vec3.sub(impact, math3d.vec3.scale(e.dir, 0.28f32))
+                hit = true
+                break
+            }
+        }
+        let velocity = math3d.vec3.scale(math3d.vec3.sub(impact, e.pos), 10.0f32)
+        fx_light(mut fx, e.pos, zero, e.time_s, 0.065f32,
+            math3d.vec3.new(1.0f32, 0.456f32, 0.074f32), 4.0f32, 5.0f32, eye)
+        fx_light(mut fx, e.pos, velocity, e.time_s, 0.07f32,
+            math3d.vec3.new(1.0f32, 0.745f32, 0.361f32), 2.0f32, 2.0f32, eye)
+        for i in 0u32 .. 2u32 {
+            fx_store(mut fx, fx_particle(FX_FLASH, e.pos, e.time_s, e.dir, 0.055f32, zero, 0.11f32,
+                0xff4db4ffu32, i, 0.03f32))
+        }
+        let seed = fx.seed
+        fx_store(mut fx, fx_particle(FX_TRACER, e.pos, e.time_s, velocity, 0.10f32, zero, 0.016f32,
+            0xffabe4ffu32, seed, 0.01f32))
+        let right = math3d.vec3.cross(e.dir, math3d.vec3.unit_y())
+        let launch = math3d.vec3.add(math3d.vec3.scale(right, 2.4f32),
+            math3d.vec3.new(0.0f32, 1.8f32, 0.0f32))
+        let eject = math3d.vec3.sub(e.pos, math3d.vec3.scale(e.dir, 0.28f32))
+        let mut brass = fx_particle(FX_BRASS, eject, e.time_s, launch, 0.85f32, gravity, 0.025f32,
+            0xff4c9ac1u32, fx.seed, 0.025f32)
+        for step in 0u32 .. 12u32 {
+            let probe = math3d.vec3.new(eject.x, eject.y - (float.from_int(step) : f32) * 0.5f32,
+                eject.z)
+            if fx_cell_solid(pool, probe) {
+                brass.plane = (float.floor(probe.y * 2.0f32) + 1.0f32) * 0.5f32
+                brass.hit = (launch.y + float.sqrt(std.float.max_f32(0.0f32, launch.y * launch.y +
+                    19.62f32 * (eject.y - brass.plane)))) / 9.81f32
+                break
+            }
+        }
+        fx_store(mut fx, brass)
+    }
+    if blast {
+        fx_light(mut fx, e.pos, zero, e.time_s, 0.32f32, math3d.vec3.new(1.0f32, 0.48f32, 0.19f32),
+            12.0f32, 16.0f32, eye)
+    }
+    if !hit {
+        return
+    }
+    let births = if shot {
+        6u32
+    } else {
+        16u32
+    }
+    for _ in 0u32 .. births {
+        let x = fx_rand(mut fx) * 2.0f32 - 1.0f32
+        let z = fx_rand(mut fx) * 2.0f32 - 1.0f32
+        let y = fx_rand(mut fx)
+        let dir = math3d.vec3.new(x, y + 0.35f32, z)
+        let particle = if shot {
+            fx_particle(FX_SPARK, impact, e.time_s, math3d.vec3.scale(dir, 4.0f32), 0.16f32 + y *
+                0.16f32, gravity, 0.021f32, 0xff63c5ffu32, fx.seed, 0.009f32)
+        } else if blast {
+            fx_particle(FX_SMOKE, impact, e.time_s, math3d.vec3.scale(dir, 1.8f32), 1.2f32 + y,
+                math3d.vec3.new(0.0f32, 0.9f32, 0.0f32), 0.12f32, 0xcd383b40u32, fx.seed, 0.65f32 +
+                y * 0.4f32)
+        } else {
+            fx_particle(FX_DUST, impact, e.time_s, math3d.vec3.scale(dir, 2.1f32), 0.5f32 + y *
+                0.7f32, math3d.vec3.new(0.0f32, -1.1f32, 0.0f32), 0.09f32, 0xb7b5c6d3u32, fx.seed,
+                0.32f32 + y * 0.26f32)
+        }
+        fx_store(mut fx, particle)
+    }
+}
+
+fn fx_four(mut buf: Bytes, off: u64, v: math3d.Vec3, w: f32) noalloc {
+    list.set_word_le(mut buf, off, float.to_bits32(v.x))
+    list.set_word_le(mut buf, off + 4u64, float.to_bits32(v.y))
+    list.set_word_le(mut buf, off + 8u64, float.to_bits32(v.z))
+    list.set_word_le(mut buf, off + 12u64, float.to_bits32(w))
+}
+
+fn fx_prepare(mut fx: Effects, pool: client_render.ChunkPagePool, cam: client_render.CameraParams,
+    scene: client_render.SceneBuffers, t: f32) {
+    let origin = client_render.chunk_origin_meters(client_render.camera_chunk_for_pos(cam.pos_m))
+    list.clear(mut fx.free)
+    fx.eye = cam.pos_m
+    for j in 0u64 .. FX_COMBAT {
+        let slot = FX_COMBAT - 1u64 - j
+        let p = fx.particles[slot]
+        if float.le(p.life, 0.0f32) || float.ge(t, p.birth + p.life) {
+            let _ = list.push_within(mut fx.free, (int.narrow(slot) : u32))
+        }
+    }
+    for j in 0u64 .. list.len(fx.events) {
+        let mut event = fx.events[j]
+        if event.kind == FX_LOCAL_FIRE {
+            let socket = if let Some(v) = client_render.held_muzzle_view(scene) {
+                v
+            } else {
+                math3d.vec3.new(0.16f32, -0.13f32, -0.6f32)
+            }
+            let right = math3d.vec3.normalize(math3d.vec3.cross(event.dir, math3d.vec3.unit_y()))
+            let up = math3d.vec3.cross(right, event.dir)
+            event.pos = math3d.vec3.add(event.pos, math3d.vec3.add(
+                math3d.vec3.scale(right, socket.x), math3d.vec3.add(math3d.vec3.scale(up, socket.y),
+                math3d.vec3.scale(event.dir, -socket.z))))
+            event.kind = FX_FLASH
+        }
+        fx_spawn(mut fx, event, pool, cam.pos_m)
+    }
+    list.clear(mut fx.events)
+    for i in 0u64 .. 8u64 {
+        fx.particles[FX_COMBAT + i].life = 0.0f32
+    }
+    for i in 0u32 .. 8u32 {
+        if let Some(disc) = client_render.rotor_disc(scene, i) {
+            let alpha: u32 = result.unwrap(float.to_int(float.round(150.0f32 * disc.blend)))
+            let center = math3d.vec3.add(origin, disc.center)
+            fx.particles[FX_COMBAT + (int.widen(disc.slot) : u64)] = fx_particle(FX_ROTOR, center,
+                t, disc.right, 1.0f32, disc.forward, 3.81f32, 0x003a3430u32 | (alpha << 24u32),
+                0u32, 3.81f32)
+        }
+    }
+    let (sy, cy) = std.float.sin_cos_f32(cam.yaw_rad)
+    let (sp, cp) = std.float.sin_cos_f32(cam.pitch_rad)
+    let forward = math3d.vec3.new(cy * cp, sp, sy * cp)
+    let mut counts: Inline[u32, 65] = [0u32; 65]
+    let tangent = std.float.tan_f32(cam.fov_y_deg * math3d.PI / 360.0f32)
+    let right = math3d.vec3.normalize(math3d.vec3.cross(forward, math3d.vec3.unit_y()))
+    let up = math3d.vec3.cross(right, forward)
+    for i in 0u64 .. FX_SLOTS {
+        let p = fx.particles[i]
+        let age = t - p.birth
+        fx.bins[i] = 255u8
+        if float.lt(age, 0.0f32) || float.ge(age, p.life) {
+            continue
+        }
+        let center = if p.kind == FX_ROTOR {
+            p.pos
+        } else {
+            math3d.vec3.add(p.pos, math3d.vec3.add(math3d.vec3.scale(p.vel, age),
+                math3d.vec3.scale(p.accel, 0.5f32 * age * age)))
+        }
+        let depth = math3d.vec3.dot(math3d.vec3.sub(center, cam.pos_m), forward)
+        let alpha = p.kind != FX_BRASS && p.kind != FX_SPARK
+        let bin: u64 = if alpha {
+            64u64 - (result.unwrap(
+                float.to_int(float.floor(std.float.clamp_f32(depth, 0.0f32, 126.0f32) * 0.5f32))))
+        } else {
+            0u64
+        }
+        fx.area[i] = 0.0f32
+        if alpha {
+            let size = p.size + (p.end_size - p.size) * age / p.life
+            let near = std.float.max_f32(0.02f32, depth) * tangent
+            let rel = math3d.vec3.sub(center, cam.pos_m)
+            let x = math3d.vec3.dot(rel, right)
+            let y = math3d.vec3.dot(rel, up)
+            let half_x = near * cam.aspect
+            let width = std.float.max_f32(0.0f32, std.float.min_f32(half_x, x + size) -
+                std.float.max_f32(-half_x, x - size))
+            let height = std.float.max_f32(0.0f32, std.float.min_f32(near, y + size) -
+                std.float.max_f32(-near, y - size))
+            if float.gt(depth + size, 0.0f32) {
+                fx.area[i] = width * height / (4.0f32 * near * half_x)
+            }
+        }
+        fx.bins[i] = int.narrow(bin)
+        counts[bin] += 1u32
+        let off = i * 64u64
+        fx_four(mut fx.records, off, math3d.vec3.sub(p.pos, origin), p.birth)
+        fx_four(mut fx.records, off + 16u64, p.vel, p.life)
+        fx_four(mut fx.records, off + 32u64, p.accel, p.size)
+        list.set_word_le(mut fx.records, off + 48u64, p.color)
+        list.set_word_le(mut fx.records, off + 52u64, p.kind)
+        list.set_word_le(mut fx.records, off + 56u64, p.seed)
+        list.set_word_le(mut fx.records, off + 60u64, float.to_bits32(p.end_size))
+        list.set_word_le(mut fx.contacts, i * 8u64, float.to_bits32(p.plane - origin.y))
+        list.set_word_le(mut fx.contacts, i * 8u64 + 4u64, float.to_bits32(p.hit))
+    }
+    fx.solid_count = counts[0]
+    let mut prefix = 0u32
+    for i in 0u64 .. 65u64 {
+        let n = counts[i]
+        counts[i] = prefix
+        prefix += n
+    }
+    fx.alpha_count = prefix - fx.solid_count
+    for i in 0u64 .. FX_SLOTS {
+        let bin: u64 = int.widen(fx.bins[i])
+        if bin == 255u64 {
+            continue
+        }
+        fx.indices[int.widen(counts[bin])] = int.narrow(i)
+        counts[bin] += 1u32
+    }
+    // Retain higher-priority cards first, then nearer cards, while preserving draw order.
+    let total: u64 = int.widen(prefix)
+    let solid: u64 = int.widen(fx.solid_count)
+    let mut area = 0.0f32
+    for tier in 0u32 .. 3u32 {
+        let priority = 2u32 - tier
+        for j in solid .. total {
+            let i: u64 = int.widen(fx.indices[total - 1u64 - (j - solid)])
+            if fx_priority(fx.particles[i].kind) != priority {
+                continue
+            }
+            if float.gt(area + fx.area[i], 1.25f32) {
+                fx.bins[i] = 255u8
+                fx.dropped += 1u64
+            } else {
+                area += fx.area[i]
+            }
+        }
+    }
+    let mut kept = solid
+    for j in solid .. total {
+        let slot = fx.indices[j]
+        if fx.bins[int.widen(slot)] != 255u8 {
+            fx.indices[kept] = slot
+            kept += 1u64
+        }
+    }
+    fx.alpha_count = int.narrow(kept - solid)
+    let mut nearest: Inline[u64, 8] = [0u64; 8]
+    let mut distances: Inline[f32, 8] = [0.0f32; 8]
+    let mut n = 0u64
+    for i in 0u64 .. list.len(fx.candidates) {
+        let l = fx.candidates[i]
+        let age = t - l.birth
+        if float.lt(age, 0.0f32) || float.ge(age, l.life) {
+            continue
+        }
+        let pos = math3d.vec3.add(l.pos, math3d.vec3.scale(l.vel, age))
+        let dist = math3d.vec3.length_squared(math3d.vec3.sub(pos, cam.pos_m))
+        let mut at = 0u64
+        while at < n && (float.lt(distances[at], dist) || (float.eq(distances[at], dist) &&
+            fx.candidates[nearest[at]].key < l.key)) {
+            at += 1u64
+        }
+        if at == 8u64 {
+            continue
+        }
+        n = order.min(8u64, n + 1u64)
+        let mut j = n - 1u64
+        while j > at {
+            nearest[j] = nearest[j - 1u64]
+            distances[j] = distances[j - 1u64]
+            j -= 1u64
+        }
+        nearest[at] = i
+        distances[at] = dist
+    }
+    fx.light_count = int.narrow(n)
+    for i in 0u64 .. 8u64 {
+        if i >= n {
+            fx_four(mut fx.lights, i * 32u64, math3d.vec3.zero(), 0.0f32)
+            fx_four(mut fx.lights, i * 32u64 + 16u64, math3d.vec3.zero(), 0.0f32)
+            continue
+        }
+        let l = fx.candidates[nearest[i]]
+        let age = t - l.birth
+        let pos = math3d.vec3.add(l.pos, math3d.vec3.scale(l.vel, age))
+        fx_four(mut fx.lights, i * 32u64, math3d.vec3.sub(pos, origin), l.radius)
+        let envelope = 1.0f32 - age / l.life
+        fx_four(mut fx.lights, i * 32u64 + 16u64, l.color, l.peak * envelope * envelope)
+    }
+}
+
+fn fx_observe(mut fx: Effects, mut scene: client_render.SceneBuffers, s: client_core.ClientSession,
+    previous: u64) {
+    let ring = view s.audio
+    let received = ring.count + ring.dropped - previous
+    let n = order.min(received, ring.count)
+    let t = float.narrow(s.iv.server_est_tick) / (float.from_int(s.tick_hz) : f32)
+    let cmd = s.predictor.current.cmd
+    let (dx, dy, dz) = server.yaw_pitch_to_look(cmd.yaw_q16, cmd.pitch_q16)
+    for i in 0u64 .. n {
+        let at = (ring.head + ring.count - n + i) % client_core.AUDIO_EVENT_CAPACITY
+        let Some(event) = ring.slots[at] else {
+            continue
+        }
+        match event {
+            EvLocalShot(_, pos) => {
+                let eye = math3d.vec3.new(pos.x, pos.y + server.PLAYER_EYE_HEIGHT_M, pos.z)
+                scene.shot_sequence = Some(s.net.client_tick)
+                fx_queue(mut fx, FX_LOCAL_FIRE, eye, math3d.vec3.new(dx, dy, dz), t)
+            },
+            EvRemoteShot(_, _, pos, dir) => fx_queue(mut fx, FX_FLASH, pos, dir, t),
+            EvVoxelCollapse(pos, _) => fx_queue(mut fx, FX_DUST, pos, math3d.vec3.unit_y(), t),
+            EvExplosion(_, pos, _) => fx_queue(mut fx, FX_SMOKE, pos, math3d.vec3.unit_y(), t),
+            _ => {},
+        }
+    }
+}

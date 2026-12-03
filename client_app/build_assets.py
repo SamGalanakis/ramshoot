@@ -6,7 +6,6 @@ from hashlib import sha256
 import os
 from pathlib import Path
 import shutil
-from struct import pack
 from subprocess import STDOUT, check_call, check_output
 import sys
 import tempfile
@@ -20,6 +19,8 @@ UPSTREAM_STAGES = {
 }
 
 GAME_STAGES = {
+    "fx_vs": ("fx.slang", "vertex", "vs_fx"),
+    "fx_fs": ("fx.slang", "fragment", "fs_fx"),
     "sky_vs": ("sky.slang", "vertex", "vs_sky"),
     "sky_fs": ("sky.slang", "fragment", "fs_sky"),
     "clouds_vs": ("clouds.slang", "vertex", "vs_clouds"),
@@ -443,58 +444,6 @@ def build_sdf_atlas_1024x256() -> bytes:
     return bytes(atlas)
 
 
-def build_static_meshes() -> tuple[bytes, bytes]:
-    vertices = []
-    indices = []
-
-    def triangle(face, normal):
-        for p in face:
-            indices.append(len(vertices))
-            vertices.append((*p, *normal))
-
-    def box(lo, hi):
-        for axis in range(3):
-            j, k = (axis + 1) % 3, (axis + 2) % 3
-            for sign in (-1, 1):
-                normal = [0, 0, 0]
-                normal[axis] = sign
-                points = []
-                for u, v in [(0, 0), (1, 0), (1, 1), (0, 1)]:
-                    point = list(lo)
-                    point[axis] = (lo if sign < 0 else hi)[axis]
-                    point[j] = (hi if u else lo)[j]
-                    point[k] = (hi if v else lo)[k]
-                    points.append(point)
-                if sign < 0:
-                    points.reverse()
-                triangle(points[:3], normal)
-                triangle((points[0], points[2], points[3]), normal)
-
-    def head():
-        for dx in (-1, 1):
-            for dy in (-1, 1):
-                for dz in (-1, 1):
-                    face = [(dx * 0.27, 0.66, 0), (0, 0.66 + dy * 0.30, 0), (0, 0.66, dz * 0.26)]
-                    if dx * dy * dz < 0:
-                        face.reverse()
-                    triangle(face, (dx * 0.57735, dy * 0.57735, dz * 0.57735))
-
-    box((-0.34, -0.03, -0.21), (0.34, 0.52, 0.21))
-    box((-0.23, -0.88, -0.18), (0.23, -0.03, 0.18))
-    head()
-    assert len(indices) == 96
-    box((-0.5, -0.4, -0.38), (0.5, 0.2, 0.38))
-    box((-0.32, 0.2, -0.26), (0.25, 0.42, 0.26))
-    box((-0.45, -0.5, -0.5), (0.45, -0.16, -0.37))
-    box((-0.45, -0.5, 0.37), (0.45, -0.16, 0.5))
-    assert len(indices) == 96 + 144
-    box((-0.5, -0.5, -0.5), (0.5, 0.5, 0.5))
-    box((-0.50, -0.23, -0.26), (0.31, 0.28, 0.26))
-    box((0.31, -0.08, -0.09), (0.70, 0.10, 0.09))
-    assert len(indices) == 96 + 144 + 36 + 72
-    return b"".join(pack("<6f", *v) for v in vertices), pack("<" + "H" * len(indices), *indices)
-
-
 def resolve_slangc(explicit: str | None) -> str:
     if explicit:
         return explicit
@@ -557,6 +506,9 @@ def main() -> None:
                 "-entry", entry,
                 "-target", "spirv",
                 "-profile", "spirv_1_6",
+                # Slang's bindless texture operations declare this capability set on Vulkan.
+                "-capability", "SPV_GOOGLE_user_type+spvDerivativeControl+spvImageQuery+"
+                "spvImageGatherExtended+spvSparseResidency+spvMinLod+spvFragmentFullyCoveredEXT",
                 "-fvk-use-scalar-layout",
                 "-fvk-use-entrypoint-name",
                 "-matrix-layout-column-major",
@@ -598,10 +550,6 @@ def main() -> None:
 
     if metallib is not None and not metallib.startswith(b"MTLB"):
         parser.error("--metal-library must be a precompiled Metal library")
-
-    mesh_v, mesh_i = build_static_meshes()
-    blobs["mesh_vertex_bytes"] = mesh_v
-    blobs["mesh_index_bytes"] = mesh_i
 
     atlas_raw = build_sdf_atlas_1024x256()
     assert len(atlas_raw) == 1024 * 256

@@ -140,7 +140,7 @@ fn law_headless_live_udp_solo_60_frames(graphics: Foreign[gfx.Gfx], playback: Fo
         }
         input.scoreboard = frame >= 24u64 && frame < 32u64
         input.telemetry = frame >= 32u64
-        advance_match(mut game, clk, input_command(input))?
+        advance_presented_match(mut game, mut gpu, clk, input_command(input))?
         if frame == 0u64 {
             let p = game.session.predictor.current.capsule.position
             start = math3d.vec3.new(p.x, p.y, p.z)
@@ -328,4 +328,233 @@ fn law_rivet_glints_move_and_paint_leaves_with_steel(graphics: Foreign[gfx.Gfx],
         }
     }
     require(removed * 10u32 >= ink * 9u32, "paint remained after its supporting steel was carved")
+}
+
+@test
+fn law_combat_flash_wall_and_particle_pixels(graphics: Foreign[gfx.Gfx], clk: Clock) -> Result[(),
+    String] waits {
+    let map = conquest_map.generate_riverfront_map(MAP_SEED ^ 2u64)
+    let mut pool = client_render.new_chunk_page_pool(client_render.DEFAULT_PAGE_CAPACITY,
+        client_render.MAX_CHUNKS_TRACKED)
+    seed_pages(mut pool, map)?
+    let mut gpu = gfx_result(new_gpu(graphics, LAW_WIDTH, LAW_HEIGHT, true, true, pool))?
+    gfx_result(gpu_upload_pages(mut gpu, mut pool))?
+    let (cam, _) = hero_camera(3u32)
+    let mut iv = client_core.new_interp_view()
+    let hud = client_hud.new_hud_renderer()
+    let predictor = client_core.new_weapon_predictor(game_rules.CLASS_ASSAULT, 120u32)
+    let weapon = client_core.weapon_predictor_row(predictor)
+    stage_hero(mut gpu, mut iv, cam, 3u32)
+    let mut lit = client_audio.alloc_zero_bytes(640u64 * 360u64 * 4u64)
+    let mut muted = client_audio.alloc_zero_bytes(list.len(lit))
+    let mut bare = client_audio.alloc_zero_bytes(list.len(lit))
+    capture_frame(mut gpu, pool, cam, iv, weapon, map.layout, hud.ctx.draw_list, clk, mut lit)?
+    require(gpu.encoder.fx_solid_count > 0u32 && gpu.encoder.fx_alpha_count > 0u32 &&
+        gpu.encoder.light_count == 2u32, "expected flash, tracer, chips and two lights")?
+    list.clear(mut gpu.fx.candidates)
+    capture_frame(mut gpu, pool, cam, iv, weapon, map.layout, hud.ctx.draw_list, clk, mut muted)?
+    for i in 0u64 .. FX_SLOTS {
+        gpu.fx.particles[i].life = 0.0f32
+    }
+    capture_frame(mut gpu, pool, cam, iv, weapon, map.layout, hud.ctx.draw_list, clk, mut bare)?
+    let mut wall_bright = 0u64
+    for y in 140u64 .. 190u64 {
+        for x in 525u64 .. 600u64 {
+            let i = (640u64 * y + x) * 4u64
+            let gain = (54i32 * ((int.widen(lit[i]) : i32) - (int.widen(muted[i]) : i32)) + 183i32 *
+                ((int.widen(lit[i + 1u64]) : i32) - (int.widen(muted[i + 1u64]) : i32)) + 19i32 *
+                ((int.widen(lit[i + 2u64]) : i32) - (int.widen(muted[i + 2u64]) : i32))) / 256i32
+            if gain >= 8i32 {
+                wall_bright += 1u64
+            }
+        }
+    }
+    let mut changed = 0u64
+    for y in 125u64 .. 235u64 {
+        for x in 245u64 .. 410u64 {
+            let i = (640u64 * y + x) * 4u64
+            if (list.word_le(muted, i) : u32) != (list.word_le(bare, i) : u32) {
+                changed += 1u64
+            }
+        }
+    }
+    require(wall_bright > 1875u64,
+        "muzzle light must brighten a majority of the fixed concrete patch by eight luminance levels")?
+    require(changed > 100u64,
+        "particles must change pixels around the impact and muzzle after muting lights")
+}
+
+@test
+fn law_full_fx_pool_and_nearest_lights_under_zero_bytes() -> Result[(), String] {
+    let mut fx = new_effects()
+    let pool = client_render.new_chunk_page_pool(2u32, 1u64)
+    let mut scene = client_render.new_scene_buffers()
+    let mut fe = client_render.new_frame_encoder(client_render.default_resource_ids())
+    let (cam, _) = hero_camera(2u32)
+    let mut iv = client_core.new_interp_view()
+    let predictor = client_core.new_weapon_predictor(game_rules.CLASS_ASSAULT, 120u32)
+    let weapon = client_core.weapon_predictor_row(predictor)
+    for i in 0u64 .. 8u64 {
+        hero_vehicle(mut iv, 2u8,
+            math3d.vec3.new(60.0f32 + (float.from_int(i) : f32), 8.0f32, 35.0f32), 0.3f32)
+        let mut v = iv.vehicles[2]
+        v.slot = int.narrow(i)
+        iv.vehicles[i] = v
+    }
+    iv.vehicles[2].slot = 2u8
+    let zero = math3d.vec3.zero()
+    let work = bound bytes 0 {
+        fe.scene_time = 1.0f32
+        let _ = client_render.prepare_scene(mut fe, pool, mut scene, cam, iv, weapon)
+        fe.scene_time = 1.05f32
+        for i in 0u64 .. 8u64 {
+            iv.vehicles[i].rotor_angle_rad += 1.65f32
+        }
+        let _ = client_render.prepare_scene(mut fe, pool, mut scene, cam, iv, weapon)
+        for i in 0u64 .. FX_COMBAT {
+            fx_store(mut fx, fx_particle(if i % 2u64 == 0u64 {
+                FX_TRACER
+            } else {
+                FX_BRASS
+            }, math3d.vec3.new(64.0f32, 6.0f32, 20.0f32), 1.0f32, math3d.vec3.unit_x(), 1.0f32,
+                zero, 0.02f32, 0xffffffffu32, int.narrow(i), 0.02f32))
+        }
+        fx_store(mut fx, fx_particle(FX_DUST, zero, 1.05f32, zero, 0.3f32, zero, 0.2f32,
+            0xffffffffu32, 0u32, 0.4f32))
+        for i in 0u32 .. 9u32 {
+            let p = math3d.vec3.add(cam.pos_m, math3d.vec3.new(float.from_int(i), 0.0f32, 0.0f32))
+            fx_light(mut fx, p, zero, 1.0f32, 0.2f32, math3d.vec3.one(), 4.0f32, 5.0f32, cam.pos_m)
+        }
+        fx_prepare(mut fx, pool, cam, scene, 1.05f32)
+    }
+    if let Error(_) = work {
+        return Error("maximum FX sort and packing allocated")
+    }
+    require(fx.dropped == 1u64 && fx.solid_count == 1020u32 && fx.alpha_count == 1028u32,
+        "2040 combat particles and eight reserved rotors must survive overload")?
+    require(fx.light_count == 8u32, "eight nearest lights required")?
+    let origin = client_render.chunk_origin_meters(client_render.camera_chunk_for_pos(cam.pos_m))
+    let eighth = float.from_bits32(list.word_le(fx.lights, 7u64 * 32u64))
+    require(float.eq(eighth, cam.pos_m.x - origin.x + 7.0f32),
+        "ninth nearest light displaced a closer light")?
+    let mut moved = cam
+    moved.pos_m.x += 8.0f32
+    fx_prepare(mut fx, pool, moved, scene, 1.05f32)
+    let closest = float.from_bits32(list.word_le(fx.lights, 0u64))
+    let farthest = float.from_bits32(list.word_le(fx.lights, 7u64 * 32u64))
+    require(float.eq(closest, moved.pos_m.x - origin.x) && float.eq(farthest, cam.pos_m.x -
+        origin.x + 1.0f32), "camera movement must exchange the eighth and ninth light")?
+    fx_prepare(mut fx, pool, cam, scene, 3.0f32)
+    require(fx.light_count == 0u32 && fx.solid_count == 0u32 && fx.alpha_count == 8u32,
+        "expired combat particles or lights survived")
+}
+
+fn digit_rows(digit: u32) -> Inline[u8, 9] noalloc {
+    match digit {
+        0u32 => [62u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 62u8],
+        1u32 => [28u8, 60u8, 108u8, 12u8, 12u8, 12u8, 12u8, 12u8, 127u8],
+        2u32 => [62u8, 99u8, 3u8, 6u8, 28u8, 48u8, 96u8, 99u8, 127u8],
+        3u32 => [62u8, 99u8, 3u8, 3u8, 30u8, 3u8, 3u8, 99u8, 62u8],
+        4u32 => [14u8, 30u8, 54u8, 102u8, 102u8, 127u8, 6u8, 6u8, 6u8],
+        _ => [127u8, 99u8, 3u8, 6u8, 12u8, 24u8, 24u8, 24u8, 24u8],
+    }
+}
+
+// Probe the centers of the 7 by 9 letter strokes on the projected pack face.
+// Camera faces +Z, square to the patch. Each probe must distinguish ink from paint.
+fn readable_digits(frame: Bytes, width: f32, back: f32, id: u16) -> bool {
+    let n: u32 = (int.widen(id) : u32) + 1u32
+    let focal = 180.0f32 / std.float.tan_f32(33.0f32 * math3d.PI / 180.0f32)
+    let scale = focal / (1.4f32 - 0.2f32 - back - 0.001f32)
+    let mut matched = 0u32
+    let mut ink = 0u32
+    for side in 0u32 .. 2u32 {
+        let rows = digit_rows(if side == 0u32 {
+            n / 10u32
+        } else {
+            n % 10u32
+        })
+        for row in 0u32 .. 9u32 {
+            for col in 0u32 .. 7u32 {
+                let u = (float.from_int(side) : f32) * 0.5f32 + (14.0f32 + (float.from_int(
+                    col) : f32) * 6.0f32) / 128.0f32
+                let v = (16.0f32 + (float.from_int(row) : f32) * 8.0f32) / 96.0f32
+                let x: u64 = result.unwrap(float.to_int(float.floor(320.0f32 + (u * 2.0f32 -
+                    1.0f32) * width * 0.66f32 * scale)))
+                let y: u64 = result.unwrap(float.to_int(float.floor(180.0f32 - (0.101f32 - v *
+                    0.216f32) * scale)))
+                let paint = frame[(y * 640u64 + x) * 4u64] > 94u8
+                if paint {
+                    ink += 1u32
+                }
+                if paint == ((rows[int.widen(row)] & (1u8 << (int.narrow(6u32 - col) : u8))) !=
+                    0u8) {
+                    matched += 1u32
+                }
+            }
+        }
+    }
+    matched == 126u32 && ink > 25u32 && ink < 90u32
+}
+
+@test
+fn law_vulkan_class_outlines_and_pack_digits(graphics: Foreign[gfx.Gfx], clk: Clock) -> Result[(),
+    String] waits {
+    let map = conquest_map.generate_riverfront_map(MAP_SEED ^ 2u64)
+    let mut pool = client_render.new_chunk_page_pool(client_render.DEFAULT_PAGE_CAPACITY,
+        client_render.MAX_CHUNKS_TRACKED)
+    seed_pages(mut pool, map)?
+    let mut gpu = gfx_result(new_gpu(graphics, LAW_WIDTH, LAW_HEIGHT, true, true, pool))?
+    gfx_result(gpu_upload_pages(mut gpu, mut pool))?
+    let (base, _) = hero_camera(2u32)
+    let mut cam = base
+    cam.pos_m = math3d.vec3.new(64.0f32, 5.32f32, 6.6f32)
+    cam.pitch_rad = 0.0f32
+    let mut iv = client_core.new_interp_view()
+    let hud = client_hud.new_hud_renderer()
+    let predictor = client_core.new_weapon_predictor(game_rules.CLASS_ASSAULT, 120u32)
+    let weapon = client_core.weapon_predictor_row(predictor)
+    gpu.encoder.draw_viewmodel = false
+    let mut background = client_audio.alloc_zero_bytes(640u64 * 360u64 * 4u64)
+    let mut pixels = client_audio.alloc_zero_bytes(list.len(background))
+    capture_frame(mut gpu, pool, cam, iv, weapon, map.layout, hud.ctx.draw_list, clk,
+        mut background)?
+    let ids: Inline[u16, 4] = [6u16, 11u16, 23u16, 30u16]
+    let classes: Inline[u8, 4] = [game_rules.CLASS_ASSAULT, game_rules.CLASS_MEDIC,
+        game_rules.CLASS_ENGINEER, game_rules.CLASS_RECON]
+    let widths: Inline[f32, 4] = [0.137f32, 0.144f32, 0.191f32, 0.136f32]
+    let backs: Inline[f32, 4] = [0.146f32, 0.174f32, 0.184f32, 0.201f32]
+    let mut outlines: Inline[u64, 4] = [0u64; 4]
+    for j in 0u64 .. 4u64 {
+        iv.count = 0u8
+        hero_soldier(mut iv, ids[j], classes[j], game_rules.TEAM_A_U8, 64.0f32, 4.0f32, 8.0f32,
+            16384u16)
+        capture_frame(mut gpu, pool, cam, iv, weapon, map.layout, hud.ctx.draw_list, clk,
+            mut pixels)?
+        require(readable_digits(pixels, widths[j], backs[j], ids[j]),
+            "white backpack numerals failed the two-digit stroke probe")?
+        let mut area = 0u64
+        let mut hash = 14695981039346656037u64
+        for y in 35u64 .. 250u64 {
+            for x in 220u64 .. 420u64 {
+                let at = (640u64 * y + x) * 4u64
+                let covered = (list.word_le(pixels, at) : u32) != (list.word_le(background,
+                    at) : u32)
+                if covered {
+                    area += 1u64
+                }
+                hash = int.wrapping_mul(hash ^ (if covered {
+                    1u64
+                } else {
+                    0u64
+                }), 1099511628211u64)
+            }
+        }
+        require(area > 1500u64 && area < 35000u64, "class outline has no usable coverage")?
+        for earlier in 0u64 .. j {
+            require(hash != outlines[earlier], "class outline duplicates another class")?
+        }
+        outlines[j] = hash
+    }
+    Ok(())
 }

@@ -97,11 +97,107 @@ fn write_bytes_to_dir(root: Dir, rel_dir: String, filename: String, data: Bytes)
 fn hero_camera(shot: u32) -> (client_render.CameraParams, String) {
     let (eye, yaw, pitch, name) = if shot == 0u32 {
         (math3d.vec3.new(53.4f32, 5.7f32, 37.6f32), -1.69f32, 0.10f32, "01-swiss-breach.png")
-    } else {
+    } else if shot == 1u32 {
         (math3d.vec3.new(44.6f32, 6.45f32, 58.4f32), 0.31f32, -0.02f32, "02-rivet-canal.png")
+    } else if shot == 2u32 {
+        (math3d.vec3.new(64.0f32, 5.85f32, 3.8f32), math3d.FRAC_PI_2, -0.07f32, "03-motor-pool.png")
+    } else {
+        (math3d.vec3.new(54.6f32, 5.55f32, 30.1f32), -2.82f32, 0.015f32, "04-combat-close.png")
     }
     (client_render.CameraParams(pos_m: eye, yaw_rad: yaw, pitch_rad: pitch, fov_y_deg: 66.0f32,
         aspect: 16.0f32 / 9.0f32, z_near: 0.1f32, z_far: 400.0f32, cull_widen_rad: 0.10f32), name)
+}
+
+fn hero_soldier(mut iv: client_core.InterpView, id: u16, class_id: u8, team: u8, x: f32, y: f32,
+    z: f32, yaw: u16) {
+    let mut e = client_core.empty_remote_render()
+    e.entity_id = id
+    e.class_id = class_id
+    e.team = team
+    e.life_state = game_rules.LIFE_ALIVE
+    e.health = 100u8
+    e.x = x
+    e.y = y
+    e.z = z
+    e.yaw_q16 = yaw
+    e.base_tick = 0u32
+    iv.entities[int.widen(iv.count)] = e
+    iv.count += 1u8
+}
+
+fn hero_vehicle(mut iv: client_core.InterpView, kind: u8, p: math3d.Vec3, yaw: f32) {
+    let mut v = client_core.empty_vehicle_render()
+    v.slot = kind
+    v.kind = kind
+    v.active = true
+    v.x = p.x
+    v.y = p.y
+    v.z = p.z
+    v.rotation = math3d.quat.from_rotation_y(yaw)
+    v.hp = 100u16
+    v.max_hp = 100u16
+    v.turret_yaw_rad = -0.38f32
+    v.rotor_angle_rad = 1.03f32
+    iv.vehicles[int.widen(kind)] = v
+    iv.vehicle_count += 1u8
+}
+
+fn stage_hero(mut gpu: Gpu, mut iv: client_core.InterpView, cam: client_render.CameraParams,
+    shot: u32) {
+    iv.count = 0u8
+    let a = game_rules.TEAM_A_U8
+    let b = game_rules.TEAM_B_U8
+    gpu.encoder.draw_viewmodel = shot == 3u32
+    let tick = if shot == 3u32 {
+        602u32
+    } else {
+        240u32 + shot * 120u32
+    }
+    gpu.encoder.scene_time = (float.from_int(tick) : f32) / 120.0f32
+    if shot == 0u32 {
+        hero_soldier(mut iv, 6u16, game_rules.CLASS_ASSAULT, a, 51.25f32, 4.0f32, 34.1f32, 48500u16)
+        hero_soldier(mut iv, 11u16, game_rules.CLASS_MEDIC, a, 54.1f32, 4.0f32, 33.4f32, 45000u16)
+    } else if shot == 1u32 {
+        hero_soldier(mut iv, 23u16, game_rules.CLASS_ENGINEER, a, 55.0f32, 4.0f32, 56.2f32, 4000u16)
+        hero_soldier(mut iv, 30u16, game_rules.CLASS_RECON, b, 52.6f32, 4.0f32, 55.8f32, 3800u16)
+        hero_vehicle(mut iv, 0u8, math3d.vec3.new(62.8f32, 7.64f32, 61.0f32), 0.18f32)
+    } else if shot == 2u32 {
+        for i in 0u64 .. 4u64 {
+            let ids: Inline[u16, 4] = [6u16, 11u16, 23u16, 30u16]
+            let classes: Inline[u8, 4] = [game_rules.CLASS_ASSAULT, game_rules.CLASS_MEDIC,
+                game_rules.CLASS_ENGINEER, game_rules.CLASS_RECON]
+            hero_soldier(mut iv, ids[i], classes[i], if i < 2u64 {
+                a
+            } else {
+                b
+            }, 61.1f32 + (float.from_int(i) : f32) * 1.85f32, 4.0f32, 8.0f32, 15800u16)
+        }
+        hero_vehicle(mut iv, 0u8, math3d.vec3.new(69.7f32, 4.67f32, 12.2f32), -0.88f32)
+        hero_vehicle(mut iv, 1u8, math3d.vec3.new(63.65f32, 4.6f32, 14.4f32), -0.95f32)
+        hero_vehicle(mut iv, 2u8, math3d.vec3.new(57.9f32, 8.35f32, 14.9f32), 1.16f32)
+    } else {
+        for v in 0u64 .. 8u64 {
+            iv.vehicles[v].active = false
+        }
+        for i in 0u64 .. 64u64 {
+            if float.gt(iv.rubble[i].x, 52.0f32) {
+                iv.rubble[i].live = false
+            }
+        }
+        iv.vehicle_count = 0u8
+        hero_soldier(mut iv, 30u16, game_rules.CLASS_RECON, b, 47.7f32, 4.0f32, 30.85f32, 1800u16)
+        let (sy, cy) = std.float.sin_cos_f32(cam.yaw_rad)
+        let (sp, cp) = std.float.sin_cos_f32(cam.pitch_rad)
+        let dir = math3d.vec3.new(cy * cp, sp, sy * cp)
+        let t = gpu.encoder.scene_time
+        gpu.scene.shot_sequence = Some(602u32)
+        fx_queue(mut gpu.fx, FX_DUST, math3d.vec3.new(50.5f32, 5.2f32, 28.2f32),
+            math3d.vec3.unit_z(), t - 0.16f32)
+        fx_queue(mut gpu.fx, FX_LOCAL_FIRE, cam.pos_m, dir, t - 0.024f32)
+    }
+    for i in 0u64 .. int.widen(iv.count) {
+        iv.entities[i].base_tick = tick
+    }
 }
 
 fn capture_heroes(root: Dir, directory: String, graphics: Foreign[gfx.Gfx], clk: Clock) -> Result[
@@ -125,8 +221,8 @@ fn capture_heroes(root: Dir, directory: String, graphics: Foreign[gfx.Gfx], clk:
         return Error("breach remesh failed")
     }
     gfx_result(gpu_upload_pages(mut gpu, mut pool))?
-    gpu.encoder.draw_viewmodel = false
-    gpu.encoder.scene_time = 2.0f32
+    gpu.scene.tick_hz = 120u32
+    gpu.scene.timing = client_render.new_held_reload_timing(120u32)
     let hud = client_hud.new_hud_renderer()
     let mut iv = client_core.new_interp_view()
     let mut rubble_seed = 873u32
@@ -141,15 +237,39 @@ fn capture_heroes(root: Dir, directory: String, graphics: Foreign[gfx.Gfx], clk:
         iv.rubble[i].rotation = math3d.quat.from_rotation_y(x)
     }
     iv.rubble_count = 16u8
-    let predictor = client_core.new_weapon_predictor(game_rules.CLASS_ENGINEER, 60u32)
+    let predictor = client_core.new_weapon_predictor(game_rules.CLASS_ASSAULT, 60u32)
     let weapon = client_core.weapon_predictor_row(predictor)
     let mut rgba = client_audio.alloc_zero_bytes(
         (int.widen(WINDOW_WIDTH) : u64) * (int.widen(WINDOW_HEIGHT) : u64) * 4u64)
-    for shot in 0u32 .. 2u32 {
+    for shot in 0u32 .. 4u32 {
         let (cam, name) = hero_camera(shot)
+        stage_hero(mut gpu, mut iv, cam, shot)
+        if shot == 1u32 || shot == 2u32 {
+            let time_s = gpu.encoder.scene_time
+            gpu.encoder.scene_time -= 0.05f32
+            for i in 0u64 .. int.widen(iv.count) {
+                iv.entities[i].base_tick -= 6u32
+                if shot == 1u32 {
+                    iv.entities[i].x -= 0.11f32
+                }
+            }
+            iv.vehicles[2].rotor_angle_rad -= 1.65f32
+            if let Error(_) = client_render.prepare_scene(mut gpu.encoder, pool, mut gpu.scene, cam,
+                iv, weapon) {
+                return Error("hero animation preroll failed")
+            }
+            iv.vehicles[2].rotor_angle_rad += 1.65f32
+            for i in 0u64 .. int.widen(iv.count) {
+                iv.entities[i].base_tick += 6u32
+                if shot == 1u32 {
+                    iv.entities[i].x += 0.11f32
+                }
+            }
+            gpu.encoder.scene_time = time_s
+        }
         capture_frame(mut gpu, pool, cam, iv, weapon, map.layout, hud.ctx.draw_list, clk, mut rgba)?
         let png = encode_png_rgba8_srgb(WINDOW_WIDTH, WINDOW_HEIGHT, rgba)?
         write_bytes_to_dir(root, directory, name, png)?
     }
-    Ok(2u64)
+    Ok(4u64)
 }
