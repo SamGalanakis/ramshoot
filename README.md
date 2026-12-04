@@ -2,7 +2,7 @@
 
 Ramshoot is a 254-player first-person shooter built around 120 Hz conquest and a destructible voxel battlefield. The game and simulation are written entirely in Hirsel.
 
-**[Play Swiss Works in your browser](https://ramshoot.hirsel.ai/)** · [Download for Linux x86-64](https://github.com/SamGalanakis/ramshoot/releases/latest)
+**[Play Swiss Works in your browser](https://ramshoot.hirsel.ai/)** · [Download for Linux x86-64](https://github.com/hirsel-lang/ramshoot/releases/latest)
 
 The browser demo runs the same voxel destruction and player movement code in a freestanding Hirsel WebAssembly module under 2 MB. Click the model to carve a hole, or choose **Walk around (WASD)** to explore at street level.
 
