@@ -3,10 +3,10 @@ name: Build Ramshoot playtest artifact
 on:
   workflow_dispatch:
     inputs:
-      server_endpoint:
-        description: Server hostname or IP and UDP port
+      lobby_url:
+        description: HTTP or HTTPS origin of the match lobby
         type: string
-        default: ramshoot.hirsel.ai:27015
+        default: https://ramshoot.hirsel.ai
       include_server:
         description: Bundle the dedicated server
         type: boolean
@@ -144,50 +144,33 @@ jobs:
 
       - name: Package playtest bundle
         env:
-          SERVER_ENDPOINT: ${{ inputs.server_endpoint }}
+          LOBBY_URL: ${{ inputs.lobby_url }}
           INCLUDE_SERVER: ${{ inputs.include_server }}
         run: |
-          endpoint_pattern='^([a-zA-Z0-9][a-zA-Z0-9.-]*|\[[0-9a-fA-F:.]+\]):[0-9]{1,5}$'
-          if [[ ! "$SERVER_ENDPOINT" =~ $endpoint_pattern ]] ||
-            (( 10#${SERVER_ENDPOINT##*:} < 1 || 10#${SERVER_ENDPOINT##*:} > 65535 )); then
-            echo '::error::Use HOST:PORT or [IPv6]:PORT with a port from 1 to 65535.'
+          origin_pattern='^https?://([a-zA-Z0-9][a-zA-Z0-9.-]*|\[[0-9a-fA-F:.]+\])(:([0-9]{1,5}))?/*$'
+          if [[ ! "$LOBBY_URL" =~ $origin_pattern ]]; then
+            echo '::error::Use an HTTP or HTTPS lobby origin, such as https://ramshoot.hirsel.ai.'
+            exit 1
+          fi
+          port=${BASH_REMATCH[3]}
+          if [[ -n "$port" ]] && (( 10#$port < 1 || 10#$port > 65535 )); then
+            echo '::error::The lobby port must be between 1 and 65535.'
             exit 1
           fi
 
           cd dist
           files=(ramshoot-client play-ramshoot.sh RUN.txt)
-          printf '%s\n' '#!/bin/sh' "endpoint='$SERVER_ENDPOINT'" > play-ramshoot.sh
+          printf '%s\n' '#!/bin/sh' "lobby_url='$LOBBY_URL'" > play-ramshoot.sh
           cat >> play-ramshoot.sh <<'SH'
           set -eu
           cd "$(dirname "$0")"
 
-          # The client accepts numeric addresses. Resolve hostnames at launch.
-          host=${endpoint%:*}
-          case "$host" in
-            \[*\]) ;;
-            *[!0-9.]*)
-              case "$(uname -s)" in
-                Linux) addresses=$(getent ahosts "$host" | awk '{ print $1 }') ;;
-                Darwin) addresses=$(dscacheutil -q host -a name "$host" | awk '/^ip(v6)?_address:/ { print $2 }') ;;
-              esac
-              address=$(printf '%s\n' "$addresses" | awk '
-                /^[0-9.]+$/ { print; ipv4 = 1; exit }
-                NR == 1 && /:/ { ipv6 = $0 }
-                END { if (!ipv4 && ipv6) print "[" ipv6 "]" }
-              ')
-              if [ -z "$address" ]; then
-                printf 'Could not resolve %s\n' "$host" >&2
-                exit 1
-              fi
-              endpoint="$address:${endpoint##*:}"
-              ;;
-          esac
-          exec ./ramshoot-client --connect "$endpoint" "$@"
+          exec ./ramshoot-client --connect "$lobby_url" "$@"
           SH
           chmod +x play-ramshoot.sh
 
           cat > RUN.txt <<EOF
-          Run ./play-ramshoot.sh to join $SERVER_ENDPOINT.
+          Run ./play-ramshoot.sh to join $LOBBY_URL.
           Run ./ramshoot-client --solo to play locally with bots.
           Verify the bundle with shasum -a 256 -c SHA256SUMS.txt.
           EOF
@@ -196,8 +179,8 @@ jobs:
           fi
           if [[ "$INCLUDE_SERVER" == true ]]; then
             files+=(ramshoot-server)
-            printf '\nRun ./ramshoot-server to host a match on 127.0.0.1:27015.\n' >> RUN.txt
-            printf 'Join it with ./ramshoot-client --connect 127.0.0.1:27015.\n' >> RUN.txt
+            printf '\nRun ./ramshoot-server --http-bind 127.0.0.1:8080 to host a local match.\n' >> RUN.txt
+            printf 'Join it with ./ramshoot-client --connect http://127.0.0.1:8080.\n' >> RUN.txt
           fi
 
           shasum -a 256 "${files[@]}" > SHA256SUMS.txt
