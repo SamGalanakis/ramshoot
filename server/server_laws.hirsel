@@ -1062,6 +1062,7 @@ fn law_sim_tick(mut srv: MatchServer) {
 fn law_stage_crew(mut srv: MatchServer, slot: u64, vehicle: u32) {
     let exit = vehicles.exit_point_m(srv.battlefield, vehicle)
     srv.peer_chars[slot] = default_player_capsule(exit, srv.peer_chars[slot].yaw)
+    srv.peer_jump[slot] = JUMP_LATCH_EMPTY
     game_rules.set_player_position(mut srv.rules, slot, exit.x, exit.y, exit.z)
     srv.peer_last_px[slot] = exit.x
     srv.peer_last_py[slot] = exit.y
@@ -2556,5 +2557,77 @@ fn law_native_and_local_ingress_admit_alike(clk: Clock, network: Net, tasks: Tas
     let _ = take sock
     close_match_server(take native)
     close_match_server(take local)
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------------------------
+// Lane 14059: the authoritative tick takes the buffered jump decision
+// ---------------------------------------------------------------------------------------------
+@test
+fn law_server_buffered_jump_takes_off_on_the_landing_tick(clk: Clock, network: Net, tasks: Tasks) ->
+    Result[(), String] waits {
+    for hz in [60u32, 120u32] {
+        let match_id: u64 = 1405900u64 + (int.widen(hz) : u64)
+        let mut cfg = default_test_server_cfg(match_id, 0x14059001u64, false)
+        cfg.tick_hz = hz
+        let mut srv = result.unwrap(new_match_server(network, clk, tasks, take cfg))
+        let slot: u64 = 0u64
+        place_admitted_player(mut srv, slot, game_rules.TEAM_A_U8, game_rules.CLASS_ASSAULT, None)
+        srv.peers[slot].active = true
+        let start = math3d.vec3.new(26.0f32, 6.0f32, 51.0f32)
+        srv.peer_chars[slot] = default_player_capsule(start, 0.0f32)
+        srv.peer_jump[slot] = JUMP_LATCH_EMPTY
+        game_rules.set_player_position(mut srv.rules, slot, start.x, start.y, start.z)
+        srv.peer_last_px[slot] = start.x
+        srv.peer_last_py[slot] = start.y
+        srv.peer_last_pz[slot] = start.z
+        // The first tick the server capsule spends wholly on the ground.
+        let mut probe = srv.peer_chars[slot]
+        let mut land = 0u32
+        let mut probe_tick = 1u32
+        while probe_tick <= 480u32 {
+            let input = character_input_from_cmd(netcode.types.empty_input_cmd(probe_tick), false)
+            probe = step_player_capsule(probe, input, srv.map.world, srv.char_bodies,
+                player_gravity(), srv.rules.dt)
+            let grounded = match probe.ground_state {
+                OnGround => true,
+                _ => false,
+            }
+            if grounded {
+                land = probe_tick + 1u32
+                break
+            }
+            probe_tick += 1u32
+        }
+        require(land > 2u32, "the server capsule never reached the ground")?
+        let press = land - 1u32
+        let mut takeoffs = 0u32
+        let mut prev_vy = 0.0f32
+        let end = land + jump_window_ticks(100u32, hz) + 40u32
+        while srv.server_tick < end {
+            let next = srv.server_tick + 1u32
+            let mut bundle = netcode.types.empty_input_bundle()
+            bundle.end_tick = next
+            bundle.cmd_count = 1u8
+            bundle.cmds[0] = netcode.types.empty_input_cmd(next)
+            if next == press {
+                bundle.cmds[0].buttons = netcode.types.BTN_JUMP
+            }
+            let Ok(_) = netcode.input.ingest_bundle(mut srv.peers[slot].input_ring, srv.server_tick,
+                bundle) else {
+                return Error("the server input ring refused a tick-labelled command")
+            }
+            simulate_movement(mut srv)
+            let vy = srv.peer_chars[slot].velocity.y
+            if float.gt(vy, 4.0f32) && !float.gt(prev_vy, 4.0f32) {
+                takeoffs += 1u32
+                require(srv.server_tick == land,
+                    "the authoritative buffered jump must take off on the landing tick")?
+            }
+            prev_vy = vy
+        }
+        require(takeoffs == 1u32, "one buffered press must produce exactly one server jump")?
+        close_match_server(take srv)
+    }
     Ok(())
 }
