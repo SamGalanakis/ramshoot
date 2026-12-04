@@ -24,6 +24,10 @@ const ARENA_CONNECTIONS_PER_IP: u64 = 8u64
 
 const ARENA_STATE_IDLE_NS: u64 = 15000000000u64
 
+const ARENA_HIT_WINDOW_NS: u64 = 500000000u64
+
+const ARENA_HIT_SPACING_NS: u64 = 83333334u64
+
 type ArenaHandshake: shareable + send {
     epoch: u64,
     room: Option[(String, Ip)],
@@ -87,6 +91,8 @@ type ArenaMember: send {
     hits: u64,
     respawn_at: u64,
     last_state: u64,
+    last_fire: Inline[Option[u64], 2],
+    last_hit: Option[u64],
     blasts_at: Inline[Option[u64], 5],
     next_blast: u64,
     out: Sender[Arc[Bytes]],
@@ -276,8 +282,8 @@ fn arena_claim(mut room: ArenaRoom, i: u64, serial: u64, take out: Sender[Arc[By
     }
     room.online += 1u64
     room.members[slot] = Some(ArenaMember(serial: serial, team: team, pose: arena_spawn(team, slot +
-        1u64), hits: 0u64, respawn_at: 0u64, last_state: now, blasts_at: [None; 5],
-        next_blast: 0u64, out: take out))
+        1u64), hits: 0u64, respawn_at: 0u64, last_state: now, last_fire: [None; 2], last_hit: None,
+        blasts_at: [None; 5], next_blast: 0u64, out: take out))
     Ok(ArenaSeat(room: i, id: slot + 1u64, serial: serial))
 }
 
@@ -504,8 +510,43 @@ fn arena_living(room: ArenaRoom, id: u64) -> bool noalloc {
     }
 }
 
+fn arena_weapon(w: u64) -> game_rules.WeaponSpec noalloc {
+    game_rules.weapon_spec(if w == 1u64 {
+        game_rules.WPN_RPG7
+    } else {
+        game_rules.WPN_ASSAULT_RIFLE
+    })
+}
+
+fn arena_in_range(pose: ArenaPose, x: f64, y: f64, z: f64, range: f64) -> bool noalloc {
+    let dx = x - pose.x
+    let dy = y - pose.y
+    let dz = z - pose.z
+    float.le(dx * dx + dy * dy + dz * dz, range * range)
+}
+
+fn arena_can_hit(room: ArenaRoom, id: u64, target: u64, w: u64, now: u64) -> bool noalloc {
+    let Some(attacker) = view room.members[id - 1u64] else {
+        return false
+    }
+    let Some(victim) = view room.members[target - 1u64] else {
+        return false
+    }
+    let Some(fired) = attacker.last_fire[w] else {
+        return false
+    }
+    if let Some(last) = attacker.last_hit {
+        if now - last < ARENA_HIT_SPACING_NS {
+            return false
+        }
+    }
+    attacker.respawn_at == 0u64 && victim.respawn_at == 0u64 && attacker.team != victim.team &&
+        now - fired <= ARENA_HIT_WINDOW_NS && arena_in_range(attacker.pose, victim.pose.x,
+        victim.pose.y, victim.pose.z, float.widen(arena_weapon(w).falloff_end_m))
+}
+
 fn arena_hit(mut room: ArenaRoom, id: u64, target: u64, w: u64, now: u64) {
-    if target == id || !arena_living(room, target) || !arena_living(room, id) {
+    if !arena_can_hit(room, id, target, w, now) {
         return
     }
     if let Some(mut victim) = room.members[target - 1u64] {
@@ -513,6 +554,8 @@ fn arena_hit(mut room: ArenaRoom, id: u64, target: u64, w: u64, now: u64) {
     }
     let mut hits = 0u64
     if let Some(mut attacker) = room.members[id - 1u64] {
+        attacker.last_fire[w] = None
+        attacker.last_hit = Some(now)
         attacker.hits = int.saturating_add(attacker.hits, 1u64)
         hits = attacker.hits
     }
@@ -546,6 +589,12 @@ fn arena_input(mut room: ArenaRoom, seat: ArenaSeat, take command: ArenaInput, n
             }
         },
         Fire(f) => {
+            if !arena_living(room, seat.id) {
+                return
+            }
+            if let Some(mut player) = room.members[slot] {
+                player.last_fire[f.w] = Some(now)
+            }
             let mut out = arena_event("fire", seat.id)
             string.push(mut out, ",")
             json_number(mut out, "w", f.w)
@@ -708,6 +757,7 @@ fn arena_tick(mut hub: ArenaHub, now: u64) {
                         member.pose = arena_spawn(member.team, j + 1u64)
                         member.pose.m = mode
                         member.respawn_at = 0u64
+                        member.last_fire = [None; 2]
                     }
                 }
             }
