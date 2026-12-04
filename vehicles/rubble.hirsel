@@ -1,9 +1,18 @@
-// Deterministic Box3D cube rubble from `conquest_map` A2 collapse spawns.
+// Deterministic Box3D cube rubble: the replicated representatives of collapse and impact debris.
 //
 // `MAX_RUBBLE_CUBES` dynamic 0.5 m cube bodies are created once with the battlefield and parked
-// below the map. Each `conquest_map.CollapseSpawn` recycles the oldest cubes of the ring (cursor
-// order), so spawning in a hot tick only rewrites body state and runs under `bound bytes 0`.
+// below the map, so admission in a hot tick only rewrites body state under `bound bytes 0`.
+// Each slot has a lifetime: admission increments its generation, and the slot retires after
+// `RUBBLE_LIFETIME_S` or when its body leaves the map volume. A live slot is never replaced. A
+// retired slot is reused only after `RUBBLE_REUSE_DELAY_TICKS` and only at a clear pose. A request
+// that finds no eligible slot is dropped: clients draw the excess as local flecks.
 pub const MAX_RUBBLE_CUBES: u32 = 64u32
+
+pub const RUBBLE_LIFETIME_S: u32 = 30u32
+
+// Matches the server snapshot ring's maximum age (`server.SERVER_MAX_AGE_TICKS`), so every client
+// sees a retirement before its slot carries a new generation.
+pub const RUBBLE_REUSE_DELAY_TICKS: u32 = 30u32
 
 pub const RUBBLE_CUBE_M: f32 = 0.5
 
@@ -19,9 +28,15 @@ pub type RubbleRing {
     bodies: Inline[physics.body.BodyId, 64],
     material: Inline[u8, 64],
     live: Inline[bool, 64],
+    // Incremented on every admission (wraps). Replicated in the record's `vehicle_seat`.
+    generation: Inline[u16, 64],
+    admitted_tick: Inline[u32, 64],
+    // First tick a retired slot may be admitted again.
+    reusable_tick: Inline[u32, 64],
     cursor: u32,
     live_count: u32,
     total_spawned: u64,
+    total_dropped: u64,
 }
 
 fn rubble_shape() -> physics.shape.Shape noalloc {
@@ -60,9 +75,13 @@ pub fn new_rubble_ring(mut w: physics.World) -> RubbleRing {
         bodies: bodies,
         material: [0u8; 64],
         live: [false; 64],
+        generation: [0u16; 64],
+        admitted_tick: [0u32; 64],
+        reusable_tick: [0u32; 64],
         cursor: 0u32,
         live_count: 0u32,
         total_spawned: 0u64,
+        total_dropped: 0u64,
     )
 }
 
@@ -121,21 +140,31 @@ fn cube_offset_m(k: u16) -> math3d.Vec3 noalloc {
     }
 }
 
-// Spawns one cube at `pos_m` with `vel_mps`, recycling the ring's oldest cube.
+// Admits one cube at `pos_m` with `vel_mps` into the next eligible slot (cursor order) at
+// `tick`. None when the pose is blocked or no retired slot is reusable yet; the request is dropped.
 pub fn spawn_rubble_cube(
     mut rr: RubbleRing,
     mut w: physics.World,
+    grid: voxel.World,
+    tick: u32,
     pos_m: math3d.Vec3,
     vel_mps: math3d.Vec3,
     mat: u8,
-) -> u32 noalloc {
-    let idx = rr.cursor
-    rr.cursor = (rr.cursor + 1u32) % MAX_RUBBLE_CUBES
-    let id = rr.bodies[idx]
-    if !rr.live[idx] {
-        rr.live[idx] = true
-        rr.live_count += 1u32
+) -> Option[u32] noalloc {
+    let Some(idx) = reusable_rubble_slot(rr, tick) else {
+        rr.total_dropped += 1u64
+        return None
     }
+    if !rubble_spawn_clear(w, grid, pos_m) {
+        rr.total_dropped += 1u64
+        return None
+    }
+    rr.cursor = (idx + 1u32) % MAX_RUBBLE_CUBES
+    let id = rr.bodies[idx]
+    rr.live[idx] = true
+    rr.live_count += 1u32
+    rr.generation[idx] = int.wrapping_add(rr.generation[idx], 1u16)
+    rr.admitted_tick[idx] = tick
     rr.material[idx] = mat
     rr.total_spawned += 1u64
     let (fr, rest) = rubble_surface(mat)
@@ -148,7 +177,56 @@ pub fn spawn_rubble_cube(
     let fi: f32 = float.from_int(idx & 7u32)
     let spin = v3(0.3 * fi - 1.0, 0.0, 1.0 - 0.25 * fi)
     physics.body.set_velocity(mut w.bodies, id, vel_mps, spin)
-    idx
+    Some(idx)
+}
+
+fn reusable_rubble_slot(rr: RubbleRing, tick: u32) -> Option[u32] noalloc {
+    for k in 0u32 .. MAX_RUBBLE_CUBES {
+        let idx = (rr.cursor + k) % MAX_RUBBLE_CUBES
+        if !rr.live[idx] && tick >= rr.reusable_tick[idx] {
+            return Some(idx)
+        }
+    }
+    None
+}
+
+fn outside_map_volume(p: math3d.Vec3) -> bool noalloc {
+    let x_max: f32 = float.from_int(conquest_map.MAP_SIZE_X)
+    let z_max: f32 = float.from_int(conquest_map.MAP_SIZE_Z)
+    float.lt(p.y, 0.0) || float.lt(p.x, 0.0) || float.lt(p.z, 0.0) || float.gt(p.x, x_max *
+        conquest_map.VOXEL_SIZE_M) || float.gt(p.z, z_max * conquest_map.VOXEL_SIZE_M)
+}
+
+// Takes slot `idx`'s body out of the Box3D world on this tick. Cubes resting on it wake first:
+// its contacts are forgotten with the body, so the solve would not wake them.
+fn retire_rubble(mut rr: RubbleRing, mut w: physics.World, idx: u32, tick: u32) noalloc {
+    let id = rr.bodies[idx]
+    let reach = physics.math.aabb_inflate(w.bodies.metas.aabb[id.index],
+        physics.math.VOXEL_REST_OFFSET)
+    for j in 0u32 .. MAX_RUBBLE_CUBES {
+        let other = rr.bodies[j]
+        if j != idx && rr.live[j] && physics.body.is_sleeping(w.bodies, other.index) &&
+            physics.math.aabb_overlaps(w.bodies.metas.aabb[other.index], reach) {
+            physics.wake_body(mut w, other)
+        }
+    }
+    park_cube(mut w, id)
+    rr.live[idx] = false
+    rr.live_count -= 1u32
+    rr.reusable_tick[idx] = tick + RUBBLE_REUSE_DELAY_TICKS
+}
+
+// Retires every live slot whose lifetime ended by `tick` or whose body left the map volume.
+// Callers run it once per match tick, after the solve.
+pub fn step_rubble_lifetimes(mut rr: RubbleRing, mut w: physics.World, tick: u32,
+    tick_hz: u32) noalloc {
+    let lifetime = RUBBLE_LIFETIME_S * tick_hz
+    for idx in 0u32 .. MAX_RUBBLE_CUBES {
+        if rr.live[idx] && (tick - rr.admitted_tick[idx] >= lifetime || outside_map_volume(
+            physics.body.get_transform(w.bodies, rr.bodies[idx]).p)) {
+            retire_rubble(mut rr, mut w, idx, tick)
+        }
+    }
 }
 
 fn rubble_spawn_clear(w: physics.World, grid: voxel.World, pos: math3d.Vec3) -> bool noalloc {
@@ -156,12 +234,13 @@ fn rubble_spawn_clear(w: physics.World, grid: voxel.World, pos: math3d.Vec3) -> 
     battlefield_pose_clear(w, grid, rubble_shape().kind, xf, pos)
 }
 
-// Considers collapse descriptors in solver order and admits at most one ring of representative cubes.
-// A single collapse pass cannot recycle a slot it just filled.
+// Considers collapse descriptors in solver order and admits representative cubes into eligible
+// slots. Live slots are never replaced, so a pass never recycles a slot it just filled.
 pub fn spawn_rubble_from_collapse(
     mut rr: RubbleRing,
     mut w: physics.World,
     grid: voxel.World,
+    tick: u32,
     mut d: conquest_map.DestructionState,
 ) -> u32 {
     let n = list.len(d.collapse_spawns)
@@ -182,15 +261,13 @@ pub fn spawn_rubble_from_collapse(
         let mut k: u16 = 0u16
         while k < cubes && spawned < remaining {
             let p = physics.math.v3_add(s.pos_m, cube_offset_m(k))
-            let at = if rubble_spawn_clear(w, grid, p) {
-                Some(p)
-            } else if k == 0u16 && rubble_spawn_clear(w, grid, s.pos_m) {
-                Some(s.pos_m)
+            let at = if k == 0u16 && !rubble_spawn_clear(w, grid, p) {
+                s.pos_m
             } else {
-                None
+                p
             }
-            if let Some(position) = at {
-                let _ = spawn_rubble_cube(mut rr, mut w, position, s.vel_mps, s.material_id)
+            if let Some(_) = spawn_rubble_cube(mut rr, mut w, grid, tick, at, s.vel_mps,
+                s.material_id) {
                 spawned += 1u32
             }
             k += 1u16

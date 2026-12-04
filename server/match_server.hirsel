@@ -1637,6 +1637,54 @@ pub fn server_step_fow(mut srv: MatchServer, now_ms: u64) -> u64 {
     }
 }
 
+// The world section's per-tick fields (WIRE.md revision 3): journal length, live masks and
+// vehicle generations.
+fn snapshot_world_common(srv: MatchServer) -> SnapshotWorld noalloc {
+    let mut rubble_live = 0u64
+    for ri in 0u32 .. vehicles.MAX_RUBBLE_CUBES {
+        if srv.battlefield.rubble.live[ri] {
+            rubble_live = rubble_live | (1u64 << int.widen(ri))
+        }
+    }
+    let mut vehicle_live = 0u8
+    let mut vehicle_generation: Inline[u8, 8] = [0u8; 8]
+    for si in 0u32 .. srv.battlefield.slot_count {
+        let s = srv.battlefield.slots[si]
+        if s.active {
+            vehicle_live = vehicle_live | (1u8 << int.truncate(si))
+        }
+        vehicle_generation[si] = s.generation & 3u8
+    }
+    SnapshotWorld(terrain_revision: int.truncate(list.len(srv.carve_journal)),
+        rubble_live: rubble_live, vehicle_live: vehicle_live,
+        vehicle_generation: vehicle_generation, driver: None)
+}
+
+// The recipient's own hull when it drives (seat 0 of a live vehicle).
+fn driver_hull(srv: MatchServer, vid: u16, seat_idx: u8) -> Option[DriverHull] noalloc {
+    if vid < SERVER_VEHICLE_ENTITY_BASE || seat_idx != 0u8 {
+        return None
+    }
+    let slot: u32 = int.widen(vid - SERVER_VEHICLE_ENTITY_BASE)
+    if slot >= srv.battlefield.slot_count || !srv.battlefield.slots[slot].active {
+        return None
+    }
+    let body = srv.battlefield.slots[slot].body
+    let q = physics.body.get_transform(srv.battlefield.world.bodies, body).q
+    let w = physics.body.get_angular_velocity(srv.battlefield.world.bodies, body)
+    let (rot_lo, rot_hi) = pack_driver_rotation(q)
+    Some(DriverHull(rot_lo: rot_lo, rot_hi: rot_hi,
+        ang_vel_mrads: [mrads(w.x), mrads(w.y), mrads(w.z)]))
+}
+
+fn mrads(v: f32) -> i16 noalloc {
+    let q: Result[i32, FloatError] = float.to_int(float.round(v * 1000.0f32))
+    match q {
+        Ok(x) => int.truncate(order.min(32767i32, order.max(-32767i32, x))),
+        Error(_) => 0i16,
+    }
+}
+
 fn record_carve(mut srv: MatchServer, cmd: voxel.VoxelCarveCmd) {
     assert(list.push_within(mut srv.carve_journal, cmd))
     srv.fow_world_dirty = true
@@ -1716,17 +1764,21 @@ fn spawn_rpg_impact_rubble(mut srv: MatchServer, hit_point: math3d.Vec3, directi
     material_id: u8) noalloc {
     let away = math3d.vec3.scale(direction, -1.0f32)
     let spawn = math3d.vec3.add(hit_point, math3d.vec3.scale(away, 0.40f32))
+    // Two layers of four 0.5 m cubes 0.6 m apart, so no two requested poses overlap.
     for i in 0u32 .. 8u32 {
         let angle = (float.from_int(i) : f32) * (math3d.TAU / 8.0f32)
         let (sin, cos) = std.float.sin_cos_f32(angle)
+        let lift: f32 = float.from_int(i & 1u32)
         let radial = math3d.vec3.new(cos, 0.0f32, sin)
-        let pos = math3d.vec3.add(spawn, math3d.vec3.scale(radial, 0.32f32))
+        let pos = math3d.vec3.add(math3d.vec3.add(spawn, math3d.vec3.scale(radial, 0.6f32)),
+            math3d.vec3.new(0.0f32, lift * 0.6f32, 0.0f32))
         let vel = math3d.vec3.add(math3d.vec3.scale(away, 3.4f32),
             math3d.vec3.new(cos * 2.8f32, 2.8f32 + sin * 0.9f32, sin * 2.8f32))
-        let _ = vehicles.spawn_rubble_cube(mut srv.battlefield.rubble, mut srv.battlefield.world,
-            pos, vel, material_id)
+        if let Some(_) = vehicles.spawn_rubble_cube(mut srv.battlefield.rubble,
+            mut srv.battlefield.world, srv.map.world, srv.server_tick, pos, vel, material_id) {
+            srv.stats.rubble_cubes_spawned += 1u64
+        }
     }
-    srv.stats.rubble_cubes_spawned += 8u64
 }
 
 fn record_explosion(mut srv: MatchServer, outcome: conquest_map.TerrainEditOutcome,
@@ -1753,12 +1805,14 @@ fn record_explosion(mut srv: MatchServer, outcome: conquest_map.TerrainEditOutco
             let material = vehicles.sample_rubble_material(srv.map.world, point)
             for i in 0u32 .. 3u32 {
                 let at: f32 = float.from_int(i)
-                let position = math3d.vec3.new(point.x + (at - 1.0f32) * 0.45f32, point.y + 0.6f32 +
+                let position = math3d.vec3.new(point.x + (at - 1.0f32) * 0.6f32, point.y + 0.6f32 +
                     at * 0.25f32, point.z)
                 let velocity = math3d.vec3.new((at - 1.0f32) * 1.4f32, 1.8f32, -1.2f32)
-                let _ = vehicles.spawn_rubble_cube(mut srv.battlefield.rubble,
-                    mut srv.battlefield.world, position, velocity, material)
-                srv.stats.rubble_cubes_spawned += 1u64
+                if let Some(_) = vehicles.spawn_rubble_cube(mut srv.battlefield.rubble,
+                    mut srv.battlefield.world, srv.map.world, srv.server_tick, position, velocity,
+                    material) {
+                    srv.stats.rubble_cubes_spawned += 1u64
+                }
             }
         },
         NoImpactRubble => {},
@@ -1895,7 +1949,7 @@ fn find_nearest_boardable_vehicle(srv: MatchServer, px: f32, py: f32, pz: f32) -
     (best_slot, best_seat)
 }
 
-fn vehicle_input_from_cmd(bf: vehicles.Battlefield, slot: u32, cmd: netcode.types.InputCmd) ->
+pub fn vehicle_input_from_cmd(bf: vehicles.Battlefield, slot: u32, cmd: netcode.types.InputCmd) ->
     physics.vehicle.VehicleInput noalloc {
     let mx_f: f32 = float.from_int(cmd.move_x)
     let my_f: f32 = float.from_int(cmd.move_y)
@@ -2261,6 +2315,8 @@ fn finish_gameplay(mut srv: MatchServer, sim_now_ns: u64) -> HotTickReport {
     // 2. Step Box3D vehicles + rubble + sync seated occupant positions + record 262-slot PoseRing.
     vehicles.notify_terrain_edits(mut srv.battlefield.world, mut srv.destruction)
     vehicles.step_battlefield(mut srv.battlefield, srv.map.world, srv.rules.dt)
+    vehicles.step_rubble_lifetimes(mut srv.battlefield.rubble, mut srv.battlefield.world, tick,
+        srv.rules.tick_hz)
     vehicles.sync_occupant_positions(srv.battlefield, mut srv.rules)
     let occupied = any_vehicle_crew(srv.battlefield)
     for pid in 0u64 .. SERVER_MAX_PLAYERS {
@@ -2377,7 +2433,8 @@ fn finish_gameplay(mut srv: MatchServer, sim_now_ns: u64) -> HotTickReport {
                 ray, max_r)
             if hit.hit {
                 impact = Some(ShotImpact(tick: tick, kind: SHOT_IMPACT_VOXEL,
-                    target: int.widen(hit.material_id), point_m: hit.point))
+                    target: int.widen(hit.material_id), point_m: hit.point,
+                    normal: wire_normal(hit.normal)))
                 let center = conquest_map.voxel_to_meters(hit.vx, hit.vy, hit.vz)
                 let hit_pos = math3d.vec3.add(center, math3d.vec3.splat(0.25f32))
                 let outcome = conquest_map.apply_weapon_explosion(
@@ -2413,7 +2470,7 @@ fn finish_gameplay(mut srv: MatchServer, sim_now_ns: u64) -> HotTickReport {
             match shot.hit {
                 ShotPlayer(vid16) => {
                     impact = Some(ShotImpact(tick: tick, kind: SHOT_IMPACT_PLAYER, target: vid16,
-                        point_m: shot.hit_point_m))
+                        point_m: shot.hit_point_m, normal: wire_normal(shot.normal)))
                     let vid64: u64 = int.widen(vid16)
                     let bearing = if vid64 < SERVER_MAX_PLAYERS {
                         physics.math.b3_atan2(launch.origin_m.z - srv.rules.combatants.pz[vid64],
@@ -2428,13 +2485,14 @@ fn finish_gameplay(mut srv: MatchServer, sim_now_ns: u64) -> HotTickReport {
                 ShotVehicle(vslot_hit) => {
                     impact = Some(ShotImpact(tick: tick, kind: SHOT_IMPACT_VEHICLE,
                         target: SERVER_VEHICLE_ENTITY_BASE + int.narrow(vslot_hit),
-                        point_m: shot.hit_point_m))
+                        point_m: shot.hit_point_m, normal: wire_normal(shot.normal)))
                     emit_hit_damage_event(mut srv, pid16, int.truncate(vslot_hit), wpn_id,
                         shot.damage, false, true, 0.0f32)
                 },
                 ShotVoxel(material) => {
                     impact = Some(ShotImpact(tick: tick, kind: SHOT_IMPACT_VOXEL,
-                        target: int.widen(material), point_m: shot.hit_point_m))
+                        target: int.widen(material), point_m: shot.hit_point_m,
+                        normal: wire_normal(shot.normal)))
                 },
                 _ => {},
             }
@@ -2460,6 +2518,7 @@ fn finish_gameplay(mut srv: MatchServer, sim_now_ns: u64) -> HotTickReport {
                 mut srv.battlefield.rubble,
                 mut srv.battlefield.world,
                 srv.map.world,
+                srv.server_tick,
                 mut srv.destruction,
             )
             srv.stats.rubble_cubes_spawned += int.widen(spawned)
@@ -2788,7 +2847,7 @@ fn finish_gameplay(mut srv: MatchServer, sim_now_ns: u64) -> HotTickReport {
             vel_z_cms: f32_to_cms(vel.z),
             yaw_pitch: rot_lo,
             anim_stance_health: int.widen(srv.battlefield.rubble.material[ri]),
-            vehicle_seat: 0u16,
+            vehicle_seat: srv.battlefield.rubble.generation[ri],
             event_seq_type: rot_hi,
         )
         srv.snapshot.entities[eid] = state
@@ -2799,6 +2858,7 @@ fn finish_gameplay(mut srv: MatchServer, sim_now_ns: u64) -> HotTickReport {
     srv.snapshot.tick = tick
     list.copy_from_slice(mut srv.snapshot.visibility, 0u64, srv.fow_engine.matrix.bits)
     list.clear(mut srv.snapshot.carves)
+    let mut world = snapshot_world_common(srv)
     for pid in 0u64 .. SERVER_MAX_PLAYERS {
         if !srv.peers[pid].active {
             srv.snapshot.viewers[pid] = None
@@ -2898,6 +2958,7 @@ fn finish_gameplay(mut srv: MatchServer, sim_now_ns: u64) -> HotTickReport {
         } else {
             None
         }
+        world.driver = driver_hull(srv, vid, seat_idx)
         srv.snapshot.viewers[pid] = Some(ViewerFrame(session: srv.peer_session[pid],
             addr: srv.peers[pid].peer_addr, ack_tracker: srv.peers[pid].ack_tracker,
             queue_mon: srv.peers[pid].queue_mon, controls: srv.peers[pid].ch0_queue,
@@ -2906,7 +2967,7 @@ fn finish_gameplay(mut srv: MatchServer, sim_now_ns: u64) -> HotTickReport {
             raw_pitch_q16: srv.peer_pitch[pid],
             weapon_id: game_rules.active_weapon_id(srv.rules.weapons, pid),
             state: weapon_aim_state(option.unwrap(columns.get(srv.rules.weapons, pid)))),
-            receipt: pending_shot_receipt(srv.shot_receipts[pid])))
+            receipt: pending_shot_receipt(srv.shot_receipts[pid]), world: world))
     }
     HotTickReport(
         server_tick: tick,

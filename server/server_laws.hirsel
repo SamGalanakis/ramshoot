@@ -64,6 +64,12 @@ type TestUdpClient {
     snapshots_ok: u64,
     max_wire_seen: u64,
     last_snap_hdr: netcode.types.SnapshotHeader,
+    last_world: SnapshotWorld,
+}
+
+fn empty_snapshot_world() -> SnapshotWorld {
+    SnapshotWorld(terrain_revision: 0u32, rubble_live: 0u64, vehicle_live: 0u8,
+        vehicle_generation: [0u8; 8], driver: None)
 }
 
 // The session token as derived before tickets carried a secret. Everything it reads crosses UDP in
@@ -233,6 +239,7 @@ fn handshake_one_client(
             duel_count: 0u8,
             entity_count: 0u8,
         ),
+        last_world: empty_snapshot_world(),
     ))
 }
 
@@ -628,6 +635,10 @@ fn soak_decode_snapshot(mut bot: TestUdpClient, pkt: Bytes, now_ns: u64, expecte
     if let Some(shot) = receipt {
         bot.receipt_ack = order.max(bot.receipt_ack, shot.launch.identity.shot_sequence)
     }
+    let Some(world) = read_snapshot_world(open_plain) else {
+        return Error("bot did not decode the snapshot world section")
+    }
+    bot.last_world = world
     list.truncate(mut open_plain, length)
     let (snap, _) = result.unwrap(netcode.transport.client_handle_snapshot_payload(mut bot.net_cli,
         hdr.pkt_seq, now_ns, open_plain, no_reconcile))
@@ -739,6 +750,8 @@ fn observe_vehicle_clock(mut srv: MatchServer, network: Net, clk: Clock, match_i
                 jeep_sample.event_seq_type)
             require(occupied == 2u8 && int.abs(jeep_sample.pos_z_mm - f32_to_mm(xf.p.z)) <= 30i32,
                 "non-driver forward input must not drive the hull")?
+            require(option.is_none(observer.last_world.driver),
+                "only the driver's snapshot carries the driver hull block")?
             stopped_z = jeep_sample.pos_z_mm
         } else if tick == 3u32 * hz {
             let (_, occupied) = unpack_body_rotation(jeep_sample.yaw_pitch,
@@ -747,6 +760,24 @@ fn observe_vehicle_clock(mut srv: MatchServer, network: Net, clk: Clock, match_i
                 stopped_z + 1000i32, "driver did not accelerate forward after the seat handoff")?
             forward_z = jeep_sample.pos_z_mm
             forward_vz = jeep_sample.vel_z_cms
+            let world = observer.last_world
+            require(world.vehicle_live & 1u8 == 1u8 && world.vehicle_generation[0] == 1u8 &&
+                world.terrain_revision == int.truncate(list.len(srv.carve_journal)),
+                "the world section must publish the live jeep and the carve journal length")?
+            let Some(hull) = world.driver else {
+                return Error("the driver's snapshot must carry its hull block")
+            }
+            // Smallest-three at 10 bits: each component within half a step (1/1445), so the
+            // rotation error stays under 4 mrad.
+            let q = physics.body.get_transform(srv.battlefield.world.bodies, jeep).q
+            let r = unpack_driver_rotation(hull.rot_lo, hull.rot_hi)
+            let dot = float.abs(q.x * r.x + q.y * r.y + q.z * r.z + q.w * r.w)
+            require(float.ge(dot, 0.999998f32),
+                "driver hull rotation exceeds the 10-bit step bound")?
+            let w = physics.body.get_angular_velocity(srv.battlefield.world.bodies, jeep)
+            let wy: f32 = float.from_int(hull.ang_vel_mrads[1])
+            require(float.le(float.abs(wy * 0.001f32 - w.y), 0.0006f32),
+                "driver hull yaw rate must round to the published milliradian")?
         } else if tick == 3u32 * hz + 1u32 {
             require(jeep_sample.vel_z_cms > 0i16 && jeep_sample.vel_z_cms < forward_vz,
                 "opposing input must brake before reversing the moving hull")?
@@ -1926,7 +1957,7 @@ fn observe_dated_udp(mut srv: MatchServer, clk: Clock, network: Net, match_id: u
             return Error("authenticated snapshot omitted the unacknowledged receipt")
         }
         require(list.len(pkt) == netcode.types.OUTER_HEADER_BYTES + snapshot_len +
-            SNAPSHOT_AIM_BYTES + SHOT_LAUNCH_BYTES + SHOT_IMPACT_BYTES +
+            SNAPSHOT_AIM_BYTES + SHOT_LAUNCH_BYTES + SHOT_IMPACT_BYTES + SNAPSHOT_WORLD_BYTES +
             netcode.types.AEAD_TAG_BYTES && list.len(pkt) <= SERVER_MAX_DATAGRAM_BYTES,
             "the authenticated snapshot must carry exactly one aim and impact trailer")?
         let other_pkt = recv_one_udp(mut target.sock, clk, 100000000u64, mut rx_buf, mut rx_pkts)?

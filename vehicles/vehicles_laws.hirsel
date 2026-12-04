@@ -224,7 +224,7 @@ fn law_tank_he_breach_collapses_skybridge_into_settled_cube_rubble() -> Result[(
         let r = conquest_map.step_destruction(mut g.world, mut d,
             conquest_map.DEFAULT_COLLAPSE_STEP_BUDGET)
         detached += r.detached_components
-        cubes += spawn_rubble_from_collapse(mut bf.rubble, mut bf.world, g.world, mut d)
+        cubes += spawn_rubble_from_collapse(mut bf.rubble, mut bf.world, g.world, bf.tick, mut d)
     }
     require(detached >= 1u32, "breaching both ends must detach the skybridge span")?
     require(!voxel.world_is_solid(g.world, 128i32, 16i32, 38i32),
@@ -442,7 +442,7 @@ fn run_rewind_scenario(seed: u64) -> Result[RewindRun, String] {
             let _ = conquest_map.step_destruction(mut g.world, mut d,
                 conquest_map.DEFAULT_COLLAPSE_STEP_BUDGET)
             rubble_spawned += spawn_rubble_from_collapse(mut bf.rubble, mut bf.world, g.world,
-                mut d)
+                bf.tick, mut d)
             i += 1u32
         }
         let server_tick = bf.tick
@@ -541,35 +541,63 @@ fn law_lag_comp_rewind_hits_at_t_minus_10_bound_bytes_zero_deterministic() -> Re
         "the voxel impact must identify the material and position of the contacted face")
 }
 
+// The 64 representatives are generation-tagged and retire by lifetime. A request while all 64
+// are live is dropped (the client shows it as local flecks) and never replaces a live body; a
+// retired slot is reused only after the reuse delay, with its generation advanced.
 @test
-fn law_collapse_pass_never_recycles_its_first_rubble_for_excess_debris() -> Result[(), String] {
+fn law_65th_rubble_representative_leaves_the_first_live_one_intact() -> Result[(), String] {
+    sixty_fifth_rubble_at(60u32)?
+    sixty_fifth_rubble_at(120u32)
+}
+
+fn grid_pose(i: u32) -> math3d.Vec3 {
+    v3(2.0f32 + 2.0f32 * (float.from_int(i % 8u32) : f32), 4.0f32, 2.0f32 + 2.0f32 *
+        (float.from_int(i / 8u32) : f32))
+}
+
+fn sixty_fifth_rubble_at(hz: u32) -> Result[(), String] {
     let mut bf = new_battlefield()
     let world = voxel.world_new()
-    let mats = conquest_map.conquest_material_table()
-    let mut d = conquest_map.new_destruction_state(world, mats)
-    let mut total = 0u32
-    for i in 0u32 .. 17u32 {
-        let x: f32 = float.from_int(i)
-        list.push(mut d.collapse_spawns, conquest_map.CollapseSpawn(occurrence_epoch: 0u32,
-            cluster_occurrence: (int.widen(i) : u64) + 1u64, cluster_hash: i, pos_m: v3(2.0f32 + x *
-            2.0f32, 4.0f32, 4.0f32), vel_mps: v3(0.0f32, -1.5f32, 0.0f32), approx_bricks: 4u16,
-            material_id: conquest_map.MAT_CONCRETE))
-        if i == 7u32 || i == 16u32 {
-            let spawned = bound bytes 0 {
-                spawn_rubble_from_collapse(mut bf.rubble, mut bf.world, world, mut d)
-            }
-            let Ok(count) = spawned else {
-                return Error("rubble admission used allocation")
-            }
-            require(count == 32u32, "each drain must admit 32 without recycling")?
-            total += count
+    let lifetime = RUBBLE_LIFETIME_S * hz
+    let still = v3(0.0f32, 0.0f32, 0.0f32)
+    for i in 0u32 .. MAX_RUBBLE_CUBES {
+        let tick = if i == 0u32 {
+            0u32
+        } else {
+            100u32
         }
+        let admitted = bound bytes 0 {
+            spawn_rubble_cube(mut bf.rubble, mut bf.world, world, tick, grid_pose(i), still,
+                conquest_map.MAT_CONCRETE)
+        }
+        let Ok(Some(idx)) = admitted else {
+            return Error("a clear pose with a free slot must be admitted without allocating")
+        }
+        require(idx == i, "admission takes slots in cursor order")?
     }
-    require(total == MAX_RUBBLE_CUBES && bf.rubble.live_count == MAX_RUBBLE_CUBES &&
-        bf.rubble.total_spawned == 64u64, "68 visual requests must admit 64 representatives")?
+    let extra = spawn_rubble_cube(mut bf.rubble, mut bf.world, world, 101u32,
+        v3(2.0f32, 7.0f32, 2.0f32), still, conquest_map.MAT_CONCRETE)
+    require(option.is_none(extra) && bf.rubble.total_dropped == 1u64,
+        "the 65th representative must be dropped while 64 are live")?
     let first = rubble_position_m(bf, 0u32)
-    require(float.eq(first.x, 1.7f32) && float.eq(first.z, 3.7f32),
-        "a later visual request replaced the first body from this pass")
+    require(bf.rubble.live[0] && float.eq(first.x, 2.0f32) && float.eq(first.y, 4.0f32) &&
+        bf.rubble.generation[0] == 1u16, "the 65th request moved the first live representative")?
+    step_rubble_lifetimes(mut bf.rubble, mut bf.world, lifetime, hz)
+    require(!bf.rubble.live[0] && bf.rubble.live_count == MAX_RUBBLE_CUBES - 1u32,
+        "only the representative whose lifetime ended retires")?
+    let early = spawn_rubble_cube(mut bf.rubble, mut bf.world, world, lifetime + 1u32,
+        grid_pose(0u32), still, conquest_map.MAT_CONCRETE)
+    require(option.is_none(early), "a retired slot is not reused before the reuse delay")?
+    let reused = spawn_rubble_cube(mut bf.rubble, mut bf.world, world, lifetime +
+        RUBBLE_REUSE_DELAY_TICKS, grid_pose(0u32), still, conquest_map.MAT_CONCRETE)
+    let Some(slot) = reused else {
+        return Error("the retired slot must be reusable after the reuse delay")
+    }
+    require(slot == 0u32 && bf.rubble.generation[0] == 2u16,
+        "the retired slot is reused with its generation advanced")?
+    let neighbour = rubble_position_m(bf, 1u32)
+    require(bf.rubble.live[1] && float.eq(neighbour.x, 4.0f32) && bf.rubble.generation[1] == 1u16,
+        "reusing slot 0 disturbed a live representative")
 }
 
 @test
@@ -584,7 +612,7 @@ fn law_collapse_spawn_rejects_a_voxel_that_clips_only_the_cube_edge() -> Result[
         cluster_occurrence: 1u64, cluster_hash: 0u32, pos_m: center,
         vel_mps: v3(0.0f32, -1.5f32, 0.0f32), approx_bricks: 1u16,
         material_id: conquest_map.MAT_CONCRETE))
-    require(spawn_rubble_from_collapse(mut bf.rubble, mut bf.world, world, mut d) == 1u32,
+    require(spawn_rubble_from_collapse(mut bf.rubble, mut bf.world, world, 0u32, mut d) == 1u32,
         "collapse should admit the clear centred representative")?
     let actual = rubble_position_m(bf, 0u32)
     require(float.eq(actual.x, center.x) && float.eq(actual.z, center.z),
@@ -615,8 +643,11 @@ fn sleeping_rubble_falls_at(hz: u32) -> Result[(), String] {
         x_stack, 9.25f32, z)]
     let mut idx: Inline[u32, 3] = [0u32; 3]
     for i in 0u64 .. 3u64 {
-        idx[i] = spawn_rubble_cube(mut bf.rubble, mut bf.world, placed[i],
-            v3(0.0f32, 0.0f32, 0.0f32), conquest_map.MAT_CONCRETE)
+        let Some(admitted) = spawn_rubble_cube(mut bf.rubble, mut bf.world, g.world, bf.tick,
+            placed[i], v3(0.0f32, 0.0f32, 0.0f32), conquest_map.MAT_CONCRETE) else {
+            return Error("each deck cube pose must be clear")
+        }
+        idx[i] = admitted
         physics.body.set_velocity(mut bf.world.bodies, bf.rubble.bodies[idx[i]],
             v3(0.0f32, 0.0f32, 0.0f32), v3(0.0f32, 0.0f32, 0.0f32))
     }

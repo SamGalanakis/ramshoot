@@ -34,6 +34,29 @@ pub type ShotImpact: cross {
     kind: u8,
     target: u16,
     point_m: math3d.Vec3,
+    // Unit surface normal x 127, rounded: the struck cell's face or the hitbox surface.
+    normal: Inline[i8, 3],
+}
+
+// The recipient's own hull while it drives (seat 0): orientation in `pack_driver_rotation`
+// packing and angular velocity in mrad/s, at the own-state ack tick.
+pub type DriverHull: cross {
+    rot_lo: u16,
+    rot_hi: u16,
+    ang_vel_mrads: Inline[i16, 3],
+}
+
+// Every snapshot's world section (match wire revision 3), at the snapshot's server tick.
+pub type SnapshotWorld: cross {
+    // Server carve-journal length: Ch 1 commands in journal order, wall chips included.
+    terrain_revision: u32,
+    // Bit i: rubble slot i (entity 262 + i) holds a live body.
+    rubble_live: u64,
+    // Bit i: vehicle slot i (entity 254 + i) holds a body, wrecks included.
+    vehicle_live: u8,
+    // Each vehicle slot's generation mod 4.
+    vehicle_generation: Inline[u8, 8],
+    driver: Option[DriverHull],
 }
 
 pub const SHOT_IMPACT_VOXEL: u8 = 1u8
@@ -46,7 +69,11 @@ const SNAPSHOT_AIM_BYTES: u64 = 26u64
 
 const SHOT_LAUNCH_BYTES: u64 = 38u64
 
-const SHOT_IMPACT_BYTES: u64 = 19u64
+const SHOT_IMPACT_BYTES: u64 = 22u64
+
+const SNAPSHOT_WORLD_BYTES: u64 = 16u64
+
+const DRIVER_HULL_BYTES: u64 = 10u64
 
 const INPUT_AIM_BYTES: u64 = 9u64
 
@@ -120,6 +147,20 @@ fn read_input_aim(src: Bytes) -> Option[(u64, InputAim)] noalloc {
         4u64), count: count, presses: presses)))
 }
 
+// A unit normal as the wire's three signed bytes (x 127, rounded).
+pub fn wire_normal(n: math3d.Vec3) -> Inline[i8, 3] noalloc {
+    let c: Inline[f32, 3] = [n.x, n.y, n.z]
+    let mut out: Inline[i8, 3] = [0i8; 3]
+    for k in 0u64 .. 3u64 {
+        let q: Result[i32, FloatError] = float.to_int(float.round(c[k] * 127.0f32))
+        out[k] = match q {
+            Ok(v) => int.truncate(order.min(127i32, order.max(-127i32, v))),
+            Error(_) => 0i8,
+        }
+    }
+    out
+}
+
 fn push_wire_position(mut out: Bytes, point: math3d.Vec3) noalloc {
     push_u32_le(mut out, float.to_bits32(point.x))
     push_u32_le(mut out, float.to_bits32(point.y))
@@ -148,6 +189,9 @@ fn append_snapshot_aim(mut out: Bytes, aim: AimBaseline, receipt: Option[ShotRec
             let _ = list.push_within(mut out, impact.kind)
             push_u16_le(mut out, impact.target)
             push_wire_position(mut out, impact.point_m)
+            for k in 0u64 .. 3u64 {
+                let _ = list.push_within(mut out, int.truncate(impact.normal[k]))
+            }
             flags = 2u8
         }
     }
@@ -162,11 +206,96 @@ fn append_snapshot_aim(mut out: Bytes, aim: AimBaseline, receipt: Option[ShotRec
     let _ = list.push_within(mut out, flags)
 }
 
+// Ends the datagram: `[terrain_revision u32][rubble_live u64][vehicle_live u8]
+// [vehicle_generation u16, 2 bits per slot][driver block 10 B?][world_flags u8]`.
+fn append_snapshot_world(mut out: Bytes, world: SnapshotWorld) noalloc {
+    push_u32_le(mut out, world.terrain_revision)
+    push_u32_le(mut out, int.truncate(world.rubble_live))
+    push_u32_le(mut out, int.truncate(world.rubble_live >> 32u64))
+    let _ = list.push_within(mut out, world.vehicle_live)
+    let mut generations = 0u16
+    for i in 0u64 .. 8u64 {
+        let g: u16 = int.widen(world.vehicle_generation[i] & 3u8)
+        generations = generations | (g << int.truncate(2u64 * i))
+    }
+    push_u16_le(mut out, generations)
+    let mut flags = 0u8
+    if let Some(hull) = world.driver {
+        push_u16_le(mut out, hull.rot_lo)
+        push_u16_le(mut out, hull.rot_hi)
+        for k in 0u64 .. 3u64 {
+            push_u16_le(mut out, int.truncate(hull.ang_vel_mrads[k]))
+        }
+        flags = 1u8
+    }
+    let _ = list.push_within(mut out, flags)
+}
+
+// The trailer `encode_snapshots` seals after the netcode payload: receipt, aim footer, world.
+fn append_snapshot_trailer(mut out: Bytes, aim: AimBaseline, receipt: Option[ShotReceipt],
+    world: SnapshotWorld) noalloc {
+    append_snapshot_aim(mut out, aim, receipt)
+    append_snapshot_world(mut out, world)
+}
+
+const SNAPSHOT_TRAILER_CAPACITY: u64 = SNAPSHOT_AIM_BYTES + SHOT_LAUNCH_BYTES + SHOT_IMPACT_BYTES +
+    SNAPSHOT_WORLD_BYTES + DRIVER_HULL_BYTES
+
+fn snapshot_world_bytes(src: Bytes) -> Option[u64] noalloc {
+    let n = list.len(src)
+    if n < SNAPSHOT_WORLD_BYTES {
+        return None
+    }
+    let flags = src[n - 1u64]
+    if flags > 1u8 {
+        return None
+    }
+    let section = if flags == 1u8 {
+        SNAPSHOT_WORLD_BYTES + DRIVER_HULL_BYTES
+    } else {
+        SNAPSHOT_WORLD_BYTES
+    }
+    if n < section {
+        return None
+    }
+    Some(section)
+}
+
+// Reads the world section that ends a snapshot. Call it before truncating to the payload length
+// `read_snapshot_aim` returns.
+pub fn read_snapshot_world(src: Bytes) -> Option[SnapshotWorld] noalloc {
+    let Some(section) = snapshot_world_bytes(src) else {
+        return None
+    }
+    let at = list.len(src) - section
+    let rubble_lo: u64 = int.widen(read_u32_le(src, at + 4u64))
+    let rubble_hi: u64 = int.widen(read_u32_le(src, at + 8u64))
+    let generations = read_u16_le(src, at + 13u64)
+    let mut vehicle_generation: Inline[u8, 8] = [0u8; 8]
+    for i in 0u64 .. 8u64 {
+        vehicle_generation[i] = int.truncate((generations >> int.truncate(2u64 * i)) & 3u16)
+    }
+    let driver = if section > SNAPSHOT_WORLD_BYTES {
+        let d = at + 15u64
+        Some(DriverHull(rot_lo: read_u16_le(src, d), rot_hi: read_u16_le(src, d + 2u64),
+            ang_vel_mrads: [int.truncate(read_u16_le(src, d + 4u64)), int.truncate(
+            read_u16_le(src, d + 6u64)), int.truncate(read_u16_le(src, d + 8u64))]))
+    } else {
+        None
+    }
+    Some(SnapshotWorld(terrain_revision: read_u32_le(src, at), rubble_live: rubble_lo |
+        (rubble_hi << 32u64), vehicle_live: src[at + 12u64], vehicle_generation: vehicle_generation,
+        driver: driver))
+}
+
 // The authenticated connection supplies the match epoch and recipient. Each snapshot supplies
 // the recipient's current life. These fields are common to its baseline and optional receipt.
 pub fn read_snapshot_aim(src: Bytes, epoch: u64, soldier: u16) -> Option[(u64, AimBaseline, Option[
     ShotReceipt])] noalloc {
-    let n = list.len(src)
+    let Some(world_bytes) = snapshot_world_bytes(src) else {
+        return None
+    }
+    let n = list.len(src) - world_bytes
     if n <= SNAPSHOT_AIM_BYTES {
         return None
     }
@@ -215,7 +344,8 @@ pub fn read_snapshot_aim(src: Bytes, epoch: u64, soldier: u16) -> Option[(u64, A
             return None
         }
         Some(ShotImpact(tick: read_u32_le(src, p), kind: kind, target: read_u16_le(src, p + 5u64),
-            point_m: read_wire_position(src, p + 7u64)))
+            point_m: read_wire_position(src, p + 7u64), normal: [int.truncate(src[p + 19u64]),
+            int.truncate(src[p + 20u64]), int.truncate(src[p + 21u64])]))
     } else {
         None
     }

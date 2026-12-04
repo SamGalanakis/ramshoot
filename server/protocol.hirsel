@@ -255,7 +255,7 @@ pub const CH0_EV_SCORE_TOTALS: u8 = 11u8
 pub const CH0_EV_LOADOUT_RESULT: u8 = 12u8
 
 // On accepted Connect responses the reason byte is otherwise unused.
-pub const MATCH_WIRE_REVISION: u16 = 2u16
+pub const MATCH_WIRE_REVISION: u16 = 3u16
 
 pub const CONNECT_REQ_FIXED_BYTES: u64 = 23u64
 
@@ -570,6 +570,70 @@ pub fn pack_body_rotation(q: math3d.Quat, occupied: u8) -> (u16, u16) noalloc {
         }
     }
     (int.truncate(packed), int.truncate(packed >> 16u32))
+}
+
+// The driver's own hull orientation (snapshot world section): smallest-three with 10 signed bits
+// per component (step 1/723) and the 2-bit largest index in bits 30..31. No occupancy bits.
+const DRIVER_ROTATION_SCALE: f32 = 722.66
+
+pub fn pack_driver_rotation(q: math3d.Quat) -> (u16, u16) noalloc {
+    let components: Inline[f32, 4] = [q.x, q.y, q.z, q.w]
+    let mut largest = 0u64
+    for i in 1u64 .. 4u64 {
+        if float.gt(float.abs(components[i]), float.abs(components[largest])) {
+            largest = i
+        }
+    }
+    let sign = if float.lt(components[largest], 0.0f32) {
+        -1.0f32
+    } else {
+        1.0f32
+    }
+    let largest_bits: u32 = int.truncate(largest)
+    let mut packed = largest_bits << 30u32
+    let mut shift = 0u32
+    for i in 0u64 .. 4u64 {
+        if i != largest {
+            let quantized: Result[i32, FloatError] = float.to_int(float.round(components[i] * sign *
+                DRIVER_ROTATION_SCALE))
+            let value: i32 = match quantized {
+                Ok(v) => order.min(511i32, order.max(-511i32, v)),
+                Error(_) => 0i32,
+            }
+            let bits: u32 = int.truncate(value)
+            packed = packed | ((bits & 1023u32) << shift)
+            shift += 10u32
+        }
+    }
+    (int.truncate(packed), int.truncate(packed >> 16u32))
+}
+
+pub fn unpack_driver_rotation(lo: u16, hi: u16) -> math3d.Quat noalloc {
+    let low: u32 = int.widen(lo)
+    let high: u32 = int.widen(hi)
+    let packed = low | (high << 16u32)
+    let largest: u64 = int.widen(packed >> 30u32)
+    let mut components: Inline[f32, 4] = [0.0f32; 4]
+    let mut shift = 0u32
+    let mut sum = 0.0f32
+    for i in 0u64 .. 4u64 {
+        if i != largest {
+            // Sign-extend the 10-bit field.
+            let raw: i32 = int.truncate((packed >> shift) & 1023u32)
+            let signed = (raw ^ 512i32) - 512i32
+            let f = (float.from_int(signed) : f32) / DRIVER_ROTATION_SCALE
+            components[i] = f
+            sum += f * f
+            shift += 10u32
+        }
+    }
+    components[largest] = if float.lt(sum, 1.0f32) {
+        float.sqrt(1.0f32 - sum)
+    } else {
+        0.0f32
+    }
+    math3d.quat.normalize(
+        math3d.quat.new(components[0], components[1], components[2], components[3]))
 }
 
 pub fn unpack_body_rotation(lo: u16, hi: u16) -> (math3d.Quat, u8) noalloc {
