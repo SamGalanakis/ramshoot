@@ -249,12 +249,22 @@ fn arena_room_slot(hub: ArenaHub, requested: String, ip: Ip) -> Option[(u64, Str
 
 fn arena_spawn(team: u64, id: u64) -> ArenaPose noalloc {
     // Riverfront HQ aprons, with the four stock spawn columns on each bank.
-    let x: Inline[f64, 4] = [48.0, 58.0, 70.0, 80.0]
-    ArenaPose(m: 0u64, x: x[((id - 1u64) / 2u64) % 4u64], y: 4.05, z: if team == 0u64 {
+    let columns: Inline[f64, 4] = [48.0, 58.0, 70.0, 80.0]
+    let x: f64 = if id <= 2u64 {
+        46.75
+    } else {
+        columns[((id - 1u64) / 2u64) % 4u64]
+    }
+    let z: f64 = if id == 1u64 {
+        40.0
+    } else if id == 2u64 {
+        44.0
+    } else if team == 0u64 {
         7.0
     } else {
         121.0
-    }, yaw: if team == 0u64 {
+    }
+    ArenaPose(m: 0u64, x: x, y: 4.05, z: z, yaw: if team == 0u64 {
         0.0
     } else {
         3.141592653589793
@@ -337,7 +347,11 @@ fn arena_leave(mut hub: ArenaHub, seat: ArenaSeat) {
 }
 
 fn arena_float(fields: LobbyFields, key: String) -> Result[f64, fleet_control.SquadError] {
-    required_field(fields, key, std.json.read_f64)
+    let number = required_field(fields, key, std.json.read_f64)?
+    if std.float.is_nan(number) || std.float.is_infinite(number) {
+        return Error(InvalidArg)
+    }
+    Ok(number)
 }
 
 fn arena_number(fields: LobbyFields, key: String, lo: u64, hi: u64) -> Result[u64,
@@ -529,11 +543,50 @@ fn arena_refuse_blast(mut room: ArenaRoom, slot: u64, reason: String) {
     }
 }
 
-fn arena_living(room: ArenaRoom, id: u64) -> bool noalloc {
-    match room.members[id - 1u64] {
-        Some(player) => player.respawn_at == 0u64,
-        None => false,
+fn arena_limit_offset(x: f64, y: f64, z: f64, max_distance: f64) -> (f64, f64, f64) noalloc {
+    let squared = x * x + y * y + z * z
+    if float.le(squared, max_distance * max_distance) {
+        return (x, y, z)
     }
+    let scale = max_distance / float.sqrt(squared)
+    (x * scale, y * scale, z * scale)
+}
+
+fn arena_bounded_pose(previous: ArenaPose, desired: ArenaPose) -> ArenaPose noalloc {
+    let mut pose = desired
+    let (x, y, z) = arena_limit_offset(pose.x - previous.x, pose.y - previous.y, pose.z -
+        previous.z, 4.0)
+    pose.x = previous.x + x
+    pose.y = previous.y + y
+    pose.z = previous.z + z
+    pose.yaw = std.float.rem_euclid(pose.yaw + std.float.PI, std.float.TAU) - std.float.PI
+    pose.pitch = float.clamp(pose.pitch, -std.float.FRAC_PI_2, std.float.FRAC_PI_2)
+    pose
+}
+
+fn arena_bounded_fire(mut room: ArenaRoom, slot: u64, desired: ArenaFire, now: u64) -> Option[
+    ArenaFire] {
+    if let Some(mut player) = room.members[slot] {
+        let scale = float.max(float.abs(desired.dx),
+            float.max(float.abs(desired.dy), float.abs(desired.dz)))
+        if player.respawn_at != 0u64 || float.eq(scale, 0.0) {
+            return None
+        }
+        let dx = desired.dx / scale
+        let dy = desired.dy / scale
+        let dz = desired.dz / scale
+        let length = float.sqrt(dx * dx + dy * dy + dz * dz)
+        let (x, y, z) = arena_limit_offset(float.clamp(desired.ox, 0.0, 128.0) - player.pose.x,
+            float.clamp(desired.oy, -4.0, 96.0) - player.pose.y,
+            float.clamp(desired.oz, 0.0, 128.0) - player.pose.z, 3.0)
+        player.last_fire[desired.w] = Some(now)
+        if desired.w == 1u64 {
+            player.last_rocket = Some(now)
+        }
+        return Some(ArenaFire(w: desired.w, ox: player.pose.x + x, oy: player.pose.y + y,
+            oz: player.pose.z + z, dx: dx / length, dy: dy / length, dz: dz / length))
+    }
+    None
 }
 
 fn arena_weapon(w: u64) -> game_rules.WeaponSpec noalloc {
@@ -657,19 +710,13 @@ fn arena_input(mut room: ArenaRoom, seat: ArenaSeat, take command: ArenaInput, n
             if let Some(mut player) = room.members[slot] {
                 player.last_state = now
                 if player.respawn_at == 0u64 {
-                    player.pose = pose
+                    player.pose = arena_bounded_pose(player.pose, pose)
                 }
             }
         },
-        Fire(f) => {
-            if !arena_living(room, seat.id) {
+        Fire(desired) => {
+            let Some(f) = arena_bounded_fire(mut room, slot, desired, now) else {
                 return
-            }
-            if let Some(mut player) = room.members[slot] {
-                player.last_fire[f.w] = Some(now)
-                if f.w == 1u64 {
-                    player.last_rocket = Some(now)
-                }
             }
             let mut out = arena_event("fire", seat.id)
             string.push(mut out, ",")
