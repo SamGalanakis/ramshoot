@@ -18,6 +18,23 @@ const ARENA_FRAME_BURST: u64 = 16u64
 
 const ARENA_SESSION_BYTES: u64 = 262144u64
 
+const ARENA_CONNECTIONS: u64 = 128u64
+
+const ARENA_CONNECTIONS_PER_IP: u64 = 8u64
+
+const ARENA_STATE_IDLE_NS: u64 = 15000000000u64
+
+type ArenaHandshake: shareable + send {
+    epoch: u64,
+    room: Option[(String, Ip)],
+}
+
+type ArenaReservation: send {
+    ip: Ip,
+    epoch: u64,
+    handshake: Latest[ArenaHandshake],
+}
+
 type ArenaPose: send {
     m: u64,
     x: f64,
@@ -69,6 +86,7 @@ type ArenaMember: send {
     pose: ArenaPose,
     hits: u64,
     respawn_at: u64,
+    last_state: u64,
     blasts_at: Inline[Option[u64], 5],
     next_blast: u64,
     out: Sender[Arc[Bytes]],
@@ -83,6 +101,7 @@ type ArenaRoom: send {
 
 type ArenaHub {
     rooms: List[Option[ArenaRoom]],
+    reservations: List[ArenaReservation],
     serial: u64,
 }
 
@@ -91,7 +110,38 @@ fn arena_hub() -> ArenaHub {
     for _ in 0u64 .. MAX_ROOMS {
         list.push(mut rooms, None)
     }
-    ArenaHub(rooms: take rooms, serial: 0u64)
+    ArenaHub(rooms: take rooms, reservations: list.with_capacity(ARENA_CONNECTIONS), serial: 0u64)
+}
+
+fn arena_reservation_live(reservation: ArenaReservation) -> bool noalloc {
+    let active = latest.read(reservation.handshake)
+    active.epoch == reservation.epoch && option.is_some(active.room)
+}
+
+fn arena_reserve(mut hub: ArenaHub, take pending: ArenaReservation, reply: Sender[bool]) {
+    let mut i = 0u64
+    let mut from_ip = 0u64
+    while i < list.len(hub.reservations) {
+        let current = latest.read(hub.reservations[i].handshake)
+        if current.epoch != hub.reservations[i].epoch || option.is_none(current.room) {
+            let last = option.unwrap(list.pop(mut hub.reservations))
+            if i < list.len(hub.reservations) {
+                hub.reservations[i] = take last
+            }
+        } else {
+            if hub.reservations[i].ip == pending.ip {
+                from_ip += 1u64
+            }
+            i += 1u64
+        }
+    }
+    let accepted = from_ip < ARENA_CONNECTIONS_PER_IP && list.len(hub.reservations) <
+        ARENA_CONNECTIONS
+    if let Ok(()) = channel.try_send(reply, accepted) {
+        if accepted {
+            list.push(mut hub.reservations, take pending)
+        }
+    }
 }
 
 fn arena_code(input: String) -> Option[String] {
@@ -180,8 +230,8 @@ fn arena_spawn(team: u64, id: u64) -> ArenaPose noalloc {
     }, pitch: 0.0, st: 0u64, sp: 0u64, w: 0u64, rl: 0u64)
 }
 
-fn arena_join(mut hub: ArenaHub, requested: String, take out: Sender[Arc[Bytes]]) -> Result[
-    ArenaSeat, String] {
+fn arena_join(mut hub: ArenaHub, requested: String, take out: Sender[Arc[Bytes]], now: u64) ->
+    Result[ArenaSeat, String] {
     let Some((i, take code)) = arena_room_slot(hub, requested) else {
         return Error("full")
     }
@@ -195,13 +245,13 @@ fn arena_join(mut hub: ArenaHub, requested: String, take out: Sender[Arc[Bytes]]
     }
     hub.serial += 1u64
     if let Some(mut room) = hub.rooms[i] {
-        return arena_claim(mut room, i, hub.serial, take out)
+        return arena_claim(mut room, i, hub.serial, take out, now)
     }
     Error("busy")
 }
 
-fn arena_claim(mut room: ArenaRoom, i: u64, serial: u64, take out: Sender[Arc[Bytes]]) -> Result[
-    ArenaSeat, String] {
+fn arena_claim(mut room: ArenaRoom, i: u64, serial: u64, take out: Sender[Arc[Bytes]], now: u64) ->
+    Result[ArenaSeat, String] {
     if room.online == MAX_PLAYERS_PER_ROOM {
         return Error("full")
     }
@@ -226,7 +276,8 @@ fn arena_claim(mut room: ArenaRoom, i: u64, serial: u64, take out: Sender[Arc[By
     }
     room.online += 1u64
     room.members[slot] = Some(ArenaMember(serial: serial, team: team, pose: arena_spawn(team, slot +
-        1u64), hits: 0u64, respawn_at: 0u64, blasts_at: [None; 5], next_blast: 0u64, out: take out))
+        1u64), hits: 0u64, respawn_at: 0u64, last_state: now, blasts_at: [None; 5],
+        next_blast: 0u64, out: take out))
     Ok(ArenaSeat(room: i, id: slot + 1u64, serial: serial))
 }
 
@@ -488,6 +539,7 @@ fn arena_input(mut room: ArenaRoom, seat: ArenaSeat, take command: ArenaInput, n
     match take command {
         State(pose) => {
             if let Some(mut player) = room.members[slot] {
+                player.last_state = now
                 if player.respawn_at == 0u64 {
                     player.pose = pose
                 }
@@ -556,6 +608,7 @@ type ArenaSummary: shareable + send {
 
 type ArenaRequest: send =
     ArenaJoin(Arc[String], Sender[Arc[Bytes]], Sender[Result[ArenaSeat, String]])
+    | ArenaReserve(ArenaReservation, Sender[bool])
     | ArenaCommand(ArenaSeat, ArenaInput)
     | ArenaLeave(ArenaSeat)
 
@@ -607,8 +660,8 @@ fn arena_summary(hub: ArenaHub) -> ArenaSummary {
 }
 
 fn arena_admit(mut hub: ArenaHub, requested: String, take out: Sender[Arc[Bytes]], reply: Sender[
-    Result[ArenaSeat, String]]) {
-    let seat = match arena_join(mut hub, requested, take out) {
+    Result[ArenaSeat, String]], now: u64) {
+    let seat = match arena_join(mut hub, requested, take out, now) {
         Ok(seat) => seat,
         Error(take reason) => {
             let _ = channel.try_send(reply, Error(take reason))
@@ -641,6 +694,14 @@ fn arena_tick(mut hub: ArenaHub, now: u64) {
         let mut empty = false
         if let Some(mut room) = hub.rooms[i] {
             for j in 0u64 .. MAX_PLAYERS_PER_ROOM {
+                let expired = match room.members[j] {
+                    Some(member) => now - member.last_state >= ARENA_STATE_IDLE_NS,
+                    None => false,
+                }
+                if expired {
+                    arena_drop_member(mut room, j)
+                    continue
+                }
                 if let Some(mut member) = room.members[j] {
                     if member.respawn_at != 0u64 && now >= member.respawn_at {
                         let mode = member.pose.m
@@ -686,8 +747,9 @@ fn arena_serve(take job: ArenaJob) waits {
             Never
         }
         match channel.receive_until(job.requests, deadline) {
+            Ok(ArenaReserve(take pending, reply)) => arena_reserve(mut hub, take pending, reply),
             Ok(ArenaJoin(code, take out, reply)) => {
-                arena_admit(mut hub, code, take out, reply)
+                arena_admit(mut hub, code, take out, reply, host.mono_ns(job.clock))
                 arena_publish(hub, job)
             },
             Ok(ArenaLeave(seat)) => {
@@ -774,6 +836,7 @@ fn arena_exchange(mut socket: std.upgrade.Socket, mut wire: ArenaFrames, seat: A
     let mut decoder = std.websocket.decoder(Server, 4096u64)
     let mut cursor = 0u64
     let mut message_at = 0u64
+    let mut state_due = host.mono_ns(clk) + ARENA_STATE_IDLE_NS
     let mut ping_at = host.mono_ns(clk) + 30u64 * ARENA_SECOND_NS
     let mut probing = false
     let mut frame_due = 0u64
@@ -791,7 +854,7 @@ fn arena_exchange(mut socket: std.upgrade.Socket, mut wire: ArenaFrames, seat: A
             }
         }
         let now = host.mono_ns(clk)
-        if message_at != 0u64 && now >= message_at {
+        if now >= state_due || message_at != 0u64 && now >= message_at {
             arena_close(mut socket, mut wire, 1008u16)
             return
         }
@@ -848,6 +911,9 @@ fn arena_exchange(mut socket: std.upgrade.Socket, mut wire: ArenaFrames, seat: A
                     arena_parse(source)
                 }
                 if let Ok(Ok(take command)) = take decoded {
+                    if let State(_) = view command {
+                        state_due = now + ARENA_STATE_IDLE_NS
+                    }
                     if let Error(_) = channel.try_send(inbox, ArenaCommand(seat, take command)) {
                         arena_close(mut socket, mut wire, 1013u16)
                         return

@@ -12,7 +12,7 @@ fn law_arena_room_cap_overflow_and_reuse() -> Result[(), String] {
     let mut receivers: List[Receiver[Arc[Bytes]]] = list.new()
     for i in 0u64 .. MAX_PLAYERS_PER_ROOM + 1u64 {
         let (tx, rx): (Sender[Arc[Bytes]], Receiver[Arc[Bytes]]) = channel.new(1u64)
-        let seat = arena_join(mut hub, "", take tx)?
+        let seat = arena_join(mut hub, "", take tx, 0u64)?
         if i < 30u64 {
             assert(law_arena_room(hub, seat.room) == "ARENA-01" && seat.id == i + 1u64)
         } else {
@@ -22,7 +22,7 @@ fn law_arena_room_cap_overflow_and_reuse() -> Result[(), String] {
         list.push(mut receivers, take rx)
     }
     let (full_tx, _full_rx): (Sender[Arc[Bytes]], Receiver[Arc[Bytes]]) = channel.new(1u64)
-    let Error(reason) = arena_join(mut hub, "ARENA-01", take full_tx) else {
+    let Error(reason) = arena_join(mut hub, "ARENA-01", take full_tx, 0u64) else {
         return Error("unexpected admission to a full named room")
     }
     assert(reason == "full")
@@ -57,7 +57,7 @@ fn law_arena_room_cap_overflow_and_reuse() -> Result[(), String] {
     }
     arena_leave(mut hub, first)
     let (reopen_tx, _reopen_rx): (Sender[Arc[Bytes]], Receiver[Arc[Bytes]]) = channel.new(1u64)
-    let reopened = arena_join(mut hub, "", take reopen_tx)?
+    let reopened = arena_join(mut hub, "", take reopen_tx, 0u64)?
     assert(reopened.room == first.room && reopened.id == first.id && reopened.serial !=
         first.serial)
     arena_leave(mut hub, first)
@@ -70,7 +70,7 @@ fn law_arena_room_cap_overflow_and_reuse() -> Result[(), String] {
     arena_leave(mut hub, reopened)
     assert(law_arena_room(hub, first.room) == "")
     let (fresh_tx, _fresh_rx): (Sender[Arc[Bytes]], Receiver[Arc[Bytes]]) = channel.new(8u64)
-    let fresh = arena_join(mut hub, "", take fresh_tx)?
+    let fresh = arena_join(mut hub, "", take fresh_tx, 0u64)?
     assert(fresh.id == 1u64 && law_arena_room(hub, fresh.room) == "ARENA-01")
     if let Some(mut room) = hub.rooms[fresh.room] {
         assert(list.len(room.blasts) == 0u64)
@@ -160,6 +160,27 @@ fn law_arena_close(mut ws: std.websocket.Session, clk: Clock, rnd: Random) -> Re
 }
 
 fn law_arena_drop(take _socket: std.websocket.Session) noalloc {}
+
+@test
+fn law_arena_socket_expires_without_state(network: Net, clk: Clock, rnd: Random, tasks: Tasks,
+    err: Stderr) -> Result[(), String] waits {
+    let http = law_http_start(network, clk, rnd, tasks, err, b"arena-idle-fixture")?
+    let mut ws = law_arena_connect(network, clk, rnd, http.addr, "/ws/arena")?
+    let _ = law_arena_message(mut ws, clk, rnd, "welcome", "ARENA-01", "")?
+    let listener = loopback_http(network, clk, http.addr, "GET", "/readyz", "")?
+    assert(listener.status == 200u16)
+    let end = host.mono_ns(clk) + 17u64 * ARENA_SECOND_NS
+    loop {
+        match std.websocket.receive(mut ws, clk, rnd, end) {
+            Ok(PeerClose(_)) => break,
+            Ok(Text(_)) => {},
+            _ => return Error("the arena held a socket that did not publish state"),
+        }
+    }
+    law_arena_summary(network, clk, http.addr, 0u64, "\"rooms\":[]")?
+    stop_status_http(take http)
+    Ok(())
+}
 
 @test
 fn law_arena_websocket_live_two_clients(network: Net, clk: Clock, rnd: Random, tasks: Tasks,
