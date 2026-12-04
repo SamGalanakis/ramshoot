@@ -495,6 +495,206 @@ fn law_full_fx_pool_and_nearest_lights_under_zero_bytes() -> Result[(), String] 
         "expired combat particles or lights survived")
 }
 
+fn srgb8_linear(c: u8) -> f32 noalloc {
+    let x = (float.from_int(c) : f32) / 255.0f32
+    if float.le(x, 0.04045f32) {
+        x / 12.92f32
+    } else {
+        std.float.pow_f32((x + 0.055f32) / 1.055f32, 2.4f32)
+    }
+}
+
+fn pixel_luminance(rgba: Bytes, i: u64) -> f32 noalloc {
+    0.2126f32 * srgb8_linear(rgba[4u64 * i]) + 0.7152f32 * srgb8_linear(rgba[4u64 * i + 1u64]) +
+        0.0722f32 * srgb8_linear(rgba[4u64 * i + 2u64])
+}
+
+// Level pinhole projection onto the 640 x 360 law target: forward (cos yaw, 0, sin yaw),
+// screen right = forward x up.
+fn law_project(cam: client_render.CameraParams, p: math3d.Vec3) -> (f32, f32) noalloc {
+    let (sy, cy) = std.float.sin_cos_f32(cam.yaw_rad)
+    let d = math3d.vec3.sub(p, cam.pos_m)
+    let depth = d.x * cy + d.z * sy
+    let focal = 180.0f32 / std.float.tan_f32(0.5f32 * cam.fov_y_deg * math3d.PI / 180.0f32)
+    (320.0f32 + focal * (d.z * cy - d.x * sy) / depth, 180.0f32 - focal * d.y / depth)
+}
+
+fn clamped_u64(x: f32, hi: f32) -> u64 noalloc {
+    let r: Result[u64, FloatError] = float.to_int(float.floor(std.float.clamp_f32(x, 0.0f32, hi)))
+    match r {
+        Ok(v) => v,
+        Error(_) => 0u64,
+    }
+}
+
+fn milli(x: f32) -> u64 noalloc {
+    clamped_u64(x * 1000.0f32, 1.0e9f32)
+}
+
+type PaneFit {
+    transmit: f32,
+    offset: f32,
+    back_sd: f32,
+    residual_sd: f32,
+    residual_p99: f32,
+    pixels: u64,
+}
+
+// Fits L_glass = transmit * L_behind + offset over the pixels strictly inside the pane rectangle
+// (inner face corners `lo`/`hi` at constant z, projected and shrunk by 2 px), in linear luminance.
+fn fit_pane(on: Bytes, off: Bytes, cam: client_render.CameraParams, lo: math3d.Vec3,
+    hi: math3d.Vec3) -> PaneFit {
+    let mut x0 = 640.0f32
+    let mut x1 = 0.0f32
+    let mut y0 = 360.0f32
+    let mut y1 = 0.0f32
+    for c in 0u32 .. 4u32 {
+        let p = math3d.vec3.new(if c % 2u32 == 0u32 {
+            lo.x
+        } else {
+            hi.x
+        }, if c < 2u32 {
+            lo.y
+        } else {
+            hi.y
+        }, lo.z)
+        let (sx, sy) = law_project(cam, p)
+        x0 = std.float.min_f32(x0, sx)
+        x1 = std.float.max_f32(x1, sx)
+        y0 = std.float.min_f32(y0, sy)
+        y1 = std.float.max_f32(y1, sy)
+    }
+    let px0 = clamped_u64(x0 + 2.0f32, 639.0f32)
+    let px1 = clamped_u64(x1 - 2.0f32, 639.0f32)
+    let py0 = clamped_u64(y0 + 2.0f32, 359.0f32)
+    let py1 = clamped_u64(y1 - 2.0f32, 359.0f32)
+    let mut n = 0.0f32
+    let mut sb = 0.0f32
+    let mut sw = 0.0f32
+    for y in py0 .. py1 {
+        for x in px0 .. px1 {
+            sb += pixel_luminance(off, y * 640u64 + x)
+            sw += pixel_luminance(on, y * 640u64 + x)
+            n += 1.0f32
+        }
+    }
+    let nn = std.float.max_f32(n, 1.0f32)
+    let mb = sb / nn
+    let mw = sw / nn
+    let mut sbb = 0.0f32
+    let mut sbw = 0.0f32
+    for y in py0 .. py1 {
+        for x in px0 .. px1 {
+            let b = pixel_luminance(off, y * 640u64 + x) - mb
+            sbb += b * b
+            sbw += b * (pixel_luminance(on, y * 640u64 + x) - mw)
+        }
+    }
+    let k = sbw / std.float.max_f32(sbb, 1e-9f32)
+    let c = mw - k * mb
+    let mut errs: List[u32] = list.new()
+    let mut see = 0.0f32
+    for y in py0 .. py1 {
+        for x in px0 .. px1 {
+            let i = y * 640u64 + x
+            let e = pixel_luminance(on, i) - (k * pixel_luminance(off, i) + c)
+            see += e * e
+            list.push(mut errs, float.to_bits32(float.abs(e)))
+        }
+    }
+    list.sort_ordered(mut errs)
+    let p99 = if list.len(errs) == 0u64 {
+        1.0f32
+    } else {
+        float.from_bits32(errs[list.len(errs) * 99u64 / 100u64])
+    }
+    PaneFit(transmit: k, offset: c, back_sd: float.sqrt(sbb / nn), residual_sd: float.sqrt(see /
+        nn), residual_p99: p99, pixels: list.len(errs))
+}
+
+fn write_pane_fit(out: Stdout, label: String, f: PaneFit) waits {
+    let mut line = string.with_capacity(160u64)
+    string.push(mut line, label)
+    string.push(mut line, ": transmit x1000 ")
+    string.push_u64(mut line, milli(f.transmit))
+    string.push(mut line, ", offset x1000 ")
+    string.push_u64(mut line, milli(f.offset))
+    string.push(mut line, ", residual sd/p99 x1000 ")
+    string.push_u64(mut line, milli(f.residual_sd))
+    string.push(mut line, "/")
+    string.push_u64(mut line, milli(f.residual_p99))
+    string.push(mut line, ", behind sd x1000 ")
+    string.push_u64(mut line, milli(f.back_sd))
+    string.push(mut line, ", pixels ")
+    string.push_u64(mut line, f.pixels)
+    string.push(mut line, "\n")
+    let _ = stdout.write(out, line)
+}
+
+// A pane at 0.25..0.35 opacity passes 0.62..0.78 of the scene behind it (fit tolerance included),
+// one smooth layer leaves no per-voxel grid in the residual, and Fresnel reflection takes more of
+// the pane at ~77 degrees incidence than head-on.
+@test
+fn law_glass_pane_tints_reflects_and_shows_no_grid(graphics: Foreign[gfx.Gfx], clk: Clock,
+    out: Stdout) -> Result[(), String] waits {
+    let mut map = conquest_map.generate_riverfront_map(MAP_SEED)
+    // Extend the pane west and open its outer reveal, so the grazing ray leaves the building
+    // and sees the street rather than one uniform jamb face.
+    let _ = voxel.world_fill_box(mut map.world, voxel.VoxelCoord(x: 52i32, y: 9i32, z: 65i32),
+        voxel.VoxelCoord(x: 58i32, y: 14i32, z: 66i32), conquest_map.MAT_GLASS)
+    let _ = voxel.world_fill_box(mut map.world, voxel.VoxelCoord(x: 52i32, y: 9i32, z: 64i32),
+        voxel.VoxelCoord(x: 58i32, y: 14i32, z: 65i32), voxel.MAT_AIR)
+    let mut pool = client_render.new_chunk_page_pool(client_render.DEFAULT_PAGE_CAPACITY,
+        client_render.MAX_CHUNKS_TRACKED)
+    seed_pages(mut pool, map)?
+    let mut gpu = gfx_result(new_gpu(graphics, LAW_WIDTH, LAW_HEIGHT, true, true, pool))?
+    gfx_result(gpu_upload_pages(mut gpu, mut pool))?
+    gpu.encoder.draw_viewmodel = false
+    let hud = client_hud.new_hud_renderer()
+    let iv = client_core.new_interp_view()
+    let predictor = client_core.new_weapon_predictor(game_rules.CLASS_ENGINEER, 60u32)
+    let weapon = client_core.weapon_predictor_row(predictor)
+    // Inner face of the ground-floor south pane at voxels x 55..57, y 10..12 (glass layer z 65).
+    let lo = math3d.vec3.new(27.5f32, 5.0f32, 33.0f32)
+    let hi = math3d.vec3.new(29.0f32, 6.5f32, 33.0f32)
+    let head = client_render.CameraParams(pos_m: math3d.vec3.new(28.25f32, 5.75f32, 36.5f32),
+        yaw_rad: -math3d.FRAC_PI_2, pitch_rad: 0.0f32, fov_y_deg: 66.0f32, aspect: 16.0f32 / 9.0f32,
+        z_near: 0.1f32, z_far: 256.0f32, cull_widen_rad: 0.10f32)
+    let mut graze = head
+    graze.pos_m = math3d.vec3.new(31.75f32, 5.75f32, 33.8f32)
+    graze.yaw_rad = std.float.atan2_f32(-0.8f32, -3.5f32)
+    let mut on = client_audio.alloc_zero_bytes(640u64 * 360u64 * 4u64)
+    let mut off = client_audio.alloc_zero_bytes(640u64 * 360u64 * 4u64)
+    let mut fits: List[PaneFit] = list.new()
+    for shot in 0u32 .. 2u32 {
+        let cam = if shot == 0u32 {
+            head
+        } else {
+            graze
+        }
+        gpu.encoder.draw_glass = true
+        capture_frame(mut gpu, pool, cam, iv, weapon, map.layout, hud.ctx.draw_list, clk, mut on)?
+        require(gpu.encoder.glass_count > 0u32, "the pane must reach the glass pass")?
+        gpu.encoder.draw_glass = false
+        capture_frame(mut gpu, pool, cam, iv, weapon, map.layout, hud.ctx.draw_list, clk, mut off)?
+        let f = fit_pane(on, off, cam, lo, hi)
+        write_pane_fit(out, if shot == 0u32 {
+            "glass head-on"
+        } else {
+            "glass grazing"
+        }, f)
+        require(f.pixels > 1500u64 && float.gt(f.back_sd, 0.02f32),
+            "the pane must cover a varied background")?
+        require(float.lt(f.residual_sd, 0.02f32) && float.lt(f.residual_p99, 0.05f32),
+            "the pane must be one smooth layer with no internal grid")?
+        list.push(mut fits, f)
+    }
+    require(float.ge(fits[0].transmit, 0.62f32) && float.le(fits[0].transmit, 0.78f32),
+        "a head-on pane must pass 0.62..0.78 of the scene behind it")?
+    require(float.lt(fits[1].transmit, fits[0].transmit - 0.12f32) && float.gt(fits[1].offset,
+        fits[0].offset), "reflection must take more of the pane at grazing incidence")
+}
+
 fn digit_rows(digit: u32) -> Inline[u8, 9] noalloc {
     match digit {
         0u32 => [62u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 62u8],

@@ -43,6 +43,7 @@ type GpuFrame {
     shadow_depth: gfx.Texture,
     frame: gfx.Buffer,
     sun_blocks: gfx.Buffer,
+    glass: gfx.Buffer,
 }
 
 type Gpu {
@@ -57,6 +58,7 @@ type Gpu {
     mesh_vertex: gfx.Buffer,
     fx_solid: gfx.Pipeline,
     fx_alpha: gfx.Pipeline,
+    glass: gfx.Pipeline,
     fx: Effects,
     mesh_index: gfx.Buffer,
     palette: gfx.Buffer,
@@ -182,12 +184,15 @@ fn new_gpu_frame(mut ctx: gfx.Context, surface: gfx.SurfaceInfo, headless: bool,
     let take frame = gfx.create_buffer(mut ctx, 160u64, STORAGE_UPLOAD)?
     let take sun_blocks = gfx.create_buffer(mut ctx, client_render.BLOCK_DESC_CAP_BLOCKS *
         client_render.BLOCK_DESC_BYTES, STORAGE_UPLOAD)?
+    let take glass = gfx.create_buffer(mut ctx, client_render.GLASS_DRAW_CAP *
+        client_render.GLASS_RECORD_BYTES, STORAGE_UPLOAD)?
     Ok(GpuFrame(targets: take targets, blocks: take blocks, visible: take visible,
         indirect: take indirect, cull: take cull, camera: take camera, instances: take instances,
         poses: take poses, lights: take lights, fx_records: take fx_records,
         fx_indices: take fx_indices, fx_contacts: take fx_contacts, decals: take decals,
         ui_vertex: take ui_vertex, ui_index: take ui_index, shadow: take shadow,
-        shadow_depth: take shadow_depth, frame: take frame, sun_blocks: take sun_blocks))
+        shadow_depth: take shadow_depth, frame: take frame, sun_blocks: take sun_blocks,
+        glass: take glass))
 }
 
 fn use_frame_resources(mut ids: client_render.RenderResourceIds, f: GpuFrame) {
@@ -207,6 +212,7 @@ fn use_frame_resources(mut ids: client_render.RenderResourceIds, f: GpuFrame) {
     ids.ui_index_buf_id = gfx.buffer_id(f.ui_index)
     ids.frame_buf_id = gfx.buffer_id(f.frame)
     ids.sun_blocks_buf_id = gfx.buffer_id(f.sun_blocks)
+    ids.glass_buf_id = gfx.buffer_id(f.glass)
     ids.shadow_tex_id = gfx.texture_id(f.shadow)
     ids.shadow_depth_id = gfx.texture_id(f.shadow_depth)
     ids.msaa_color_tex_id = gfx.texture_id(f.targets.color)
@@ -264,6 +270,9 @@ fn new_gpu(grant: Foreign[gfx.Gfx], width: u32, height: u32, headless: bool, cap
         depth_flags, 32u32)?
     let take fx_alpha = graphics_pipeline(mut ctx, vs_fx, fs_fx, format, gfx.FORMAT_D32_FLOAT, 4u32,
         gfx.PSO_DEPTH_TEST | gfx.PSO_REVERSE_Z | gfx.PSO_BLEND_ENABLE, 32u32)?
+    let take glass = graphics_pipeline(mut ctx, shader_glass_vs(metal), shader_glass_fs(metal),
+        format, gfx.FORMAT_D32_FLOAT, 4u32, gfx.PSO_DEPTH_TEST | gfx.PSO_REVERSE_Z |
+        gfx.PSO_BLEND_ENABLE, 32u32)?
     let take occupancy = gfx.create_buffer(mut ctx, 2u64 * client_render.OCC_L0_BYTES,
         STORAGE_UPLOAD)?
     let take roof = gfx.create_buffer(mut ctx, client_render.ROOF_HEIGHTS_BYTES, STORAGE_UPLOAD)?
@@ -327,14 +336,15 @@ fn new_gpu(grant: Foreign[gfx.Gfx], width: u32, height: u32, headless: bool, cap
         clouds_buf_id: gfx.buffer_id(clouds), shadow_tex_id: 0u32, shadow_depth_id: 0u32,
         pso_voxel_sun: gfx.pipeline_id(voxel_sun), pso_mesh_sun: gfx.pipeline_id(mesh_sun),
         pso_sky: gfx.pipeline_id(sky), pso_clouds: gfx.pipeline_id(cloud),
-        pso_water: gfx.pipeline_id(water), pso_ui_im: gfx.pipeline_id(ui))
+        pso_water: gfx.pipeline_id(water), pso_ui_im: gfx.pipeline_id(ui),
+        pso_glass: gfx.pipeline_id(glass), glass_buf_id: 0u32)
     use_frame_resources(mut ids, frames[0u64])
     let mut latch: List[f32] = list.with_capacity(64u64)
     list.fill(mut latch, 64u64, 0.0f32)
     Ok(Gpu(ctx: take ctx, surface: surface, headless: headless, targets: targets,
         frames: take frames, frame_slot: 0u64, quad_pool: take quad_pool,
         quad_index: take quad_index, mesh_vertex: take mesh_vertex, fx_solid: take fx_solid,
-        fx_alpha: take fx_alpha, fx: new_effects(), mesh_index: take mesh_index,
+        fx_alpha: take fx_alpha, glass: take glass, fx: new_effects(), mesh_index: take mesh_index,
         palette: take palette, decal_atlas: take decal_atlas, font: take font, solid: take solid,
         voxel_cull: take voxel_cull, voxel_opaque: take voxel_opaque, meshes: take meshes,
         voxel_sun: take voxel_sun, mesh_sun: take mesh_sun, sky: take sky, cloud: take cloud,
@@ -504,6 +514,9 @@ fn upload_frame(mut gpu: Gpu, hud: ui_im.DrawList) -> Result[(), gfx.GfxError] w
         if gpu.fx.solid_count > 0u32 {
             gfx.upload_u8(mut gpu.ctx, f.fx_contacts, 0u64, gpu.fx.contacts)?
         }
+    }
+    if gpu.encoder.glass_count > 0u32 {
+        gfx.upload_u8(mut gpu.ctx, f.glass, 0u64, gpu.encoder.glass_bytes)?
     }
     gfx.upload_u8(mut gpu.ctx, f.frame, 0u64, gpu.encoder.frame_bytes)?
     gfx.upload_u8(mut gpu.ctx, f.sun_blocks, 0u64, gpu.encoder.sun_blocks)?

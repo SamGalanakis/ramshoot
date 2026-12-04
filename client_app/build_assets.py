@@ -34,6 +34,8 @@ GAME_STAGES = {
     "mesh_main_fs": ("mesh_game.slang", "fragment", "fs_mesh_main"),
     "water_vs": ("water.slang", "vertex", "vs_water"),
     "water_fs": ("water.slang", "fragment", "fs_water"),
+    "glass_vs": ("glass.slang", "vertex", "vs_glass"),
+    "glass_fs": ("glass.slang", "fragment", "fs_glass"),
     "ui_srgb_fs": ("ui_srgb.slang", "fragment", "fs_ui_srgb"),
 }
 
