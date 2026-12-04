@@ -87,7 +87,14 @@ pub type ClientSession {
     remote_audio_motion: Inline[AudioMotion, 254],
     remote_reloading: Inline[bool, 254],
     deploy_seq: u8,
-    numbered_loadouts: bool,
+    match_epoch: u64,
+    aim_baseline: server.AimBaseline,
+    fire_history: Inline[server.InputFire, 64],
+    fire_held: bool,
+    receipt_ack: u32,
+    shot_receipts_seen: u64,
+    shot_receipts: List[server.ShotReceipt],
+    predicted_shot_axis: Option[(u32, game_rules.AimSample)],
     last_loadout_id: u16,
     pending_loadout: Option[PendingLoadout],
     loadout_result: Option[server.LoadoutResult],
@@ -175,8 +182,9 @@ pub fn begin_connection(network: Net, server_addr: Addr, take ticket: fleet_cont
         started_ns: None,
         retry_ns: 0u64,
         received_ns: 0u64,
-        response: server.ConnectResponse(accepted: false, reject_reason: 0u8, client_nonce: 0u64,
-            server_nonce: 0u64, client_id: 0u16, conn_id: 0u16, server_tick: 0u32, map_seed: 0u64,
+        response: server.ConnectResponse(match_epoch: 0u64, tick_hz: 0u32, life_sequence: 0u32,
+            accepted: false, reject_reason: 0u8, client_nonce: 0u64, server_nonce: 0u64,
+            client_id: 0u16, conn_id: 0u16, server_tick: 0u32, map_seed: 0u64,
             team: game_rules.TEAM_NONE_U8, class_id: game_rules.CLASS_ASSAULT),
         tx_buf: list.with_capacity(server.SERVER_MAX_DATAGRAM_BYTES),
         tx_meta: list.with_capacity(1u64),
@@ -246,9 +254,9 @@ pub fn pending_poll(mut pc: PendingConnection, clk: Clock, timeout_ns: u64) -> R
                     continue
                 }
                 pc.cookie = cookie
-                let req = server.ConnectRequest(client_nonce: pc.client_nonce, cookie: cookie,
-                    desired_team: pc.desired_team, desired_class: pc.desired_class,
-                    ticket: clone(pc.ticket))
+                let req = server.ConnectRequest(revision: server.MATCH_WIRE_REVISION,
+                    client_nonce: pc.client_nonce, cookie: cookie, desired_team: pc.desired_team,
+                    desired_class: pc.desired_class, ticket: clone(pc.ticket))
                 let _ = server.encode_connect_request(mut pc.tx_buf, take req)?
                 send_datagram(mut pc.sock, pc.server_addr, pc.tx_buf, mut pc.tx_meta)?
                 pc.retry_ns = host.mono_ns(clk) + HANDSHAKE_RETRY_NS
@@ -258,9 +266,7 @@ pub fn pending_poll(mut pc: PendingConnection, clk: Clock, timeout_ns: u64) -> R
                 if ptype != netcode.types.PKT_CONNECT_RESP {
                     continue
                 }
-                let Ok(resp) = server.decode_connect_response(pc.pkt) else {
-                    continue
-                }
+                let resp = server.decode_connect_response(pc.pkt)?
                 if resp.client_nonce != pc.client_nonce {
                     continue
                 }
@@ -281,8 +287,7 @@ pub fn pending_poll(mut pc: PendingConnection, clk: Clock, timeout_ns: u64) -> R
 
 // Derives the AEAD session from the accepted handshake and builds the exact matching `SWISS WORKS`
 // (`A3`) `VoxelReplica` automatically from `ConnectResponse.map_seed`.
-pub fn finish_connection(take pc: PendingConnection, tick_hz: u32) -> Result[ClientSession,
-    String] {
+pub fn finish_connection(take pc: PendingConnection) -> Result[ClientSession, String] {
     let connected = match pc.state {
         Connected => true,
         AwaitChallenge => false,
@@ -296,6 +301,10 @@ pub fn finish_connection(take pc: PendingConnection, tick_hz: u32) -> Result[Cli
     let PendingConnection(sock: take sock, server_addr, response, received_ns, ticket: take ticket,
         client_nonce, tx_meta: take tx_meta, rx_buf: take rx_buf, rx_pkts: take rx_pkts,
         pkt: take pkt, ..) = take pc
+    let tick_hz = response.tick_hz
+    if (tick_hz != 60u32 && tick_hz != 120u32) || response.life_sequence == 0u32 {
+        return Error("match admission returned an unsupported clock or invalid life")
+    }
     let token = server.derive_session_token(ticket.mac, client_nonce, response.server_nonce)
     let _ = take ticket
     let Ok((take c_sealer, take c_opener, take s_sealer, take s_opener)) =
@@ -332,7 +341,15 @@ pub fn finish_connection(take pc: PendingConnection, tick_hz: u32) -> Result[Cli
         remote_audio_motion: [empty_audio_motion(); 254],
         remote_reloading: [false; 254],
         deploy_seq: 0u8,
-        numbered_loadouts: (response.reject_reason & server.CONNECT_NUMBERED_LOADOUTS) != 0u8,
+        match_epoch: response.match_epoch,
+        aim_baseline: server.empty_aim_baseline(response.life_sequence,
+            game_rules.class_spec(response.class_id).primary_weapon),
+        fire_history: [server.empty_input_fire(); 64],
+        fire_held: false,
+        receipt_ack: 0u32,
+        shot_receipts_seen: 0u64,
+        shot_receipts: list.with_capacity(32u64),
+        predicted_shot_axis: None,
         last_loadout_id: 0u16,
         pending_loadout: None,
         loadout_result: None,
@@ -423,12 +440,7 @@ pub fn session_send_loadout(mut s: ClientSession, request: server.LoadoutRequest
 
 fn send_loadout_packet(mut s: ClientSession, request: server.LoadoutRequest, request_id: u16) ->
     Result[(), String] waits {
-    let wire_id = if s.numbered_loadouts {
-        request_id
-    } else {
-        0u16
-    }
-    if !server.encode_numbered_loadout_request(mut s.voip_tx_plain, request, wire_id) {
+    if !server.encode_loadout_request(mut s.voip_tx_plain, request, request_id) {
         return Error("loadout request exceeds packet buffer")
     }
     let counter = s.net.next_send_seq
@@ -454,12 +466,7 @@ fn poll_loadout_retry(mut s: ClientSession, now: u64, timeout_ns: u64) -> Result
         }
         let mut next_retry = pending.retry_ns
         if now >= next_retry {
-            if s.numbered_loadouts {
-                send_loadout_packet(mut s, pending.request, pending.request_id)?
-            } else {
-                // Older servers deduplicate a retransmit by its authenticated packet sequence.
-                send_datagram(mut s.sock, s.server_addr, s.loadout_tx, mut s.tx_meta)?
-            }
+            send_loadout_packet(mut s, pending.request, pending.request_id)?
             next_retry = now + LOADOUT_RETRY_NS
             s.pending_loadout = Some(PendingLoadout(request: pending.request,
                 request_id: pending.request_id, started_ns: Some(started), retry_ns: next_retry))
@@ -506,11 +513,42 @@ fn step_session_input(mut net: netcode.transport.NetClient, mut predictor: Movem
 // queued encrypted VoIP frames.
 pub fn session_send_input(mut s: ClientSession, clk: Clock, raw_cmd: netcode.types.InputCmd) ->
     Result[netcode.types.InputCmd, String] waits {
+    let held = raw_cmd.buttons & netcode.types.BTN_FIRE != 0u16
+    let press = if held && !s.fire_held {
+        Some(server.command_fire_sample(raw_cmd, 255u8))
+    } else {
+        None
+    }
+    s.fire_held = held
+    session_send_ordered_input(mut s, clk, raw_cmd, press)
+}
+
+pub fn session_send_ordered_input(mut s: ClientSession, clk: Clock, raw_cmd: netcode.types.InputCmd,
+    press: Option[server.FireSample]) -> Result[netcode.types.InputCmd, String] waits {
+    let mut input = raw_cmd
+    input.subtick_fire = 0u8
+    input.buttons &= ~server.BTN_FIRE_PRESS
+    if option.is_some(press) {
+        input.buttons |= server.BTN_FIRE_PRESS
+    }
     let now_ns = host.mono_ns(clk)
     let (off, frac) = interp_report_offset(s.iv)
     let previous = s.predictor.current
-    let (seq, cmd, frame) = step_session_input(mut s.net, mut s.predictor, s.replica, now_ns,
-        raw_cmd, off, frac)?
+    let (seq, cmd, frame) = step_session_input(mut s.net, mut s.predictor, s.replica, now_ns, input,
+        off, frac)?
+    let sample = match press {
+        Some(sample) => {
+            s.fire_history[(int.widen(cmd.tick) : u64) & 63u64] = server.InputFire(tick: cmd.tick,
+                sample: sample)
+            sample
+        },
+        None => server.command_fire_sample(cmd, 255u8),
+    }
+    if let Some(pre_kick) = frame.pre_kick_aim {
+        let seed = server.aim_life_seed(s.match_epoch, s.client_id, s.aim_baseline.life)
+        s.predicted_shot_axis = Some((cmd.tick, frame_aim_sample(frame, s.tick_hz, seed,
+            int.wrapping_sub(cmd.tick, 1u32), sample, pre_kick)))
+    }
     if let Error(_) = bound bytes 0 {
         audio_local_input(mut s, previous, frame)
     } {
@@ -522,8 +560,9 @@ pub fn session_send_input(mut s: ClientSession, clk: Clock, raw_cmd: netcode.typ
     }
     hud_apply_weapon(mut s.hud, frame.weapon)
     hud_tick(mut s.hud)
-    let Ok(_) = netcode.transport.client_seal_input(mut s.net, mut s.sealer, seq) else {
-        return Error("client_seal_input failed")
+    if !server.seal_dated_input(mut s.net, mut s.sealer, seq, s.aim_baseline.life, s.receipt_ack,
+        s.fire_history) {
+        return Error("could not seal dated input")
     }
     send_datagram(mut s.sock, s.server_addr, s.net.scratch.sealed, mut s.tx_meta)?
     s.stats.inputs_sent += 1u64
@@ -543,6 +582,12 @@ fn note_inbound_seq(mut s: ClientSession, pkt_seq: u32) noalloc {
 }
 
 fn handle_snapshot(mut s: ClientSession, pkt_seq: u32, now_ns: u64) -> Result[(), String] {
+    let Some((length, baseline, receipt)) = server.read_snapshot_aim(s.open_plain, s.match_epoch,
+        s.client_id) else {
+        s.stats.decode_failures += 1u64
+        return Error("invalid dated snapshot")
+    }
+    list.truncate(mut s.open_plain, length)
     let prior_blocks = s.net.ch1_completed
     let last_input_tick = s.net.client_tick
     let prior_clock = s.net.clock_ctrl
@@ -556,7 +601,9 @@ fn handle_snapshot(mut s: ClientSession, pkt_seq: u32, now_ns: u64) -> Result[()
         return Error("client_handle_snapshot_payload failed")
     }
     let newest = !s.clock_est.valid || snap_hdr.server_tick > s.clock_est.newest_tick
+    let life_changed = newest && baseline.life != s.aim_baseline.life
     if newest {
+        s.aim_baseline = baseline
         match action {
             Slew => {},
             _ => {
@@ -567,6 +614,22 @@ fn handle_snapshot(mut s: ClientSession, pkt_seq: u32, now_ns: u64) -> Result[()
     } else {
         s.net.clock_ctrl = prior_clock
         s.net.client_tick = last_input_tick
+    }
+    if life_changed {
+        s.net.input_ring.present = [false; 64]
+        s.fire_history = [server.empty_input_fire(); 64]
+        s.receipt_ack = 0u32
+        list.clear(mut s.shot_receipts)
+        s.predicted_shot_axis = None
+    }
+    if let Some(shot) = receipt {
+        let identity = shot.launch.identity
+        if identity.life_sequence == s.aim_baseline.life && identity.shot_sequence ==
+            s.receipt_ack + 1u32 && shot.launch.input_sequence <= auth_own.ack_input_tick &&
+            list.push_within(mut s.shot_receipts, shot) {
+            s.receipt_ack = identity.shot_sequence
+            s.shot_receipts_seen += 1u64
+        }
     }
     clock_estimate_on_snapshot(mut s.clock_est, snap_hdr.server_tick, now_ns)
     if s.net.ch1_completed > prior_blocks && s.net.reassembler.active_block_id ==
@@ -598,14 +661,18 @@ fn handle_snapshot(mut s: ClientSession, pkt_seq: u32, now_ns: u64) -> Result[()
         s.next_carve_block = int.wrapping_add(s.next_carve_block, 1u16)
     }
     // Own-player reconciliation (allocation-free, strictly under `bound bytes 0`).
-    if newest && auth_own.teleport_seq != s.deploy_seq {
+    // When a command is missing, the server still advances. Replay from the state tick, while
+    // the transport retains the last consumed input acknowledgement.
+    let mut simulation_own = auth_own
+    simulation_own.ack_input_tick = snap_hdr.server_tick
+    if newest && (life_changed || auth_own.teleport_seq != s.deploy_seq) {
         s.deploy_seq = auth_own.teleport_seq
         s.pending_loadout = None
         let (_, _, _, _, _, class_id, _, _) = server.unpack_own_stance_flags(auth_own.stance_flags)
         weapon_predictor_deploy(mut s.predictor.weapon, class_id, (auth_own.stance_flags &
             server.OWN_LOADOUT_DMR) != 0u16)
         s.predictor.current.weapon = weapon_predictor_row(s.predictor.weapon)
-        predictor_seed(mut s.predictor, auth_own, s.net.client_tick)
+        predictor_seed(mut s.predictor, simulation_own, baseline, s.net.client_tick)
         s.local_audio_motion = empty_audio_motion()
     }
     if newest {
@@ -616,8 +683,8 @@ fn handle_snapshot(mut s: ClientSession, pkt_seq: u32, now_ns: u64) -> Result[()
         }
     }
     if newest {
-        if let Error(()) = reconcile_bounded(mut s.predictor, s.replica.map.world, auth_own,
-            s.net.client_tick) {
+        if let Error(()) = reconcile_bounded(mut s.predictor, s.replica.map.world, simulation_own,
+            baseline, s.net.client_tick) {
             s.stats.bound_refusals += 1u64
         }
     }

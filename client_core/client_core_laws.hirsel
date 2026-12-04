@@ -56,10 +56,14 @@ fn own_from_frame(f: PredictedFrame, ack: u32) -> netcode.types.OwnPlayerState {
     own.stance_flags = server.pack_own_stance_flags(server.character_stance_to_u8(f.capsule.stance),
         f.life_state, false, false, game_rules.TEAM_NONE_U8, game_rules.CLASS_ASSAULT, 0.0f32,
         grounded)
-    own.seat_idx = server.pack_own_weapon_identity(weapon_row_active_id(f.weapon))
     own.ammo = weapon_row_active_mag(f.weapon)
     own.fire_cooldown_ticks = int.narrow(order.min(f.weapon.fire_cooldown_ticks, 63u16))
     own
+}
+
+fn aim_from_frame(f: PredictedFrame) -> server.AimBaseline {
+    server.AimBaseline(life: 1u32, raw_yaw_q16: f.cmd.yaw_q16, raw_pitch_q16: f.cmd.pitch_q16,
+        weapon_id: weapon_row_active_id(f.weapon), state: server.weapon_aim_state(f.weapon))
 }
 
 fn place_predictor(mut p: MovementPredictor, x: f32, y: f32, z: f32) {
@@ -109,12 +113,13 @@ fn law_1_reconcile_snap_and_replay_matches_oracle() -> Result[(), String] {
     }
     // Oracle: a fresh predictor continuing from the quantized authoritative ack state.
     let mut oracle = new_movement_predictor(60u32, game_rules.CLASS_ASSAULT)
-    oracle.current = apply_authoritative(client_ack_frame, own)
+    oracle.current = apply_authoritative(client_ack_frame, own, aim_from_frame(server_side.current))
     oracle.seeded = true
     for t in (ack + 1u32) ..= local {
         let _ = predictor_step(mut oracle, replica.map.world, walk_cmd(t))
     }
-    let Ok(outcome) = reconcile_bounded(mut client, replica.map.world, own, local) else {
+    let Ok(outcome) = reconcile_bounded(mut client, replica.map.world, own,
+        aim_from_frame(server_side.current), local) else {
         return Error("reconcile refused under bound bytes 0")
     }
     let replayed = match outcome {
@@ -146,7 +151,7 @@ fn law_1_reconcile_snap_and_replay_matches_oracle() -> Result[(), String] {
     }
     let before = agree.current
     let Ok(o2) = reconcile_bounded(mut agree, replica.map.world, own_from_frame(agree_ack, ack),
-        local) else {
+        aim_from_frame(agree_ack), local) else {
         return Error("in-sync reconcile refused under bound bytes 0")
     }
     let in_sync = match o2 {
@@ -165,7 +170,8 @@ fn law_1_reconcile_snap_and_replay_matches_oracle() -> Result[(), String] {
         let _ = predictor_step(mut stale, replica.map.world, walk_cmd(t))
     }
     let Ok(o3) = reconcile_bounded(mut stale, replica.map.world,
-        own_from_frame(server_side.current, 5u32), 140u32) else {
+        own_from_frame(server_side.current, 5u32), aim_from_frame(server_side.current),
+        140u32) else {
         return Error("stale reconcile refused under bound bytes 0")
     }
     let reset = match o3 {
@@ -258,15 +264,17 @@ fn fire_cmd(buttons: u16) -> netcode.types.InputCmd {
 
 fn reload_ticks(mut wp: WeaponPredictor, mut row: game_rules.WeaponStateRow, mut h: HudModel) ->
     Result[u32, String] {
-    row = weapon_predictor_step(mut wp, row, fire_cmd(netcode.types.BTN_RELOAD), 0.0f32,
-        game_rules.STANCE_STAND, 1.0f32 / 60.0f32)
+    let (reload_started, _) = weapon_predictor_step(mut wp, row, fire_cmd(netcode.types.BTN_RELOAD),
+        0.0f32, game_rules.STANCE_STAND, 1.0f32 / 60.0f32)
+    row = reload_started
     hud_apply_weapon(mut h, row)
     require(h.vm.reloading, "reload press must start a reload")?
     let mut ticks: u32 = 0u32
     let mut last_progress: f32 = h.vm.reload_progress
     while row.reload_ticks_remaining > 0u16 && ticks < 400u32 {
-        row = weapon_predictor_step(mut wp, row, fire_cmd(0u16), 0.0f32, game_rules.STANCE_STAND,
-            1.0f32 / 60.0f32)
+        let (stepped, _) = weapon_predictor_step(mut wp, row, fire_cmd(0u16), 0.0f32,
+            game_rules.STANCE_STAND, 1.0f32 / 60.0f32)
+        row = stepped
         hud_apply_weapon(mut h, row)
         require(!float.lt(h.vm.reload_progress, last_progress), "reload progress must be monotone")?
         last_progress = h.vm.reload_progress
@@ -292,8 +300,9 @@ fn law_3_weapon_predictor_and_hud_feedback() -> Result[(), String] {
     let burst = bound bytes 0 {
         for t in 1u32 ..= 30u32 {
             let before = weapon_row_active_mag(row)
-            row = weapon_predictor_step(mut wp, row, fire_cmd(netcode.types.BTN_FIRE), 0.0f32,
-                game_rules.STANCE_STAND, dt)
+            let (stepped, _) = weapon_predictor_step(mut wp, row, fire_cmd(server.BTN_FIRE_PRESS),
+                0.0f32, game_rules.STANCE_STAND, dt)
+            row = stepped
             if weapon_row_active_mag(row) < before && shots < 8u64 {
                 shot_ticks[shots] = t
                 shots += 1u64
@@ -315,8 +324,9 @@ fn law_3_weapon_predictor_and_hud_feedback() -> Result[(), String] {
     // Recoil recovers once the trigger is released.
     let mut last_recoil = row.recoil_pitch
     for _ in 0u32 .. 60u32 {
-        row = weapon_predictor_step(mut wp, row, fire_cmd(0u16), 0.0f32, game_rules.STANCE_STAND,
-            dt)
+        let (stepped, _) = weapon_predictor_step(mut wp, row, fire_cmd(0u16), 0.0f32,
+            game_rules.STANCE_STAND, dt)
+        row = stepped
         require(!float.gt(row.recoil_pitch, last_recoil), "recoil must recover monotonically")?
         last_recoil = row.recoil_pitch
     }
@@ -324,16 +334,18 @@ fn law_3_weapon_predictor_and_hud_feedback() -> Result[(), String] {
     // ADS: 0.22 s / 1.25 class multiplier -> fully aimed by tick 11, FOV 90 -> 70.
     let mut ads_ticks: u32 = 0u32
     while float.lt(row.ads_blend, 1.0f32) && ads_ticks < 60u32 {
-        row = weapon_predictor_step(mut wp, row, fire_cmd(netcode.types.BTN_ADS), 0.0f32,
-            game_rules.STANCE_STAND, dt)
+        let (stepped, _) = weapon_predictor_step(mut wp, row, fire_cmd(netcode.types.BTN_ADS),
+            0.0f32, game_rules.STANCE_STAND, dt)
+        row = stepped
         ads_ticks += 1u32
     }
     hud_apply_weapon(mut h, row)
     require(ads_ticks == 11u32, "Assault ADS must complete in 11 ticks")?
     require(float.eq(h.vm.fov_deg, 70.0f32), "AR full ADS FOV must be 70 deg")?
     for _ in 0u32 .. 20u32 {
-        row = weapon_predictor_step(mut wp, row, fire_cmd(0u16), 0.0f32, game_rules.STANCE_STAND,
-            dt)
+        let (stepped, _) = weapon_predictor_step(mut wp, row, fire_cmd(0u16), 0.0f32,
+            game_rules.STANCE_STAND, dt)
+        row = stepped
     }
     hud_apply_weapon(mut h, row)
     require(float.eq(h.vm.fov_deg, HIP_FOV_DEG), "released ADS must return to hip FOV")?
@@ -347,13 +359,15 @@ fn law_3_weapon_predictor_and_hud_feedback() -> Result[(), String] {
     // Empty the magazine, then empty reload: round(2.6 s / 1.2 * 60) = 130 ticks, fills to 30.
     let mut guard: u32 = 0u32
     while weapon_row_active_mag(row) > 0u16 && guard < 400u32 {
-        row = weapon_predictor_step(mut wp, row, fire_cmd(netcode.types.BTN_FIRE), 0.0f32,
-            game_rules.STANCE_STAND, dt)
+        let (stepped, _) = weapon_predictor_step(mut wp, row, fire_cmd(server.BTN_FIRE_PRESS),
+            0.0f32, game_rules.STANCE_STAND, dt)
+        row = stepped
         guard += 1u32
     }
     for _ in 0u32 .. 10u32 {
-        row = weapon_predictor_step(mut wp, row, fire_cmd(0u16), 0.0f32, game_rules.STANCE_STAND,
-            dt)
+        let (stepped, _) = weapon_predictor_step(mut wp, row, fire_cmd(0u16), 0.0f32,
+            game_rules.STANCE_STAND, dt)
+        row = stepped
     }
     require(weapon_row_active_mag(row) == 0u16 && row.reload_ticks_remaining == 0u16,
         "magazine must run dry without auto-reload")?
@@ -416,7 +430,7 @@ fn connect_session(network: Net, clk: Clock, mut srv: server.MatchServer,
         let _ = take pc
         return Error("client handshake did not complete")
     }
-    finish_connection(take pc, srv.tick_hz)
+    finish_connection(take pc)
 }
 
 fn gadget_cmd(t: u32, yaw: u16, fire: bool) -> netcode.types.InputCmd {
@@ -933,11 +947,12 @@ fn law_stale_primary_ammo(class_id: u8, primary_mag: u16, gadget_id: u8, gadget_
     let mut fired = own_from_frame(gadget, 140u32)
     fired.ammo = gadget_mag - 1u16
     fired.fire_cooldown_ticks = 63u8
-    let _ = reconcile_with_snapshot(mut p, replica.map.world, fired, 140u32)
+    let _ = reconcile_with_snapshot(mut p, replica.map.world, fired, aim_from_frame(gadget), 140u32)
     require(weapon_row_active_mag(p.current.weapon) == fired.ammo &&
         p.current.weapon.fire_cooldown_ticks == 63u16,
         "an identified gadget snapshot must correct its magazine and cooldown")?
-    let _ = reconcile_with_snapshot(mut p, replica.map.world, own_from_frame(primary, 1u32), 140u32)
+    let _ = reconcile_with_snapshot(mut p, replica.map.world, own_from_frame(primary, 1u32),
+        aim_from_frame(primary), 140u32)
     require(weapon_row_active_id(p.current.weapon) == gadget_id && weapon_row_active_mag(
         p.current.weapon) == fired.ammo && p.current.weapon.fire_cooldown_ticks == 63u16 &&
         weapon_row_active_reserve(p.current.weapon) == weapon_row_active_reserve(gadget.weapon),
@@ -1012,7 +1027,7 @@ fn law_udp_challenge_connect_and_deploy_recover_from_loss(clk: Clock, network: N
     let _ = pending_poll(mut pc, clk, 0u64)?
     let _ = server.server_poll_udp(mut srv, clk, now_ms, 50000000u64, 4u64)
     let _ = pending_poll(mut pc, clk, 50000000u64)?
-    let mut session = finish_connection(take pc, srv.tick_hz)?
+    let mut session = finish_connection(take pc)?
     let slot: u64 = int.widen(session.client_id)
     require(srv.stats.handshakes_completed == 1u64 && srv.active_players == 1u16,
         "duplicate Connect must reuse the admitted peer")?

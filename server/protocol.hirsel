@@ -160,14 +160,9 @@ pub fn decode_ping_response(data: Bytes) -> Option[PingResponse] noalloc {
         players: read_u16_le(data, 12u64), tick_hz: read_u16_le(data, 14u64)))
 }
 
-pub fn encode_loadout_request(mut out: Bytes, req: LoadoutRequest) -> bool {
-    encode_numbered_loadout_request(mut out, req, 0u16)
-}
-
-pub fn encode_numbered_loadout_request(mut out: Bytes, req: LoadoutRequest, request_id: u16) ->
-    bool {
+pub fn encode_loadout_request(mut out: Bytes, req: LoadoutRequest, request_id: u16) -> bool {
     list.clear(mut out)
-    if list.capacity(out) < LOADOUT_WIRE_BYTES {
+    if list.capacity(out) < LOADOUT_WIRE_BYTES || request_id == 0u16 {
         return false
     }
     assert(list.push_within(mut out, req.class_id))
@@ -185,20 +180,16 @@ pub fn valid_primary_loadout(class_id: u8, weapon_id: u8) -> bool {
         game_rules.WPN_DMR))
 }
 
-pub fn decode_loadout_request(data: Bytes) -> Option[LoadoutRequest] noalloc {
-    if let Some((req, _)) = decode_numbered_loadout_request(data) {
-        Some(req)
-    } else {
-        None
-    }
-}
-
-pub fn decode_numbered_loadout_request(data: Bytes) -> Option[(LoadoutRequest, u16)] noalloc {
+pub fn decode_loadout_request(data: Bytes) -> Option[(LoadoutRequest, u16)] noalloc {
     if list.len(data) != LOADOUT_WIRE_BYTES || data[5] > LOADOUT_VOLUNTARY_REDEPLOY {
         return None
     }
+    let request_id = read_u16_le(data, 6u64)
+    if request_id == 0u16 {
+        return None
+    }
     Some((LoadoutRequest(class_id: data[0], primary_weapon_id: data[1], spawn_kind: data[2],
-        spawn_target_id: read_u16_le(data, 3u64), flags: data[5]), read_u16_le(data, 6u64)))
+        spawn_target_id: read_u16_le(data, 3u64), flags: data[5]), request_id))
 }
 
 pub const VOIP_MAX_PAYLOAD_BYTES: u64 = 160u64
@@ -216,6 +207,8 @@ pub const BTN_REVIVE: u16 = 4096u16
 
 pub const BTN_BANDAGE: u16 = 8192u16
 
+pub const BTN_FIRE_PRESS: u16 = 16384u16
+
 // Connect handshake rejection codes carried in PKT_CONNECT_RESP.
 pub const REJECT_NONE: u8 = 0u8
 
@@ -226,6 +219,8 @@ pub const REJECT_INVALID_TICKET: u8 = 2u8
 pub const REJECT_MATCH_FULL: u8 = 3u8
 
 pub const REJECT_BAD_PACKET: u8 = 4u8
+
+pub const REJECT_UNSUPPORTED_REVISION: u8 = 5u8
 
 // Ch 0 ControlEvent kind tags matching game_rules.event_kind_to_u8 plus live gameplay sync events.
 pub const CH0_EV_KILL: u8 = 0u8
@@ -253,11 +248,11 @@ pub const CH0_EV_SCORE_TOTALS: u8 = 11u8
 pub const CH0_EV_LOADOUT_RESULT: u8 = 12u8
 
 // On accepted Connect responses the reason byte is otherwise unused.
-pub const CONNECT_NUMBERED_LOADOUTS: u8 = 128u8
+pub const MATCH_WIRE_REVISION: u16 = 2u16
 
-pub const CONNECT_REQ_FIXED_BYTES: u64 = 21u64
+pub const CONNECT_REQ_FIXED_BYTES: u64 = 23u64
 
-pub const CONNECT_RESP_BYTES: u64 = 37u64
+pub const CONNECT_RESP_BYTES: u64 = 55u64
 
 // Expedited Forwarding (EF) for gameplay control, inputs, and voice.
 pub const DSCP_REALTIME: u8 = 46u8
@@ -319,19 +314,6 @@ pub fn stance_eye_height_m(stance: u8) -> f32 noalloc {
 }
 
 // The 4-bit seat field is unused on foot. Zero still decodes as a legacy snapshot without ID.
-pub fn own_weapon_identity(own: netcode.types.OwnPlayerState) -> Option[u8] noalloc {
-    if own.vehicle_id == 0u16 && own.seat_idx > 0u8 && own.seat_idx <= game_rules.WPN_C4_CHARGE +
-        1u8 {
-        Some(own.seat_idx - 1u8)
-    } else {
-        None
-    }
-}
-
-pub fn pack_own_weapon_identity(weapon_id: u8) -> u8 noalloc {
-    weapon_id + 1u8
-}
-
 pub fn character_stance_to_u8(st: physics.character.Stance) -> u8 noalloc {
     match st {
         Stand => game_rules.STANCE_STAND,
@@ -664,6 +646,7 @@ pub fn unpack_turret_angles(packed: u16) -> (f32, f32) noalloc {
 // ---------------------------------------------------------------------------------------------
 // Application-level PKT_CONNECT_REQ payload (carries SipHash cookie + signed Fleet JoinTicket).
 pub type ConnectRequest: send {
+    revision: u16,
     client_nonce: u64,
     cookie: u64,
     desired_team: u8,
@@ -671,8 +654,11 @@ pub type ConnectRequest: send {
     ticket: fleet_control.JoinTicket,
 }
 
-// Application-level PKT_CONNECT_RESP payload (37 bytes, including authoritative map seed and loadout).
+// Admission includes the wire revision, match clock and the initial life baseline.
 pub type ConnectResponse: key + send + cross {
+    match_epoch: u64,
+    tick_hz: u32,
+    life_sequence: u32,
     accepted: bool,
     reject_reason: u8,
     client_nonce: u64,
@@ -739,6 +725,7 @@ pub fn encode_connect_request(mut out: Bytes, req: ConnectRequest) -> Result[u64
     let _ = list.push_within(mut out, req.desired_team)
     let _ = list.push_within(mut out, req.desired_class)
     push_u16_le(mut out, int.truncate(tlen))
+    push_u16_le(mut out, req.revision)
     for i in 0u64 .. tlen {
         let _ = list.push_within(mut out, ticket_bytes[i])
     }
@@ -767,6 +754,7 @@ pub fn decode_connect_request(src: Bytes) -> Result[ConnectRequest, String] {
         return Error("failed to decode JoinTicket")
     }
     Ok(ConnectRequest(
+        revision: read_u16_le(src, 21u64),
         client_nonce: client_nonce,
         cookie: cookie,
         desired_team: desired_team,
@@ -795,15 +783,22 @@ pub fn encode_connect_response(mut out: Bytes, resp: ConnectResponse) -> Result[
     push_u64_le(mut out, resp.map_seed)
     let _ = list.push_within(mut out, resp.team)
     let _ = list.push_within(mut out, resp.class_id)
+    push_u16_le(mut out, MATCH_WIRE_REVISION)
+    push_u64_le(mut out, resp.match_epoch)
+    push_u32_le(mut out, resp.tick_hz)
+    push_u32_le(mut out, resp.life_sequence)
     Ok(list.len(out))
 }
 
 pub fn decode_connect_response(src: Bytes) -> Result[ConnectResponse, String] {
     if list.len(src) != CONNECT_RESP_BYTES {
-        return Error("incorrect ConnectResponse length")
+        return Error("unsupported Ramshoot match response format")
     }
     if src[0] != netcode.types.PKT_CONNECT_RESP {
         return Error("unexpected packet type for ConnectResponse")
+    }
+    if read_u16_le(src, 37u64) != MATCH_WIRE_REVISION {
+        return Error("unsupported Ramshoot match revision")
     }
     let accepted = src[1] != 0u8
     let reject_reason = src[2]
@@ -814,6 +809,9 @@ pub fn decode_connect_response(src: Bytes) -> Result[ConnectResponse, String] {
     let server_tick = read_u32_le(src, 23u64)
     let map_seed = read_u64_le(src, 27u64)
     Ok(ConnectResponse(
+        match_epoch: read_u64_le(src, 39u64),
+        tick_hz: read_u32_le(src, 47u64),
+        life_sequence: read_u32_le(src, 51u64),
         accepted: accepted,
         reject_reason: reject_reason,
         client_nonce: client_nonce,
@@ -1016,4 +1014,12 @@ pub fn format_addr_endpoint(addr: Addr) -> String {
     string.push(mut out, ":")
     string.push_u64(mut out, int.widen(addr.port))
     take out
+}
+
+pub fn connect_rejection_message(reason: u8) -> String {
+    if reason == REJECT_UNSUPPORTED_REVISION {
+        "Unsupported Ramshoot match revision"
+    } else {
+        "Server rejected the join ticket"
+    }
 }

@@ -86,8 +86,6 @@ type Gpu {
     uploads: Bytes,
     frame_in_flight: bool,
     eye_delta_m: f32,
-    yaw_recoil_rad: f32,
-    pitch_recoil_rad: f32,
     uploaded_pages: u64,
 }
 
@@ -352,8 +350,7 @@ fn new_gpu(grant: Foreign[gfx.Gfx], width: u32, height: u32, headless: bool, cap
         roof: take roof, sign_masks: take sign_masks, clouds: take clouds, ui: take ui,
         encoder: client_render.new_frame_encoder(ids), scene: take scene, latch: take latch,
         uploads: list.with_capacity(client_render.PAGE_BYTES), frame_in_flight: false,
-        eye_delta_m: 0.0f32, yaw_recoil_rad: 0.0f32, pitch_recoil_rad: 0.0f32,
-        uploaded_pages: 0u64))
+        eye_delta_m: 0.0f32, uploaded_pages: 0u64))
 }
 
 // World uploads and the single Metal slot need all readers to retire before a CPU write.
@@ -444,18 +441,12 @@ fn gpu_encode(mut gpu: Gpu, pool: client_render.ChunkPagePool, base_cam: client_
     iv: client_core.InterpView, weapon: game_rules.WeaponStateRow,
     layout: conquest_map.ConquestMapLayout, hud: ui_im.DrawList) -> Result[(), gfx.GfxError] waits {
     gpu.eye_delta_m = 0.0f32
-    gpu.yaw_recoil_rad = 0.0f32
-    gpu.pitch_recoil_rad = 0.0f32
     if let Some(body) = gpu.encoder.local_body {
         if body.vehicle_id == 0u16 {
             gpu.eye_delta_m = server.stance_eye_height_m(body.stance) - server.PLAYER_EYE_HEIGHT_M
-            let (yaw_recoil, pitch_recoil) = client_core.predicted_view_recoil(weapon)
-            gpu.yaw_recoil_rad = yaw_recoil
-            gpu.pitch_recoil_rad = pitch_recoil
         }
     }
-    let cam = client_render.offset_camera(base_cam, gpu.eye_delta_m, gpu.yaw_recoil_rad,
-        gpu.pitch_recoil_rad)
+    let cam = client_render.offset_camera(base_cam, gpu.eye_delta_m, 0.0f32, 0.0f32)
     let rw = gpu.targets.width
     let rh = gpu.targets.height
     let encoded = bound bytes 0 {
@@ -534,9 +525,7 @@ fn gpu_submit(mut gpu: Gpu, _clk: Clock, yaw: f32, pitch: f32, pos: math3d.Vec3,
     Result[(), gfx.GfxError] waits {
     let computed = bound bytes 0 {
         let eye = math3d.vec3.new(pos.x, pos.y + gpu.eye_delta_m, pos.z)
-        let recoiled_pitch = std.float.clamp_f32(pitch + gpu.pitch_recoil_rad, -1.55f32, 1.55f32)
-        client_render.latch_late_view(mut gpu.encoder, yaw + gpu.yaw_recoil_rad, recoiled_pitch,
-            eye)
+        client_render.latch_late_view(mut gpu.encoder, yaw, pitch, eye)
         for i in 0u64 .. 64u64 {
             gpu.latch[i] = gpu.encoder.camera_ubo_f32[i]
         }

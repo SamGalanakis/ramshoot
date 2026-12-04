@@ -1,0 +1,146 @@
+pub type ShotIdentity: cross {
+    match_epoch: u64,
+    soldier_id: u16,
+    life_sequence: u32,
+    shot_sequence: u32,
+}
+
+pub type DatedFireAction: cross {
+    input_sequence: u32,
+    tick: u32,
+    tick_fraction: u8,
+    raw_yaw_q16: u16,
+    raw_pitch_q16: i16,
+}
+
+pub type DatedShotLaunch: cross {
+    identity: ShotIdentity,
+    input_sequence: u32,
+    tick: u32,
+    tick_fraction: u8,
+    weapon_id: u8,
+    origin_m: math3d.Vec3,
+    direction: math3d.Vec3,
+}
+
+pub fn aim_life_seed(match_epoch: u64, soldier_id: u16, life_sequence: u32) -> u64 noalloc {
+    let life: u64 = int.widen(life_sequence)
+    let soldier: u64 = int.widen(soldier_id)
+    let key = (life << 16u64) | soldier
+    int.wrapping_add(match_epoch, int.wrapping_mul(key, 0x9e3779b97f4a7c15u64))
+}
+
+fn accepted_shot_launch(srv: MatchServer, pid: u64, fire: game_rules.FireOutcome) ->
+    DatedShotLaunch noalloc {
+    let Some(pre_kick) = fire.aim_before_kick else {
+        fail("accepted shot has no pre-kick aim state")
+    }
+    let soldier: u16 = int.narrow(pid)
+    let life = srv.rules.combatants.life_sequence[pid]
+    let action = srv.peer_fire_action[pid]
+    let stance = srv.rules.combatants.stance[pid]
+    let aim = game_rules.aim_sample(game_rules.AimInput(tick: action.tick,
+        tick_fraction: action.tick_fraction, tick_hz: srv.tick_hz, raw_yaw_q16: action.raw_yaw_q16,
+        raw_pitch_q16: action.raw_pitch_q16, weapon_id: fire.weapon_id, stance: stance,
+        move_speed_mps: srv.rules.combatants.move_speed_mps[pid], ads_phase: pre_kick.ads_phase,
+        life_seed: aim_life_seed(srv.match_epoch, soldier, life), burst_index: pre_kick.burst_index,
+        recoil_pitch_deg: pre_kick.recoil_pitch_deg, recoil_yaw_deg: pre_kick.recoil_yaw_deg))
+    let origin = math3d.vec3.new(srv.rules.combatants.px[pid], srv.rules.combatants.py[pid] +
+        stance_eye_height_m(stance), srv.rules.combatants.pz[pid])
+    DatedShotLaunch(identity: ShotIdentity(match_epoch: srv.match_epoch, soldier_id: soldier,
+        life_sequence: life, shot_sequence: srv.rules.combatants.shot_sequence[pid]),
+        input_sequence: action.input_sequence, tick: action.tick,
+        tick_fraction: action.tick_fraction, weapon_id: fire.weapon_id, origin_m: origin,
+        direction: math3d.vec3.new(aim.forward_x, aim.forward_y, aim.forward_z))
+}
+
+const SHOT_RECEIPT_CAPACITY: u64 = 8u64
+
+type ShotReceiptQueue {
+    head: u64,
+    count: u64,
+    receipts: Inline[Option[ShotReceipt], 8],
+}
+
+fn empty_shot_receipt_queue() -> ShotReceiptQueue noalloc {
+    ShotReceiptQueue(head: 0u64, count: 0u64, receipts: [None; 8])
+}
+
+fn reset_dated_life(mut srv: MatchServer, pid: u64) noalloc {
+    srv.peer_press_history[pid] = [empty_input_fire(); 64]
+    srv.shot_receipts[pid] = empty_shot_receipt_queue()
+    srv.peers[pid].input_ring = netcode.input.new_server_input_ring()
+    srv.peers[pid].input_ring.has_consumed = true
+    srv.peers[pid].input_ring.last_consumed_tick = srv.server_tick
+}
+
+fn pending_shot_receipt(queue: ShotReceiptQueue) -> Option[ShotReceipt] noalloc {
+    queue.receipts[queue.head]
+}
+
+fn queue_shot_receipt(mut queue: ShotReceiptQueue, shot: ShotReceipt) noalloc {
+    assert(queue.count < SHOT_RECEIPT_CAPACITY)
+    queue.receipts[(queue.head + queue.count) % SHOT_RECEIPT_CAPACITY] = Some(shot)
+    queue.count += 1u64
+}
+
+fn acknowledge_shot_receipt(mut queue: ShotReceiptQueue, sequence: u32) noalloc {
+    if let Some(shot) = pending_shot_receipt(queue) {
+        if sequence == shot.launch.identity.shot_sequence {
+            queue.receipts[queue.head] = None
+            queue.head = (queue.head + 1u64) % SHOT_RECEIPT_CAPACITY
+            queue.count -= 1u64
+        }
+    }
+}
+
+fn valid_press_samples(bundle: netcode.types.InputBundle, aim: InputAim) -> bool noalloc {
+    let mut used = 0u64
+    for i in 0u64 .. int.widen(bundle.cmd_count) {
+        let cmd = bundle.cmds[i]
+        if cmd.buttons & BTN_FIRE_PRESS != 0u16 {
+            if used >= aim.count || aim.presses[used].tick != cmd.tick {
+                return false
+            }
+            used += 1u64
+        }
+    }
+    used == aim.count
+}
+
+fn store_dated_presses(mut srv: MatchServer, pid: u64, aim: InputAim) noalloc {
+    let ring = view srv.peers[pid].input_ring
+    for i in 0u64 .. aim.count {
+        let press = aim.presses[i]
+        let at = (int.widen(press.tick) : u64) & 63u64
+        if ring.present[at] && ring.cmds[at].tick == press.tick && ring.cmds[at].buttons &
+            BTN_FIRE_PRESS != 0u16 && srv.peer_press_history[pid][at].tick != press.tick {
+            srv.peer_press_history[pid][at] = press
+        }
+    }
+}
+
+pub fn automatic_weapon(weapon: u8) -> bool noalloc {
+    weapon == game_rules.WPN_ASSAULT_RIFLE || weapon == game_rules.WPN_SMG || weapon ==
+        game_rules.WPN_LMG
+}
+
+pub fn weapon_for_command(row: game_rules.WeaponStateRow, slot: u8) -> u8 noalloc {
+    let active = if slot <= game_rules.SLOT_GADGET {
+        slot
+    } else {
+        row.active_slot
+    }
+    if active == game_rules.SLOT_PRIMARY {
+        row.primary_id
+    } else if active == game_rules.SLOT_SECONDARY {
+        row.secondary_id
+    } else {
+        row.gadget_id
+    }
+}
+
+pub fn weapon_aim_state(row: game_rules.WeaponStateRow) -> game_rules.AimWeaponState noalloc {
+    game_rules.AimWeaponState(ads_phase: row.ads_blend, burst_index: row.burst_shot_index,
+        recoil_pitch_deg: row.recoil_pitch, recoil_yaw_deg: row.recoil_yaw)
+}

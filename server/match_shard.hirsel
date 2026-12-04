@@ -37,6 +37,8 @@ type ViewerFrame: shareable + cross {
     control_count: u8,
     carve: Option[u16],
     own: netcode.types.OwnPlayerState,
+    aim: AimBaseline,
+    receipt: Option[ShotReceipt],
 }
 
 type SnapshotFrame: shareable + cross {
@@ -248,9 +250,8 @@ fn encode_snapshots(mut encoder: ShardEncoder, frame: SnapshotFrame, mut batch: 
             }
         }
         let mut carve_seq: Option[u32] = None
-        if let Ok((seq, len, _)) = netcode.transport.server_build_snapshot_plain(mut encoder.net,
-            cid, frame.now_ns, viewer.own, frame.kinematics, frame.visibility, frame.use_fow,
-            frame.entity_limit) {
+        if let Ok((seq, len, _)) = build_dated_snapshot(mut encoder.net, cid, local, frame,
+            viewer) {
             if len > 0u64 {
                 let Some(take key) = replace(mut encoder.sealers[local], None) else {
                     fail("active snapshot viewer lost its sealer")
@@ -458,5 +459,36 @@ fn close_match_shards(take workers: List[MatchShard]) waits {
         let MatchShard(requests: take requests, task: take worker, ..) = take shard
         drop(take requests)
         let _ = task.join(take worker)
+    }
+}
+
+fn build_dated_snapshot(mut net: netcode.transport.NetServer, cid: u16, local: u64,
+    frame: SnapshotFrame, viewer: ViewerFrame) -> Result[(u32, u64, u64), netcode.types.WireError] {
+    let extra = snapshot_aim_bytes(viewer.receipt)
+    let available = netcode.priority.refill_bucket(mut net.scheduler.buckets[local], frame.now_ns)
+    if available < extra + 96u64 {
+        return Ok((0u32, 0u64, 0u64))
+    }
+    // Reserve the trailer before netcode picks entities. Charge the real bytes to the same bucket.
+    net.config.max_datagram_bytes -= extra
+    let reserved: f64 = float.from_int(extra)
+    net.scheduler.buckets[local].tokens_bytes -= reserved
+    let built = netcode.transport.server_build_snapshot_plain(mut net, cid, frame.now_ns,
+        viewer.own, frame.kinematics, frame.visibility, frame.use_fow, frame.entity_limit)
+    net.config.max_datagram_bytes += extra
+    match built {
+        Ok((seq, length, count)) => {
+            if length == 0u64 {
+                net.scheduler.buckets[local].tokens_bytes += reserved
+                return Ok((seq, length, count))
+            }
+            append_snapshot_aim(mut net.scratch.plain, viewer.aim, viewer.receipt)
+            net.peers[local].bytes_sent_total += extra
+            Ok((seq, length + extra, count))
+        },
+        Error(err) => {
+            net.scheduler.buckets[local].tokens_bytes += reserved
+            Error(err)
+        },
     }
 }

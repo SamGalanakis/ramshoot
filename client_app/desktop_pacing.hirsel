@@ -101,7 +101,7 @@ fn start_practice_server(network: Net, clock: Clock, tasks: Tasks,
 type DesktopCommand {
     levels: netcode.types.InputCmd,
     taps: u16,
-    fire: Option[NativeFirePress],
+    fires: NativeFireQueue,
     capture: u64,
     active: bool,
 }
@@ -114,7 +114,6 @@ type SessionConnect: send {
     nonce: u64,
     team: u8,
     class_id: u8,
-    tick_hz: u32,
     choose_deploy: bool,
 }
 
@@ -137,6 +136,10 @@ type SessionPicture: send {
     iv: client_core.InterpView,
     clock_est: client_core.ServerClockEstimate,
     deploy_seq: u8,
+    life_seed: u64,
+    shot_receipts: List[server.ShotReceipt],
+    shot_receipts_seen: u64,
+    predicted_shot_axis: Option[(u32, game_rules.AimSample)],
     audio: client_core.AudioEventRing,
     voip: client_core.VoipHookState,
     terrain: List[TerrainChange],
@@ -159,53 +162,72 @@ type DesktopSession {
 }
 
 fn neutral_desktop_command() -> DesktopCommand noalloc {
-    DesktopCommand(levels: netcode.types.empty_input_cmd(0u32), taps: 0u16, fire: None,
-        capture: 0u64, active: false)
+    DesktopCommand(levels: netcode.types.empty_input_cmd(0u32), taps: 0u16,
+        fires: empty_native_fire_queue(), capture: 0u64, active: false)
 }
 
-fn merge_desktop_command(mut pending: DesktopCommand, incoming: DesktopCommand) noalloc {
-    if !incoming.active || pending.capture != incoming.capture {
+fn merge_desktop_command(mut pending: DesktopCommand, incoming: DesktopCommand) -> Result[(),
+    String] {
+    if !pending.active || !incoming.active || pending.capture != incoming.capture {
         pending = incoming
-        return
+        return Ok(())
+    }
+    if pending.fires.count + incoming.fires.count > NATIVE_FIRE_CAPACITY {
+        return Error("Desktop fire input queue lost its baseline. Join again.")
     }
     pending.levels = incoming.levels
     pending.taps |= incoming.taps
-    if option.is_none(pending.fire) {
-        pending.fire = incoming.fire
+    for i in 0u64 .. incoming.fires.count {
+        enqueue_native_fire(mut pending.fires, incoming.fires.presses[i])
     }
+    Ok(())
 }
 
 fn desktop_tick_command(mut pending: DesktopCommand, vm: client_core.HudViewModel, begin_ns: u64,
-    end_ns: u64) -> netcode.types.InputCmd noalloc {
+    end_ns: u64, observed_ns: u64) -> (netcode.types.InputCmd, Option[server.FireSample]) noalloc {
     let mut cmd = pending.levels
+    let mut action: Option[server.FireSample] = None
     if !pending.active {
         cmd.move_x = 0i8
         cmd.move_y = 0i8
         cmd.buttons = 0u16
         cmd.weapon_slot = vm.active_slot
     } else {
-        cmd.buttons |= pending.taps
-        if let Some(fire) = pending.fire {
-            // The current wire's scale is 0 for absent, then 1..255 within the command.
-            // A compositor clock outside this interval cannot date the action on this wire.
-            if fire.time_ns >= begin_ns && fire.time_ns < end_ns {
-                cmd.subtick_fire = 1u8 + int.narrow((fire.time_ns - begin_ns) * 255u64 / (end_ns -
-                    begin_ns))
+        cmd.buttons |= pending.taps & ~netcode.types.BTN_FIRE
+        let mut future = empty_native_fire_queue()
+        for i in 0u64 .. pending.fires.count {
+            let press = pending.fires.presses[i]
+            let Some(fire) = press else {
+                fail("missing queued fire press")
             }
+            // Keep samples beyond this deadline when they fit the worker's observed clock.
+            // Date an overdue or incomparable platform timestamp at the current boundary.
+            if future.count != 0u64 || (fire.time_ns >= end_ns && fire.time_ns <= observed_ns) {
+                enqueue_native_fire(mut future, press)
+            } else if option.is_none(action) {
+                let fraction: u8 = if fire.time_ns >= begin_ns && fire.time_ns < end_ns {
+                    int.narrow((fire.time_ns - begin_ns) * 256u64 / (end_ns - begin_ns))
+                } else {
+                    0u8
+                }
+                action = Some(server.FireSample(tick_fraction: fraction, raw_yaw_q16: fire.yaw_q16,
+                    raw_pitch_q16: fire.pitch_q16))
+            }
+            // The weapon rule can accept at most one press per fixed tick.
         }
+        pending.fires = future
         if vm.revive_prompt && cmd.buttons & netcode.types.BTN_USE_SEAT != 0u16 {
             cmd.buttons = (cmd.buttons & ~netcode.types.BTN_USE_SEAT) | server.BTN_REVIVE
         }
     }
     pending.taps = 0u16
-    pending.fire = None
-    cmd
+    (cmd, action)
 }
 
 fn connect_desktop_session(network: Net, clock: Clock, take connect: SessionConnect) -> Result[
     client_core.ClientSession, String] waits {
-    let SessionConnect(endpoint, ticket: take ticket, nonce, team, class_id, tick_hz,
-        choose_deploy) = take connect
+    let SessionConnect(endpoint, ticket: take ticket, nonce, team, class_id, choose_deploy) =
+        take connect
     let mut pending = if choose_deploy {
         client_core.begin_deploy_connection(network, endpoint, take ticket, nonce, team, class_id)?
     } else {
@@ -214,8 +236,8 @@ fn connect_desktop_session(network: Net, clock: Clock, take connect: SessionConn
     let deadline = host.mono_ns(clock) + HANDSHAKE_TIMEOUT_NS
     while host.mono_ns(clock) < deadline {
         match client_core.pending_poll(mut pending, clock, 50000000u64)? {
-            Connected => return client_core.finish_connection(take pending, tick_hz),
-            Rejected(_) => return Error("Server rejected the join ticket"),
+            Connected => return client_core.finish_connection(take pending),
+            Rejected(reason) => return Error(server.connect_rejection_message(reason)),
             _ => {},
         }
     }
@@ -234,6 +256,7 @@ fn session_picture(mut session: client_core.ClientSession, camera: DesktopCamera
         }
     }
     let audio = replace(mut session.audio, client_core.new_audio_event_ring())
+    let receipts = replace(mut session.shot_receipts, list.with_capacity(32u64))
     let voip = session.voip
     session.voip.in_head = (session.voip.in_head + session.voip.in_count) & 7u64
     session.voip.in_count = 0u64
@@ -241,7 +264,11 @@ fn session_picture(mut session: client_core.ClientSession, camera: DesktopCamera
         conn_id: session.conn_id, tick_hz: session.tick_hz, input_tick: session.net.client_tick,
         ack_tick: session.net.input_ring.last_acked_tick, inputs_sent: session.stats.inputs_sent,
         own: session.predictor.current, camera: camera, vm: session.hud.vm, iv: session.iv,
-        clock_est: session.clock_est, deploy_seq: session.deploy_seq, audio: audio, voip: voip,
+        clock_est: session.clock_est, deploy_seq: session.deploy_seq,
+        life_seed: server.aim_life_seed(session.match_epoch, session.client_id,
+        session.aim_baseline.life), shot_receipts: take receipts,
+        shot_receipts_seen: session.shot_receipts_seen,
+        predicted_shot_axis: session.predicted_shot_axis, audio: audio, voip: voip,
         terrain: take terrain)
 }
 
@@ -260,7 +287,7 @@ fn poll_session_worker(mut session: client_core.ClientSession, clock: Clock, inb
     loop {
         for _ in 0u64 .. 64u64 {
             match channel.try_receive(inbox) {
-                Ok(Controls(input)) => merge_desktop_command(mut command, input),
+                Ok(Controls(input)) => merge_desktop_command(mut command, input)?,
                 Ok(Loadout(request)) => client_core.session_send_loadout(mut session, request)?,
                 Error(Empty) => break,
                 Error(Closed) => return Ok(()),
@@ -278,9 +305,9 @@ fn poll_session_worker(mut session: client_core.ClientSession, clock: Clock, inb
         }
         if now >= tick.next_ns {
             client_core.session_render(mut session, clock)
-            let cmd = desktop_tick_command(mut command, session.hud.vm, previous_tick_ns,
-                tick.next_ns)
-            let _ = client_core.session_send_input(mut session, clock, cmd)?
+            let (cmd, press) = desktop_tick_command(mut command, session.hud.vm, previous_tick_ns,
+                tick.next_ns, now)
+            let _ = client_core.session_send_ordered_input(mut session, clock, cmd, press)?
             previous_tick_ns = tick.next_ns
             let interval_ns = client_core.session_next_tick_dt_ns(session)
             advance_deadline(mut tick)
