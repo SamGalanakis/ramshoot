@@ -582,6 +582,12 @@ fn prepare_test_input(mut cli: TestUdpClient, now_ns: u64, raw: netcode.types.In
 
 fn seal_test_input(mut cli: TestUdpClient, now_ns: u64, raw: netcode.types.InputCmd, press: Option[
     FireSample]) -> Result[(), String] {
+    seal_claimed_input(mut cli, now_ns, raw, press, 2u8)
+}
+
+// `view_offset` is the interpolation delay the client claims, in ticks.
+fn seal_claimed_input(mut cli: TestUdpClient, now_ns: u64, raw: netcode.types.InputCmd,
+    press: Option[FireSample], view_offset: u8) -> Result[(), String] {
     let mut cmd = raw
     cmd.subtick_fire = 0u8
     if let Some(sample) = press {
@@ -590,7 +596,7 @@ fn seal_test_input(mut cli: TestUdpClient, now_ns: u64, raw: netcode.types.Input
         cli.press_history[(int.widen(tick) : u64) & 63u64] = InputFire(tick: tick, sample: sample)
     }
     let (seq, _) = result.unwrap(netcode.transport.client_step_and_build_input(mut cli.net_cli,
-        now_ns, cmd, 2u8, 0u8, no_predict))
+        now_ns, cmd, view_offset, 0u8, no_predict))
     require(seal_dated_input(mut cli.net_cli, mut cli.sealer, seq, cli.life, cli.receipt_ack,
         cli.press_history), "could not seal the dated UDP input")
 }
@@ -1313,6 +1319,84 @@ fn law_stance_eye_heights_are_shared_with_infantry_shots() -> Result[(), String]
 }
 
 @test
+fn law_rewind_is_bounded_by_measured_rtt(clk: Clock, network: Net, tasks: Tasks) -> Result[(),
+    String] waits {
+    let match_id = 140130u64
+    let mut srv = result.unwrap(new_match_server(network, clk, tasks,
+        default_test_server_cfg(match_id, 0x14013a01u64, false)))
+    let checked = observe_claimed_rewind(mut srv, network, clk, match_id)
+    close_match_server(take srv)
+    checked
+}
+
+// A client that claims a 10-tick view on a loopback link must not hit where its target stood
+// 10 ticks ago, but still hits where the target stood within its measured window.
+fn observe_claimed_rewind(mut srv: MatchServer, network: Net, clk: Clock, match_id: u64) -> Result[
+    (), String] waits {
+    let now_ms = 30000u64
+    let key = law_ticket_key()
+    let gunman_ticket = fleet_control.sign_join_ticket(key, match_id, 1u64, "gunman", now_ms,
+        fleet_control.DIRECTORY_TICKET_TTL_MS)
+    let target_ticket = fleet_control.sign_join_ticket(key, match_id, 2u64, "target", now_ms,
+        fleet_control.DIRECTORY_TICKET_TTL_MS)
+    let mut gunman = handshake_one_client(network, clk, mut srv, take gunman_ticket, 0x14013011u64,
+        game_rules.TEAM_A_U8, game_rules.CLASS_ASSAULT, now_ms)?
+    let mut target = handshake_one_client(network, clk, mut srv, take target_ticket, 0x14013012u64,
+        game_rules.TEAM_B_U8, game_rules.CLASS_ASSAULT, now_ms)?
+    let source: u64 = int.widen(gunman.net_cli.client_id)
+    let victim: u64 = int.widen(target.net_cli.client_id)
+    game_rules.set_player_position(mut srv.rules, source, 49.0f32, 4.0f32, 7.0f32)
+    game_rules.set_player_position(mut srv.rules, victim, 52.0f32, 4.0f32, 8.0f32)
+    let health = srv.rules.combatants.hp[victim]
+    // atan2(1, 3) in q16 turns: straight at the target's first stand.
+    let aim = 3355u16
+    let mut cmd = netcode.types.empty_input_cmd(1u32)
+    cmd.yaw_q16 = aim
+    cmd.buttons = netcode.types.BTN_ADS
+    let press = FireSample(tick_fraction: 0u8, raw_yaw_q16: aim, raw_pitch_q16: 0i16)
+    let mut tx_meta: List[UdpTx] = list.with_capacity(1u64)
+    let mut rx_buf: Bytes = list.with_capacity(16u64 * 1536u64)
+    let mut rx_pkts: List[UdpPacket] = list.with_capacity(16u64)
+    let mut open_plain: Bytes = list.with_capacity(SERVER_MAX_DATAGRAM_BYTES)
+    let empty_extra: Bytes = list.new()
+    for tick in 1u32 ..= 22u32 {
+        // The target stands in the line of fire for ticks 1-5 and 15-22, and aside for 6-14.
+        if tick == 6u32 {
+            game_rules.set_player_position(mut srv.rules, victim, 52.0f32, 4.0f32, 14.0f32)
+        }
+        if tick == 15u32 {
+            game_rules.set_player_position(mut srv.rules, victim, 52.0f32, 4.0f32, 8.0f32)
+        }
+        // The client builds commands ahead of the server; date the press by its own tick.
+        let next = gunman.net_cli.client_tick + 1u32
+        if next == 14u32 || next == 22u32 {
+            require(srv.peer_rtt[source].est.samples > 0u32,
+                "acknowledged snapshots did not measure the gunman's round trip")?
+            seal_claimed_input(mut gunman, host.mono_ns(clk), cmd, Some(press), 10u8)?
+        } else {
+            seal_test_input(mut gunman, host.mono_ns(clk), cmd, None)?
+        }
+        let _ = send_one_udp(mut gunman.sock, srv.bound_addr, gunman.net_cli.scratch.sealed,
+            mut tx_meta)?
+        require(server_poll_udp(mut srv, clk, now_ms, 50000000u64, 4u64) == 1u64,
+            "the gunman's command did not reach the match")?
+        let _ = server_step_and_send_tick(mut srv, clk)
+        let pkt = recv_one_udp(mut gunman.sock, clk, 100000000u64, mut rx_buf, mut rx_pkts)?
+        let _ = soak_decode_snapshot(mut gunman, pkt, host.mono_ns(clk), tick, mut open_plain,
+            empty_extra)?
+        let other = recv_one_udp(mut target.sock, clk, 100000000u64, mut rx_buf, mut rx_pkts)?
+        let _ = soak_decode_snapshot(mut target, other, host.mono_ns(clk), tick, mut open_plain,
+            empty_extra)?
+        if tick == 14u32 {
+            require(srv.rules.total_shots_fired == 1u64 && srv.rules.combatants.hp[victim] ==
+                health, "a claimed 10-tick view rewound past the measured round trip")?
+        }
+    }
+    require(srv.rules.total_shots_fired == 2u64 && srv.rules.combatants.hp[victim] < health,
+        "a shot within the measured rewind window missed")
+}
+
+@test
 fn law_reload_completion_shot_reaches_the_match_resolver(clk: Clock, network: Net, tasks: Tasks) ->
     Result[(), String] waits {
     // The last arm is the exploit: the press aims at the target while the command looks away.
@@ -1383,7 +1467,8 @@ fn observe_dated_udp(mut srv: MatchServer, clk: Clock, network: Net, match_id: u
             return Error("a press aimed past one tick of turn from its command fired a shot")
         }
         return require(aim.raw_yaw_q16 == look && srv.rules.total_shots_fired == 0u64 &&
-            srv.rules.combatants.hp[victim] == health, "a press past its command aim was not refused")
+            srv.rules.combatants.hp[victim] == health,
+            "a press past its command aim was not refused")
     }
     let mut first: Option[ShotReceipt] = None
     let mut mag = 0u16
