@@ -97,7 +97,7 @@ fn capture_hud_view(layout: conquest_map.ConquestMapLayout, scoreboard: bool, ad
     vm
 }
 
-type CaptureShot: cross = MenuShot(LobbyScreen, u8) | SettingsShot(SettingsTab) | HudShot(u8)
+type CaptureShot: cross = MenuShot(LobbyScreen, u8) | SettingsShot(SettingsTab, u8) | HudShot(u8)
 
 fn capture_ui(root: Dir, directory: String, graphics: Foreign[gfx.Gfx], clk: Clock) -> Result[u64,
     String] waits {
@@ -105,9 +105,14 @@ fn capture_ui(root: Dir, directory: String, graphics: Foreign[gfx.Gfx], clk: Clo
     let mut model = capture_model()?
     let mut ended = capture_model()?
     ended.notice = "ROUND ENDED"
+    // Reload rebound to E, which Interact held: the footer names the action that lost it.
+    let mut moved = capture_model()?
+    let _ = bind_slot(mut moved.desktop_settings.bindings, 20u8, 18u16)
+    let mut safe = capture_model()?
+    safe.desktop_settings.colour_safe = true
     let mut redeploy = initial_deploy_choice()
     redeploy.redeploy = true
-    let shots: Inline[(CaptureShot, String), 15] = [
+    let shots: Inline[(CaptureShot, String), 20] = [
         (MenuShot(Lobby(QuickPlay), 0u8), "lobby-play"),
         (MenuShot(Lobby(Servers), 0u8), "lobby-servers"),
         (MenuShot(Lobby(Squad), 0u8), "lobby-squad"),
@@ -115,20 +120,27 @@ fn capture_ui(root: Dir, directory: String, graphics: Foreign[gfx.Gfx], clk: Clo
         (MenuShot(DeploySelect(redeploy), 1u8), "post-match"),
         (MenuShot(Pause, 0u8), "pause"),
         (MenuShot(Pause, 2u8), "pause-leave"),
-        (SettingsShot(ControlsTab), "settings-controls"),
-        (SettingsShot(VideoTab), "settings-video"),
-        (SettingsShot(AudioTab), "settings-audio"),
-        (SettingsShot(HudTab), "settings-hud"),
-        (SettingsShot(AccessTab), "settings-accessibility"),
+        (SettingsShot(ControlsTab, 0u8), "settings-controls"),
+        (SettingsShot(ControlsTab, 1u8), "settings-controls-listening"),
+        (SettingsShot(ControlsTab, 2u8), "settings-controls-moved"),
+        (SettingsShot(VideoTab, 0u8), "settings-video"),
+        (SettingsShot(AudioTab, 0u8), "settings-audio"),
+        (SettingsShot(HudTab, 0u8), "settings-hud"),
+        (SettingsShot(AccessTab, 0u8), "settings-accessibility"),
+        (SettingsShot(AccessTab, 3u8), "settings-accessibility-safe"),
         (HudShot(0u8), "hud"),
         (HudShot(1u8), "hud-scoreboard"),
         (HudShot(2u8), "hud-ads"),
+        (HudShot(3u8), "hud-scoreboard-safe"),
+        (HudShot(4u8), "hud-safe"),
     ]
     let sizes: Inline[(u32, u32), 3] = [(1280u32, 720u32), (1920u32, 1080u32), (2560u32, 1440u32)]
     let scales: Inline[(f32, String), 2] = [(1.0f32, "100"), (2.0f32, "200")]
     let mut written = 0u64
     for (scale, percent) in scales {
         model.desktop_settings.interface_scale = scale
+        moved.desktop_settings.interface_scale = scale
+        safe.desktop_settings.interface_scale = scale
         ended.desktop_settings.interface_scale = scale
         for (w, h) in sizes {
             let mut pool = client_render.new_chunk_page_pool(client_render.DEFAULT_PAGE_CAPACITY,
@@ -154,14 +166,30 @@ fn capture_ui(root: Dir, directory: String, graphics: Foreign[gfx.Gfx], clk: Clo
             for (shot, name) in shots {
                 let mut ui = new_lobby_overlay()
                 match shot {
-                    SettingsShot(tab) => {
+                    SettingsShot(tab, mode) => {
                         let mut active = Pause
+                        let shown: LobbyOverlayModel = if mode == 2u8 {
+                            clone(moved)
+                        } else if mode == 3u8 {
+                            clone(safe)
+                        } else {
+                            clone(model)
+                        }
                         // A first frame enters the screen; the modal state set after it then holds.
-                        let _ = render_overlay(mut ui, mut active, model, ui_im.empty_input(),
+                        let _ = render_overlay(mut ui, mut active, shown, ui_im.empty_input(),
                             empty_lobby_keys(), fw, fh)
                         ui.settings_open = true
                         ui.settings_tab = tab
-                        let _ = render_overlay(mut ui, mut active, model, ui_im.empty_input(),
+                        if mode == 1u8 {
+                            // Scrolled to the Fire row with its first cell listening.
+                            ui.first_row = 12u64
+                            ui.bind_slot = Some(16u8)
+                        } else if mode == 2u8 {
+                            ui.first_row = 12u64
+                            ui.bind_moved = 18u16
+                            ui.bind_moved_from = 11u64
+                        }
+                        let _ = render_overlay(mut ui, mut active, shown, ui_im.empty_input(),
                             empty_lobby_keys(), fw, fh)
                         capture_frame(mut gpu, pool, cam, iv, weapon, map.layout, ui.ctx.draw_list,
                             clk, mut rgba)?
@@ -182,11 +210,17 @@ fn capture_ui(root: Dir, directory: String, graphics: Foreign[gfx.Gfx], clk: Clo
                             clk, mut rgba)?
                     },
                     HudShot(mode) => {
-                        let vm = capture_hud_view(map.layout, mode == 1u8, if mode == 2u8 {
+                        let vm = capture_hud_view(map.layout, mode == 1u8 || mode == 3u8, if mode ==
+                            2u8 {
                             1.0f32
                         } else {
                             0.0f32
                         })
+                        hud.palette = if mode >= 3u8 {
+                            client_hud.ColourSafeTeams
+                        } else {
+                            client_hud.StandardTeams
+                        }
                         client_hud.render_hud_frame(mut hud, vm, map.layout, fw, fh)
                         capture_frame(mut gpu, pool, cam, iv, weapon, map.layout, hud.ctx.draw_list,
                             clk, mut rgba)?
