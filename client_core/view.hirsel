@@ -172,3 +172,30 @@ pub fn publish_client_view(mut session: ClientSession, camera: ViewCamera, mut r
         predicted_shot_axis: session.predicted_shot_axis, audio: audio, voip: voip,
         terrain: take terrain)
 }
+
+/// What the presentation side shows: the latest published view, the replica rebuilt from the
+/// views' terrain changes, and the eye camera.
+pub type ShownMatch {
+    view: ClientView,
+    presented: PresentedReplica,
+    camera: ViewCamera,
+}
+
+pub fn new_shown_match(take first: ClientView) -> ShownMatch {
+    let presented = new_presented_replica(first.map_seed)
+    ShownMatch(view: take first, presented: take presented, camera: new_view_camera())
+}
+
+/// Adopts a newly published view: applies its terrain changes, queues its inbound voice behind
+/// the frames not yet played, and takes the session side's camera correction.
+pub fn adopt_client_view(mut shown: ShownMatch, take incoming: ClientView) {
+    let mut next = take incoming
+    let changes = replace(mut next.terrain, list.new())
+    apply_terrain_changes(mut shown.presented, take changes)
+    while let Some(frame) = voip_pop_inbound(mut next.voip) {
+        let _ = voip_ingest_inbound(mut shown.view.voip, frame, next.input_tick)
+    }
+    next.voip = shown.view.voip
+    camera_adopt(mut shown.camera, next.camera)
+    shown.view = take next
+}

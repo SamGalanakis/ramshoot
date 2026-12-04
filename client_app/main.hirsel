@@ -556,19 +556,16 @@ fn advance_presented_match(mut game: Match, mut gpu: Gpu, clk: Clock,
 type LiveMatch {
     session: DesktopSession,
     practice_worker: Option[Task[Result[(), String]]],
-    picture: client_core.ClientView,
-    presented: client_core.PresentedReplica,
-    camera: client_core.ViewCamera,
+    shown: client_core.ShownMatch,
     last_controls: client_core.ControlCommand,
     score_deploy_seq: Option[u8],
 }
 
 fn new_live_match(take session: DesktopSession, take practice_worker: Option[Task[Result[(),
     String]]], take picture: client_core.ClientView) -> LiveMatch {
-    let presented = client_core.new_presented_replica(picture.map_seed)
     let _ = channel.try_send(session.demand, true)
-    LiveMatch(session: take session, practice_worker: take practice_worker, picture: take picture,
-        presented: take presented, camera: client_core.new_view_camera(),
+    LiveMatch(session: take session, practice_worker: take practice_worker,
+        shown: client_core.new_shown_match(take picture),
         last_controls: client_core.neutral_control_command(), score_deploy_seq: None)
 }
 
@@ -614,23 +611,14 @@ fn refresh_live_match(mut game: LiveMatch, mut gpu: Gpu) -> Result[(), String] w
     }
     match channel.try_receive(game.session.pictures) {
         Ok(take incoming) => {
-            let mut picture = take incoming
-            let patches = replace(mut picture.terrain, list.new())
-            client_core.apply_terrain_changes(mut game.presented, take patches)
             if let Error(_) = bound bytes 0 {
-                fx_observe_events(mut gpu.fx, mut gpu.scene, picture.audio, 0u64,
-                    picture.iv.server_est_tick, picture.tick_hz, picture.own.cmd, picture.vm.stance,
-                    picture.input_tick)
+                fx_observe_events(mut gpu.fx, mut gpu.scene, incoming.audio, 0u64,
+                    incoming.iv.server_est_tick, incoming.tick_hz, incoming.own.cmd,
+                    incoming.vm.stance, incoming.input_tick)
             } {
                 return Error("visual event journal exceeded its allocation bound")
             }
-            while let Some(frame) = client_core.voip_pop_inbound(mut picture.voip) {
-                let _ = client_core.voip_ingest_inbound(mut game.picture.voip, frame,
-                    picture.input_tick)
-            }
-            picture.voip = game.picture.voip
-            client_core.camera_adopt(mut game.camera, picture.camera)
-            game.picture = take picture
+            client_core.adopt_client_view(mut game.shown, take incoming)
             let _ = channel.try_send(game.session.demand, true)
             Ok(())
         },
@@ -646,23 +634,23 @@ fn refresh_live_match(mut game: LiveMatch, mut gpu: Gpu) -> Result[(), String] w
     }
 }
 
-fn live_optic(game: LiveMatch, settings: client_core.PlayerSettings) ->
+fn live_optic(shown: client_core.ShownMatch, settings: client_core.PlayerSettings) ->
     client_core.DesktopOptic noalloc {
-    let weapon = game.picture.own.weapon
+    let weapon = shown.view.own.weapon
     client_core.desktop_optic(client_core.weapon_row_active_id(weapon), weapon.ads_blend,
         settings.hip_fov_y_deg, settings.ads_ratio)
 }
 
-fn live_camera(mut game: LiveMatch, input: client_core.ControlState, gpu: Gpu, now: u64) ->
-    client_render.CameraParams noalloc {
-    let (yaw, pitch) = view_aim(game.picture.own, game.picture.tick_hz, game.picture.life_seed,
+fn live_camera(mut shown: client_core.ShownMatch, input: client_core.ControlState, gpu: Gpu,
+    now: u64) -> client_render.CameraParams noalloc {
+    let (yaw, pitch) = view_aim(shown.view.own, shown.view.tick_hz, shown.view.life_seed,
         int.narrow(input.look.yaw), int.narrow(input.look.pitch))
-    let eye = client_core.camera_eye_at(mut game.camera, game.presented.replica.map.world,
-        game.picture.own, game.picture.vm.stance, now)
+    let eye = client_core.camera_eye_at(mut shown.camera, shown.presented.replica.map.world,
+        shown.view.own, shown.view.vm.stance, now)
     let w: f32 = float.from_int(gpu.targets.width)
     let h: f32 = float.from_int(gpu.targets.height)
     client_render.CameraParams(pos_m: eye, yaw_rad: yaw, pitch_rad: pitch,
-        fov_y_deg: live_optic(game, input.settings).fov_y_deg, aspect: w / h, z_near: 0.1f32,
+        fov_y_deg: live_optic(shown, input.settings).fov_y_deg, aspect: w / h, z_near: 0.1f32,
         z_far: 256.0f32, cull_widen_rad: 0.20f32)
 }
 
@@ -670,49 +658,56 @@ fn live_audio(mut bridge: AudioBridge, mut game: LiveMatch, camera: client_rende
     mode: client_audio.AudioMode, input: client_core.ControlState, capture: bool, now: u64) ->
     Result[(), String] waits {
     tick_bridge_voice(mut bridge, game.session.requests, input, capture,
-        game.picture.vm.local_squad != game_rules.UNASSIGNED_SQUAD, now)
-    let seq = game.picture.deploy_seq
-    match replace(mut game.score_deploy_seq, Some(seq)) {
+        game.shown.view.vm.local_squad != game_rules.UNASSIGNED_SQUAD, now)
+    shown_audio(mut bridge, mut game.score_deploy_seq, mut game.shown, camera, mode,
+        input.settings.volumes, now)
+}
+
+fn shown_audio(mut bridge: AudioBridge, mut score_deploy_seq: Option[u8],
+    mut shown: client_core.ShownMatch, camera: client_render.CameraParams,
+    mode: client_audio.AudioMode, volumes: client_core.MixerVolumes, now: u64) -> Result[(),
+    String] {
+    let seq = shown.view.deploy_seq
+    match replace(mut score_deploy_seq, Some(seq)) {
         None => client_audio.reset_audio_round(mut bridge.game, mut bridge.engine),
         Some(previous) if previous != seq => {
             client_audio.observe_audio_deploy(mut bridge.game)
         },
         _ => {},
     }
-    let seconds_left = client_audio.round_score_seconds(game.picture.clock_est,
-        game.picture.tick_hz)
-    tick_match_audio(mut bridge, game.presented.replica.map, game.picture.client_id,
-        game.picture.own, game.picture.vm, game.picture.iv, mut game.picture.audio,
-        mut game.picture.voip, camera, mode, input.settings.volumes, now, seconds_left)
+    let seconds_left = client_audio.round_score_seconds(shown.view.clock_est, shown.view.tick_hz)
+    tick_match_audio(mut bridge, shown.presented.replica.map, shown.view.client_id, shown.view.own,
+        shown.view.vm, shown.view.iv, mut shown.view.audio, mut shown.view.voip, camera, mode,
+        volumes, now, seconds_left)
 }
 
-fn render_live_match(mut gpu: Gpu, mut game: LiveMatch, mut pool: client_render.ChunkPagePool,
-    draw: ui_im.DrawList, locked: bool, clk: Clock, cam: client_render.CameraParams, begin_ns: u64,
-    late: scoped fn(mut gfx.Context) -> Result[Option[(f32, f32)], String] waits) -> Result[(),
-    String] waits {
-    client_core.schedule_pending_chunks(mut game.presented)
-    present_match(mut gpu, mut pool, mut game.presented.replica, game.picture.own, game.picture.vm,
-        game.picture.iv, game.picture.client_id, game.picture.tick_hz, draw, locked, clk, cam,
-        begin_ns, late)
+fn render_live_match(mut gpu: Gpu, mut shown: client_core.ShownMatch,
+    mut pool: client_render.ChunkPagePool, draw: ui_im.DrawList, locked: bool, clk: Clock,
+    cam: client_render.CameraParams, begin_ns: u64, late: scoped fn(mut gfx.Context) -> Result[
+    Option[(f32, f32)], String] waits) -> Result[(), String] waits {
+    client_core.schedule_pending_chunks(mut shown.presented)
+    present_match(mut gpu, mut pool, mut shown.presented.replica, shown.view.own, shown.view.vm,
+        shown.view.iv, shown.view.client_id, shown.view.tick_hz, draw, locked, clk, cam, begin_ns,
+        late)
 }
 
 fn run_match(mut game: LiveMatch, mut gpu: Gpu, mut audio: Option[AudioBridge],
     mut pool: client_render.ChunkPagePool, clk: Clock, out: Stdout, limit: Option[u64],
     settings: client_core.PlayerSettings) -> Result[u64, String] waits {
-    seed_pages(mut pool, game.presented.replica.map)?
+    seed_pages(mut pool, game.shown.presented.replica.map)?
     gfx_result(gpu_upload_pages(mut gpu, mut pool))?
-    prepare_scene_map(mut gpu, game.presented.replica.map.layout)?
+    prepare_scene_map(mut gpu, game.shown.presented.replica.map.layout)?
     let mut hud = client_hud.new_hud_renderer()
     let mut input = client_core.new_controls()
     input.settings = settings
-    gpu.scene.tick_hz = game.picture.tick_hz
-    gpu.scene.timing = client_render.new_held_reload_timing(game.picture.tick_hz)
+    gpu.scene.tick_hz = game.shown.view.tick_hz
+    gpu.scene.timing = client_render.new_held_reload_timing(game.shown.view.tick_hz)
     let mut submitted = 0u64
     loop {
         refresh_live_match(mut game, mut gpu)?
         let now = host.mono_ns(clk)
         let sound = if let Some(mut bridge) = audio {
-            let camera = live_camera(mut game, input, gpu, now)
+            let camera = live_camera(mut game.shown, input, gpu, now)
             let result = live_audio(mut bridge, mut game, camera, MatchMusic, input, false, now)
             if client_audio.engine_take_music_failure(mut bridge.engine) {
                 let _ = stdout.write(out, MUSIC_FAILURE_NOTICE)
@@ -731,11 +726,11 @@ fn run_match(mut game: LiveMatch, mut gpu: Gpu, mut audio: Option[AudioBridge],
             let _ = stdout.write(out, "\n")
         }
         if gfx_result(gpu_begin(mut gpu))? {
-            let camera = live_camera(mut game, input, gpu, now)
-            render_match_hud(mut hud, game.picture.vm, game.presented.replica.map.layout, input,
-                gpu)?
-            render_live_match(mut gpu, mut game, mut pool, hud.ctx.draw_list, true, clk, camera,
-                now, keep_frame_angles)?
+            let camera = live_camera(mut game.shown, input, gpu, now)
+            render_match_hud(mut hud, game.shown.view.vm, game.shown.presented.replica.map.layout,
+                input, gpu)?
+            render_live_match(mut gpu, mut game.shown, mut pool, hud.ctx.draw_list, true, clk,
+                camera, now, keep_frame_angles)?
             submitted += 1u64
             if limit == Some(submitted) {
                 break
@@ -1034,14 +1029,14 @@ fn prepare_lobby_match(mut gpu: Gpu, mut pool: client_render.ChunkPagePool, game
     gfx_result(gfx.wait_idle(mut gpu.ctx))?
     pool = client_render.new_chunk_page_pool(client_render.DEFAULT_PAGE_CAPACITY,
         client_render.MAX_CHUNKS_TRACKED)
-    seed_pages(mut pool, game.presented.replica.map)?
+    seed_pages(mut pool, game.shown.presented.replica.map)?
     gpu.has_initial_occupancy = false
     gfx_result(gpu_upload_pages(mut gpu, mut pool))?
-    prepare_scene_map(mut gpu, game.presented.replica.map.layout)?
+    prepare_scene_map(mut gpu, game.shown.presented.replica.map.layout)?
     gpu.fx = new_effects()
     gpu.scene = client_render.new_scene_buffers()
-    gpu.scene.tick_hz = game.picture.tick_hz
-    gpu.scene.timing = client_render.new_held_reload_timing(game.picture.tick_hz)
+    gpu.scene.tick_hz = game.shown.view.tick_hz
+    gpu.scene.timing = client_render.new_held_reload_timing(game.shown.view.tick_hz)
     Ok(())
 }
 
@@ -1055,7 +1050,7 @@ fn poll_lobby_handshake(mut lobby: DesktopLobby, mut gpu: Gpu,
             let LobbyHandshake(session: take session, choice) = take handshake
             let game = new_live_match(take session, None, take picture)
             prepare_lobby_match(mut gpu, mut pool, game)?
-            lobby_deploy_targets(mut lobby.flow.model, game.picture.vm, game.picture.iv)
+            lobby_deploy_targets(mut lobby.flow.model, game.shown.view.vm, game.shown.view.iv)
             lobby.game = Some(take game)
             lobby_flow_connected(mut lobby.flow, choice)
         },
@@ -1153,7 +1148,7 @@ fn request_desktop_loadout(mut lobby: DesktopLobby, request: server.LoadoutReque
             lobby.flow.model.notice = "Could not queue the deploy request."
             return
         }
-        Some((game.picture.vm.life_state, game.picture.deploy_seq))
+        Some((game.shown.view.vm.life_state, game.shown.view.deploy_seq))
     } else {
         None
     }
@@ -1243,12 +1238,12 @@ fn update_deploy_state(mut lobby: DesktopLobby, life: u8, seq: u8, ended: bool, 
 fn tick_lobby_match(mut lobby: DesktopLobby, mut gpu: Gpu, now: u64) -> Result[(), String] waits {
     let state = if let Some(mut game) = lobby.game {
         refresh_live_match(mut game, mut gpu)?
-        lobby_deploy_targets(mut lobby.flow.model, game.picture.vm, game.picture.iv)
-        if game.picture.clock_est.valid {
-            let vm = view game.picture.vm
-            let ended = game.picture.clock_est.newest_tick >= game_rules.DEFAULT_ROUND_TICKS ||
+        lobby_deploy_targets(mut lobby.flow.model, game.shown.view.vm, game.shown.view.iv)
+        if game.shown.view.clock_est.valid {
+            let vm = view game.shown.view.vm
+            let ended = game.shown.view.clock_est.newest_tick >= game_rules.DEFAULT_ROUND_TICKS ||
                 vm.tickets_a <= 0i32 || vm.tickets_b <= 0i32
-            Some((vm.life_state, game.picture.deploy_seq, ended))
+            Some((vm.life_state, game.shown.view.deploy_seq, ended))
         } else {
             None
         }
@@ -1276,10 +1271,10 @@ fn run_desktop_lobby(mut lobby: DesktopLobby, worker: LobbyNetwork, mut gpu: Gpu
     tasks: Tasks, out: Stdout, limit: Option[u64], mut saver: DesktopSettingsSaver) -> Result[u64,
     String] waits {
     let mut layout = if let Some(game) = lobby.game {
-        seed_pages(mut pool, game.presented.replica.map)?
-        gpu.scene.tick_hz = game.picture.tick_hz
-        gpu.scene.timing = client_render.new_held_reload_timing(game.picture.tick_hz)
-        game.presented.replica.map.layout
+        seed_pages(mut pool, game.shown.presented.replica.map)?
+        gpu.scene.tick_hz = game.shown.view.tick_hz
+        gpu.scene.timing = client_render.new_held_reload_timing(game.shown.view.tick_hz)
+        game.shown.presented.replica.map.layout
     } else {
         let map = conquest_map.generate_riverfront_map(MAP_SEED)
         seed_pages(mut pool, map)?
@@ -1317,7 +1312,7 @@ fn run_desktop_lobby(mut lobby: DesktopLobby, worker: LobbyNetwork, mut gpu: Gpu
             }
         }
         input.game.optic_gain = if let Some(game) = lobby.game {
-            live_optic(game, input.game.settings).gain
+            live_optic(game.shown, input.game.settings).gain
         } else {
             1.0f32
         }
@@ -1358,7 +1353,7 @@ fn run_desktop_lobby(mut lobby: DesktopLobby, worker: LobbyNetwork, mut gpu: Gpu
         let mode = lobby_audio_mode(lobby.flow.screen)
         let sound = if let Some(mut bridge) = audio {
             let result = if let Some(mut game) = lobby.game {
-                let camera = live_camera(mut game, input.game, gpu, now)
+                let camera = live_camera(mut game.shown, input.game, gpu, now)
                 live_audio(mut bridge, mut game, camera, mode, input.game, locked &&
                     input.game.captured, now)
             } else {
@@ -1394,19 +1389,19 @@ fn run_desktop_lobby(mut lobby: DesktopLobby, worker: LobbyNetwork, mut gpu: Gpu
                 float.from_int(gpu.targets.height))
             clear_desktop_ui_events(mut input)
             if let Some(mut game) = lobby.game {
-                layout = game.presented.replica.map.layout
+                layout = game.shown.presented.replica.map.layout
                 let draw = if locked {
-                    render_match_hud(mut hud, game.picture.vm, game.presented.replica.map.layout,
-                        input.game, gpu)?
+                    render_match_hud(mut hud, game.shown.view.vm,
+                        game.shown.presented.replica.map.layout, input.game, gpu)?
                     view hud.ctx.draw_list
                 } else {
                     view lobby.overlay.ctx.draw_list
                 }
-                let camera = live_camera(mut game, input.game, gpu, now)
-                let frame = game.picture.own
-                let hz = game.picture.tick_hz
-                let seed = game.picture.life_seed
-                render_live_match(mut gpu, mut game, mut pool, draw, locked, clk, camera, now,
+                let camera = live_camera(mut game.shown, input.game, gpu, now)
+                let frame = game.shown.view.own
+                let hz = game.shown.view.tick_hz
+                let seed = game.shown.view.life_seed
+                render_live_match(mut gpu, mut game.shown, mut pool, draw, locked, clk, camera, now,
                     scoped fn(mut ctx: gfx.Context) -> Result[Option[(f32, f32)], String] waits {
                     if locked && input.game.captured {
                         let peek = prefetch_desktop_pointer(mut ctx, mut input,
