@@ -40,6 +40,25 @@ pub type LookAim: cross {
     pitch: i64,
     yaw_remainder: f64,
     pitch_remainder: f64,
+    /// While downed, the yaw the soldier fell facing; look turns at most
+    /// `DOWNED_LOOK_HALF_YAW` either side of it and pitches inside the downed band.
+    cone_yaw: Option[i64],
+}
+
+/// A downed soldier looks around a cone: 60 degrees either side of the fall, 15 down to 35 up.
+pub const DOWNED_LOOK_HALF_YAW: i64 = 10923i64
+
+pub const DOWNED_LOOK_PITCH_MIN: i64 = -5461i64
+
+pub const DOWNED_LOOK_PITCH_MAX: i64 = 12743i64
+
+/// Opens the look cone when the soldier goes down and drops it in any other life state.
+pub fn hold_look_cone(mut look: LookAim, life: u8) noalloc {
+    if life != game_rules.LIFE_DOWNED {
+        look.cone_yaw = None
+    } else if option.is_none(look.cone_yaw) {
+        look.cone_yaw = Some(look.yaw)
+    }
 }
 
 pub type ControlState {
@@ -69,8 +88,8 @@ pub type ControlState {
 
 pub fn new_controls() -> ControlState {
     ControlState(movement: 0u16, buttons: 0u16, taps: 0u16, held: 0u64,
-        weapon_slot: game_rules.SLOT_PRIMARY,
-        look: LookAim(yaw: 0i64, pitch: 0i64, yaw_remainder: 0.0f64, pitch_remainder: 0.0f64),
+        weapon_slot: game_rules.SLOT_PRIMARY, look: LookAim(yaw: 0i64, pitch: 0i64,
+        yaw_remainder: 0.0f64, pitch_remainder: 0.0f64, cone_yaw: None),
         settings: default_settings(), optic_gain: 1.0f32, scoreboard: false, telemetry: false,
         fires: empty_fire_queue(), held_keys: [false; 128], blocked_keys: [false; 128],
         held_mouse_buttons: 0i64, blocked_mouse_buttons: 0i64, capture_sequence: 0u64,
@@ -357,7 +376,8 @@ pub fn input_key(mut input: ControlState, key: u32, down: bool) noalloc {
 }
 
 /// Turns `look` by one pointer motion in 16.16 counts at the player's sensitivity and the optic's
-/// gain. Pitch clamps short of straight up and down and drops its remainder at the clamp.
+/// gain. Pitch clamps short of straight up and down, and inside the downed cone while one is open;
+/// an axis drops its remainder at its clamp. A view already outside the cone may only turn back.
 pub fn turn_look(mut look: LookAim, settings: PlayerSettings, optic_gain: f32, dx_fp16: i64,
     dy_fp16: i64) noalloc {
     let yaw_per_fp16 = float.widen(settings.sensitivity_deg_per_count * optic_gain) / 360.0f64
@@ -374,10 +394,29 @@ pub fn turn_look(mut look: LookAim, settings: PlayerSettings, optic_gain: f32, d
     let Ok(pitch_delta) = (float.to_int(float.trunc(dy)) : Result[i64, FloatError]) else {
         return
     }
-    look.yaw = (look.yaw + yaw_delta) & 65535i64
+    let mut yaw_held = false
+    if let Some(centre) = look.cone_yaw {
+        let from = ((look.yaw - centre + 32768i64) & 65535i64) - 32768i64
+        let turned = from + yaw_delta
+        let kept = order.clamp(turned, order.min(-DOWNED_LOOK_HALF_YAW, from),
+            order.max(DOWNED_LOOK_HALF_YAW, from))
+        look.yaw = (centre + kept) & 65535i64
+        yaw_held = kept != turned
+    } else {
+        look.yaw = (look.yaw + yaw_delta) & 65535i64
+    }
+    let (low, high) = if option.is_some(look.cone_yaw) {
+        (order.min(DOWNED_LOOK_PITCH_MIN, look.pitch), order.max(DOWNED_LOOK_PITCH_MAX, look.pitch))
+    } else {
+        (-32000i64, 32000i64)
+    }
     let pitch = look.pitch + pitch_delta
-    look.pitch = order.clamp(pitch, -32000i64, 32000i64)
-    look.yaw_remainder = dx - float.from_int(yaw_delta)
+    look.pitch = order.clamp(pitch, low, high)
+    look.yaw_remainder = if yaw_held {
+        0.0f64
+    } else {
+        dx - float.from_int(yaw_delta)
+    }
     look.pitch_remainder = if pitch == look.pitch {
         dy - float.from_int(pitch_delta)
     } else {

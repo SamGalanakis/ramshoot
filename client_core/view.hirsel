@@ -6,6 +6,28 @@ const EYE_SPEED_M_PER_S: f32 = 4.75f32
 
 const CAMERA_HALF_LIFE_NS: f32 = 40000000.0f32
 
+/// A downed soldier's eye lies on the ground, below a prone one, whatever stance the capsule last
+/// held.
+pub const DOWNED_EYE_HEIGHT_M: f32 = 0.32f32
+
+/// The presented eye height above the feet for a life state and stance.
+pub fn presented_eye_height_m(life: u8, stance: u8) -> f32 noalloc {
+    if life == game_rules.LIFE_DOWNED {
+        DOWNED_EYE_HEIGHT_M
+    } else {
+        server.stance_eye_height_m(stance)
+    }
+}
+
+/// The slow breathing sway a downed view drifts through, in radians of yaw and pitch, from the
+/// predicted tick alone so a capture and a late latch see the same drift.
+pub fn downed_view_sway_rad(tick: u32, tick_hz: u32) -> (f32, f32) noalloc {
+    let t = (float.from_int(tick) : f32) / (float.from_int(order.max(tick_hz, 1u32)) : f32)
+    let (yaw_wave, _) = std.float.sin_cos_f32(t * 0.83f32)
+    let (pitch_wave, _) = std.float.sin_cos_f32(t * 1.37f32 + 0.6f32)
+    (0.016f32 * yaw_wave, 0.011f32 * pitch_wave)
+}
+
 pub type ViewCamera {
     eye_height_m: f32,
     eye_updated_ns: Option[u64],
@@ -48,9 +70,13 @@ pub fn camera_correction_at(camera: ViewCamera, now: u64) -> math3d.Vec3 noalloc
 pub fn camera_reconcile(mut camera: ViewCamera, before: CameraCheckpoint, after: CameraCheckpoint,
     now: u64) noalloc {
     let gap = math3d.vec3.sub(before.feet, after.feet)
-    if !before.seeded || before.deploy_seq != after.deploy_seq || before.life != after.life ||
-        before.vehicle_id != after.vehicle_id || before.seat_idx != after.seat_idx ||
-        before.hard_resets != after.hard_resets {
+    // Going down or being revived keeps the camera, so the eye slumps and rises instead of
+    // snapping.
+    let bled = before.life != after.life && (before.life == game_rules.LIFE_DEAD || after.life ==
+        game_rules.LIFE_DEAD)
+    if !before.seeded || before.deploy_seq != after.deploy_seq || bled || before.vehicle_id !=
+        after.vehicle_id || before.seat_idx != after.seat_idx || before.hard_resets !=
+        after.hard_resets {
         let next = camera.reset_sequence + 1u64
         camera = new_view_camera()
         camera.reset_sequence = next
@@ -94,7 +120,7 @@ pub fn poll_session_view(mut session: ClientSession, mut camera: ViewCamera, clk
 
 pub fn camera_eye_at(mut camera: ViewCamera, world: voxel.World, own: PredictedFrame, stance: u8,
     now: u64) -> math3d.Vec3 noalloc {
-    let target = server.stance_eye_height_m(stance)
+    let target = presented_eye_height_m(own.life_state, stance)
     if let Some(previous) = camera.eye_updated_ns {
         let elapsed_s = (float.from_int(now - order.min(now, previous)) : f32) * 0.000000001f32
         let max_step = EYE_SPEED_M_PER_S * elapsed_s

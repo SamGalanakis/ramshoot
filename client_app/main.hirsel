@@ -262,6 +262,13 @@ fn prepare_audio(playback: Foreign[miniaudio.Audio], opus: Foreign[opus_dnn.Opus
 
 fn view_aim(frame: client_core.PredictedFrame, hz: u32, seed: u64, yaw_q16: u16, pitch_q16: i16) ->
     (f32, f32) noalloc {
+    if frame.life_state == game_rules.LIFE_DOWNED {
+        let (sway_yaw, sway_pitch) = client_core.downed_view_sway_rad(frame.tick, hz)
+        let yaw: f32 = float.from_int(yaw_q16)
+        let pitch: f32 = float.from_int(pitch_q16)
+        return (yaw * (math3d.TAU / 65536.0f32) + sway_yaw, pitch * (math3d.FRAC_PI_2 /
+            32768.0f32) + sway_pitch)
+    }
     if frame.vehicle_id != 0u16 {
         let yaw: f32 = float.from_int(yaw_q16)
         let pitch: f32 = float.from_int(pitch_q16)
@@ -362,10 +369,11 @@ fn render_match_frame(mut gpu: Gpu, mut pool: client_render.ChunkPagePool,
     body.team = vm.local_team
     gpu.encoder.local_body = Some(body)
     gpu.encoder.scene_time = float.narrow(iv.server_est_tick) / (float.from_int(hz) : f32)
-    gpu.encoder.draw_viewmodel = locked
+    gpu.encoder.draw_viewmodel = locked && prediction.life_state == game_rules.LIFE_ALIVE
     // Both GPU camera passes add the stance offset to the supplied base height.
     let mut base_cam = cam
-    base_cam.pos_m.y -= server.stance_eye_height_m(body.stance) - server.PLAYER_EYE_HEIGHT_M
+    base_cam.pos_m.y -= client_core.presented_eye_height_m(body.life_state, body.stance) -
+        server.PLAYER_EYE_HEIGHT_M
     gfx_result(gpu_encode(mut gpu, pool, base_cam, iv, prediction.weapon, map, draw))?
     let (yaw, pitch) = match late(mut gpu.ctx)? {
         Some(angles) => angles,
@@ -469,7 +477,13 @@ fn refresh_live_match(mut game: LiveMatch, mut gpu: Gpu) -> Result[(), String] w
 fn live_optic(shown: client_core.ShownMatch, settings: client_core.PlayerSettings) ->
     client_core.DesktopOptic noalloc {
     let weapon = shown.view.own.weapon
-    client_core.desktop_optic(client_core.weapon_row_active_id(weapon), weapon.ads_blend,
+    // A soldier who is not alive holds no sight, whatever blend the last aimed tick left.
+    let blend = if shown.view.own.life_state == game_rules.LIFE_ALIVE {
+        weapon.ads_blend
+    } else {
+        0.0f32
+    }
+    client_core.desktop_optic(client_core.weapon_row_active_id(weapon), blend,
         settings.hip_fov_y_deg, settings.ads_ratio)
 }
 
@@ -1065,11 +1079,13 @@ fn run_desktop_lobby(mut lobby: DesktopLobby, worker: LobbyNetwork, mut gpu: Gpu
                 locked = desired
             }
         }
-        input.game.optic_gain = if let Some(game) = lobby.game {
-            live_optic(game.shown, input.game.settings).gain
-        } else {
-            1.0f32
+        input.game.optic_gain = 1.0f32
+        let mut life = game_rules.LIFE_DEAD
+        if let Some(game) = lobby.game {
+            input.game.optic_gain = live_optic(game.shown, input.game.settings).gain
+            life = game.shown.view.own.life_state
         }
+        client_core.hold_look_cone(mut input.game.look, life)
         poll_desktop(mut gpu, mut input, locked)?
         if input.closed {
             break

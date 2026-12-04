@@ -1691,6 +1691,23 @@ fn law_view_camera_reconciles_then_decays_and_snaps_on_deploy() -> Result[(), St
     let eye = math3d.vec3.new(62.0f32, 2.0f32, 64.0f32)
     let clipped = clip_presentation_eye(map.world, eye, math3d.vec3.new(0.0f32, -3.0f32, 0.0f32))
     require(float.gt(clipped.y, 0.0f32), "correction ray must stop before confirmed terrain")?
+    // Going down keeps the camera: the eye slumps from standing to below a prone eye rather than
+    // snapping there.
+    let mut own = empty_predicted_frame()
+    own.capsule.position = physics.math.v3(62.0f32, 40.0f32, 64.0f32)
+    let standing = camera_eye_at(mut camera, map.world, own, game_rules.STANCE_STAND, now)
+    let mut downed = after
+    downed.life = game_rules.LIFE_DOWNED
+    camera_reconcile(mut camera, after, downed, now)
+    own.life_state = game_rules.LIFE_DOWNED
+    let falling = camera_eye_at(mut camera, map.world, own, game_rules.STANCE_STAND, now +
+        16000000u64)
+    let lying = camera_eye_at(mut camera, map.world, own, game_rules.STANCE_STAND, now +
+        600000000u64)
+    require(float.gt(falling.y, 41.0f32) && float.lt(falling.y, standing.y),
+        "going down must ease the eye down, not snap it")?
+    require(float.lt(lying.y - 40.0f32, server.stance_eye_height_m(game_rules.STANCE_PRONE)),
+        "a downed eye must settle below a prone one")?
     camera.eye_updated_ns = Some(now)
     camera.eye_height_m = 0.55f32
     let mut deployed = after
@@ -1970,4 +1987,28 @@ fn law_jump_replay_reproduces_the_takeoff_tick() -> Result[(), String] {
         takeoff_frame.capsule.velocity.y, 4.0f32),
         "rewind and replay across the buffered press must reproduce the takeoff tick")?
     Ok(())
+}
+
+// A downed view turns inside its cone: 60 degrees either side of the fall (across the yaw wrap)
+// and 15 down to 35 up. A view already outside may only turn back, and getting up frees it.
+@test
+fn law_downed_look_turns_inside_its_cone() -> Result[(), String] {
+    let settings = default_settings()
+    let far: i64 = 1i64 << 40i64
+    let mut look = LookAim(yaw: 65000i64, pitch: -20000i64, yaw_remainder: 0.0f64,
+        pitch_remainder: 0.0f64, cone_yaw: None)
+    hold_look_cone(mut look, game_rules.LIFE_DOWNED)
+    turn_look(mut look, settings, 1.0f32, far, far)
+    require(look.yaw == (65000i64 + 10923i64) & 65535i64 && look.pitch == -20000i64,
+        "the downed cone let the view past 60 degrees, or further down from outside the band")?
+    turn_look(mut look, settings, 1.0f32, -far, -far)
+    require(look.yaw == 65000i64 - 10923i64 && look.pitch == 12743i64,
+        "the downed cone must stop at 60 degrees the other way and 35 degrees up")?
+    hold_look_cone(mut look, game_rules.LIFE_DOWNED)
+    turn_look(mut look, settings, 1.0f32, 0i64, far)
+    require(look.pitch == -5461i64, "the downed cone must stop 15 degrees down")?
+    hold_look_cone(mut look, game_rules.LIFE_ALIVE)
+    turn_look(mut look, settings, 1.0f32, far, far)
+    require(look.pitch == -32000i64 && option.is_none(look.cone_yaw),
+        "getting up must free the look from its downed cone")
 }
