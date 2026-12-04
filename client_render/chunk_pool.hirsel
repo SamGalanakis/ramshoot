@@ -68,14 +68,10 @@ pub const MAT_FLAG_GROUND: u32 = 8u32
 
 pub const INVALID_PAGE: u32 = 0xFFFFFFFFu32
 
-// Glass (`conquest_map.MAT_GLASS`) leaves the opaque page stream: its greedy quads go to a
-// per-chunk CPU store that the sorted transparent pass reads each frame, and the opaque faces the
-// mesher culled against glass come back as 1x1 reveal patches so frames stay closed.
+// Glass (`conquest_map.MAT_GLASS`) is a `voxel.Transparent` cull class, so the mesher emits it into
+// `MeshOutput.transparent_pass` and keeps the opaque faces that touch it in the opaque pass. This
+// per-chunk store holds those transparent quads (Quad8 word pairs) for the sorted blended pass.
 pub const GLASS_QUADS_PER_CHUNK: u64 = 512u64
-
-const GLASS_PATCH_CAP: u64 = 1024u64
-
-const GLASS_MAT_ID: u32 = 6u32
 
 // ---------------------------------------------------------------------------------------------
 // Industrial Works Material LUT (DESIGN.md §1.1)
@@ -331,13 +327,8 @@ pub type ChunkPagePool {
     dirty_roof_cols: Inline[bool, 64],
     cosmetic_dirty: bool,
     upload_roof_cols: Inline[bool, 64],
-    // Per-chunk glass Quad8 store plus the remesh split scratch (opaque stream with glass removed
-    // and reveal patches added, Quad4 in lockstep, pending glass quads, pending patches).
+    // Per-chunk transparent-pass Quad8 word pairs plus the mesher's two-pass output.
     glass_words: List[u32],
-    split_q8: List[u32],
-    split_q4: List[u32],
-    glass_scratch: List[u32],
-    patch_words: List[u32],
 }
 
 fn empty_chunk_pool_slot() -> ChunkPoolSlot noalloc {
@@ -407,7 +398,7 @@ pub fn new_chunk_page_pool(page_capacity: u32, max_chunks: u64) -> ChunkPagePool
         out_of_pages_count: 0u64,
         chunks: take chunks,
         mesher_scratch: voxel.mesher_scratch_new(),
-        mesh_out: voxel.mesh_output_new(MAX_QUADS_PER_CHUNK),
+        mesh_out: voxel.mesh_output_new(MAX_QUADS_PER_CHUNK, GLASS_QUADS_PER_CHUNK),
         upload_words: list.with_capacity(upload_words_cap),
         quad4_words: list.with_capacity(quad4_words_cap),
         upload_spans: list.with_capacity(MAX_UPLOAD_SPANS_PER_FRAME),
@@ -420,10 +411,6 @@ pub fn new_chunk_page_pool(page_capacity: u32, max_chunks: u64) -> ChunkPagePool
         cosmetic_dirty: false,
         upload_roof_cols: [false; 64],
         glass_words: take glass_words,
-        split_q8: list.with_capacity(2u64 * (MAX_QUADS_PER_CHUNK + GLASS_PATCH_CAP)),
-        split_q4: list.with_capacity(MAX_QUADS_PER_CHUNK + GLASS_PATCH_CAP),
-        glass_scratch: list.with_capacity(2u64 * GLASS_QUADS_PER_CHUNK),
-        patch_words: list.with_capacity(3u64 * GLASS_PATCH_CAP),
     )
 }
 
@@ -650,213 +637,6 @@ fn quad8_local_aabb(w0: u32) -> (u8, u8, u8, u8, u8, u8) noalloc {
     }
 }
 
-fn quad8_is_glass(w1: u32) -> bool noalloc {
-    ((w1 >> 8u32) & 0xFFFu32) == GLASS_MAT_ID
-}
-
-// Restores the faces of opaque cells in `own` that look onto the glass cell at chunk-local
-// (gx, gy, gz); the glass cell may lie one voxel outside the chunk.
-fn glass_cell_patches(mut pool: ChunkPagePool, own: voxel.Chunk, mats: voxel.MaterialTable, gx: i32,
-    gy: i32, gz: i32) noalloc {
-    let ox: Inline[i32, 6] = [0i32, 0i32, 1i32, -1i32, 0i32, 0i32]
-    let oy: Inline[i32, 6] = [1i32, -1i32, 0i32, 0i32, 0i32, 0i32]
-    let oz: Inline[i32, 6] = [0i32, 0i32, 0i32, 0i32, 1i32, -1i32]
-    for d in 0u64 .. 6u64 {
-        // The cell one step against face direction `d` sees the glass through its face `d`.
-        let cx = gx - ox[d]
-        let cy = gy - oy[d]
-        let cz = gz - oz[d]
-        if cx < 0i32 || cx > 31i32 || cy < 0i32 || cy > 31i32 || cz < 0i32 || cz > 31i32 {
-            continue
-        }
-        let ux: u64 = int.widen((int.truncate(cx) : u32))
-        let uy: u64 = int.widen((int.truncate(cy) : u32))
-        let uz: u64 = int.widen((int.truncate(cz) : u32))
-        let mat = voxel.chunk_material(own, ux, uy, uz)
-        let mat_u: u32 = int.widen(mat)
-        if mat_u == 0u32 || mat_u == GLASS_MAT_ID {
-            continue
-        }
-        if list.len(pool.patch_words) + 3u64 > list.capacity(pool.patch_words) {
-            return
-        }
-        let mi: u64 = int.widen(mat)
-        let em: u32 = if mats.emissive[mi] {
-            1u32
-        } else {
-            0u32
-        }
-        let dmg: u32 = int.widen(voxel.chunk_damage(own, ux, uy, uz))
-        let lx: u32 = int.truncate(ux)
-        let ly: u32 = int.truncate(uy)
-        let lz: u32 = int.truncate(uz)
-        let w0 = voxel.pack_quad8_word0(lx, ly, lz, 0u32, 0u32, int.truncate(d), dmg, em)
-        let w1 = voxel.pack_quad8_word1(0xFFu32, mat_u, 15u32, int.widen(mats.tint_id[mi]))
-        assert(list.push_within(mut pool.patch_words, w0))
-        assert(list.push_within(mut pool.patch_words, w1))
-        assert(list.push_within(mut pool.patch_words,
-            voxel.pack_quad4(lx, ly, lz, 0u32, 0u32, mat_u & 0x7Fu32)))
-    }
-}
-
-// Collects reveal patches for glass inside `coord` and in the boundary layers of its six face
-// neighbours (a window frame can straddle a chunk seam).
-fn collect_glass_patches(mut pool: ChunkPagePool, w: voxel.World, coord: voxel.ChunkCoord,
-    mats: voxel.MaterialTable) noalloc {
-    list.clear(mut pool.patch_words)
-    let Some(own) = voxel.world_chunk_slot(w, coord) else {
-        return
-    }
-    if w.chunks[own].homogeneous_mat != voxel.HOMO_MIXED {
-        return
-    }
-    for y in 0u64 .. 32u64 {
-        for x in 0u64 .. 32u64 {
-            let mut bits = w.chunks[own].occ_l0[(y << 5u64) | x]
-            while bits != 0u32 {
-                let z: u64 = int.widen(int.trailing_zeros(bits))
-                bits &= bits - 1u32
-                let mat: u32 = int.widen(w.chunks[own].materials[(y << 10u64) | (x << 5u64) | z])
-                if mat == GLASS_MAT_ID {
-                    glass_cell_patches(mut pool, w.chunks[own], mats, int.truncate(x),
-                        int.truncate(y), int.truncate(z))
-                }
-            }
-        }
-    }
-    let ox: Inline[i32, 6] = [0i32, 0i32, 1i32, -1i32, 0i32, 0i32]
-    let oy: Inline[i32, 6] = [1i32, -1i32, 0i32, 0i32, 0i32, 0i32]
-    let oz: Inline[i32, 6] = [0i32, 0i32, 0i32, 0i32, 1i32, -1i32]
-    for d in 0u64 .. 6u64 {
-        let n = voxel.ChunkCoord(x: coord.x + ox[d], y: coord.y + oy[d], z: coord.z + oz[d])
-        let Some(ns) = voxel.world_chunk_slot(w, n) else {
-            continue
-        }
-        let homo = w.chunks[ns].homogeneous_mat
-        if homo == voxel.HOMO_AIR || (homo != voxel.HOMO_MIXED && (int.widen(homo) : u32) !=
-            GLASS_MAT_ID) {
-            continue
-        }
-        // Neighbour-local boundary layer coordinate and its position in this chunk's frame.
-        let layer: u64 = if ox[d] + oy[d] + oz[d] > 0i32 {
-            0u64
-        } else {
-            31u64
-        }
-        let shift: i32 = if layer == 0u64 {
-            32i32
-        } else {
-            -1i32
-        }
-        for a in 0u64 .. 32u64 {
-            for b in 0u64 .. 32u64 {
-                let (nx, ny, nz) = if oy[d] != 0i32 {
-                    (a, layer, b)
-                } else if ox[d] != 0i32 {
-                    (layer, a, b)
-                } else {
-                    (a, b, layer)
-                }
-                if (int.widen(voxel.chunk_material(w.chunks[ns], nx, ny, nz)) : u32) !=
-                    GLASS_MAT_ID {
-                    continue
-                }
-                let gx: i32 = if ox[d] != 0i32 {
-                    shift
-                } else {
-                    int.truncate(nx)
-                }
-                let gy: i32 = if oy[d] != 0i32 {
-                    shift
-                } else {
-                    int.truncate(ny)
-                }
-                let gz: i32 = if oz[d] != 0i32 {
-                    shift
-                } else {
-                    int.truncate(nz)
-                }
-                glass_cell_patches(mut pool, w.chunks[own], mats, gx, gy, gz)
-            }
-        }
-    }
-}
-
-fn push_split_quad(mut pool: ChunkPagePool, w0: u32, w1: u32, q4: u32, stage_quad4: bool,
-    dir: u64) noalloc {
-    assert(list.push_within(mut pool.split_q8, w0))
-    assert(list.push_within(mut pool.split_q8, w1))
-    if stage_quad4 {
-        assert(list.push_within(mut pool.split_q4, q4))
-    }
-    let (x0, y0, z0, x1, y1, z1) = quad8_local_aabb(w0)
-    let b = dir * 3u64
-    pool.mesh_out.face_aabb_min[b] = order.min(pool.mesh_out.face_aabb_min[b], x0)
-    pool.mesh_out.face_aabb_min[b + 1u64] = order.min(pool.mesh_out.face_aabb_min[b + 1u64], y0)
-    pool.mesh_out.face_aabb_min[b + 2u64] = order.min(pool.mesh_out.face_aabb_min[b + 2u64], z0)
-    pool.mesh_out.face_aabb_max[b] = order.max(pool.mesh_out.face_aabb_max[b], x1)
-    pool.mesh_out.face_aabb_max[b + 1u64] = order.max(pool.mesh_out.face_aabb_max[b + 1u64], y1)
-    pool.mesh_out.face_aabb_max[b + 2u64] = order.max(pool.mesh_out.face_aabb_max[b + 2u64], z1)
-}
-
-// Moves glass quads out of `mesh_out` into `glass_scratch` and appends the reveal patches to their
-// face buckets, rewriting `mesh_out`'s bucket table, AABBs and quad count for the split stream in
-// `split_q8` / `split_q4`. Returns false (stream untouched) when the chunk has neither.
-fn split_glass_stream(mut pool: ChunkPagePool, stage_quad4: bool) -> bool noalloc {
-    list.clear(mut pool.glass_scratch)
-    let total: u64 = int.widen(pool.mesh_out.quad_count)
-    let mut any_glass = false
-    for q in 0u64 .. total {
-        if quad8_is_glass(list.word_le(pool.mesh_out.quad8_bytes, q * QUAD8_BYTES + 4u64)) {
-            any_glass = true
-            break
-        }
-    }
-    let patches = list.len(pool.patch_words) / 3u64
-    if !any_glass && patches == 0u64 {
-        return false
-    }
-    list.clear(mut pool.split_q8)
-    list.clear(mut pool.split_q4)
-    let src_begin = pool.mesh_out.face_begin
-    let src_count = pool.mesh_out.face_count
-    pool.mesh_out.face_aabb_min = [32u8; 18]
-    pool.mesh_out.face_aabb_max = [0u8; 18]
-    for d in 0u64 .. 6u64 {
-        let begin: u32 = int.truncate(list.len(pool.split_q8) / 2u64)
-        let fb: u64 = int.widen(src_begin[d])
-        let fc: u64 = int.widen(src_count[d])
-        for q in fb .. fb + fc {
-            let w0: u32 = list.word_le(pool.mesh_out.quad8_bytes, q * QUAD8_BYTES)
-            let w1: u32 = list.word_le(pool.mesh_out.quad8_bytes, q * QUAD8_BYTES + 4u64)
-            if quad8_is_glass(w1) && list.len(pool.glass_scratch) + 2u64 <= list.capacity(
-                pool.glass_scratch) {
-                assert(list.push_within(mut pool.glass_scratch, w0))
-                assert(list.push_within(mut pool.glass_scratch, w1))
-                continue
-            }
-            // Glass past the per-chunk store capacity stays in the opaque stream.
-            let q4: u32 = if stage_quad4 {
-                list.word_le(pool.mesh_out.quad4_bytes, q * QUAD4_BYTES)
-            } else {
-                0u32
-            }
-            push_split_quad(mut pool, w0, w1, q4, stage_quad4, d)
-        }
-        for p in 0u64 .. patches {
-            let w0 = pool.patch_words[p * 3u64]
-            if (int.widen((w0 >> 25u32) & 7u32) : u64) == d {
-                push_split_quad(mut pool, w0, pool.patch_words[p * 3u64 + 1u64],
-                    pool.patch_words[p * 3u64 + 2u64], stage_quad4, d)
-            }
-        }
-        pool.mesh_out.face_begin[d] = begin
-        pool.mesh_out.face_count[d] = int.truncate(list.len(pool.split_q8) / 2u64) - begin
-    }
-    pool.mesh_out.quad_count = int.truncate(list.len(pool.split_q8) / 2u64)
-    true
-}
-
 // Meshes `coord` with `hirsel.ai/voxel`'s binary greedy mesher (`Quad8` + optional `Quad4`)
 // strictly inside `bound bytes 0`, retires any prior pages into the 3-frame retire ring,
 // allocates fresh 4 KiB pages from the O(1) free-stack, syncs the client L0 occupancy mirror,
@@ -873,13 +653,12 @@ fn pool_mesh_chunk_core(
         return false
     }
     voxel.mesh_world_chunk(w, coord, mats, emit_quad4, mut pool.mesher_scratch, mut pool.mesh_out)
-    let meshed_quads64: u64 = int.widen(pool.mesh_out.quad_count)
-    let stage_quad4 = emit_quad4 && list.len(pool.mesh_out.quad4_bytes) == meshed_quads64 *
-        QUAD4_BYTES
-    collect_glass_patches(mut pool, w, coord, mats)
-    let split = split_glass_stream(mut pool, stage_quad4)
-    let total_quads = pool.mesh_out.quad_count
+    let total_quads = pool.mesh_out.opaque_pass.quad_count
     let total_quads64: u64 = int.widen(total_quads)
+    let stage_quad4 = emit_quad4 && list.len(pool.mesh_out.opaque_pass.quad4_bytes) ==
+        total_quads64 * QUAD4_BYTES
+    let glass_quads: u64 = int.widen(pool.mesh_out.transparent_pass.quad_count)
+    assert(glass_quads <= GLASS_QUADS_PER_CHUNK)
     let pages_needed = (total_quads64 + QUADS_PER_PAGE - 1u64) / QUADS_PER_PAGE
     if pages_needed > MAX_PAGES_PER_CHUNK || pages_needed > (int.widen(pool.free_top) : u64) {
         pool.out_of_pages_count += 1u64
@@ -900,12 +679,9 @@ fn pool_mesh_chunk_core(
         let word_start = list.len(pool.upload_words)
         for qi in 0u64 .. chunk_q {
             let q = q_cursor + qi
-            let (w0, w1) = if split {
-                (pool.split_q8[2u64 * q], pool.split_q8[2u64 * q + 1u64])
-            } else {
-                ((list.word_le(pool.mesh_out.quad8_bytes, q * QUAD8_BYTES) : u32), (list.word_le(
-                    pool.mesh_out.quad8_bytes, q * QUAD8_BYTES + 4u64) : u32))
-            }
+            let (w0, w1) = ((list.word_le(pool.mesh_out.opaque_pass.quad8_bytes, q *
+                QUAD8_BYTES) : u32), (list.word_le(pool.mesh_out.opaque_pass.quad8_bytes, q *
+                QUAD8_BYTES + 4u64) : u32))
             assert(list.push_within(mut pool.upload_words, w0))
             assert(list.push_within(mut pool.upload_words, w1))
         }
@@ -917,11 +693,7 @@ fn pool_mesh_chunk_core(
             let q4_start = list.len(pool.quad4_words)
             for qi in 0u64 .. chunk_q {
                 let q = q_cursor + qi
-                let q4: u32 = if split {
-                    pool.split_q4[q]
-                } else {
-                    list.word_le(pool.mesh_out.quad4_bytes, q * QUAD4_BYTES)
-                }
+                let q4: u32 = list.word_le(pool.mesh_out.opaque_pass.quad4_bytes, q * QUAD4_BYTES)
                 assert(list.push_within(mut pool.quad4_words, q4))
             }
             assert(list.push_within(mut pool.quad4_spans, PageUploadSpan(page_id: pid,
@@ -941,12 +713,15 @@ fn pool_mesh_chunk_core(
     } else {
         0u32
     }, page_count: int.truncate(pages_needed), pages: new_pages,
-        face_begin: pool.mesh_out.face_begin, face_count: pool.mesh_out.face_count,
-        face_aabb_min: pool.mesh_out.face_aabb_min, face_aabb_max: pool.mesh_out.face_aabb_max,
-        remesh_rev: revision, glass_count: int.truncate(list.len(pool.glass_scratch) / 2u64))
+        face_begin: pool.mesh_out.opaque_pass.face_begin,
+        face_count: pool.mesh_out.opaque_pass.face_count,
+        face_aabb_min: pool.mesh_out.opaque_pass.face_aabb_min,
+        face_aabb_max: pool.mesh_out.opaque_pass.face_aabb_max, remesh_rev: revision,
+        glass_count: int.truncate(glass_quads))
     let glass_base = slot_idx * GLASS_QUADS_PER_CHUNK * 2u64
-    for i in 0u64 .. list.len(pool.glass_scratch) {
-        pool.glass_words[glass_base + i] = pool.glass_scratch[i]
+    for i in 0u64 .. glass_quads * 2u64 {
+        pool.glass_words[glass_base + i] = (list.word_le(pool.mesh_out.transparent_pass.quad8_bytes,
+            i * 4u64) : u32)
     }
     pool_sync_chunk_l0(mut pool, w, coord, slot_idx)
     pool.total_remeshes += 1u64

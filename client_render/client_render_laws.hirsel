@@ -704,12 +704,12 @@ fn law_3_determinism_and_hgfx_abi_byte_layout_pin() -> Result[(), String] {
     let _ = voxel.world_set_voxel(mut w_uv, 6i32, 4i32, 4i32, conquest_map.MAT_CONCRETE)
     let mats_uv = voxel.material_table_new(8u8, 256u16)
     let mut scratch_uv = voxel.mesher_scratch_new()
-    let mut out_uv = voxel.mesh_output_new(64u64)
+    let mut out_uv = voxel.mesh_output_new(64u64, 0u64)
     voxel.mesh_world_chunk(w_uv, c0, mats_uv, false, mut scratch_uv, mut out_uv)
     let mut saw_pos_y = false
     let mut saw_neg_y = false
-    for qi in 0u64 .. int.widen(out_uv.quad_count) {
-        let w0: u32 = list.word_le(out_uv.quad8_bytes, qi * QUAD8_BYTES)
+    for qi in 0u64 .. int.widen(out_uv.opaque_pass.quad_count) {
+        let w0: u32 = list.word_le(out_uv.opaque_pass.quad8_bytes, qi * QUAD8_BYTES)
         let dir = (w0 >> 25u32) & 7u32
         let qw = ((w0 >> 15u32) & 31u32) + 1u32
         let qh = ((w0 >> 20u32) & 31u32) + 1u32
@@ -979,4 +979,92 @@ fn law_confirmed_edge_carve_remeshes_the_unchanged_neighbor() -> Result[(), Stri
     require(pool_mesh_chunk(mut reference, replica.map.world, neighbor, replica.map.mats, false) &&
         pool.chunks[slot].face_count == reference.chunks[slot].face_count,
         "the adjacent seam mesh must agree with the confirmed-world remesh")
+}
+
+// Ties the `voxel.Transparent` cull class to the shader split Ramshoot relies on: glass faces land
+// only in the transparent pass, an opaque face that touches glass stays in the opaque pass, two
+// glass cells hide their shared face, and the same rules hold across a chunk seam (one pane layer,
+// no duplicated or missing interface). The page pool must keep glass out of the opaque pages.
+fn pass_quad_at(pass: voxel.MeshPass, dir: u32, x: u32, y: u32, z: u32) -> Option[u32] {
+    for qi in 0u64 .. int.widen(pass.quad_count) {
+        let w0: u32 = list.word_le(pass.quad8_bytes, qi * QUAD8_BYTES)
+        if ((w0 >> 25u32) & 7u32) == dir && (w0 & 31u32) == x && ((w0 >> 5u32) & 31u32) == y &&
+            ((w0 >> 10u32) & 31u32) == z {
+            return Some(w0)
+        }
+    }
+    None
+}
+
+fn pass_material_count(pass: voxel.MeshPass, mat: u32) -> u32 {
+    let mut n: u32 = 0u32
+    for qi in 0u64 .. int.widen(pass.quad_count) {
+        let w1: u32 = list.word_le(pass.quad8_bytes, qi * QUAD8_BYTES + 4u64)
+        if ((w1 >> 8u32) & 0xFFFu32) == mat {
+            n += 1u32
+        }
+    }
+    n
+}
+
+@test
+fn law_glass_transparent_pass_holds_adjacency_and_seams() -> Result[(), String] {
+    let mats = conquest_map.conquest_material_table()
+    let glass_mat: u32 = int.widen(conquest_map.MAT_GLASS)
+    let mut scratch = voxel.mesher_scratch_new()
+    let mut out = voxel.mesh_output_new(1024u64, 64u64)
+    // A three-cell glass run between two concrete cells: glass shows one outer shell, the concrete
+    // faces that look through it stay in the opaque pass.
+    let mut w = voxel.world_new()
+    let _ = voxel.world_fill_box(mut w, voxel.VoxelCoord(x: 3i32, y: 4i32, z: 4i32),
+        voxel.VoxelCoord(x: 4i32, y: 5i32, z: 5i32), conquest_map.MAT_CONCRETE)
+    let _ = voxel.world_fill_box(mut w, voxel.VoxelCoord(x: 7i32, y: 4i32, z: 4i32),
+        voxel.VoxelCoord(x: 8i32, y: 5i32, z: 5i32), conquest_map.MAT_CONCRETE)
+    let _ = voxel.world_fill_box(mut w, voxel.VoxelCoord(x: 4i32, y: 4i32, z: 4i32),
+        voxel.VoxelCoord(x: 7i32, y: 5i32, z: 5i32), conquest_map.MAT_GLASS)
+    let c0 = voxel.ChunkCoord(x: 0i32, y: 0i32, z: 0i32)
+    voxel.mesh_world_chunk(w, c0, mats, false, mut scratch, mut out)
+    let top = pass_quad_at(out.transparent_pass, 0u32, 4u32, 4u32, 4u32)
+    require(option.is_some(top) && out.transparent_pass.quad_count == 4u32 && ((option.unwrap(
+        top) >> 15u32) & 31u32) == 2u32,
+        "adjacent glass must mesh one outer shell without internal or wall-facing faces")?
+    require(option.is_none(pass_quad_at(out.transparent_pass, 2u32, 4u32, 4u32, 4u32)) &&
+        option.is_none(pass_quad_at(out.transparent_pass, 3u32, 4u32, 4u32, 4u32)),
+        "glass must not emit a face against a concrete cell")?
+    require(option.is_some(pass_quad_at(out.opaque_pass, 2u32, 3u32, 4u32, 4u32)) && option.is_some(
+        pass_quad_at(out.opaque_pass, 3u32, 7u32, 4u32, 4u32)) && pass_material_count(
+        out.opaque_pass, glass_mat) == 0u32,
+        "the opaque pass must keep the faces that look through glass and no glass quads")?
+    require(pass_material_count(out.transparent_pass, glass_mat) == out.transparent_pass.quad_count,
+        "every transparent-pass quad must be glass")?
+    // One glass cell on each side of the x=32 seam hides only the shared interface.
+    let mut seam = voxel.world_new()
+    let _ = voxel.world_fill_box(mut seam, voxel.VoxelCoord(x: 31i32, y: 4i32, z: 4i32),
+        voxel.VoxelCoord(x: 33i32, y: 5i32, z: 5i32), conquest_map.MAT_GLASS)
+    let left = voxel.ChunkCoord(x: 0i32, y: 0i32, z: 0i32)
+    let right = voxel.ChunkCoord(x: 1i32, y: 0i32, z: 0i32)
+    voxel.mesh_world_chunk(seam, left, mats, false, mut scratch, mut out)
+    require(out.transparent_pass.quad_count == 5u32 && out.opaque_pass.quad_count == 0u32 &&
+        option.is_none(pass_quad_at(out.transparent_pass, 2u32, 31u32, 4u32, 4u32)) &&
+        option.is_some(pass_quad_at(out.transparent_pass, 3u32, 31u32, 4u32, 4u32)),
+        "glass across the seam must hide the shared interface in the west chunk")?
+    voxel.mesh_world_chunk(seam, right, mats, false, mut scratch, mut out)
+    require(out.transparent_pass.quad_count == 5u32 && out.opaque_pass.quad_count == 0u32 &&
+        option.is_none(pass_quad_at(out.transparent_pass, 3u32, 0u32, 4u32, 4u32)) &&
+        option.is_some(pass_quad_at(out.transparent_pass, 2u32, 0u32, 4u32, 4u32)),
+        "glass across the seam must hide the shared interface in the east chunk")?
+    let mut pool = new_chunk_page_pool(DEFAULT_PAGE_CAPACITY, MAX_CHUNKS_TRACKED)
+    require(pool_mesh_chunk(mut pool, seam, left, mats, false) && pool_mesh_chunk(mut pool, seam,
+        right, mats, false), "the seam glass chunks must mesh into the page pool")?
+    let Some(ls) = voxel.world_chunk_slot(seam, left) else {
+        return Error("west seam chunk must be resident")
+    }
+    let Some(rs) = voxel.world_chunk_slot(seam, right) else {
+        return Error("east seam chunk must be resident")
+    }
+    require(pool.chunks[ls].glass_count == 5u32 && pool.chunks[rs].glass_count == 5u32 &&
+        pool.chunks[ls].quad_count == 0u32 && pool.chunks[rs].quad_count == 0u32 && list.len(
+        pool.upload_words) == 0u64,
+        "the page pool must keep glass out of the opaque pages and store five quads per chunk")?
+    Ok(())
 }
