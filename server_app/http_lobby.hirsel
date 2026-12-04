@@ -223,6 +223,45 @@ fn lobby_transaction(mut tx: store.Tx, input: LobbyTransaction) -> Result[LobbyR
     }
 }
 
+type LobbyCheck {
+    tables: LobbyTables,
+    op: LobbyOp,
+    match_id: u64,
+    now_ms: u64,
+}
+
+// Authorizes a squad mint or deploy before it may take a seat, so a stranger naming a member can
+// neither spend that member's seats nor replace the hold behind their ticket.
+fn lobby_authorize(mut tx: store.Tx, input: LobbyCheck) -> Result[(), fleet_control.SquadError] {
+    let h = view input.tables.squads
+    match input.op {
+        Mint(squad_id, player, token, ..) => {
+            if squad_id == 0u64 {
+                return Ok(())
+            }
+            let (rec, _) = fleet_control.authorize_member(tx, h, fleet_control.MemberAccess(
+                squad_id: squad_id, player_id: clone(player), token: clone(token)))?
+            if rec.assigned_match != Some(input.match_id) {
+                return Error(NotDeployed)
+            }
+            Ok(())
+        },
+        Edit(ref, player, token, Deploy(target, _)) => {
+            if target != input.match_id {
+                return Error(NotFound)
+            }
+            let rec = fleet_control.squad_by_ref(tx, h, ref, input.now_ms)?
+            let _ = fleet_control.authorize_member(tx, h, fleet_control.MemberAccess(
+                squad_id: rec.squad_id, player_id: clone(player), token: clone(token)))?
+            if player != rec.leader_id {
+                return Error(NotLeader)
+            }
+            Ok(())
+        },
+        _ => Ok(()),
+    }
+}
+
 // One GCRA bucket per client IP: `ready_ms` is when the bucket is full again.
 type RateSource {
     ip: Ip,
@@ -327,8 +366,8 @@ fn serve_lobby(take job: LobbyJob) waits {
         }
         let due_ms = now + squad_idle_ms
         let issued_ms = host.wall_ms(clock)
-        // A mint first takes a seat hold from the match, so its ticket can only admit into that
-        // seat. A transaction that then fails hands the hold back.
+        // A mint is authorized, then takes a seat hold from the match, so its ticket can only
+        // admit into that seat. A transaction that then fails hands the hold back.
         let step = if !admitted {
             Answered(Ok(RateLimited))
         } else if !needs_match {
@@ -336,16 +375,29 @@ fn serve_lobby(take job: LobbyJob) waits {
         } else if !admit_source(mut mint_sources, MINT_RATE, source, now, true) {
             Answered(Ok(RateLimited))
         } else {
-            let anonymous = match op {
-                Mint(0u64, ..) => Some(source),
-                _ => None,
+            let check = LobbyCheck(tables: store.copy_env(tables), op: clone(op),
+                match_id: match_id, now_ms: issued_ms)
+            let authorized: Result[(), fleet_control.SquadError] = match store.run(mut store_db,
+                Some(10000000u64), take check, lobby_authorize) {
+                Ok(Committed(_)) => Ok(()),
+                Ok(Aborted(aborted)) => Error(clone(aborted.value)),
+                _ => Error(Storage),
             }
-            match reserve_seat(seats, clock, anonymous, seat_claim(op, source), issued_ms +
-                fleet_control.DIRECTORY_TICKET_TTL_MS) {
-                Some(Held(held)) => Seated(held.epoch, held.reservation),
-                Some(SeatsFull) => Answered(Error(SquadFull)),
-                Some(SourceHoldsFull) => Answered(Ok(RateLimited)),
-                None => Answered(Error(Storage)),
+            match authorized {
+                Error(error) => Answered(Error(error)),
+                Ok(()) => {
+                    let anonymous = match op {
+                        Mint(0u64, ..) => Some(source),
+                        _ => None,
+                    }
+                    match reserve_seat(seats, clock, anonymous, seat_claim(op, source), issued_ms +
+                        fleet_control.DIRECTORY_TICKET_TTL_MS) {
+                        Some(Held(held)) => Seated(held.epoch, held.reservation),
+                        Some(SeatsFull) => Answered(Error(SquadFull)),
+                        Some(SourceHoldsFull) => Answered(Ok(RateLimited)),
+                        None => Answered(Error(Storage)),
+                    }
+                },
             }
         }
         let answer: Result[LobbyReply, fleet_control.SquadError] = match take step {

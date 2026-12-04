@@ -30,11 +30,19 @@ pub type SeatReserve: send {
 
 pub type SeatRequest: send = Reserve(SeatReserve) | Release(u64)
 
+// Reservations one join keeps on its hold. Every mint signs a new reservation; the join's
+// recent tickets all name its one seat, so a retry never voids a ticket still in flight.
+const HOLD_RESERVATIONS: u64 = 4u64
+
 type SeatHold {
-    reservation: u64,
+    // Newest last; zero is empty.
+    reservations: Inline[u64, 4],
     claim: u64,
     source: Option[Ip],
     expires_ms: u64,
+    // The seated slot this claim already holds. A reconnect takes that seat over at admission, so
+    // its hold needs no second seat while the old connection is still seated.
+    rejoins: Option[u16],
 }
 
 type SeatBook {
@@ -51,44 +59,111 @@ fn prune_holds(mut book: SeatBook, now_ms: u64) noalloc {
     let mut i = 0u64
     while i < list.len(book.holds) {
         if book.holds[i].expires_ms <= now_ms {
-            let last = list.len(book.holds) - 1u64
-            book.holds[i] = book.holds[last]
-            list.truncate(mut book.holds, last)
+            remove_hold(mut book, i)
             continue
         }
         i += 1u64
     }
 }
 
+fn names(hold: SeatHold, reservation: u64) -> bool noalloc {
+    for i in 0u64 .. HOLD_RESERVATIONS {
+        if hold.reservations[i] == reservation {
+            return true
+        }
+    }
+    false
+}
+
 fn find_hold(book: SeatBook, reservation: u64, now_ms: u64) -> Option[u64] noalloc {
+    if reservation == 0u64 {
+        return None
+    }
     for i in 0u64 .. list.len(book.holds) {
-        if book.holds[i].reservation == reservation && book.holds[i].expires_ms > now_ms {
+        if names(book.holds[i], reservation) && book.holds[i].expires_ms > now_ms {
             return Some(i)
         }
     }
     None
 }
 
-fn drop_hold(mut book: SeatBook, reservation: u64) noalloc {
+fn remove_hold(mut book: SeatBook, i: u64) noalloc {
+    let last = list.len(book.holds) - 1u64
+    book.holds[i] = book.holds[last]
+    list.truncate(mut book.holds, last)
+}
+
+// Admission turns the whole hold into the seat, so no other ticket of that join admits.
+fn take_hold(mut book: SeatBook, reservation: u64) noalloc {
     for i in 0u64 .. list.len(book.holds) {
-        if book.holds[i].reservation == reservation {
-            let last = list.len(book.holds) - 1u64
-            book.holds[i] = book.holds[last]
-            list.truncate(mut book.holds, last)
+        if reservation != 0u64 && names(book.holds[i], reservation) {
+            remove_hold(mut book, i)
             return
         }
     }
 }
 
-fn drop_claim(mut book: SeatBook, claim: u64) noalloc {
+// A failed mint hands back only its own reservation. The hold goes with its last one.
+fn release_reservation(mut book: SeatBook, reservation: u64) noalloc {
+    for i in 0u64 .. list.len(book.holds) {
+        if reservation == 0u64 || !names(book.holds[i], reservation) {
+            continue
+        }
+        let mut live = false
+        for j in 0u64 .. HOLD_RESERVATIONS {
+            if book.holds[i].reservations[j] == reservation {
+                book.holds[i].reservations[j] = 0u64
+            }
+            live = live || book.holds[i].reservations[j] != 0u64
+        }
+        if !live {
+            remove_hold(mut book, i)
+        }
+        return
+    }
+}
+
+fn claim_hold(book: SeatBook, claim: u64) -> Option[u64] noalloc {
+    if claim == 0u64 {
+        return None
+    }
     for i in 0u64 .. list.len(book.holds) {
         if book.holds[i].claim == claim {
-            let last = list.len(book.holds) - 1u64
-            book.holds[i] = book.holds[last]
-            list.truncate(mut book.holds, last)
-            return
+            return Some(i)
         }
     }
+    None
+}
+
+// The seated human whose join this claim names.
+fn seated_claim(srv: MatchServer, claim: u64) -> Option[u16] noalloc {
+    if claim == 0u64 {
+        return None
+    }
+    for slot in 0u64 .. SERVER_MAX_PLAYERS {
+        if srv.peers[slot].active && srv.peer_claim[slot] == claim {
+            return Some(int.truncate(slot))
+        }
+    }
+    None
+}
+
+fn hold_counts(srv: MatchServer, hold: SeatHold) -> bool noalloc {
+    let Some(old) = hold.rejoins else {
+        return true
+    }
+    let slot: u64 = int.widen(old)
+    !(srv.peers[slot].active && srv.peer_claim[slot] == hold.claim)
+}
+
+fn counted_holds(srv: MatchServer, book: SeatBook) -> u16 noalloc {
+    let mut n = 0u16
+    for hold in book.holds {
+        if hold_counts(srv, hold) {
+            n += 1u16
+        }
+    }
+    n
 }
 
 fn source_holds(book: SeatBook, source: Option[Ip]) -> u16 noalloc {
@@ -116,10 +191,11 @@ fn population_ceiling(srv: MatchServer) -> u16 noalloc {
     }
 }
 
-// Unexpired holds not yet turned into seats.
+// Unexpired holds that will need a seat of their own. A reconnect's hold does not while its old
+// connection is still seated.
 pub fn held_seats(srv: MatchServer) -> u16 noalloc {
     match srv.seats {
-        Some(book) => int.truncate(list.len(book.holds)),
+        Some(book) => counted_holds(srv, book),
         None => 0u16,
     }
 }
@@ -147,40 +223,68 @@ pub fn enable_seats(mut srv: MatchServer, policy: SeatPolicy) -> Result[(), NetE
     Ok(())
 }
 
-// Answers queued seat requests. A hold lasts until its ticket expires; one source may hold no
-// more seats than it may occupy.
+// Answers queued seat requests. A hold lasts until its newest ticket expires; one source may hold
+// no more seats than it may occupy. A request for a claim that already holds a seat adds a new
+// reservation to that same hold, so a retried mint neither voids the ticket it retried nor takes a
+// second seat. Lapsed holds go on every drain, so an abandoned hold stops counting without
+// waiting for another request.
 pub fn serve_seat_requests(mut srv: MatchServer, inbox: Receiver[SeatRequest], now_ms: u64) {
+    let Some(take taken) = replace(mut srv.seats, None) else {
+        return
+    }
+    let mut book = take taken
+    prune_holds(mut book, now_ms)
     for _ in 0u64 .. SEAT_REQUESTS_PER_DRAIN {
         let Ok(take request) = channel.try_receive(inbox) else {
-            return
+            break
         }
-        let Some(take taken) = replace(mut srv.seats, None) else {
-            return
-        }
-        let mut book = take taken
-        prune_holds(mut book, now_ms)
         match take request {
-            Release(reservation) => drop_hold(mut book, reservation),
+            Release(reservation) => release_reservation(mut book, reservation),
             Reserve(take reserve) => {
-                if reserve.claim != 0u64 {
-                    drop_claim(mut book, reserve.claim)
-                }
-                let humans = srv.active_players - srv.bot_count
-                let grant = if humans + int.truncate(list.len(book.holds)) >= book.policy.humans {
-                    SeatsFull
-                } else if source_holds(book, reserve.source) >= srv.max_slots_per_source {
-                    SourceHoldsFull
-                } else {
-                    book.next_reservation += 1u64
-                    list.push(mut book.holds, SeatHold(reservation: book.next_reservation,
-                        claim: reserve.claim, source: reserve.source,
-                        expires_ms: reserve.expires_ms))
-                    Held(SeatHeld(match_id: srv.match_id, epoch: srv.match_epoch,
-                        reservation: book.next_reservation))
-                }
+                let grant = reserve_hold(srv, mut book, reserve)
                 let _ = channel.try_send(reserve.reply, take grant)
             },
         }
-        srv.seats = Some(take book)
     }
+    srv.seats = Some(take book)
+}
+
+fn reserve_hold(srv: MatchServer, mut book: SeatBook, reserve: SeatReserve) -> SeatGrant {
+    if let Some(i) = claim_hold(book, reserve.claim) {
+        book.next_reservation += 1u64
+        for j in 1u64 .. HOLD_RESERVATIONS {
+            book.holds[i].reservations[j - 1u64] = book.holds[i].reservations[j]
+        }
+        book.holds[i].reservations[HOLD_RESERVATIONS - 1u64] = book.next_reservation
+        book.holds[i].expires_ms = order.max(book.holds[i].expires_ms, reserve.expires_ms)
+        return Held(SeatHeld(match_id: srv.match_id, epoch: srv.match_epoch,
+            reservation: book.next_reservation))
+    }
+    let rejoins = seated_claim(srv, reserve.claim)
+    let humans = srv.active_players - srv.bot_count
+    if option.is_none(rejoins) && humans + counted_holds(srv, book) >= book.policy.humans {
+        return SeatsFull
+    }
+    if source_holds(book, reserve.source) >= srv.max_slots_per_source {
+        return SourceHoldsFull
+    }
+    book.next_reservation += 1u64
+    let mut reservations: Inline[u64, 4] = [0u64; 4]
+    reservations[HOLD_RESERVATIONS - 1u64] = book.next_reservation
+    list.push(mut book.holds, SeatHold(reservations: reservations, claim: reserve.claim,
+        source: reserve.source, expires_ms: reserve.expires_ms, rejoins: rejoins))
+    Held(SeatHeld(match_id: srv.match_id, epoch: srv.match_epoch,
+        reservation: book.next_reservation))
+}
+
+// The hold a ticket's reservation names, as its claim and the seat it takes over. None when this
+// match set no such seat aside.
+pub fn seat_hold(srv: MatchServer, reservation: u64, now_ms: u64) -> Option[(u64, Option[u16])] {
+    let Some(book) = srv.seats else {
+        return None
+    }
+    let Some(i) = find_hold(book, reservation, now_ms) else {
+        return None
+    }
+    Some((book.holds[i].claim, book.holds[i].rejoins))
 }

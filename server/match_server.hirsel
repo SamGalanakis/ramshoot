@@ -173,6 +173,7 @@ pub type MatchServer {
     max_slots_per_source: u16,
     seats: Option[SeatBook],
     peer_reservation: Inline[u64, 254],
+    peer_claim: Inline[u64, 254],
     spent_tickets: List[SpentTicket],
     ticket_clock_ms: u64,
     server_nonce_seq: u64,
@@ -454,6 +455,7 @@ pub fn new_match_server(
         max_slots_per_source: cfg.max_slots_per_source,
         seats: None,
         peer_reservation: [0u64; 254],
+        peer_claim: [0u64; 254],
         spent_tickets: list.with_capacity(SERVER_SPENT_TICKET_CAPACITY),
         ticket_clock_ms: 0u64,
         server_nonce_seq: cfg.cookie_k1,
@@ -1020,19 +1022,26 @@ fn handle_connect_req(mut srv: MatchServer, peer: Addr, now_ns: u64, now_ms: u64
         send_connect_reject(mut srv, peer, req.client_nonce, REJECT_MATCH_FULL)
         return
     }
+    // A hosted match admits only into a seat it set aside for this ticket. A reconnect's hold
+    // takes over the seat its claim still occupies.
+    let reservation = req.ticket.context.reservation
+    let mut seat_claim = 0u64
+    if option.is_some(srv.seats) {
+        let Some((claim, rejoins)) = seat_hold(srv, reservation, srv.ticket_clock_ms) else {
+            srv.stats.tickets_rejected += 1u64
+            send_connect_reject(mut srv, peer, req.client_nonce, REJECT_INVALID_TICKET)
+            return
+        }
+        seat_claim = claim
+        if let Some(old) = rejoins {
+            let old_slot: u64 = int.widen(old)
+            if srv.peers[old_slot].active && srv.peer_claim[old_slot] == claim {
+                release_peer(mut srv, old_slot)
+            }
+        }
+    }
     if source_slots(srv, peer.ip) >= srv.max_slots_per_source {
         send_connect_reject(mut srv, peer, req.client_nonce, REJECT_SOURCE_FULL)
-        return
-    }
-    // A hosted match admits only into a seat it set aside for this ticket.
-    let reservation = req.ticket.context.reservation
-    let unheld = match srv.seats {
-        Some(book) => option.is_none(find_hold(book, reservation, srv.ticket_clock_ms)),
-        None => false,
-    }
-    if unheld {
-        srv.stats.tickets_rejected += 1u64
-        send_connect_reject(mut srv, peer, req.client_nonce, REJECT_INVALID_TICKET)
         return
     }
     let mut team = choose_admission_team(srv, req.desired_team, None)
@@ -1109,10 +1118,11 @@ fn handle_connect_req(mut srv: MatchServer, peer: Addr, now_ns: u64, now_ms: u64
     }
     if let Some(take held) = replace(mut srv.seats, None) {
         let mut book = take held
-        drop_hold(mut book, reservation)
+        take_hold(mut book, reservation)
         srv.seats = Some(take book)
     }
     srv.peer_reservation[slot] = reservation
+    srv.peer_claim[slot] = seat_claim
     if let Some(sid) = lobby_squad {
         srv.lobby_squad_map[sid] = lobby_id
         srv.lobby_players[slot] = clone(req.ticket.player_id)
@@ -1324,6 +1334,7 @@ fn release_peer(mut srv: MatchServer, slot: u64) waits {
     }
     srv.lobby_players[slot] = ""
     srv.peer_reservation[slot] = 0u64
+    srv.peer_claim[slot] = 0u64
     srv.peers[slot].active = false
     srv.peer_admission[slot] = None
     srv.peer_loadout[slot] = None
