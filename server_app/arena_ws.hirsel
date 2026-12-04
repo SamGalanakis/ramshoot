@@ -37,15 +37,13 @@ const ARENA_HIT_SPACING_NS: u64 = 83333334u64
 
 const ARENA_ROCKET_WINDOW_NS: u64 = 3u64 * ARENA_SECOND_NS
 
-type ArenaHandshake: shareable + send {
-    epoch: u64,
-    room: Option[(String, Ip)],
+type ArenaReservation: shareable + send {
+    ip: Ip,
+    code: String,
 }
 
-type ArenaReservation: send {
-    ip: Ip,
-    epoch: u64,
-    handshake: Latest[ArenaHandshake],
+type ArenaHandshake: shareable + send {
+    reservation: Option[Arc[ArenaReservation]],
 }
 
 type ArenaPose: send {
@@ -119,7 +117,7 @@ type ArenaRoom: send {
 
 type ArenaHub {
     rooms: List[Option[ArenaRoom]],
-    reservations: List[ArenaReservation],
+    reservations: List[Arc[ArenaReservation]],
     serial: u64,
 }
 
@@ -131,16 +129,14 @@ fn arena_hub() -> ArenaHub {
     ArenaHub(rooms: take rooms, reservations: list.with_capacity(ARENA_CONNECTIONS), serial: 0u64)
 }
 
-fn arena_reservation_live(reservation: ArenaReservation) -> bool noalloc {
-    let active = latest.read(reservation.handshake)
-    active.epoch == reservation.epoch && option.is_some(active.room)
-}
-
-fn arena_reserve(mut hub: ArenaHub, take pending: ArenaReservation, reply: Sender[bool]) {
+fn arena_reserve(mut hub: ArenaHub, take pending: Arc[ArenaReservation], reply: Sender[bool]) {
     let mut i = 0u64
     let mut from_ip = 0u64
     while i < list.len(hub.reservations) {
-        if !arena_reservation_live(hub.reservations[i]) {
+        // The handshake and promoted socket each hold a share for their lifetime.
+        // Once the hub is the sole owner, the reservation can be reused.
+        if option.is_some(arc.with_unique(mut hub.reservations[i], scoped fn(
+            mut _r: ArenaReservation) {})) {
             let last = option.unwrap(list.pop(mut hub.reservations))
             if i < list.len(hub.reservations) {
                 hub.reservations[i] = take last
@@ -768,8 +764,8 @@ type ArenaSummary: shareable + send {
 }
 
 type ArenaRequest: send =
-    ArenaJoin(Arc[String], Ip, Sender[Arc[Bytes]], Sender[Result[ArenaSeat, String]])
-    | ArenaReserve(ArenaReservation, Sender[bool])
+    ArenaJoin(Arc[ArenaReservation], Sender[Arc[Bytes]], Sender[Result[ArenaSeat, String]])
+    | ArenaReserve(Arc[ArenaReservation], Sender[bool])
     | ArenaCommand(ArenaSeat, ArenaInput)
     | ArenaLeave(ArenaSeat)
 
@@ -920,8 +916,9 @@ fn arena_serve(take job: ArenaJob) waits {
         }
         match channel.receive_until(job.requests, deadline) {
             Ok(ArenaReserve(take pending, reply)) => arena_reserve(mut hub, take pending, reply),
-            Ok(ArenaJoin(code, ip, take out, reply)) => {
-                arena_admit(mut hub, code, ip, take out, reply, host.mono_ns(job.clock))
+            Ok(ArenaJoin(reservation, take out, reply)) => {
+                arena_admit(mut hub, reservation.code, reservation.ip, take out, reply,
+                    host.mono_ns(job.clock))
                 arena_publish(hub, job)
             },
             Ok(ArenaLeave(seat)) => {
@@ -956,8 +953,7 @@ fn start_arena(clk: Clock, tasks: Tasks, activity: Sender[()]) -> (ArenaService,
 }
 
 type ArenaSession: send {
-    code: Arc[String],
-    ip: Ip,
+    reservation: Arc[ArenaReservation],
     inbox: Sender[ArenaRequest],
 }
 
@@ -1130,7 +1126,7 @@ fn arena_socket(take opening: std.upgrade.Taken, take session: ArenaSession) wai
     let (reply, answer): (Sender[Result[ArenaSeat, String]], Receiver[Result[ArenaSeat, String]]) =
         channel.new(1u64)
     let sent = channel.try_send(session.inbox,
-        ArenaJoin(arc.share(session.code), session.ip, take tx, take reply))
+        ArenaJoin(arc.share(session.reservation), take tx, take reply))
     let admitted: Result[ArenaSeat, String] = if let Ok(()) = sent {
         match channel.receive_until(answer, At(clk, host.mono_ns(clk) + ARENA_SECOND_NS)) {
             Ok(take result) => take result,

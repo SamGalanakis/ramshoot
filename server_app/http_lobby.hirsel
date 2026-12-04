@@ -13,10 +13,6 @@ const MINT_INTERVAL_MS: u64 = 2000u64
 // every entry is still draining, a mint from a new IP is refused as rate limited.
 const MINT_SOURCES_MAX: u64 = 4096u64
 
-// Fly's edge proxy connects to the machine from this private range and sets Fly-Client-IP to the
-// address it accepted the request from. From any other peer the header is client-controlled.
-const FLY_PROXY_PREFIX: String = "172.16.0.0/12"
-
 type MemberEdit: send =
     Ready(bool)
     | Loadout(u8, u8, Option[bool])
@@ -568,29 +564,16 @@ fn append_squad(mut out: String, rec: fleet_control.SquadRecord, token: Option[B
     string.push(mut out, "}")
 }
 
-// The address mints are counted against: Fly-Client-IP when Fly's proxy is the peer, else the peer.
-fn client_ip(req: std.http.Request) -> Ip {
-    let peer = net.unmap_v4(std.http.peer_ip(req))
-    let Some(proxy) = net.parse_prefix(FLY_PROXY_PREFIX) else {
-        fail("FLY_PROXY_PREFIX is not a prefix")
-    }
-    if net.contains(proxy, peer) {
-        if let Some(raw) = std.http.field(req, b"fly-client-ip") {
-            if let Some(ip) = net.parse_canonical_ip(raw) {
-                return net.unmap_v4(ip)
-            }
-        }
-    }
-    peer
-}
-
 fn send_lobby_op(req: std.http.Request, state: StatusState, take op: LobbyOp, take token: Option[
     Bytes], since: Option[u64]) -> Result[std.http.Outcome, std.http.HandlerError] waits {
     let (take tx, take rx): (Sender[Result[LobbyReply, fleet_control.SquadError]], Receiver[Result[
         LobbyReply, fleet_control.SquadError]]) = channel.new(1u64)
+    let Some(source) = status_client_ip(req, state.trust_fly_client_ip) else {
+        return json_reply(400u16, "{\"error\":\"invalid_client_ip\"}")
+    }
     let live = latest.read(state.snapshot)
     if let Error(_) = channel.try_send(state.lobby, LobbyCall(op: take op, can_join: live.humans <
-        254u16, source: client_ip(req), reply: take tx)) {
+        254u16, source: source, reply: take tx)) {
         return lobby_error(Storage)
     }
     let Ok(take response) = channel.receive_until(rx,

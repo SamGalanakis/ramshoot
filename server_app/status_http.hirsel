@@ -26,7 +26,7 @@ type StatusState: send {
     arena: ArenaService,
     arena_handshake: Latest[ArenaHandshake],
     arena_origin: std.http_origin.OriginPolicy,
-    trust_fly_client_ip: bool,
+    trust_fly_client_ip: fn(Ip) -> bool,
     clock: Clock,
     random: Random,
 }
@@ -206,12 +206,10 @@ fn arena_upgrade_route(req: std.http.Request, _scratch: Region, mut _body: std.h
         let Some(ip) = status_client_ip(req, state.trust_fly_client_ip) else {
             return json_reply(400u16, "{\"error\":\"invalid_client_ip\"}")
         }
-        let epoch = latest.read(state.arena_handshake).epoch + 1u64
         let (reply, answer): (Sender[bool], Receiver[bool]) = channel.new(1u64)
-        let reservation = ArenaReservation(ip: ip, epoch: epoch,
-            handshake: latest.handle(state.arena_handshake))
-        latest.publish(state.arena_handshake, arc.new(ArenaHandshake(epoch: epoch, room: Some((
-            take room, ip)))))
+        let reservation = arc.new(ArenaReservation(ip: ip, code: take room))
+        latest.publish(state.arena_handshake,
+            arc.new(ArenaHandshake(reservation: Some(arc.share(reservation)))))
         if let Ok(()) = channel.try_send(state.arena.inbox,
             ArenaReserve(take reservation, take reply)) {
             match channel.receive_until(answer, At(state.clock, host.mono_ns(state.clock) +
@@ -226,12 +224,20 @@ fn arena_upgrade_route(req: std.http.Request, _scratch: Region, mut _body: std.h
     Ok(take outcome)
 }
 
-fn status_client_ip(req: std.http.Request, fly: bool) -> Option[Ip] {
-    let peer = std.http.peer_ip(req)
-    if !fly {
-        return Some(peer)
+fn direct_peer(_ip: Ip) -> bool noalloc {
+    false
+}
+
+fn fly_proxy_peer(ip: Ip) -> bool noalloc {
+    if let Loopback = net.class(ip) {
+        return false
     }
-    if let Loopback = net.class(peer) {
+    true
+}
+
+fn status_client_ip(req: std.http.Request, fly: fn(Ip) -> bool) -> Option[Ip] {
+    let peer = net.unmap_v4(std.http.peer_ip(req))
+    if !fly(peer) {
         return Some(peer)
     }
     // Fly's IPv4-only listener is unreachable from the IPv6 private network.
@@ -244,7 +250,7 @@ fn status_client_ip(req: std.http.Request, fly: bool) -> Option[Ip] {
         return None
     }
     match std.net.parse_ip(text) {
-        Ok(ip) => Some(ip),
+        Ok(ip) => Some(net.unmap_v4(ip)),
         Error(_) => None,
     }
 }
@@ -259,12 +265,11 @@ fn status_request_done(state: StatusState, end: std.http.RequestEnd) {
 }
 
 fn arena_room_needs_retirement(handshake: Latest[ArenaHandshake]) -> bool noalloc {
-    option.is_some(latest.read(handshake).room)
+    option.is_some(latest.read(handshake).reservation)
 }
 
 fn arena_room_retire(take handshake: Latest[ArenaHandshake]) {
-    let epoch = latest.read(handshake).epoch
-    latest.publish(handshake, arc.new(ArenaHandshake(epoch: epoch, room: None)))
+    latest.publish(handshake, arc.new(ArenaHandshake(reservation: None)))
 }
 
 fn serve_status(take job: StatusJob) waits {
@@ -283,7 +288,7 @@ fn serve_status(take job: StatusJob) waits {
     cfg.body_inline = LOBBY_BODY_MAX
     let plan: scoped[view] fn() -> std.http.ConnectionPlan[StatusState, Latest[ArenaHandshake]] =
         fn() -> std.http.ConnectionPlan[StatusState, Latest[ArenaHandshake]] {
-        let handshake = latest.new(arc.new(ArenaHandshake(epoch: 0u64, room: None)))
+        let handshake = latest.new(arc.new(ArenaHandshake(reservation: None)))
         let connection = StatusState(snapshot: latest.handle(state.snapshot),
             identity: arc.share(state.identity), activity: channel.sender(state.activity),
             lobby: channel.sender(state.lobby), arena: ArenaService(
@@ -300,10 +305,10 @@ fn serve_status(take job: StatusJob) waits {
             return None
         }
         let context = latest.read(handshake)
-        let Some((code, ip)) = view context.room else {
+        let Some(reservation) = view context.reservation else {
             return None
         }
-        Some(std.upgrade.Session(state: ArenaSession(code: arc.new(string.from(code)), ip: ip,
+        Some(std.upgrade.Session(state: ArenaSession(reservation: arc.share(reservation),
             inbox: channel.sender(state.arena.inbox)), run: arena_socket))
     }
     if let Error(_) = std.http.serve_with_connection_plan(take listeners, clock, tasks, errors,
@@ -314,8 +319,8 @@ fn serve_status(take job: StatusJob) waits {
 }
 
 fn start_status_http(network: Net, clk: Clock, rnd: Random, tasks: Tasks, err: Stderr, addr: Addr,
-    opts: Options, take endpoint: String, initial: server.MatchStatus, key: Bytes) -> Result[
-    StatusHttp, String] waits {
+    opts: Options, take endpoint: String, initial: server.MatchStatus, key: Bytes,
+    trust_fly_client_ip: fn(Ip) -> bool) -> Result[StatusHttp, String] waits {
     let mut builder: std.router.Builder[StatusState] = std.router.builder()
     result.unwrap(std.router.add(mut builder, "GET", "/readyz", std.router.raw(ready_route)))
     result.unwrap(std.router.add(mut builder, "GET", "/healthz", std.router.raw(health_route)))
@@ -354,10 +359,9 @@ fn start_status_http(network: Net, clk: Clock, rnd: Random, tasks: Tasks, err: S
         std.http_origin.origin_policy(["https://ramshoot.hirsel.ai"], false))
     let state = StatusState(snapshot: latest.handle(snapshot), identity: take identity,
         activity: take activity_tx, lobby: take calls, arena: take arena,
-        arena_handshake: latest.new(arc.new(ArenaHandshake(epoch: 0u64, room: None))),
-        arena_origin: take arena_origin, trust_fly_client_ip: opts.public_endpoint == Some(
-        "ramshoot.hirsel.ai:27015") && opts.udp_ipv4 != "" && addr.ip == V4(0u8, 0u8, 0u8, 0u8),
-        clock: clk, random: rnd)
+        arena_handshake: latest.new(arc.new(ArenaHandshake(reservation: None))),
+        arena_origin: take arena_origin, trust_fly_client_ip: trust_fly_client_ip, clock: clk,
+        random: rnd)
     let job = task.spawn(tasks, bytes 201326592u64, StatusJob(listener: take listener, clock: clk,
         tasks: tasks, errors: err, routes: take routes, state: take state), serve_status)
     Ok(StatusHttp(addr: local_addr, snapshot: take snapshot, activity: take activity_rx,
