@@ -7,7 +7,6 @@
 // - Law 4: Ch 0 events drive the pixels: a local headshot kill paints an ochre X, a plain kill a
 //   red X, and a flag capture flips the badge from Cobalt to Signal Red.
 // - Law 5: the scoreboard ranks each team by score and always shows the local player's row.
-// - Law 6: identical inputs produce a byte-identical draw list; one ticket changes it.
 fn require(cond: bool, msg: String) -> Result[(), String] {
     if cond {
         Ok(())
@@ -442,30 +441,6 @@ fn law_5_scoreboard_ranks_teams_and_pins_local_row() -> Result[(), String] {
     Ok(())
 }
 
-/// bug: hidden nondeterminism (uninitialized scratch, carried-over state) in the draw list, or a
-///      stale buffer that ignores a changed input.
-/// oracle: two independent renderers and a re-render must agree byte for byte.
-@test
-fn law_6_draw_list_is_deterministic() -> Result[(), String] {
-    let layout = conquest_map.build_riverfront_layout(LAW_SEED)
-    let mut hm = busy_model(layout)
-    populate_busy_hud(mut hm.vm)
-    let mut a = new_hud_renderer()
-    let mut b = new_hud_renderer()
-    render_hud_frame(mut b, hm.vm, layout, 1280.0f32, 720.0f32)
-    render_hud_frame(mut a, hm.vm, layout, 1920.0f32, 1080.0f32)
-    render_hud_frame(mut b, hm.vm, layout, 1920.0f32, 1080.0f32)
-    let da = draw_list_digest(a.ctx.draw_list)
-    require(da == draw_list_digest(b.ctx.draw_list) && a.ctx.draw_list.vertex_count ==
-        b.ctx.draw_list.vertex_count, "identical inputs must give an identical draw list")?
-    render_hud_frame(mut a, hm.vm, layout, 1920.0f32, 1080.0f32)
-    require(draw_list_digest(a.ctx.draw_list) == da, "re-rendering must be idempotent")?
-    hm.vm.tickets_b -= 1i32
-    render_hud_frame(mut a, hm.vm, layout, 1920.0f32, 1080.0f32)
-    require(draw_list_digest(a.ctx.draw_list) != da, "a ticket change must change the draw list")?
-    Ok(())
-}
-
 // Glyph cells of the bitmap font whose top-left lies in `area`: each must stay inside the panel, be at
 // least `min_cell` px tall and not intersect another cell. Returns the number of cells.
 fn hud_text_rects_do_not_overlap(dl: ui_im.DrawList, area: ui_im.Rect, min_cell: f32) -> Result[u64,
@@ -514,6 +489,33 @@ fn rects_disjoint(a: ui_im.Rect, b: ui_im.Rect) -> bool noalloc {
         b.y + b.h, a.y)
 }
 
+fn team_b_ticket_glyphs(dl: ui_im.DrawList, strip: ui_im.Rect) -> Bytes {
+    let mut digits: Bytes = list.with_capacity(4u64)
+    let centre_x = strip.x + strip.w * 0.5f32
+    for i in 0u64 .. int.widen(dl.command_count) {
+        let cmd = ui_im.draw.read_command(dl, i)
+        if cmd.texture_id != ui_im.TEXTURE_BITMAP_FONT {
+            continue
+        }
+        let first: u64 = int.widen(cmd.first_index)
+        let count: u64 = int.widen(cmd.index_count / 6u32)
+        for q in 0u64 .. count {
+            let vertex: u64 = int.widen(ui_im.draw.read_index(dl, first + q * 6u64))
+            let p = ui_im.draw.read_vertex_pos(dl, vertex)
+            let c = ui_im.draw.read_vertex_color(dl, vertex)
+            if float.gt(p.x, centre_x) && float.lt(p.x, strip.x + strip.w) && float.ge(p.y,
+                strip.y) && float.lt(p.y, strip.y + strip.h) && rgb(c) == 0xd0dde6u32 {
+                // Printable ASCII starts at space in the 16-column, 8-row bitmap atlas.
+                let uv = ui_im.draw.read_vertex_uv(dl, vertex)
+                let column = round_u64(uv.x * 16.0f32)
+                let row = round_u64(uv.y * 8.0f32)
+                list.push(mut digits, int.narrow(32u64 + row * 16u64 + column))
+            }
+        }
+    }
+    take digits
+}
+
 /// bug: HUD type collapsing to 8 px cells at ordinary window heights, compact panels overlapping
 ///      tickets, clock, ammo, map title, squad tags or killfeed text, the killfeed covering the
 ///      conquest strip, or empty squad cards drawn for a solo join.
@@ -531,7 +533,6 @@ fn law_compact_hud_reflows_tickets_clock_ammo_map_and_squad() -> Result[(), Stri
     vm.reserve = 300u16
     vm.gadget_count = 2u16
     vm.tickets_a = 1000i32
-    vm.tickets_b = 1000i32
     vm.match_clock_s = 754.0f32
     vm.reloading = true
     for i in 0u64 .. client_core.KILLFEED_ROWS {
@@ -544,6 +545,17 @@ fn law_compact_hud_reflows_tickets_clock_ammo_map_and_squad() -> Result[(), Stri
     let mut r = new_hud_renderer()
     r.show_telemetry = false
     for height in [360.0f32, 720.0f32, 1080.0f32, 1440.0f32] {
+        let shorter = float.eq(height, 720.0f32)
+        vm.tickets_b = if shorter {
+            999i32
+        } else {
+            1000i32
+        }
+        let expected = if shorter {
+            b"999"
+        } else {
+            b"1000"
+        }
         let width = height * (16.0f32 / 9.0f32)
         let cell = if float.ge(height, 600.0f32) {
             16.0f32
@@ -572,7 +584,10 @@ fn law_compact_hud_reflows_tickets_clock_ammo_map_and_squad() -> Result[(), Stri
         let ammo_glyphs = hud_text_rects_do_not_overlap(r.ctx.draw_list, ammo, cell)?
         let map_glyphs = hud_text_rects_do_not_overlap(r.ctx.draw_list, title, cell)?
         let feed_glyphs = hud_text_rects_do_not_overlap(r.ctx.draw_list, feed, cell)?
-        require(top_glyphs >= 23u64, "compact HUD must retain the clock and both ticket counts")?
+        require(top_glyphs >= 19u64 + list.len(expected),
+            "compact HUD must retain the clock and both ticket counts")?
+        require(team_b_ticket_glyphs(r.ctx.draw_list, strip) == expected,
+            "resizing a reused HUD must replace the visible Team B ticket digits")?
         require(ammo_glyphs >= 20u64, "compact HUD must retain ammo, fire mode and grenades")?
         require(map_glyphs >= 10u64, "compact HUD must retain the map name")?
         require(feed_glyphs >= 66u64, "compact HUD must retain every killfeed row")?

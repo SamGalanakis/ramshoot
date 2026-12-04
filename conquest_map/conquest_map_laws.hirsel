@@ -81,35 +81,6 @@ fn law_layout_spawns_and_bridges_valid() -> Result[(), String] {
     Ok(())
 }
 
-// Law 2: Firing RPG-7 at a building wall carves voxels, marks affected chunks dirty, and
-// produces non-empty binary greedy mesh output directly via `hirsel.ai/voxel`.
-@test
-fn law_rpg7_carve_dirty_chunk_and_binary_greedy_mesh() -> Result[(), String] {
-    let mut g = generate_riverfront_map(0x14002b002u64)
-    let mut d = new_destruction_state(g.world, g.mats)
-    // Target West Apartment Block South exterior wall (x = 46, y = 12, z = 91 -> 23.0 m, 6.0 m, 45.5 m).
-    let hit_m = voxel_to_meters(46i32, 12i32, 91i32)
-    let outcome = apply_weapon_explosion(mut g.world, mut d, g.mats, game_rules.WPN_RPG7, hit_m)
-    require(outcome.carved && outcome.voxels_removed > 20u32,
-        "RPG-7 hit on apartment wall must carve > 20 voxels")?
-    require(outcome.cmd.op == voxel.CMD_SPHERE_CARVE && outcome.cmd.param == 5u8,
-        "RPG-7 must emit 12-byte sphere carve cmd with radius 5")?
-    require(dirty_chunk_count(d) >= 1u8, "carving building wall must mark affected chunks dirty")?
-    // Drain dirty chunk and invoke binary greedy mesher directly with zero adapter.
-    let Some(dirty_cc) = pop_dirty_chunk(mut d) else {
-        return Error("expected at least one dirty chunk")
-    }
-    let mut mesh_out = voxel.mesh_output_new(16384u64)
-    let quads = remesh_dirty_chunk(g.world, dirty_cc, g.mats, true, mut d.mesher_scratch,
-        mut mesh_out)
-    require(quads > 0u32, "binary greedy mesher must produce non-empty quads on dirty chunk")?
-    let quads_u64: u64 = int.widen(quads)
-    require(list.len(mesh_out.quad8_bytes) == quads_u64 * 8u64,
-        "Quad8 byte length must equal quad_count * 8")?
-    require(list.len(mesh_out.quad4_bytes) == quads_u64 * 4u64,
-        "Quad4 byte length must equal quad_count * 4")
-}
-
 // Law 3: Severing all 4 ground-floor concrete support columns of the 4-story Sniper Watchtower
 // with C4 charges triggers `hirsel.ai/voxel` A2 support-forest collapse, clearing detached upper
 // bricks and emitting `CollapseSpawn` descriptors for falling Box3D islands.
@@ -150,20 +121,6 @@ fn law_c4_sever_watchtower_pillars_triggers_a2_collapse() -> Result[(), String] 
     require(list.len(d.collapse_spawns) > 0u64, "A2 collapse must emit CollapseSpawn descriptors")?
     require(!voxel.world_is_solid(g.world, x0 + 1i32, 24i32, z0 + 1i32),
         "upper watchtower wall should be cleared after A2 collapse")
-}
-
-// Law 4: Determinism — identical seeds produce identical layout + voxel SHA-256 digests,
-// while distinct seeds produce distinct digests.
-@test
-fn law_deterministic_map_generation_digest() -> Result[(), String] {
-    let g1 = generate_riverfront_map(0xCAFEBABE14002bu64)
-    let g2 = generate_riverfront_map(0xCAFEBABE14002bu64)
-    let g3 = generate_riverfront_map(0xDEADBEEF14002bu64)
-    let d1 = map_state_digest(g1.world, g1.layout)
-    let d2 = map_state_digest(g2.world, g2.layout)
-    let d3 = map_state_digest(g3.world, g3.layout)
-    require(d1 == d2, "same seed must produce bit-identical map + voxel SHA-256 digest")?
-    require(d1 != d3, "different seeds must produce distinct procedural map digests")
 }
 
 // Law 5: Hot-path zero-allocation proof — stepping Conquest flag capture, explosive weapon

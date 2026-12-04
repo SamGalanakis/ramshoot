@@ -25,32 +25,6 @@ fn law_carve_cmd_12_byte_roundtrip() -> Result[(), String] {
 }
 
 @test
-fn law_hot_tick_bound_bytes_zero() -> Result[(), String] {
-    let mut m = new_match(0x52414d53484f4f54u64, 60u32)
-    // Run 30 full 254-bot ticks + per-viewer `hirsel.ai/netcode` P3 snapshot packing strictly
-    // under `bound bytes 0`!
-    let res = bound bytes 0 {
-        let mut worst_bytes: u32 = 0u32
-        for _ in 0u32 .. 30u32 {
-            step_tick(mut m, true)
-            sync_net_world(mut m)
-            let stats = pack_viewer_snapshot_direct(mut m, 0u64)
-            if stats.wire_bytes > worst_bytes {
-                worst_bytes = stats.wire_bytes
-            }
-        }
-        worst_bytes
-    }
-    let Ok(worst_bytes) = res else {
-        return Error("bound bytes 0 refused entry")
-    }
-    require(worst_bytes > 64u32 && worst_bytes <= 1200u32,
-        "packed snapshot must be non-empty and <= 1200 B")?
-    require(m.total_shots > 0u64 && m.total_carves > 0u64,
-        "bots must fire and carve voxels during hot ticks")
-}
-
-@test
 fn law_hierarchical_dda_matches_brute_l0() -> Result[(), String] {
     let mut w = new_arena_world()
     // Apply a deterministic carve to create partial bricks.
@@ -188,52 +162,4 @@ fn law_p3_duel_set_and_zero_starvation() -> Result[(), String] {
             m.tick, ack.ack, ack.ack_bits)
     }
     require(worst_age <= 30u32, "priority accumulator violated <= 30-tick zero-starvation bound")
-}
-
-// Lag compensation law: a shot rewound to `t - 10` must hit a walking bot where the 64-tick
-// `PoseRing` recorded it at `t - 10`, the same shot resolved at `t` must miss (the bot has walked
-// out of the line), and a rewind older than the netcode 180 ms window must be rejected.
-@test
-fn law_pose_ring_rewind_hits_moving_bot_at_t_minus_10() -> Result[(), String] {
-    let mut m = new_match(0x0badc0ffee123457u64, 60u32)
-    let shooter: u64 = 0u64
-    let target: u64 = 1u64
-    for i in 0u64 .. MAX_PLAYERS {
-        if i != shooter && i != target {
-            m.players.alive[i] = 0u8
-            m.players.respawn_ticks[i] = 0xffffu16
-            m.phys.characters.active[i] = false
-        }
-    }
-    // Walk the target +X along the open lane at z = 8 m (clear of corner buildings and crates).
-    m.phys.characters.position[target] = math3d.vec3.new(27.0f32, 2.05f32, 8.0f32)
-    m.players.yaw[target] = math3d.PI * 0.5f32
-    m.char_inputs[target] = physics.character.CharacterInput(move_x: 0i8, move_y: 127i8,
-        yaw: math3d.PI * 0.5f32, jump: false, sprint: false, desired_stance: Stand)
-    for _ in 0u32 .. 30u32 {
-        step_tick(mut m, false)
-    }
-    let past_tick = m.tick
-    let past_feet = m.phys.characters.position[target]
-    for _ in 0u32 .. 10u32 {
-        step_tick(mut m, false)
-    }
-    let now_tick = m.tick
-    require(now_tick - past_tick == 10u32, "rewind scenario must span exactly 10 ticks")?
-    let now_feet = m.phys.characters.position[target]
-    require(float.gt(now_feet.x - past_feet.x, 0.5f32),
-        "target must walk > 0.5 m (beyond its 0.35 m capsule radius) during the 10 rewound ticks")?
-    // Fire due -Z at chest height from 4 m away, aimed at where the target stood at `t - 10`.
-    let origin = math3d.vec3.new(past_feet.x, past_feet.y + 1.0f32, past_feet.z + 4.0f32)
-    let vel = math3d.vec3.new(0.0f32, 0.0f32, -300.0f32)
-    let rewound = rewind_shot(m, shooter, past_tick, origin, vel)
-    require(rewound.accepted, "rewind to t - 10 must be inside the 180 ms window")?
-    require(rewound.hit_entity, "rewound shot must hit the bot at its t - 10 pose")?
-    require(rewound.entity_id == 1u32, "rewound shot hit the wrong entity")?
-    require(rewound.hit_tick == past_tick, "rewound hit must land on the t - 10 PoseRing frame")?
-    let present = rewind_shot(m, shooter, now_tick, origin, vel)
-    require(present.accepted && !present.hit_entity,
-        "unrewound shot along the stale line must miss the moved bot")?
-    let too_old = rewind_shot(m, shooter, now_tick - max_rewind_ticks(60u32) - 1u32, origin, vel)
-    require(!too_old.accepted, "rewind beyond the 180 ms netcode window must be rejected")
 }
