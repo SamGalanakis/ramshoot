@@ -161,30 +161,183 @@ fn q8_ticks(q8: u16) -> f32 noalloc {
     f / 256.0f32
 }
 
-fn newest_sample(buf: netcode.predict.RemoteInterpBuffer) -> netcode.types.NetEntityState noalloc {
-    let cur: u64 = int.widen(buf.cursor)
-    buf.states[(cur + 7u64) & 7u64]
+// The two ring samples around one render time. Every field of a drawn pose comes from this one
+// bracket: continuous fields interpolate at `alpha`, discrete fields come from `lo`. Outside the
+// ring's span both ends are the same held sample, so the whole pose holds together.
+pub type PoseBracket {
+    lo: netcode.types.NetEntityState,
+    hi: netcode.types.NetEntityState,
+    lo_tick: u32,
+    hi_tick: u32,
+    alpha: f32,
+    base_tick: u32,
+    frac: u8,
+}
+
+// Brackets `buf` at `server_est_tick` minus its interpolation delay by server tick, never by
+// arrival order, so a reordered or duplicated packet cannot pair a position with another tick's
+// rotation.
+// Netcode gap: `netcode.predict.sample_remote_entity` returns only the position and
+// `newest_sample` used arrival order (`predict.hirsel:539`, `:505`).
+pub fn remote_bracket(buf: netcode.predict.RemoteInterpBuffer, server_est_tick: f64) -> Option[
+    PoseBracket] noalloc {
+    if buf.count == 0u8 {
+        return None
+    }
+    let d_q8: f64 = float.from_int(buf.interp_delay_q8)
+    let render_t = float.max(0.0, server_est_tick - d_q8 / 256.0)
+    let n: u64 = int.widen(buf.count)
+    let mut has_lo = false
+    let mut lo_i: u64 = 0u64
+    let mut lo_t: u32 = 0u32
+    let mut has_hi = false
+    let mut hi_i: u64 = 0u64
+    let mut hi_t: u32 = 0u32
+    for i in 0u64 .. n {
+        if !buf.valid[i] {
+            continue
+        }
+        let t = buf.ticks[i]
+        let tf: f64 = float.from_int(t)
+        if float.le(tf, render_t) && (!has_lo || t > lo_t) {
+            has_lo = true
+            lo_t = t
+            lo_i = i
+        }
+        if float.ge(tf, render_t) && (!has_hi || t < hi_t) {
+            has_hi = true
+            hi_t = t
+            hi_i = i
+        }
+    }
+    if !has_lo && !has_hi {
+        return None
+    }
+    let floor_t = float.floor(render_t)
+    // Hirsel gap: `float.to_int` infers no target from the annotated `match` result.
+    let base_r: Result[u32, FloatError] = float.to_int(floor_t)
+    let base_tick: u32 = match base_r {
+        Ok(v) => v,
+        Error(_) => 0u32,
+    }
+    let frac_r: Result[u8, FloatError] = float.to_int(float.clamp(float.round((render_t - floor_t) *
+        255.0), 0.0, 255.0))
+    let frac: u8 = match frac_r {
+        Ok(v) => v,
+        Error(_) => 0u8,
+    }
+    if !has_lo {
+        lo_i = hi_i
+        lo_t = hi_t
+    } else if !has_hi {
+        hi_i = lo_i
+        hi_t = lo_t
+    }
+    let alpha: f32 = if hi_t > lo_t {
+        let lo_f: f64 = float.from_int(lo_t)
+        let span: f64 = float.from_int(hi_t - lo_t)
+        float.narrow(float.clamp((render_t - lo_f) / span, 0.0, 1.0))
+    } else {
+        0.0f32
+    }
+    Some(PoseBracket(lo: buf.states[lo_i], hi: buf.states[hi_i], lo_tick: lo_t, hi_tick: hi_t,
+        alpha: alpha, base_tick: base_tick, frac: frac))
+}
+
+fn lerp_mm(a: i32, b: i32, t: f32) -> f32 noalloc {
+    let fa: f32 = float.from_int(a)
+    let fb: f32 = float.from_int(b)
+    (fa + (fb - fa) * t) * 0.001f32
+}
+
+fn lerp_cms(a: i16, b: i16, t: f32) -> f32 noalloc {
+    let fa: f32 = float.from_int(a)
+    let fb: f32 = float.from_int(b)
+    (fa + (fb - fa) * t) * 0.01f32
+}
+
+fn wrap_pi(a: f32) -> f32 noalloc {
+    a - math3d.TAU * float.round(a / math3d.TAU)
+}
+
+// The sample a ring holds for exactly `tick`, if any.
+pub fn remote_sample_at_tick(buf: netcode.predict.RemoteInterpBuffer, tick: u32) -> Option[
+    netcode.types.NetEntityState] noalloc {
+    let n: u64 = int.widen(buf.count)
+    for i in 0u64 .. n {
+        if buf.valid[i] && buf.ticks[i] == tick {
+            return Some(buf.states[i])
+        }
+    }
+    None
+}
+
+// Shortest-arc angle interpolation.
+fn lerp_angle(a: f32, b: f32, t: f32) -> f32 noalloc {
+    wrap_pi(a + wrap_pi(b - a) * t)
+}
+
+fn lerp_yaw_q16(a: u16, b: u16, t: f32) -> u16 noalloc {
+    let a32: i32 = int.widen(a)
+    let b32: i32 = int.widen(b)
+    let mut step = b32 - a32
+    if step > 32767i32 {
+        step -= 65536i32
+    } else if step < -32768i32 {
+        step += 65536i32
+    }
+    let fs: f32 = float.from_int(step)
+    let d_r: Result[i32, FloatError] = float.to_int(float.round(fs * t))
+    let d: i32 = match d_r {
+        Ok(v) => v,
+        Error(_) => 0i32,
+    }
+    int.truncate((a32 + d) & 65535i32)
+}
+
+fn lerp_i16(a: i16, b: i16, t: f32) -> i16 noalloc {
+    let fa: f32 = float.from_int(a)
+    let fb: f32 = float.from_int(b)
+    let r: Result[i16, FloatError] = float.to_int(float.round(fa + (fb - fa) * t))
+    match r {
+        Ok(v) => v,
+        Error(_) => a,
+    }
+}
+
+// Body rotation and the four spare bits (a vehicle's occupied seats) at the bracket fraction.
+pub fn bracket_body_rotation(b: PoseBracket) -> (math3d.Quat, u8) noalloc {
+    let (q0, bits) = server.unpack_body_rotation(b.lo.yaw_pitch, b.lo.event_seq_type)
+    let (q1, _) = server.unpack_body_rotation(b.hi.yaw_pitch, b.hi.event_seq_type)
+    (math3d.quat.nlerp(q0, q1, b.alpha), bits)
+}
+
+pub fn bracket_position(b: PoseBracket) -> math3d.Vec3 noalloc {
+    math3d.Vec3(x: lerp_mm(b.lo.pos_x_mm, b.hi.pos_x_mm, b.alpha),
+        y: lerp_mm(b.lo.pos_y_mm, b.hi.pos_y_mm, b.alpha),
+        z: lerp_mm(b.lo.pos_z_mm, b.hi.pos_z_mm, b.alpha))
 }
 
 // Renders one soldier entity ring at `server_est_tick`, or None if it has no samples.
 pub fn interp_render_entity(entity_id: u16, buf: netcode.predict.RemoteInterpBuffer,
     server_est_tick: f64) -> Option[RemoteRender] {
-    let Some((x, y, z, base_tick, frac)) = netcode.predict.sample_remote_entity(buf,
-        server_est_tick) else {
+    let Some(b) = remote_bracket(buf, server_est_tick) else {
         return None
     }
-    let st = newest_sample(buf)
-    let (yaw, pitch) = netcode.types.unpack_yaw_pitch(st.yaw_pitch)
+    let p = bracket_position(b)
+    let st = b.lo
+    let (yaw0, pitch0) = netcode.types.unpack_yaw_pitch(b.lo.yaw_pitch)
+    let (yaw1, pitch1) = netcode.types.unpack_yaw_pitch(b.hi.yaw_pitch)
     let (health, stance, life_state, team, class_id) = server.unpack_player_ash(
         st.anim_stance_health)
     let (fired, squad_id, bleeding, weapon_id) = server.unpack_player_event_meta(st.event_seq_type)
     Some(RemoteRender(
         entity_id: entity_id,
-        x: x,
-        y: y,
-        z: z,
-        yaw_q16: yaw,
-        pitch_q16: pitch,
+        x: p.x,
+        y: p.y,
+        z: p.z,
+        yaw_q16: lerp_yaw_q16(yaw0, yaw1, b.alpha),
+        pitch_q16: lerp_i16(pitch0, pitch1, b.alpha),
         health: health,
         stance: stance,
         life_state: life_state,
@@ -203,39 +356,37 @@ pub fn interp_render_entity(entity_id: u16, buf: netcode.predict.RemoteInterpBuf
         },
         delay_ticks: q8_ticks(buf.interp_delay_q8),
         target_delay_ticks: q8_ticks(buf.target_delay_q8),
-        base_tick: base_tick,
-        frac: frac,
+        base_tick: b.base_tick,
+        frac: b.frac,
     ))
 }
 
-// Renders one vehicle entity ring (slots `254..262`) at `server_est_tick`.
-pub fn interp_render_vehicle(slot: u8, buf: netcode.predict.RemoteInterpBuffer,
-    server_est_tick: f64) -> Option[VehicleRender] {
-    let Some((x, y, z, _, _)) = netcode.predict.sample_remote_entity(buf, server_est_tick) else {
-        return None
-    }
-    let st = newest_sample(buf)
-    let (hp, kind, team, destroyed) = server.unpack_vehicle_status(st.anim_stance_health)
-    let (rotation, occupied) = server.unpack_body_rotation(st.yaw_pitch, st.event_seq_type)
+// The whole vehicle pose of slot `slot` (entities `254..262`) from one bracket.
+pub fn vehicle_render_from_bracket(slot: u8, b: PoseBracket) -> VehicleRender noalloc {
+    let p = bracket_position(b)
+    let (hp, kind, team, destroyed) = server.unpack_vehicle_status(b.lo.anim_stance_health)
+    let (rotation, occupied) = bracket_body_rotation(b)
     let mut tyaw: f32 = 0.0f32
     let mut tpitch: f32 = 0.0f32
     let mut rotor: f32 = 0.0f32
     if kind == 1u8 {
-        let (ty, tp) = server.unpack_turret_angles(st.vehicle_seat)
-        tyaw = ty
-        tpitch = tp
+        let (ty0, tp0) = server.unpack_turret_angles(b.lo.vehicle_seat)
+        let (ty1, tp1) = server.unpack_turret_angles(b.hi.vehicle_seat)
+        tyaw = lerp_angle(ty0, ty1, b.alpha)
+        tpitch = tp0 + (tp1 - tp0) * b.alpha
     } else if kind == 2u8 {
-        rotor = server.u16_angle_to_rad(st.vehicle_seat)
+        rotor = lerp_angle(server.u16_angle_to_rad(b.lo.vehicle_seat),
+            server.u16_angle_to_rad(b.hi.vehicle_seat), b.alpha)
     }
-    Some(VehicleRender(
+    VehicleRender(
         active: true,
         destroyed: destroyed,
         slot: slot,
         kind: kind,
         team: team,
-        x: x,
-        y: y,
-        z: z,
+        x: p.x,
+        y: p.y,
+        z: p.z,
         rotation: rotation,
         turret_yaw_rad: tyaw,
         turret_pitch_rad: tpitch,
@@ -244,7 +395,27 @@ pub fn interp_render_vehicle(slot: u8, buf: netcode.predict.RemoteInterpBuffer,
         max_hp: server.vehicle_max_hp(kind),
         seats: server.vehicle_seats(kind),
         occupied_mask: occupied,
-    ))
+    )
+}
+
+// Renders one vehicle entity ring (slots `254..262`) at `server_est_tick`.
+pub fn interp_render_vehicle(slot: u8, buf: netcode.predict.RemoteInterpBuffer,
+    server_est_tick: f64) -> Option[VehicleRender] noalloc {
+    let Some(b) = remote_bracket(buf, server_est_tick) else {
+        return None
+    }
+    Some(vehicle_render_from_bracket(slot, b))
+}
+
+// The whole rubble cube pose from one bracket.
+pub fn rubble_render_from_bracket(b: PoseBracket) -> RubbleRender noalloc {
+    let p = bracket_position(b)
+    let (rotation, _) = bracket_body_rotation(b)
+    RubbleRender(live: true, x: p.x, y: p.y, z: p.z,
+        vx: lerp_cms(b.lo.vel_x_cms, b.hi.vel_x_cms, b.alpha),
+        vy: lerp_cms(b.lo.vel_y_cms, b.hi.vel_y_cms, b.alpha),
+        vz: lerp_cms(b.lo.vel_z_cms, b.hi.vel_z_cms, b.alpha),
+        material: int.truncate(b.lo.anim_stance_health), rotation: rotation)
 }
 
 // Rebuilds the compacted render view of soldiers (`0..254`) and replicated vehicles (`254..262`).
@@ -293,16 +464,8 @@ pub fn interp_render_all(mut iv: InterpView, remotes: List[netcode.predict.Remot
         if eid >= total_remotes || remotes[eid].count == 0u8 {
             continue
         }
-        let buf = remotes[eid]
-        if let Some((x, y, z, _, _)) = netcode.predict.sample_remote_entity(buf, server_est_tick) {
-            let st = newest_sample(buf)
-            let (rotation, _) = server.unpack_body_rotation(st.yaw_pitch, st.event_seq_type)
-            let vx: f32 = float.from_int(st.vel_x_cms)
-            let vy: f32 = float.from_int(st.vel_y_cms)
-            let vz: f32 = float.from_int(st.vel_z_cms)
-            iv.rubble[ri] = RubbleRender(live: true, x: x, y: y, z: z, vx: vx * 0.01f32, vy: vy *
-                0.01f32, vz: vz * 0.01f32, material: int.truncate(st.anim_stance_health),
-                rotation: rotation)
+        if let Some(b) = remote_bracket(remotes[eid], server_est_tick) {
+            iv.rubble[ri] = rubble_render_from_bracket(b)
             rubble_count += 1u8
         }
     }

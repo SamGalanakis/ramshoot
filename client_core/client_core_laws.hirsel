@@ -1082,3 +1082,95 @@ fn law_udp_challenge_connect_and_deploy_recover_from_loss(clk: Clock, network: N
     server.close_match_server(take srv)
     Ok(())
 }
+
+// A replicated vehicle sample at `tick`: `x_m` along +X over the 4 m pad, yawed `yaw_rad`.
+fn vehicle_sample(tick: u32, kind: u8, x_m: f32, yaw_rad: f32, aux_rad: f32) ->
+    netcode.types.NetEntityState {
+    let mut s = netcode.types.empty_entity_state()
+    s.pos_x_mm = round_i32(x_m * 1000.0f32)
+    s.pos_y_mm = 5686i32
+    s.pos_z_mm = 51000i32
+    let (lo, hi) = server.pack_body_rotation(math3d.quat.from_rotation_y(yaw_rad), 1u8)
+    s.yaw_pitch = lo
+    s.event_seq_type = hi
+    s.anim_stance_health = server.pack_vehicle_status(900u16, kind, 1u8, false)
+    s.vehicle_seat = if kind == 1u8 {
+        server.pack_turret_angles(aux_rad, 0.0f32)
+    } else {
+        server.rad_to_u16_angle(aux_rad)
+    }
+    let _ = tick
+    s
+}
+
+// Whether two rotations differ by at most ROT_TOL: |a . b| >= cos(ROT_TOL / 2).
+fn same_rotation(a: math3d.Quat, b: math3d.Quat) -> bool {
+    !float.lt(float.abs(a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w), ROT_DOT_MIN)
+}
+
+// Bound from the packing: each kept component rounds to 1/179, so a decoded rotation is off by
+// at most 2 * sqrt(3) * 0.5 / 179 rad (0.55 deg); positions round to 1 mm; an 8-bit turret yaw
+// spans 2 pi in 255 steps; the rotor is a u16 turn.
+const ROT_TOL: f32 = 0.0105f32
+
+const ROT_DOT_MIN: f32 = 0.99998622f32
+
+const POS_TOL: f32 = 0.0011f32
+
+const TURRET_TOL: f32 = 0.0124f32
+
+fn render_at(buf: netcode.predict.RemoteInterpBuffer, tick: f64) -> Result[VehicleRender, String] {
+    let d: f64 = float.from_int(buf.interp_delay_q8)
+    match interp_render_vehicle(0u8, buf, tick + d / 256.0) {
+        Some(v) => Ok(v),
+        None => Error("a ring with samples must render"),
+    }
+}
+
+fn require_pose(v: VehicleRender, x_m: f32, yaw_rad: f32, turret_rad: f32, what: String) -> Result[
+    (), String] {
+    require(!float.gt(float.abs(v.x - x_m), POS_TOL) && same_rotation(v.rotation,
+        math3d.quat.from_rotation_y(yaw_rad)) && !float.gt(float.abs(v.turret_yaw_rad - turret_rad),
+        TURRET_TOL), what)
+}
+
+// Law: the whole body pose (translation, orientation, turret, rotor) comes from one bracket.
+// - At an exact server tick it equals that tick's sample to wire precision.
+// - At the midpoint of a 90 deg turn over 4 m, it is 2 m and 45 deg, never position from one
+//   tick with rotation from another.
+// - Reordered arrival and a dropped middle sample leave the same pose.
+@test
+fn law_vehicle_pose_samples_one_bracket() -> Result[(), String] {
+    let turn = math3d.FRAC_PI_2
+    let mut buf = netcode.predict.empty_remote_interp_buffer()
+    netcode.predict.push_remote_sample(mut buf, 10u32,
+        vehicle_sample(10u32, 1u8, 0.0f32, 0.0f32, 0.0f32), false)
+    netcode.predict.push_remote_sample(mut buf, 14u32,
+        vehicle_sample(14u32, 1u8, 4.0f32, turn, 1.0f32), false)
+    require_pose(render_at(buf, 10.0)?, 0.0f32, 0.0f32, 0.0f32, "exact tick 10")?
+    require_pose(render_at(buf, 14.0)?, 4.0f32, turn, 1.0f32, "exact tick 14")?
+    require_pose(render_at(buf, 12.0)?, 2.0f32, turn * 0.5f32, 0.5f32, "midpoint tick 12")?
+    // Arrival order 14, 10 and tick 12 lost: the bracket is chosen by tick, not by arrival.
+    let mut late = netcode.predict.empty_remote_interp_buffer()
+    netcode.predict.push_remote_sample(mut late, 14u32,
+        vehicle_sample(14u32, 1u8, 4.0f32, turn, 1.0f32), false)
+    netcode.predict.push_remote_sample(mut late, 10u32,
+        vehicle_sample(10u32, 1u8, 0.0f32, 0.0f32, 0.0f32), false)
+    require_pose(render_at(late, 12.0)?, 2.0f32, turn * 0.5f32, 0.5f32, "reordered midpoint")?
+    require_pose(render_at(late, 14.0)?, 4.0f32, turn, 1.0f32, "reordered exact tick 14")?
+    // Past the newest sample the whole pose holds that sample.
+    require_pose(render_at(late, 17.0)?, 4.0f32, turn, 1.0f32, "held past newest")?
+    // A helicopter rotor turns through the short arc from the same bracket.
+    let mut heli = netcode.predict.empty_remote_interp_buffer()
+    netcode.predict.push_remote_sample(mut heli, 10u32,
+        vehicle_sample(10u32, 2u8, 0.0f32, 0.0f32, 6.0f32), false)
+    netcode.predict.push_remote_sample(mut heli, 14u32,
+        vehicle_sample(14u32, 2u8, 4.0f32, turn, 0.4f32), false)
+    let h = render_at(heli, 12.0)?
+    let expect_rotor = 6.0f32 + (0.4f32 + math3d.TAU - 6.0f32) * 0.5f32
+    require(!float.gt(float.abs(h.rotor_angle_rad - expect_rotor), 0.001f32) || !float.gt(
+        float.abs(h.rotor_angle_rad - (expect_rotor - math3d.TAU)), 0.001f32),
+        "rotor must take the short arc at the midpoint")?
+    require(same_rotation(h.rotation, math3d.quat.from_rotation_y(turn * 0.5f32)),
+        "rotor body orientation off at the midpoint")
+}
