@@ -80,6 +80,7 @@ type ShardEncoder {
     net: netcode.transport.NetServer,
     sealers: List[Option[packet.Sealer]],
     voice_sealed: Bytes,
+    aim_trailer: Bytes,
 }
 
 type ShardRequest: cross =
@@ -160,7 +161,8 @@ fn new_shard_encoder(hz: u32, slice: netcode.types.ViewerSlice) -> ShardEncoder 
     for _ in slice.start .. slice.end {
         list.push(mut sealers, None)
     }
-    ShardEncoder(net: take net, sealers: take sealers, voice_sealed: list.with_capacity(256u64))
+    ShardEncoder(net: take net, sealers: take sealers, voice_sealed: list.with_capacity(256u64),
+        aim_trailer: list.with_capacity(SNAPSHOT_AIM_BYTES + SHOT_LAUNCH_BYTES + SHOT_IMPACT_BYTES))
 }
 
 fn admit_to_encoder(mut encoder: ShardEncoder, id: u16, conn_id: u16, addr: Addr,
@@ -250,15 +252,18 @@ fn encode_snapshots(mut encoder: ShardEncoder, frame: SnapshotFrame, mut batch: 
             }
         }
         let mut carve_seq: Option[u32] = None
-        if let Ok((seq, len, _)) = build_dated_snapshot(mut encoder.net, cid, local, frame,
-            viewer) {
+        list.clear(mut encoder.aim_trailer)
+        append_snapshot_aim(mut encoder.aim_trailer, viewer.aim, viewer.receipt)
+        if let Ok((seq, len, _)) = netcode.transport.server_build_snapshot_plain_with_trailer(
+            mut encoder.net, cid, frame.now_ns, viewer.own, frame.kinematics, frame.visibility,
+            frame.use_fow, frame.entity_limit, list.len(encoder.aim_trailer)) {
             if len > 0u64 {
                 let Some(take key) = replace(mut encoder.sealers[local], None) else {
                     fail("active snapshot viewer lost its sealer")
                 }
                 let mut sealer = take key
-                let sealed = netcode.transport.server_seal_snapshot(mut encoder.net, mut sealer,
-                    cid, seq)
+                let sealed = netcode.transport.server_seal_snapshot_with_trailer(mut encoder.net,
+                    mut sealer, cid, seq, encoder.aim_trailer)
                 encoder.sealers[local] = Some(take sealer)
                 if let Ok(wlen) = sealed {
                     if wlen <= SERVER_MAX_DATAGRAM_BYTES {
@@ -459,36 +464,5 @@ fn close_match_shards(take workers: List[MatchShard]) waits {
         let MatchShard(requests: take requests, task: take worker, ..) = take shard
         drop(take requests)
         let _ = task.join(take worker)
-    }
-}
-
-fn build_dated_snapshot(mut net: netcode.transport.NetServer, cid: u16, local: u64,
-    frame: SnapshotFrame, viewer: ViewerFrame) -> Result[(u32, u64, u64), netcode.types.WireError] {
-    let extra = snapshot_aim_bytes(viewer.receipt)
-    let available = netcode.priority.refill_bucket(mut net.scheduler.buckets[local], frame.now_ns)
-    if available < extra + 96u64 {
-        return Ok((0u32, 0u64, 0u64))
-    }
-    // Reserve the trailer before netcode picks entities. Charge the real bytes to the same bucket.
-    net.config.max_datagram_bytes -= extra
-    let reserved: f64 = float.from_int(extra)
-    net.scheduler.buckets[local].tokens_bytes -= reserved
-    let built = netcode.transport.server_build_snapshot_plain(mut net, cid, frame.now_ns,
-        viewer.own, frame.kinematics, frame.visibility, frame.use_fow, frame.entity_limit)
-    net.config.max_datagram_bytes += extra
-    match built {
-        Ok((seq, length, count)) => {
-            if length == 0u64 {
-                net.scheduler.buckets[local].tokens_bytes += reserved
-                return Ok((seq, length, count))
-            }
-            append_snapshot_aim(mut net.scratch.plain, viewer.aim, viewer.receipt)
-            net.peers[local].bytes_sent_total += extra
-            Ok((seq, length + extra, count))
-        },
-        Error(err) => {
-            net.scheduler.buckets[local].tokens_bytes += reserved
-            Error(err)
-        },
     }
 }

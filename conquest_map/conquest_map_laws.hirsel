@@ -99,6 +99,10 @@ fn law_c4_sever_watchtower_pillars_triggers_a2_collapse() -> Result[(), String] 
     let p2 = voxel_to_meters(x0 + 2i32, 11i32, z0 + 14i32)
     let p3 = voxel_to_meters(x0 + 14i32, 11i32, z0 + 14i32)
     let o0 = apply_weapon_explosion(mut g.world, mut d, g.mats, game_rules.WPN_C4_CHARGE, p0)
+    let maintenance = step_destruction(mut g.world, mut d, 0u64)
+    require(maintenance.suspended && maintenance.work_used == 0u64 && voxel.collapse_edit_status(
+        d.solver) == voxel.EditsAllowed,
+        "watchtower maintenance must suspend without closing edit admission")?
     let o1 = apply_weapon_explosion(mut g.world, mut d, g.mats, game_rules.WPN_C4_CHARGE, p1)
     let o2 = apply_weapon_explosion(mut g.world, mut d, g.mats, game_rules.WPN_C4_CHARGE, p2)
     let o3 = apply_weapon_explosion(mut g.world, mut d, g.mats, game_rules.WPN_C4_CHARGE, p3)
@@ -269,9 +273,9 @@ fn law_collapse_resumes_inside_a_cluster_before_an_intervening_edit() -> Result[
 }
 
 fn same_collapse_spawn(a: CollapseSpawn, b: CollapseSpawn) -> bool noalloc {
-    a.cluster_id == b.cluster_id && a.material_id == b.material_id && a.approx_bricks ==
-        b.approx_bricks && float.eq(a.pos_m.x, b.pos_m.x) && float.eq(a.pos_m.y, b.pos_m.y) &&
-        float.eq(a.pos_m.z, b.pos_m.z)
+    a.cluster_occurrence == b.cluster_occurrence && a.cluster_hash == b.cluster_hash &&
+        a.material_id == b.material_id && a.approx_bricks == b.approx_bricks && float.eq(a.pos_m.x,
+        b.pos_m.x) && float.eq(a.pos_m.y, b.pos_m.y) && float.eq(a.pos_m.z, b.pos_m.z)
 }
 
 @test
@@ -294,7 +298,23 @@ fn law_adjacent_collapse_clusters_can_share_a_hash() -> Result[(), String] {
         d.total_collapse_clusters == 2u64,
         "second drain must retain the distinct cluster with the same ID")?
     let other = d.collapse_spawns[0u64]
-    require(representative.cluster_id == 0xcb2f29c5u32 && other.cluster_id ==
-        representative.cluster_id && float.eq(representative.pos_m.x, 0.75f32) && float.eq(
+    require(representative.cluster_occurrence == 1u64 && other.cluster_occurrence == 2u64 &&
+        representative.cluster_hash == 0xcb2f29c5u32 && other.cluster_hash ==
+        representative.cluster_hash && float.eq(representative.pos_m.x, 0.75f32) && float.eq(
         other.pos_m.x, 12.75f32), "each descriptor must anchor to its own cleared cell")
+}
+
+@test
+fn law_collapse_refuses_an_edit_after_occurrence_exhaustion() -> Result[(), String] {
+    let mut world = disconnected_cluster_fixture()
+    let mats = conquest_material_table()
+    let mut d = new_destruction_state(world, mats)
+    // Voxel exercises the counter limit through its private solver state. Here the caller
+    // receives that terminal status and has an edit aimed at the remaining anchor.
+    d.collapse_occurrence_exhausted = true
+    let edit = voxel.make_sphere_carve_cmd(0i16, 0i16, 0i16, 1u8, 41u16)
+    let out = apply_carve_explosion(mut world, mut d, mats, edit)
+    require(out.refused && !out.deferred && !out.carved && out.cmd == edit && d.total_explosions ==
+        0u64 && d.dirty_count == 0u8 && voxel.world_is_solid(world, 0i32, 0i32, 0i32),
+        "occurrence exhaustion must refuse the edit without changing the anchored cell")
 }

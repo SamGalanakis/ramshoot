@@ -1590,6 +1590,10 @@ fn spawn_rpg_impact_rubble(mut srv: MatchServer, hit_point: math3d.Vec3, directi
 
 fn record_explosion(mut srv: MatchServer, outcome: conquest_map.ExplosionOutcome,
     impact: ImpactRubble) {
+    if outcome.refused {
+        srv.stats.carve_admission_refusals += 1u64
+        return
+    }
     if outcome.deferred {
         if !list.push_within(mut srv.deferred_explosions,
             DeferredExplosion(cmd: outcome.cmd, impact: impact)) {
@@ -1621,7 +1625,8 @@ fn record_explosion(mut srv: MatchServer, outcome: conquest_map.ExplosionOutcome
 }
 
 fn replay_deferred_explosions(mut srv: MatchServer) {
-    if srv.destruction.collapse_suspended {
+    if !srv.destruction.collapse_occurrence_exhausted && voxel.collapse_edit_status(
+        srv.destruction.solver) == voxel.Finalizing {
         return
     }
     for i in 0u64 .. list.len(srv.deferred_explosions) {
@@ -2270,8 +2275,12 @@ fn finish_gameplay(mut srv: MatchServer, sim_now_ns: u64) -> HotTickReport {
         }
     }
     // 5. Advance structural collapse, record voxel changes and spawn Box3D rubble.
-    if srv.destruction.total_explosions > 0u64 {
-        let _ = conquest_map.step_destruction(mut srv.map.world, mut srv.destruction, 25000u64)
+    if srv.destruction.total_explosions > 0u64 && !srv.destruction.collapse_occurrence_exhausted {
+        let collapse = conquest_map.step_destruction(mut srv.map.world, mut srv.destruction,
+            25000u64)
+        if collapse.occurrence_exhausted {
+            srv.stats.carve_admission_refusals += 1u64
+        }
         let n_col = list.len(srv.destruction.out_carves)
         for ci in 0u64 .. n_col {
             let cmd = srv.destruction.out_carves[ci]
