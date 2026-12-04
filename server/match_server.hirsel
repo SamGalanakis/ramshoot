@@ -90,6 +90,7 @@ pub type ServerStats: key + send + cross {
     voip_packets_received: u64,
     voip_packets_relayed: u64,
     voip_talker_cap_drops: u64,
+    voip_rate_drops: u64,
     tank_shells_fired: u64,
     rubble_cubes_spawned: u64,
     bound_zero_refusals: u64,
@@ -112,6 +113,7 @@ pub fn empty_server_stats() -> ServerStats noalloc {
         voip_packets_received: 0u64,
         voip_packets_relayed: 0u64,
         voip_talker_cap_drops: 0u64,
+        voip_rate_drops: 0u64,
         tank_shells_fired: 0u64,
         rubble_cubes_spawned: 0u64,
         bound_zero_refusals: 0u64,
@@ -230,6 +232,8 @@ pub type MatchServer {
     ch0_aux_seq: u16,
     voip_recv_talkers: List[Inline[u16, 6]],
     voip_recv_ticks: List[Inline[u32, 6]],
+    // Per speaker: when its voice bucket is full again (GCRA theoretical arrival time).
+    voip_ready_ns: Inline[u64, 254],
     voip_tx_plain: Bytes,
     rx_buf: Bytes,
     rx_pkts: List[UdpPacket],
@@ -502,6 +506,7 @@ pub fn new_match_server(
         ch0_aux_seq: 1u16,
         voip_recv_talkers: take voip_recv_talkers,
         voip_recv_ticks: take voip_recv_ticks,
+        voip_ready_ns: [0u64; 254],
         voip_tx_plain: list.with_capacity(256u64),
         rx_buf: list.with_capacity(rx_cap),
         rx_pkts: list.with_capacity(int.widen(SERVER_UDP_SLOTS)),
@@ -835,6 +840,7 @@ fn place_admitted_player(mut srv: MatchServer, slot: u64, team_u8: u8, class_req
     reset_dated_life(mut srv, slot)
     srv.voip_recv_talkers[slot] = [game_rules.INVALID_PLAYER_ID; 6]
     srv.voip_recv_ticks[slot] = [0u32; 6]
+    srv.voip_ready_ns[slot] = 0u64
     if let Some(sid) = lobby_squad {
         assert(game_rules.squad_join(mut srv.rules.squads, mut srv.rules.combatants, slot,
             int.truncate(sid)))
@@ -1128,14 +1134,30 @@ fn voip_claim_talker_slot(mut srv: MatchServer, dst: u64, speaker_id: u16, tick:
     }
 }
 
+// One speaker's voice token bucket, as GCRA: admit while the bucket is no more than
+// VOIP_SPEAKER_BURST - 1 intervals behind.
+fn voip_speaker_admit(mut srv: MatchServer, speaker_slot: u64, now_ns: u64) -> bool noalloc {
+    let interval = 1000000000u64 / VOIP_SPEAKER_RATE_PPS
+    let ready = order.max(srv.voip_ready_ns[speaker_slot], now_ns)
+    if ready - now_ns > (VOIP_SPEAKER_BURST - 1u64) * interval {
+        return false
+    }
+    srv.voip_ready_ns[speaker_slot] = ready + interval
+    true
+}
+
 // Relays an opaque encrypted Opus VoIP payload from `speaker_slot` to eligible receivers
 // (Squad channel: same team + squad; Proximity channel: within `VOIP_PROXIMITY_RADIUS_M`)
 // while enforcing a strict 6-talker cap per receiver and never decoding audio.
-fn relay_voip_packet(mut srv: MatchServer, speaker_slot: u64) waits {
+fn relay_voip_packet(mut srv: MatchServer, speaker_slot: u64, now_ns: u64) waits {
     let Ok(raw_pkt) = decode_voip_wire(srv.open_plain) else {
         return
     }
     srv.stats.voip_packets_received += 1u64
+    if !voip_speaker_admit(mut srv, speaker_slot, now_ns) {
+        srv.stats.voip_rate_drops += 1u64
+        return
+    }
     let speaker_id: u16 = int.truncate(speaker_slot)
     let stamped = VoipWirePacket(
         seq: raw_pkt.seq,
@@ -1387,7 +1409,7 @@ fn handle_sealed_client_packet(mut srv: MatchServer, peer: Addr, now_ns: u64) wa
             if ohdr.pkt_type == netcode.types.PKT_INPUT {
                 ingest_peer_input(mut srv, slot, peer, now_ns, ohdr.pkt_seq)
             } else if ohdr.pkt_type == PKT_VOIP {
-                relay_voip_packet(mut srv, slot)
+                relay_voip_packet(mut srv, slot, now_ns)
             } else if ohdr.pkt_type == PKT_LOADOUT_REQ {
                 handle_loadout(mut srv, slot)
             }
