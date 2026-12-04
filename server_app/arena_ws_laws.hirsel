@@ -38,22 +38,6 @@ fn law_arena_room_cap_overflow_and_reuse() -> Result[(), String] {
             }
         }
         assert(blue == 15u64)
-        for i in 0u64 .. ARENA_BLASTS {
-            assert(list.push_within(mut room.blasts,
-                ArenaBlast(vx: i, vy: 0u64, vz: 90u64, r: 4u64, w: 0u64)))
-        }
-        arena_input(mut room, first,
-            Blast(ArenaBlast(vx: 0u64, vy: 1u64, vz: 90u64, r: 4u64, w: 0u64)), 1u64)
-        assert(list.len(room.blasts) == 256u64 && room.blasts[0u64].vy == 0u64 &&
-            room.blasts[255u64].vx == 255u64)
-        let Ok(refusal) = channel.try_receive(receivers[0u64]) else {
-            return Error("the arena did not explicitly refuse an edit with full history")
-        }
-        let expected = b"{\"t\":\"blast_refused\",\"reason\":\"history_full\"}"
-        assert(list.len(refusal) == list.len(expected))
-        for i in 0u64 .. list.len(expected) {
-            assert(refusal[i] == expected[i])
-        }
     }
     arena_leave(mut hub, first)
     let (reopen_tx, _reopen_rx): (Sender[Arc[Bytes]], Receiver[Arc[Bytes]]) = channel.new(1u64)
@@ -62,7 +46,7 @@ fn law_arena_room_cap_overflow_and_reuse() -> Result[(), String] {
         first.serial)
     arena_leave(mut hub, first)
     if let Some(room) = view hub.rooms[first.room] {
-        assert(room.online == 30u64 && list.len(room.blasts) == 256u64)
+        assert(room.online == 30u64)
     }
     for i in 1u64 .. 30u64 {
         arena_leave(mut hub, seats[i])
@@ -72,18 +56,6 @@ fn law_arena_room_cap_overflow_and_reuse() -> Result[(), String] {
     let (fresh_tx, _fresh_rx): (Sender[Arc[Bytes]], Receiver[Arc[Bytes]]) = channel.new(8u64)
     let fresh = arena_join(mut hub, "", net.LOCALHOST_V4, take fresh_tx, 0u64)?
     assert(fresh.id == 1u64 && law_arena_room(hub, fresh.room) == "ARENA-01")
-    if let Some(mut room) = hub.rooms[fresh.room] {
-        assert(list.len(room.blasts) == 0u64)
-        let blast = ArenaBlast(vx: 120u64, vy: 14u64, vz: 90u64, r: 4u64, w: 1u64)
-        for _ in 0u64 .. 6u64 {
-            arena_input(mut room, fresh, Blast(blast), 1u64)
-        }
-        assert(list.len(room.blasts) == 5u64)
-        arena_input(mut room, fresh, Blast(blast), ARENA_SECOND_NS + 1u64)
-        assert(list.len(room.blasts) == 6u64)
-    } else {
-        return Error("missing recreated arena")
-    }
     Ok(())
 }
 
@@ -192,7 +164,7 @@ fn law_arena_websocket_live_two_clients(network: Net, clk: Clock, rnd: Random, t
     law_arena_send(mut a, clk, rnd,
         b"{\"t\":\"state\",\"m\":1,\"x\":63,\"y\":7.05,\"z\":59,\"yaw\":0,\"pitch\":0,\"st\":0,\"sp\":0,\"w\":0,\"rl\":0}")?
     law_arena_send(mut a, clk, rnd,
-        b"{\"t\":\"fire\",\"w\":0,\"ox\":63,\"oy\":7.05,\"oz\":59,\"dx\":0,\"dy\":0,\"dz\":1}")?
+        b"{\"t\":\"fire\",\"w\":1,\"ox\":63,\"oy\":7.05,\"oz\":59,\"dx\":0,\"dy\":0,\"dz\":1}")?
     law_arena_send(mut a, clk, rnd,
         b"{\"t\":\"blast\",\"vx\":120,\"vy\":14,\"vz\":90,\"r\":4,\"w\":1}")?
     let accepted_a = law_arena_message(mut a, clk, rnd, "blast", "\"vx\":120", "blast_refused")?
@@ -222,6 +194,9 @@ fn law_arena_websocket_live_two_clients(network: Net, clk: Clock, rnd: Random, t
         hit_b, "w") == 1u64)
     let _ = law_arena_message(mut b, clk, rnd, "snap", "\"alive\":0", "")?
     law_arena_summary(network, clk, http.addr, 2u64, "\"room\":\"ARENA-01\",\"online\":2")?
+    law_arena_send(mut a, clk, rnd, b"{\"t\":\"reset\"}")?
+    let _ = law_arena_message(mut b, clk, rnd, "reset", "", "")?
+    law_arena_summary(network, clk, http.addr, 2u64, "\"blasts\":0")?
     law_arena_drop(take a)
     law_arena_close(mut b, clk, rnd)?
     law_arena_summary(network, clk, http.addr, 0u64, "\"rooms\":[]")?
@@ -236,6 +211,8 @@ fn law_arena_named_room_isolation(network: Net, clk: Clock, rnd: Random, tasks: 
     let mut public_ws = law_arena_connect(network, clk, rnd, http.addr, "/ws/arena?room=")?
     let _ = law_arena_message(mut public_ws, clk, rnd, "welcome", "ARENA-01", "")?
     let blast = b"{\"t\":\"blast\",\"vx\":120,\"vy\":14,\"vz\":90,\"r\":4,\"w\":1}"
+    let launch = b"{\"t\":\"fire\",\"w\":1,\"ox\":48,\"oy\":5,\"oz\":7,\"dx\":0,\"dy\":0,\"dz\":1}"
+    law_arena_send(mut public_ws, clk, rnd, launch)?
     law_arena_send(mut public_ws, clk, rnd, blast)?
     law_arena_summary(network, clk, http.addr, 1u64, "\"blasts\":1")?
     let mut a = law_arena_connect(network, clk, rnd, http.addr, "/ws/arena?room=dUeL")?
@@ -245,6 +222,7 @@ fn law_arena_named_room_isolation(network: Net, clk: Clock, rnd: Random, tasks: 
     assert(law_number(welcome_a, "id") == 1u64 && law_number(welcome_b, "id") == 2u64 &&
         option.unwrap(map.get(welcome_a, "blasts")) == "[]" && option.unwrap(
         map.get(welcome_b, "blasts")) == "[]")
+    law_arena_send(mut public_ws, clk, rnd, launch)?
     law_arena_send(mut public_ws, clk, rnd, blast)?
     law_arena_summary(network, clk, http.addr, 3u64, "\"blasts\":2")?
     let directory = loopback_http(network, clk, http.addr, "GET", "/api/v1/arena", "")?

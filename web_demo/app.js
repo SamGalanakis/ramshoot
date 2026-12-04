@@ -390,8 +390,8 @@ async function exhibit() {
       setDead(false);
       // The first seat keeps the original walk-through. Other seats have
       // separate starts so two capsules never occupy the same spot on entry.
-      const id = event.id;
-      const self = event.players?.find((p) => p.id === id);
+      const id = event.t === 'reset' ? (arena.seat?.id ?? event.id) : event.id;
+      const self = (event.players ?? arena.seat?.players)?.find((p) => p.id === id);
       spawn =
         id === 1 ? null : id === 2 ? [46.75, 4.05, 44] : self ? [self.x, self.y, self.z] : null;
       if (!busy) init(false).catch(failure);
@@ -423,7 +423,7 @@ async function exhibit() {
       peerBlasts.push(event);
     } else if (event.t === 'blast_refused') {
       el('hint').textContent =
-        event.reason === 'history_full' ? 'Arena terrain edit limit reached' : 'Terrain edit busy';
+        event.reason === 'seat_limit' ? 'Your terrain edit limit is reached' : 'Terrain edit busy';
     } else if (event.t === 'fire' && !document.hidden) {
       if (peerFires.length < 48) peerFires.push(event);
       if (cam) {

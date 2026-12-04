@@ -158,8 +158,9 @@ async function simulate(data) {
       if (target) events.push({ t: 'hit', target, w });
       if (r) {
         const blast = { t: 'blast', vx, vy, vz, r, w };
-        if (data.online) events.push(blast);
-        else if (blasts.length < 256) blasts.push(blast);
+        if (data.online) {
+          if (w === 1) events.push(blast);
+        } else if (blasts.length < 256) blasts.push(blast);
         else events.push({ t: 'blast_refused', reason: 'busy' });
       }
     }

@@ -6,7 +6,9 @@ const PUBLIC_ROOMS: u64 = 8u64
 
 const PRIVATE_ROOMS_PER_IP: u64 = 2u64
 
-const ARENA_BLASTS: u64 = 256u64
+const ARENA_BLASTS_PER_SEAT: u64 = 8u64
+
+const ARENA_BLASTS: u64 = MAX_PLAYERS_PER_ROOM * ARENA_BLASTS_PER_SEAT
 
 const ARENA_TICK_NS: u64 = 50000000u64
 
@@ -32,6 +34,8 @@ const ARENA_STATE_IDLE_NS: u64 = 15000000000u64
 const ARENA_HIT_WINDOW_NS: u64 = 500000000u64
 
 const ARENA_HIT_SPACING_NS: u64 = 83333334u64
+
+const ARENA_ROCKET_WINDOW_NS: u64 = 3u64 * ARENA_SECOND_NS
 
 type ArenaHandshake: shareable + send {
     epoch: u64,
@@ -99,6 +103,7 @@ type ArenaMember: send {
     last_state: u64,
     last_fire: Inline[Option[u64], 2],
     last_hit: Option[u64],
+    last_rocket: Option[u64],
     blasts_at: Inline[Option[u64], 5],
     next_blast: u64,
     out: Sender[Arc[Bytes]],
@@ -109,6 +114,7 @@ type ArenaRoom: send {
     members: List[Option[ArenaMember]],
     online: u64,
     blasts: List[ArenaBlast],
+    blasts_by_seat: Inline[u64, 30],
 }
 
 type ArenaHub {
@@ -266,7 +272,7 @@ fn arena_join(mut hub: ArenaHub, requested: String, ip: Ip, take out: Sender[Arc
             list.push(mut members, None)
         }
         hub.rooms[i] = Some(ArenaRoom(code: take code, members: take members, online: 0u64,
-            blasts: list.with_capacity(ARENA_BLASTS)))
+            blasts: list.with_capacity(ARENA_BLASTS), blasts_by_seat: [0u64; 30]))
     }
     hub.serial += 1u64
     if let Some(mut room) = hub.rooms[i] {
@@ -302,8 +308,8 @@ fn arena_claim(mut room: ArenaRoom, i: u64, serial: u64, ip: Ip, take out: Sende
     room.online += 1u64
     room.members[slot] = Some(ArenaMember(ip: ip, serial: serial, team: team,
         pose: arena_spawn(team, slot + 1u64), hits: 0u64, respawn_at: 0u64, last_state: now,
-        last_fire: [None; 2], last_hit: None, blasts_at: [None; 5], next_blast: 0u64,
-        out: take out))
+        last_fire: [None; 2], last_hit: None, last_rocket: None, blasts_at: [None; 5],
+        next_blast: 0u64, out: take out))
     Ok(ArenaSeat(room: i, id: slot + 1u64, serial: serial))
 }
 
@@ -590,6 +596,53 @@ fn arena_hit(mut room: ArenaRoom, id: u64, target: u64, w: u64, now: u64) {
     arena_relay(mut room, 0u64, take out)
 }
 
+fn arena_can_blast(room: ArenaRoom, slot: u64, blast: ArenaBlast, now: u64) -> bool noalloc {
+    let Some(player) = view room.members[slot] else {
+        return false
+    }
+    let Some(launch) = player.last_rocket else {
+        return false
+    }
+    let scale = float.widen(conquest_map.VOXEL_SIZE_M)
+    blast.w == 1u64 && player.respawn_at == 0u64 && now - launch <= ARENA_ROCKET_WINDOW_NS &&
+        arena_in_range(player.pose, float.from_int(blast.vx) * scale, float.from_int(blast.vy) *
+        scale, float.from_int(blast.vz) * scale, float.widen(arena_weapon(1u64).falloff_end_m))
+}
+
+fn arena_spend_rocket(mut room: ArenaRoom, slot: u64, now: u64) -> bool {
+    if let Some(mut player) = room.members[slot] {
+        if let Some(at) = player.blasts_at[player.next_blast] {
+            if now - at < ARENA_SECOND_NS {
+                return false
+            }
+        }
+        player.last_rocket = None
+        player.blasts_at[player.next_blast] = Some(now)
+        player.next_blast = (player.next_blast + 1u64) % 5u64
+        return true
+    }
+    false
+}
+
+fn arena_reset(mut room: ArenaRoom, seat: ArenaSeat) {
+    // The earliest remaining seat can reset shared terrain.
+    for slot in room.members {
+        if let Some(player) = view slot {
+            if player.serial < seat.serial {
+                return
+            }
+        }
+    }
+    list.clear(mut room.blasts)
+    room.blasts_by_seat = [0u64; 30]
+    for i in 0u64 .. MAX_PLAYERS_PER_ROOM {
+        if let Some(mut player) = room.members[i] {
+            player.last_rocket = None
+        }
+    }
+    arena_relay(mut room, 0u64, arena_event("reset", seat.id))
+}
+
 fn arena_input(mut room: ArenaRoom, seat: ArenaSeat, take command: ArenaInput, now: u64) {
     let slot = seat.id - 1u64
     let current = match room.members[slot] {
@@ -614,6 +667,9 @@ fn arena_input(mut room: ArenaRoom, seat: ArenaSeat, take command: ArenaInput, n
             }
             if let Some(mut player) = room.members[slot] {
                 player.last_fire[f.w] = Some(now)
+                if f.w == 1u64 {
+                    player.last_rocket = Some(now)
+                }
             }
             let mut out = arena_event("fire", seat.id)
             string.push(mut out, ",")
@@ -633,27 +689,19 @@ fn arena_input(mut room: ArenaRoom, seat: ArenaSeat, take command: ArenaInput, n
             arena_relay(mut room, seat.id, take out)
         },
         Blast(blast) => {
-            if list.len(room.blasts) == ARENA_BLASTS {
-                arena_refuse_blast(mut room, slot, "history_full")
+            if !arena_can_blast(room, slot, blast, now) {
+                arena_refuse_blast(mut room, slot, "invalid_blast")
                 return
             }
-            let admitted = if let Some(mut player) = room.members[slot] {
-                let paced = match player.blasts_at[player.next_blast] {
-                    Some(at) => now - at >= ARENA_SECOND_NS,
-                    None => true,
-                }
-                if paced {
-                    player.blasts_at[player.next_blast] = Some(now)
-                    player.next_blast = (player.next_blast + 1u64) % 5u64
-                }
-                paced
-            } else {
-                false
+            if room.blasts_by_seat[slot] >= ARENA_BLASTS_PER_SEAT {
+                arena_refuse_blast(mut room, slot, "seat_limit")
+                return
             }
-            if !admitted {
+            if !arena_spend_rocket(mut room, slot, now) {
                 arena_refuse_blast(mut room, slot, "rate_limit")
                 return
             }
+            room.blasts_by_seat[slot] += 1u64
             assert(list.push_within(mut room.blasts, blast))
             let mut out = arena_event("blast", seat.id)
             string.push(mut out, ",")
@@ -663,10 +711,7 @@ fn arena_input(mut room: ArenaRoom, seat: ArenaSeat, take command: ArenaInput, n
             arena_relay(mut room, 0u64, take out)
         },
         Hit(target, w) => arena_hit(mut room, seat.id, target, w, now),
-        Reset => if room.online == 1u64 {
-            list.clear(mut room.blasts)
-            arena_relay(mut room, 0u64, arena_event("reset", seat.id))
-        },
+        Reset => arena_reset(mut room, seat),
     }
 }
 
@@ -787,6 +832,7 @@ fn arena_tick(mut hub: ArenaHub, now: u64) {
                         member.pose.m = mode
                         member.respawn_at = 0u64
                         member.last_fire = [None; 2]
+                        member.last_rocket = None
                     }
                 }
             }
