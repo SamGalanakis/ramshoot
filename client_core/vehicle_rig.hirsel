@@ -1,0 +1,136 @@
+// Ramshoot vehicle rig (lane 14049): where each drawn wheel and track support sits on a
+// replicated hull.
+// - Supports come from the server's own wheel rule: `physics.vehicle.pre_step_vehicle` (mount ray
+//   along the hull's down axis, ground-normal limit) run on a scratch copy of the archetype at
+//   the sampled pose, against the client's terrain. Nothing about contacts crosses the wire.
+// - The drawn contact surface (jeep tire bottom, tank belt bottom) sits on that support; the drawn
+//   hub sits one drawn radius above it along the hull's up axis. An unsupported wheel hangs at
+//   full droop.
+// - Output is body-local in the drawn catalog frame, which is physics-local turned 180 deg about
+//   +Y: catalog = (-x, y, -z). Lane 14050 places meshes under `catalog_rotation(rotation)`.
+// Drawn jeep tire radius: hub centre to tread.
+pub const JEEP_TIRE_RADIUS_M: f32 = 0.39f32
+
+// Drawn tank road-wheel centre to the bottom of the belt under it.
+pub const TANK_BELT_DROP_M: f32 = 0.286f32
+
+pub const RIG_MAX_WHEELS: u64 = 8u64
+
+pub type RigWheel {
+    // The wheel ray found ground the server's wheels accept.
+    grounded: bool,
+    // Suspension length (mount to physics wheel centre along the hull's down axis), in metres.
+    travel_m: f32,
+    // Where the drawn contact surface touches its support (catalog frame).
+    contact: math3d.Vec3,
+    // Drawn jeep hub or tank road-wheel centre (catalog frame).
+    hub: math3d.Vec3,
+}
+
+pub type VehicleRigPose {
+    wheel_count: u8,
+    wheels: Inline[RigWheel, 8],
+}
+
+// Scratch archetypes for the support queries; one per session.
+pub type VehicleRig {
+    bf: vehicles.Battlefield,
+    jeep: u32,
+    tank: u32,
+}
+
+pub fn empty_rig_wheel() -> RigWheel noalloc {
+    let z = math3d.Vec3(x: 0.0f32, y: 0.0f32, z: 0.0f32)
+    RigWheel(grounded: false, travel_m: 0.0f32, contact: z, hub: z)
+}
+
+pub fn empty_rig_pose() -> VehicleRigPose noalloc {
+    VehicleRigPose(wheel_count: 0u8, wheels: [empty_rig_wheel(); 8])
+}
+
+pub fn new_vehicle_rig() -> VehicleRig {
+    let mut bf = vehicles.new_battlefield()
+    let park = math3d.Vec3(x: 0.0f32, y: -100.0f32, z: 0.0f32)
+    let jeep = vehicles.spawn_vehicle_at(mut bf, Jeep, TeamNone, park, 0.0f32)
+    let tank = vehicles.spawn_vehicle_at(mut bf, Tank, TeamNone, park, 0.0f32)
+    VehicleRig(bf: take bf, jeep: jeep, tank: tank)
+}
+
+// The drawn rig's rotation for a hull at body `rotation`.
+pub fn catalog_rotation(rotation: math3d.Quat) -> math3d.Quat noalloc {
+    math3d.quat.mul(rotation, math3d.quat.new(0.0f32, 1.0f32, 0.0f32, 0.0f32))
+}
+
+// Drawn distance from a hub to the surface that touches the ground, by wire kind.
+pub fn drawn_contact_radius(kind: u8) -> f32 noalloc {
+    if kind == 1u8 {
+        TANK_BELT_DROP_M
+    } else {
+        JEEP_TIRE_RADIUS_M
+    }
+}
+
+fn to_catalog(v: math3d.Vec3) -> math3d.Vec3 noalloc {
+    math3d.Vec3(x: -v.x, y: v.y, z: -v.z)
+}
+
+// Supports for a hull of wire `kind` at `position`/`rotation` over `grid`. Helicopters and
+// unknown kinds have no wheels.
+pub fn pose_vehicle_rig(mut rig: VehicleRig, grid: voxel.World, kind: u8, position: math3d.Vec3,
+    rotation: math3d.Quat) -> VehicleRigPose noalloc {
+    let mut out = empty_rig_pose()
+    if kind > 1u8 {
+        return out
+    }
+    let slot = if kind == 1u8 {
+        rig.tank
+    } else {
+        rig.jeep
+    }
+    let body = rig.bf.slots[slot].body
+    let phys = rig.bf.slots[slot].phys_index
+    physics.body.set_transform(mut rig.bf.world.bodies, body, position, rotation)
+    let gravity = rig.bf.world.config.solver.gravity
+    let mut veh = physics.vehicle.get_vehicle(rig.bf.world.vehicles, phys)
+    let stepped = physics.voxel_collide.with_static_world(grid, conquest_map.VOXEL_SIZE_M, fn(
+        sw: physics.shape.StaticWorld) -> physics.vehicle.Vehicle noalloc {
+        physics.vehicle.pre_step_vehicle(mut veh, physics.vehicle.VEHICLE_INPUT_ZERO,
+            mut rig.bf.world.bodies, sw, gravity, vehicles.TICK_DT, vehicles.TICK_DT, false)
+    })
+    let xf = physics.body.get_transform(rig.bf.world.bodies, body)
+    let down = math3d.vec3.scale(physics.math.q_rotate(xf.q, physics.math.VEC3_AXIS_Y), -1.0f32)
+    let drawn = drawn_contact_radius(kind)
+    let n: u64 = int.widen(stepped.wheel_count)
+    let count = order.min(n, RIG_MAX_WHEELS)
+    for wi in 0u64 .. count {
+        let wc = stepped.wheel_configs[wi]
+        let tj = stepped.tires[wi]
+        let mount_world = physics.math.tf_point(xf, wc.mount_local)
+        let reach = if tj.grounded {
+            physics.math.clamp_f32(
+                math3d.vec3.dot(math3d.vec3.sub(tj.local_point_a, mount_world), down), wc.radius,
+                wc.max_length + wc.radius)
+        } else {
+            wc.max_length + wc.radius
+        }
+        let m = wc.mount_local
+        let contact = math3d.Vec3(x: m.x, y: m.y - reach, z: m.z)
+        let hub = math3d.Vec3(x: m.x, y: m.y - reach + drawn, z: m.z)
+        out.wheels[wi] = RigWheel(grounded: tj.grounded, travel_m: reach - wc.radius,
+            contact: to_catalog(contact), hub: to_catalog(hub))
+    }
+    out.wheel_count = int.truncate(count)
+    out
+}
+
+// Fills every active vehicle's supports in `iv` from its sampled pose over `grid`.
+pub fn pose_view_vehicle_rigs(mut iv: InterpView, mut rig: VehicleRig, grid: voxel.World) noalloc {
+    for vi in 0u64 .. MAX_REPLICATED_VEHICLES {
+        let v = iv.vehicles[vi]
+        if !v.active {
+            continue
+        }
+        iv.vehicles[vi].rig = pose_vehicle_rig(mut rig, grid, v.kind,
+            math3d.Vec3(x: v.x, y: v.y, z: v.z), v.rotation)
+    }
+}

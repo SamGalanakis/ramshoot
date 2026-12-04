@@ -1174,3 +1174,84 @@ fn law_vehicle_pose_samples_one_bracket() -> Result[(), String] {
     require(same_rotation(h.rotation, math3d.quat.from_rotation_y(turn * 0.5f32)),
         "rotor body orientation off at the midpoint")
 }
+
+// A 0.5 m voxel pad whose top is y = 4.0 m around (20, 20), raised to 4.5 m where z >= 20 m when
+// `step` is set.
+fn rig_fixture(step: bool) -> voxel.World {
+    let mut grid = voxel.world_new()
+    for vx in 20i32 .. 60i32 {
+        for vz in 20i32 .. 60i32 {
+            let top: i32 = if step && vz >= 40i32 {
+                9i32
+            } else {
+                8i32
+            }
+            for vy in 0i32 .. top {
+                let _ = voxel.world_set_voxel(mut grid, vx, vy, vz, 1u8)
+            }
+        }
+    }
+    grid
+}
+
+fn rig_fixture_height(step: bool, z: f32) -> f32 {
+    if step && !float.lt(z, 20.0f32) {
+        4.5f32
+    } else {
+        4.0f32
+    }
+}
+
+// Every wheel of a hull at `centre`/`yaw` stands on the fixture: its drawn contact surface is
+// within 2 cm of the fixture surface under it, and its drawn hub one drawn radius above.
+fn require_rig_on_fixture(mut rig: VehicleRig, grid: voxel.World, step: bool, kind: u8, wheels: u8,
+    centre_y: f32, yaw: f32, what: String) -> Result[(), String] {
+    let pos = math3d.Vec3(x: 20.0f32, y: centre_y, z: 20.0f32)
+    let rot = math3d.quat.from_rotation_y(yaw)
+    let pose = pose_vehicle_rig(mut rig, grid, kind, pos, rot)
+    require(pose.wheel_count == wheels, clone(what))?
+    let drawn_rot = catalog_rotation(rot)
+    let up = math3d.quat.rotate_vec3(rot, math3d.Vec3(x: 0.0f32, y: 1.0f32, z: 0.0f32))
+    for i in 0u64 .. int.widen(wheels) {
+        let w = pose.wheels[i]
+        let c = math3d.vec3.add(pos, math3d.quat.rotate_vec3(drawn_rot, w.contact))
+        let h = math3d.vec3.add(pos, math3d.quat.rotate_vec3(drawn_rot, w.hub))
+        let lift = math3d.vec3.dot(math3d.vec3.sub(h, c), up)
+        require(w.grounded && !float.gt(float.abs(c.y - rig_fixture_height(step, c.z)), 0.02f32) &&
+            !float.gt(float.abs(lift - drawn_contact_radius(kind)), 0.001f32), clone(what))?
+    }
+    Ok(())
+}
+
+// Law: drawn wheels and track supports follow the server's wheel supports.
+// - On DIAG's measured pads (top 4.0 m; jeep centre 5.628 m, tank 5.686 m) every contact surface
+//   is on the pad within 2 cm.
+// - On a 0.5 m step under a yawed hull, each contact is on the level under it, so a support drawn
+//   in the wrong frame (front for back) lands on the wrong level.
+// - Lifted clear of the ground, every wheel hangs at full droop (the archetype's 1.35 m and 0.8 m
+//   maximum suspension length).
+@test
+fn law_vehicle_rig_contacts_sit_on_supports() -> Result[(), String] {
+    let mut rig = new_vehicle_rig()
+    let pad = rig_fixture(false)
+    require_rig_on_fixture(mut rig, pad, false, 0u8, 4u8, 5.628f32, 0.0f32, "jeep on pad")?
+    require_rig_on_fixture(mut rig, pad, false, 1u8, 8u8, 5.686f32, 0.0f32, "tank on pad")?
+    let step = rig_fixture(true)
+    require_rig_on_fixture(mut rig, step, true, 0u8, 4u8, 5.628f32, 0.3f32, "jeep on step")?
+    require_rig_on_fixture(mut rig, step, true, 1u8, 8u8, 5.686f32, 0.3f32, "tank on step")?
+    let air = math3d.Vec3(x: 20.0f32, y: 12.0f32, z: 20.0f32)
+    let jeep = pose_vehicle_rig(mut rig, pad, 0u8, air, math3d.quat.identity())
+    let tank = pose_vehicle_rig(mut rig, pad, 1u8, air, math3d.quat.identity())
+    for i in 0u64 .. 8u64 {
+        if i < 4u64 {
+            let j = jeep.wheels[i]
+            require(!j.grounded && !float.gt(float.abs(j.travel_m - 1.35f32), 0.0001f32),
+                "lifted jeep wheel must hang at full droop")?
+        }
+        let t = tank.wheels[i]
+        require(!t.grounded && !float.gt(float.abs(t.travel_m - 0.8f32), 0.0001f32),
+            "lifted tank wheel must hang at full droop")?
+    }
+    require(pose_vehicle_rig(mut rig, pad, 2u8, air, math3d.quat.identity()).wheel_count == 0u8,
+        "a helicopter has no wheels")
+}
