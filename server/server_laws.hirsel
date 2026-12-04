@@ -226,12 +226,15 @@ fn law_1_ticket_handshake_and_replay_security_udp(clk: Clock, network: Net, task
         ticket: take valid_ticket_for_bad_cookie,
     ))?
     let _ = send_one_udp(mut attacker, srv.bound_addr, tx_buf, mut tx_meta)?
+    // A spoofed source must not be able to reflect: the bare 17-byte head of the same request
+    // (audit #7) and the full forged request both go unanswered.
+    list.truncate(mut tx_buf, 17u64)
+    let _ = send_one_udp(mut attacker, srv.bound_addr, tx_buf, mut tx_meta)?
     let _ = server_poll_udp(mut srv, clk, now_ms, 50000000u64, 4u64)
-    let r_bad_cookie = decode_connect_response(
-        recv_one_udp(mut attacker, clk, 100000000u64, mut rx_buf, mut rx_pkts)?)?
-    require(!r_bad_cookie.accepted && r_bad_cookie.reject_reason == REJECT_BAD_COOKIE,
-        "forged SipHash cookie was not rejected with REJECT_BAD_COOKIE")?
-    require(srv.active_players == 0u16 && srv.stats.cookies_rejected == 1u64,
+    if let Ok(_) = recv_one_udp(mut attacker, clk, 50000000u64, mut rx_buf, mut rx_pkts) {
+        return Error("a forged SipHash cookie was answered")
+    }
+    require(srv.active_players == 0u16 && srv.stats.cookies_rejected == 2u64,
         "forged cookie allocated a slot")?
     // Obtain a genuine SipHash cookie for `attacker` to test ticket rejections cleanly.
     list.clear(mut tx_buf)
