@@ -2535,3 +2535,119 @@ fn law_native_squad_voice_gates_and_preserves_mic_level(network: Net, clk: Clock
     let _ = std.task.cancel_join(take worker)
     Ok(())
 }
+
+fn mean_chroma(rgba: Bytes) -> f32 noalloc {
+    let pixels = list.len(rgba) / 4u64
+    let mut sum = 0u64
+    for p in 0u64 .. pixels {
+        let i = p * 4u64
+        let hi = order.max(order.max(rgba[i], rgba[i + 1u64]), rgba[i + 2u64])
+        let lo = order.min(order.min(rgba[i], rgba[i + 1u64]), rgba[i + 2u64])
+        sum += int.widen(hi - lo)
+    }
+    (float.from_int(sum) : f32) / (float.from_int(order.max(pixels, 1u64)) : f32)
+}
+
+fn differing_pixels(a: Bytes, b: Bytes) -> u64 noalloc {
+    let mut n = 0u64
+    for p in 0u64 .. list.len(a) / 4u64 {
+        let x: u32 = list.word_le(a, p * 4u64)
+        let y: u32 = list.word_le(b, p * 4u64)
+        if x != y {
+            n += 1u64
+        }
+    }
+    n
+}
+
+// A soldier the solo server downs is drawn, through the match render path, lying low, unarmed and
+// drained: the eye settles below a prone one, the frame matches the same view with no weapon
+// layer although that layer would show, and the world keeps under half its colour.
+@test
+fn law_downed_frame_lies_low_unarmed_and_drained(graphics: Foreign[gfx.Gfx], network: Net,
+    clk: Clock, rnd: Random, tasks: Tasks, out: Stdout) -> Result[(), String] waits {
+    let mut options = law_options()
+    options.bots = 0u16
+    let mut game = open_law_match(network, clk, rnd, tasks, options)?
+    let pid: u64 = int.widen(game.session.client_id)
+    if let Some(mut srv) = game.solo {
+        game_rules.set_player_position(mut srv.rules, pid, 53.4f32, 4.15f32, 37.6f32)
+    }
+    let mut pool = client_render.new_chunk_page_pool(client_render.DEFAULT_PAGE_CAPACITY,
+        client_render.MAX_CHUNKS_TRACKED)
+    seed_pages(mut pool, game.shown.presented.replica.map)?
+    let mut gpu = gfx_result(new_gpu(graphics, LAW_WIDTH, LAW_HEIGHT, true, true, pool))?
+    require(gpu.surface.backend_id == gfx.BACKEND_VULKAN, "test requires native headless Vulkan")?
+    gfx_result(gpu_upload_pages(mut gpu, mut pool))?
+    prepare_scene_map(mut gpu, game.shown.presented.replica.map.layout)?
+    let mut input = client_core.new_controls()
+    input.look.yaw = 47909i64
+    let none = client_hud.new_hud_renderer()
+    let frame_len = (int.widen(LAW_WIDTH) : u64) * (int.widen(LAW_HEIGHT) : u64) * 4u64
+    let mut downed = client_audio.alloc_zero_bytes(frame_len)
+    let mut cam = live_camera(mut game.shown, input, gpu, 0u64)
+    for frame in 0u64 .. 60u64 {
+        if frame == 20u64 {
+            if let Some(mut srv) = game.solo {
+                srv.rules.combatants.life_state[pid] = game_rules.LIFE_DOWNED
+                srv.rules.combatants.hp[pid] = 0i32
+                srv.rules.combatants.downed_ticks[pid] = game_rules.seconds_to_ticks(
+                    game_rules.DOWNED_DURATION_S, SOLO_HZ)
+            }
+        }
+        let stepped = advance_law_match(mut game, clk, client_core.input_command(input))?
+        adopt_live_view(mut game.shown, mut gpu, take stepped)?
+        let begin_ns = host.mono_ns(clk)
+        require(gfx_result(gpu_begin(mut gpu))?, "headless frame did not begin")?
+        cam = live_camera(mut game.shown, input, gpu, frame * 16666667u64)
+        render_live_match(mut gpu, mut game.shown, mut pool, none.ctx.draw_list, true, clk, cam,
+            begin_ns, keep_frame_angles)?
+    }
+    read_pixels(mut gpu, mut downed)?
+    let feet = game.shown.view.own.capsule.position.y
+    let eye = gpu.encoder.camera_ubo_f32[61u64] + gpu.encoder.cam_chunk_origin_m.y - feet
+    require(game.shown.view.own.life_state == game_rules.LIFE_DOWNED,
+        "the solo server's downed state did not reach the shown view")?
+    require(
+        float.gt(eye, 0.0f32) && float.lt(eye, server.stance_eye_height_m(game_rules.STANCE_PRONE)),
+        "a downed eye must settle above the feet and below a prone one")?
+    // The same view re-rendered from the base camera the match path hands the encoder.
+    let mut base = cam
+    base.pos_m.y -= client_core.presented_eye_height_m(game_rules.LIFE_DOWNED,
+        game.shown.view.vm.stance) - server.PLAYER_EYE_HEIGHT_M
+    let mut bare = client_audio.alloc_zero_bytes(frame_len)
+    let mut armed = client_audio.alloc_zero_bytes(frame_len)
+    let mut plain = client_audio.alloc_zero_bytes(frame_len)
+    gpu.encoder.draw_viewmodel = false
+    render_readback(mut gpu, pool, base, game.shown, none.ctx.draw_list, clk, mut bare)?
+    gpu.encoder.draw_viewmodel = true
+    render_readback(mut gpu, pool, base, game.shown, none.ctx.draw_list, clk, mut armed)?
+    gpu.encoder.draw_viewmodel = false
+    let grade = gpu.encoder.grade
+    gpu.encoder.grade = client_render.no_screen_grade()
+    render_readback(mut gpu, pool, base, game.shown, none.ctx.draw_list, clk, mut plain)?
+    let weapon_pixels = differing_pixels(downed, bare)
+    let would_show = differing_pixels(armed, bare)
+    let drained = mean_chroma(downed)
+    let full = mean_chroma(plain)
+    let mut line = string.with_capacity(160u64)
+    string.push(mut line, "downed eye_mm=")
+    string.push_u64(mut line, milli(eye))
+    string.push(mut line, " weapon_pixels=")
+    string.push_u64(mut line, weapon_pixels)
+    string.push(mut line, " viewmodel_would_show=")
+    string.push_u64(mut line, would_show)
+    string.push(mut line, " chroma_milli=")
+    string.push_u64(mut line, milli(drained))
+    string.push(mut line, "/")
+    string.push_u64(mut line, milli(full))
+    string.push(mut line, " grade_milli=")
+    string.push_u64(mut line, milli(grade.strength))
+    string.push(mut line, "\n")
+    let _ = stdout.write(out, line)
+    require(weapon_pixels == 0u64 && would_show > frame_len / 400u64,
+        "a downed frame must draw no weapon where one would show")?
+    require(float.lt(drained * 2.0f32, full), "a downed frame must keep under half its colour")?
+    close_law_match(take game)
+    Ok(())
+}

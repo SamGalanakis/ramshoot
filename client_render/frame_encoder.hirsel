@@ -280,6 +280,44 @@ pub fn video_post_pass(v: VideoPasses) -> bool noalloc {
     v.scale_pct != 100u8 || !float.eq(v.brightness, 1.0f32)
 }
 
+/// The post pass's grade of the scene: `strength` 0..1 desaturates, darkens and closes a vignette,
+/// and `pulse` 0..1 beats the vignette in. Strength 0 leaves the frame as the video passes made it.
+pub type ScreenGrade: cross {
+    strength: f32,
+    pulse: f32,
+}
+
+pub fn no_screen_grade() -> ScreenGrade noalloc {
+    ScreenGrade(strength: 0.0f32, pulse: 0.0f32)
+}
+
+const DOWNED_GRADE_RAMP_S: f32 = 0.35f32
+
+/// The downed grade `elapsed_s` seconds after going down with `bleed_s` to bleed out: it closes in
+/// over a third of a second, deepens toward bleed-out, and a lub-dub heartbeat slows from 78 to
+/// 46 beats a minute.
+pub fn downed_screen_grade(elapsed_s: f32, bleed_s: f32) -> ScreenGrade noalloc {
+    let t = std.float.max_f32(elapsed_s, 0.0f32)
+    let span = std.float.max_f32(bleed_s, 0.001f32)
+    let late = std.float.clamp_f32(t / span, 0.0f32, 1.0f32)
+    let ramp = std.float.clamp_f32(t / DOWNED_GRADE_RAMP_S, 0.0f32, 1.0f32)
+    let start_hz = 78.0f32 / 60.0f32
+    let end_hz = 46.0f32 / 60.0f32
+    let tc = std.float.min_f32(t, span)
+    let beats = start_hz * tc + (end_hz - start_hz) * tc * tc / (2.0f32 * span) + end_hz * (t - tc)
+    let phase = beats - float.floor(beats)
+    let lub = std.float.min_f32(phase, 1.0f32 - phase) / 0.06f32
+    let dub = (phase - 0.22f32) / 0.07f32
+    let pulse = std.float.exp_f32(-lub * lub) + 0.55f32 * std.float.exp_f32(-dub * dub)
+    ScreenGrade(strength: ramp * (0.8f32 + 0.2f32 * late),
+        pulse: std.float.clamp_f32(pulse, 0.0f32, 1.0f32))
+}
+
+/// The post pass runs for scaled or brightened video and for any screen grade.
+pub fn post_pass_runs(v: VideoPasses, grade: ScreenGrade) -> bool noalloc {
+    video_post_pass(v) || float.gt(grade.strength, 0.0f32)
+}
+
 /// One scene-target edge for an output edge at `scale_pct` percent, rounded, at least one texel.
 pub fn scene_extent(output_px: u16, scale_pct: u8) -> u16 noalloc {
     let px: u32 = int.widen(output_px)
@@ -309,6 +347,7 @@ pub type FrameEncoderState {
     fx_alpha_count: u32,
     light_count: u32,
     draw_viewmodel: bool,
+    grade: ScreenGrade,
     local_body: Option[client_core.RemoteRender],
     camera_ubo_bytes: Bytes,
     // 128-byte widened-frustum `CullUniforms` matching `shaders/common.slang`.
@@ -353,6 +392,7 @@ pub fn new_frame_encoder(res: RenderResourceIds) -> FrameEncoderState {
         fx_alpha_count: 0u32,
         light_count: 0u32,
         draw_viewmodel: true,
+        grade: no_screen_grade(),
         local_body: None,
         camera_ubo_bytes: take cam_bytes,
         cull_ubo_bytes: take cull_bytes,
@@ -926,8 +966,8 @@ fn depth_band(mut buf: Bytes, w: u16, h: u16, lo: f32, hi: f32) noalloc {
     put_f32_le_within(mut buf, hi)
 }
 
-/// Upscales the scene target over the whole output and applies the brightness gamma; the HUD
-/// pass then loads this output, so the player's brightness never touches the HUD.
+/// Upscales the scene target over the whole output, applies the brightness gamma and the screen
+/// grade; the HUD pass then loads this output, so neither touches the HUD.
 fn encode_post_pass(mut fe: FrameEncoderState, render_w: u16, render_h: u16) {
     let r = fe.res
     cmd_barrier(mut fe.cmd_buf, HGFX_BARRIER_RENDER_TO_SAMPLED, 0u32, 0u32, 0u32, 0u32)
@@ -936,8 +976,9 @@ fn encode_post_pass(mut fe: FrameEncoderState, render_w: u16, render_h: u16) {
         HGFX_STORE_DONT_CARE, 1u32), 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, render_w, render_h)
     depth_band(mut fe.cmd_buf, render_w, render_h, 0.0f32, 1.0f32)
     cmd_bind_graphics(mut fe.cmd_buf, r.pso_post)
-    let words: Inline[u32, 8] = [0u32, 0u32, r.scene_tex_id, 0u32, 0u32, 0u32, r.linear_sampler_id,
-        float.to_bits32(1.0f32 / fe.video.brightness)]
+    let words: Inline[u32, 8] = [0u32, 0u32, r.scene_tex_id, float.to_bits32(fe.grade.strength),
+        float.to_bits32(fe.grade.pulse), 0u32, r.linear_sampler_id, float.to_bits32(1.0f32 /
+        fe.video.brightness)]
     list.clear(mut fe.push_scratch)
     for i in 0u64 .. 8u64 {
         put_u32_le_within(mut fe.push_scratch, words[i])
@@ -1179,7 +1220,7 @@ pub fn encode_prepared_frame(
     cmd_end_render(mut fe.cmd_buf)
     cmd_barrier(mut fe.cmd_buf, HGFX_BARRIER_RENDER_TO_SAMPLED, 0u32, 0u32, 0u32, 0u32)
     // The scene lands in the output unless the post pass scales or grades it from `scene_tex_id`.
-    let post = video_post_pass(video)
+    let post = post_pass_runs(video, fe.grade)
     let scene_w = scene_extent(render_w, video.scale_pct)
     let scene_h = scene_extent(render_h, video.scale_pct)
     let scene_out = if post {
