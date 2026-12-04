@@ -323,19 +323,6 @@ fn close_match(take game: Match) waits {
     }
 }
 
-fn open_audio(grant: Foreign[miniaudio.Audio], opus: Foreign[opus_dnn.Opus], null_audio: bool) ->
-    Result[AudioBridge, String] waits {
-    let Ok(take opened) = client_audio.create_audio_engine(grant, null_audio) else {
-        return Error("could not open the playback device")
-    }
-    let engine = take opened
-    let Ok(take voip) = client_audio.create_voip_pipeline(opus) else {
-        client_audio.destroy_audio_engine(take engine)
-        return Error("could not open Opus decoders")
-    }
-    Ok(new_audio_bridge(take engine, take voip))
-}
-
 fn disable_audio(mut audio: Option[AudioBridge]) waits {
     if let Some(take previous) = replace(mut audio, None) {
         close_audio_bridge(take previous)
@@ -703,14 +690,15 @@ fn live_camera(mut game: LiveMatch, input: InputState, gpu: Gpu, now: u64) ->
 }
 
 fn live_audio(mut bridge: AudioBridge, mut game: LiveMatch, camera: client_render.CameraParams,
-    mode: BridgeMusic, input: InputState, capture: bool, now: u64) -> Result[(), String] waits {
+    mode: client_audio.AudioMode, input: InputState, capture: bool, now: u64) -> Result[(),
+    String] waits {
     tick_bridge_voice(mut bridge, game.session.requests, input, capture,
         game.picture.vm.local_squad != game_rules.UNASSIGNED_SQUAD, now)
     let seq = game.picture.deploy_seq
     match replace(mut game.score_deploy_seq, Some(seq)) {
-        None => bridge_reset_round(mut bridge),
+        None => client_audio.reset_audio_round(mut bridge.game, mut bridge.engine),
         Some(previous) if previous != seq => {
-            bridge.score_deploy_pending = true
+            client_audio.observe_audio_deploy(mut bridge.game)
         },
         _ => {},
     }

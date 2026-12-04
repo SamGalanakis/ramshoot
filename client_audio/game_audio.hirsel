@@ -1,0 +1,328 @@
+pub type AudioMode: key + cross = LobbyMusic | DeployMusic | MatchMusic | PausedMusic
+
+pub type GameAudio {
+    vehicles: List[VehicleAudioSource],
+    vehicle_previous: Inline[client_core.VehicleRender, 8],
+    previous_vehicle_ns: u64,
+    reload_progress: f32,
+    combat_heat: f32,
+    round_score: RoundScore,
+    score_has_spawned: bool,
+    score_deploy_pending: bool,
+    stereo: Bytes,
+    radio: Bytes,
+}
+
+pub type AudioListener: cross {
+    pos_m: math3d.Vec3,
+    yaw_rad: f32,
+    pitch_rad: f32,
+    vel_mps: math3d.Vec3,
+}
+
+pub fn new_game_audio() -> GameAudio {
+    GameAudio(vehicles: list.with_capacity(8u64),
+        vehicle_previous: [client_core.empty_vehicle_render(); 8], previous_vehicle_ns: 0u64,
+        reload_progress: 0.0f32, combat_heat: 0.0f32, round_score: new_round_score(),
+        score_has_spawned: false, score_deploy_pending: false,
+        stereo: alloc_zero_bytes(STEREO_BLOCK_BYTES), radio: alloc_zero_bytes(STEREO_BLOCK_BYTES))
+}
+
+pub fn observe_audio_deploy(mut state: GameAudio) noalloc {
+    state.score_deploy_pending = true
+}
+
+pub fn audio_percent(value: u8) -> f32 noalloc {
+    let percent: f32 = float.from_int(order.min(value, 100u8))
+    percent * 0.01f32
+}
+
+fn make_cue(cue: SfxCue, pos: math3d.Vec3, local: bool, volume: f32, enemy_aimed: bool) ->
+    SfxEvent noalloc {
+    SfxEvent(cue: cue, pos_m: pos, gain: volume, local: local, enemy_aimed: enemy_aimed,
+        dealt_damage: false)
+}
+
+pub fn route_audio_event(event: client_core.AudioEvent, world: voxel.World, local_id: u16,
+    listener: math3d.Vec3, gain: f32) -> Option[SfxEvent] {
+    match event {
+        EvLocalShot(weapon, pos) => Some(
+            make_cue(Gunshot(weapon_sound(weapon)), pos, true, gain, false)),
+        EvRemoteShot(_, weapon, pos, direction) => {
+            let toward = math3d.vec3.sub(listener, pos)
+            let aimed = float.gt(math3d.vec3.dot(toward, direction), math3d.vec3.length(toward) *
+                0.94f32)
+            Some(make_cue(Gunshot(weapon_sound(weapon)), pos, false, gain, aimed))
+        },
+        EvNearMiss(pos) => Some(make_cue(NearMiss, pos, false, gain, true)),
+        EvReload(id, weapon, pos) => {
+            if id == local_id {
+                None
+            } else {
+                Some(make_cue(Reload(weapon_sound(weapon), MagRelease), pos, false, gain, false))
+            }
+        },
+        EvFootstep(id, _, pos) => {
+            let x = conquest_map.meters_to_voxel_floor(pos.x)
+            let y = conquest_map.meters_to_voxel_floor(pos.y)
+            let z = conquest_map.meters_to_voxel_floor(pos.z)
+            Some(make_cue(Footstep(footstep_surface(world, x, y, z, false)), pos, id == local_id,
+                gain, false))
+        },
+        EvExplosion(weapon, pos, _) => {
+            let kind: BlastSound = if weapon == game_rules.WPN_RPG7 {
+                RocketBlast
+            } else if weapon == game_rules.WPN_FRAG_GRENADE {
+                FragBlast
+            } else {
+                HeavyBlast
+            }
+            Some(make_cue(Explosion(kind), pos, false, gain, false))
+        },
+        EvVoxelCollapse(pos, removed) => Some(
+            make_cue(Collapse(int.widen(removed)), pos, false, gain, false)),
+        EvGlassBreak(glass) => Some(make_cue(GlassBreak(int.widen(glass.cells)),
+            math3d.vec3.scale(math3d.vec3.add(glass.lo, glass.hi), 0.5f32), false, gain, false)),
+        EvHitConfirm(headshot, kill, _) => {
+            let chime: CombatChime = if kill {
+                ChimeKill
+            } else if headshot {
+                ChimeHeadshot
+            } else {
+                ChimeHitMarker
+            }
+            Some(make_cue(Chime(chime), listener, true, gain, false))
+        },
+        EvFlagState(captured, friendly, _) => {
+            let chime: CombatChime = if captured && friendly {
+                ChimeFlagCaptured
+            } else {
+                ChimeFlagLost
+            }
+            Some(make_cue(Chime(chime), listener, true, gain, false))
+        },
+    }
+}
+
+fn combat_increment(event: client_core.AudioEvent, listener: math3d.Vec3) -> f32 noalloc {
+    match event {
+        EvLocalShot(..) => 0.10f32,
+        EvRemoteShot(_, _, pos, _) if float.lt(
+            math3d.vec3.length_squared(math3d.vec3.sub(pos, listener)), 3025.0f32) => 0.08f32,
+        EvExplosion(_, pos, _) if float.lt(
+            math3d.vec3.length_squared(math3d.vec3.sub(pos, listener)), 3025.0f32) => 0.30f32,
+        EvNearMiss(..) => 0.16f32,
+        EvHitConfirm(..) => 0.16f32,
+        _ => 0.0f32,
+    }
+}
+
+fn drain_audio_events(mut engine: AudioEngine, mut events: client_core.AudioEventRing,
+    world: voxel.World, mats: voxel.MaterialTable, local_id: u16, listener: math3d.Vec3,
+    gain: f32) -> (f32, Option[ScoreCue]) {
+    let mut heat = 0.0f32
+    let mut objective: Option[ScoreCue] = None
+    while let Some(event) = client_core.audio_event_pop(mut events) {
+        heat += combat_increment(event, listener)
+        match event {
+            EvFlagState(false, true, _) => {
+                objective = Some(ScoreLoss)
+            },
+            EvFlagState(true, true, _) if objective == None => {
+                objective = Some(ScoreCapture)
+            },
+            _ => {},
+        }
+        if float.gt(gain, 0.0f32) {
+            if let Some(cue) = route_audio_event(event, world, local_id, listener, gain) {
+                let _ = engine_queue_cue(mut engine, world, mats, cue)
+            }
+        }
+    }
+    (heat, objective)
+}
+
+fn update_reload(mut state: GameAudio, mut engine: AudioEngine, map: conquest_map.GeneratedMap,
+    vm: client_core.HudViewModel, pos: math3d.Vec3, gain: f32) {
+    if vm.reloading && float.gt(gain, 0.0f32) {
+        let stages: Inline[ReloadStage, 4] = [MagRelease, MagOut, MagIn, BoltRack]
+        for stage in stages {
+            if reload_stage_crossed(state.reload_progress, vm.reload_progress, vm.reload_tactical,
+                stage) {
+                let cue = make_cue(Reload(weapon_sound(vm.weapon_id), stage), pos, true, gain,
+                    false)
+                let _ = engine_queue_cue(mut engine, map.world, map.mats, cue)
+            }
+        }
+    }
+    state.reload_progress = if vm.reloading {
+        vm.reload_progress
+    } else {
+        0.0f32
+    }
+}
+
+fn update_vehicle_sources(mut state: GameAudio, interp: client_core.InterpView, now: u64) {
+    list.clear(mut state.vehicles)
+    let delta_ns = now - order.min(now, state.previous_vehicle_ns)
+    let delta: f32 = float.from_int(delta_ns)
+    let hz = if delta_ns != 0u64 && delta_ns <= 250000000u64 {
+        1000000000.0f32 / delta
+    } else {
+        0.0f32
+    }
+    for i in 0u64 .. 8u64 {
+        let v = interp.vehicles[i]
+        let prev = state.vehicle_previous[i]
+        state.vehicle_previous[i] = v
+        if !v.active || v.destroyed || v.occupied_mask == 0u8 {
+            continue
+        }
+        let rate = if prev.active && prev.slot == v.slot && prev.kind == v.kind {
+            hz
+        } else {
+            0.0f32
+        }
+        let cue: VehicleSound = match v.kind {
+            1u8 => TankEngine,
+            2u8 => HelicopterEngine,
+            _ => JeepEngine,
+        }
+        let source = VehicleAudioSource(id: int.widen(v.slot), kind: cue,
+            pos_m: math3d.vec3.new(v.x, v.y, v.z), velocity_mps: math3d.vec3.new((v.x - prev.x) *
+            rate, (v.y - prev.y) * rate, (v.z - prev.z) * rate), occupied: true,
+            turret_speed_rad_s: angular_speed(v.turret_yaw_rad, prev.turret_yaw_rad, rate),
+            rotor_speed_rad_s: angular_speed(v.rotor_angle_rad, prev.rotor_angle_rad, rate))
+        let _ = list.push_within(mut state.vehicles, source)
+    }
+    state.previous_vehicle_ns = now
+}
+
+fn angular_speed(angle: f32, previous: f32, rate: f32) -> f32 noalloc {
+    let arc = float.abs(angle - previous)
+    std.float.min_f32(arc, math3d.TAU - arc) * rate
+}
+
+pub fn reset_audio_round(mut state: GameAudio, mut engine: AudioEngine) {
+    state.round_score = new_round_score()
+    state.score_has_spawned = false
+    state.score_deploy_pending = false
+    engine_cancel_score(mut engine)
+}
+
+fn music_background(mode: AudioMode) -> Option[MusicState] noalloc {
+    match mode {
+        LobbyMusic => Some(MusicChillLobby),
+        DeployMusic => Some(MusicDeployOverview),
+        MatchMusic | PausedMusic => None,
+    }
+}
+
+fn select_music(mut state: GameAudio, mut engine: AudioEngine, mode: AudioMode,
+    vm: client_core.HudViewModel, now: u64, seconds_left: u64, objective: Option[ScoreCue]) {
+    let playing = mode == MatchMusic || mode == PausedMusic
+    let spawned = playing && (state.score_deploy_pending || (!state.score_has_spawned &&
+        vm.life_state == game_rules.LIFE_ALIVE))
+    if spawned {
+        state.score_has_spawned = true
+        state.score_deploy_pending = false
+    }
+    let (ours, theirs) = if vm.local_team == game_rules.TEAM_B_U8 {
+        (vm.tickets_b, vm.tickets_a)
+    } else {
+        (vm.tickets_a, vm.tickets_b)
+    }
+    if let Some(cue) = round_score_update(mut state.round_score, now, playing, spawned, objective,
+        seconds_left, ours, theirs) {
+        engine_queue_score(mut engine, cue)
+    }
+    let background: Option[MusicState] = if state.round_score.finished {
+        Some(MusicPostMatch)
+    } else {
+        music_background(mode)
+    }
+    engine_set_music_background(mut engine, background)
+}
+
+fn scale_pcm(mut pcm: Bytes, gain: f32) {
+    if !float.eq(gain, 1.0f32) {
+        for i in 0u64 .. (AUDIO_BLOCK_FRAMES * 2u64) {
+            write_f32_le(mut pcm, i, read_f32_le(pcm, i) * gain)
+        }
+    }
+}
+
+pub fn observe_menu_audio(mut state: GameAudio, mut engine: AudioEngine, mode: AudioMode) {
+    state.combat_heat = 0.0f32
+    reset_audio_round(mut state, mut engine)
+    engine_set_music_background(mut engine, music_background(mode))
+}
+
+pub fn observe_match_audio(mut state: GameAudio, mut engine: AudioEngine,
+    map: conquest_map.GeneratedMap, client_id: u16, vm: client_core.HudViewModel,
+    mut events: client_core.AudioEventRing, listener: AudioListener, mode: AudioMode, sfx: u8,
+    now: u64, seconds_left: u64) -> Result[(), String] {
+    let (sy, cy) = std.float.sin_cos_f32(listener.yaw_rad)
+    let (sp, cp) = std.float.sin_cos_f32(listener.pitch_rad)
+    let dir = math3d.vec3.new(cy * cp, sp, sy * cp)
+    if let Error(_) = engine_update_listener(mut engine, map.world, listener.pos_m, dir,
+        listener.vel_mps) {
+        return Error("Could not update the HDR listener")
+    }
+    let gain = audio_percent(sfx) * (match mode {
+        PausedMusic => 0.5f32,
+        _ => 1.0f32
+    })
+    let (heat, objective) = drain_audio_events(mut engine, mut events, map.world, map.mats,
+        client_id, listener.pos_m, gain)
+    state.combat_heat = std.float.clamp_f32(state.combat_heat + heat, 0.0f32, 1.0f32)
+    update_reload(mut state, mut engine, map, vm, listener.pos_m, gain)
+    select_music(mut state, mut engine, mode, vm, now, seconds_left, objective)
+    Ok(())
+}
+
+pub fn observe_audio_sources(mut state: GameAudio, mut engine: AudioEngine, mut voice: VoipPipeline,
+    map: conquest_map.GeneratedMap, iv: client_core.InterpView, now: u64) -> Result[(), String] {
+    update_vehicle_sources(mut state, iv, now)
+    if let Error(_) = engine_update_vehicles(mut engine, map.world, map.mats, state.vehicles) {
+        return Error("Could not update vehicle audio")
+    }
+    voip_clear_speaker_positions(mut voice)
+    for i in 0u64 .. int.widen(iv.count) {
+        let entity = iv.entities[i]
+        voip_set_speaker_position(mut voice, entity.entity_id,
+            math3d.vec3.new(entity.x, entity.y, entity.z))
+    }
+    Ok(())
+}
+
+fn render_audio_block(mut state: GameAudio, mut engine: AudioEngine, master: u8, music: u8,
+    mut output: Bytes) -> Result[(), String] {
+    engine_set_music_volume(mut engine, audio_percent(music))
+    let Ok(_) = engine_mix_block(mut engine, state.stereo, state.radio, mut output) else {
+        return Error("Could not mix the HDR audio block")
+    }
+    scale_pcm(mut output, audio_percent(master))
+    state.combat_heat *= 0.99667f32
+    Ok(())
+}
+
+pub fn render_menu_audio(mut state: GameAudio, mut engine: AudioEngine, master: u8, music: u8,
+    mut output: Bytes) -> Result[(), String] {
+    clear_pcm_bytes(mut state.stereo)
+    clear_pcm_bytes(mut state.radio)
+    render_audio_block(mut state, mut engine, master, music, mut output)
+}
+
+pub fn render_match_audio(mut state: GameAudio, mut engine: AudioEngine, mut voice: VoipPipeline,
+    mut inbound: client_core.VoipHookState, world: voxel.World, mats: voxel.MaterialTable,
+    master: u8, music: u8, voice_volume: u8, mut output: Bytes) -> Result[(), String] {
+    clear_pcm_bytes(mut state.stereo)
+    clear_pcm_bytes(mut state.radio)
+    let _ = voip_drain_and_mix(mut voice, mut inbound, mut engine, world, mats, mut state.stereo,
+        mut state.radio)?
+    let gain = audio_percent(voice_volume)
+    scale_pcm(mut state.stereo, gain)
+    scale_pcm(mut state.radio, gain)
+    render_audio_block(mut state, mut engine, master, music, mut output)
+}

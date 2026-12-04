@@ -49,7 +49,6 @@ type SfxQueue {
 }
 
 pub type AudioEngine {
-    dev: miniaudio.Device,
     mixer: miniaudio.Mixer,
     listener_pos: math3d.Vec3,
     listener_dir: math3d.Vec3,
@@ -133,18 +132,15 @@ pub fn stereo_rms(buf: Bytes, frames: u64) -> f64 {
     std.float.sqrt(sum_sq / denom)
 }
 
-pub fn create_audio_engine(audio_f: Foreign[miniaudio.Audio], use_null_backend: bool) -> Result[
-    AudioEngine, miniaudio.Error] waits {
+pub fn create_audio_engine() -> Result[AudioEngine, miniaudio.Error] {
     let voice_count = MIXER_MAX_VOICES + 4u64
     let mut mixer = miniaudio.create_mixer(voice_count)?
-    let dev = miniaudio.open_device(audio_f, Playback, AUDIO_CHANNELS, AUDIO_RING_FRAMES,
-        use_null_backend)?
     let zero = math3d.vec3.zero()
     let fwd = math3d.vec3.new(0.0f32, 0.0f32, -1.0f32)
     miniaudio.set_listener(mut mixer, to_ma_vec3(zero), to_ma_vec3(fwd), to_ma_vec3(zero))?
     miniaudio.set_reverb(mut mixer, 0.0f32, 0.15f32)?
-    Ok(AudioEngine(dev: take dev, mixer: take mixer, listener_pos: zero, listener_dir: fwd,
-        listener_vel: zero, reverb: default_reverb_env(), sfx_voices: [empty_sfx_voice(); 20],
+    Ok(AudioEngine(mixer: take mixer, listener_pos: zero, listener_dir: fwd, listener_vel: zero,
+        reverb: default_reverb_env(), sfx_voices: [empty_sfx_voice(); 20],
         vehicle_voices: [empty_vehicle_voice(); 4],
         delayed: SfxQueue(voices: [empty_sfx_voice(); 64], write: 0u64, count: 0u64),
         distant: new_distant_bed(), hdr: new_hdr(), music: None, music_decode_failed: false,
@@ -155,11 +151,6 @@ pub fn create_audio_engine(audio_f: Foreign[miniaudio.Audio], use_null_backend: 
         bus_radio: alloc_zero_bytes(STEREO_BLOCK_BYTES),
         bus_music: alloc_zero_bytes(STEREO_BLOCK_BYTES), frames_pumped: 0u64, sfx_sequence: 0u64,
         rejected_voices: 0u64, distant_events: 0u64))
-}
-
-pub fn destroy_audio_engine(take eng: AudioEngine) waits {
-    let AudioEngine(dev: take dev, ..) = take eng
-    miniaudio.close_device(take dev)
 }
 
 pub fn engine_install_music(mut eng: AudioEngine, take bus: MusicBus) {
@@ -202,14 +193,6 @@ pub fn engine_music_volume(eng: AudioEngine) -> Option[f32] noalloc {
     } else {
         None
     }
-}
-
-pub fn engine_start(mut eng: AudioEngine) -> Result[(), miniaudio.Error] waits {
-    miniaudio.start_device(mut eng.dev)
-}
-
-pub fn engine_stop(mut eng: AudioEngine) -> Result[(), miniaudio.Error] waits {
-    miniaudio.stop_device(mut eng.dev)
 }
 
 /// Updates listener pose, runs the A8 16-ray reverb probe against `world`, and pushes
@@ -580,14 +563,4 @@ pub fn engine_mix_sfx_into(mut eng: AudioEngine, mut stereo_accum: Bytes) -> Res
     copy_pcm(mut eng.bus_spatial, stereo_accum)
     clear_pcm_bytes(mut eng.bus_radio)
     render_audio_buses(mut eng, mut stereo_accum)
-}
-
-/// Pulls frames consumed by the null-backend callback thread (for deterministic headless tests).
-pub fn engine_pull_null_consumed(mut eng: AudioEngine, mut stereo_out: Bytes) -> Result[u64,
-    miniaudio.Error] {
-    miniaudio.pull_null_consumed(mut eng.dev, mut stereo_out)
-}
-
-pub fn engine_stats(eng: AudioEngine) -> Result[miniaudio.DeviceStats, miniaudio.Error] {
-    miniaudio.device_stats(eng.dev)
 }

@@ -158,12 +158,17 @@ fn law_6_talker_opus_voip_and_miniaudio_null_pump(
     opus_f: Foreign[opus_dnn.Opus],
 ) -> Result[(), String] waits {
     let g = conquest_map.generate_riverfront_map(0x14004a003u64)
-    let Ok(take eng0) = create_audio_engine(audio_f, true) else {
+    let Ok(take eng0) = create_audio_engine() else {
         return Error("create_audio_engine failed")
     }
+    let Ok(take opened_device) = miniaudio.open_device(audio_f, Playback, AUDIO_CHANNELS,
+        AUDIO_RING_FRAMES, true) else {
+        return Error("open_device failed")
+    }
+    let mut playback = take opened_device
     let mut eng = take eng0
     let Ok(take vp0) = create_voip_pipeline(opus_f) else {
-        destroy_audio_engine(take eng)
+        miniaudio.close_device(take playback)
         return Error("create_voip_pipeline failed")
     }
     let mut vp = take vp0
@@ -173,7 +178,7 @@ fn law_6_talker_opus_voip_and_miniaudio_null_pump(
     let Ok(reverb_env) = engine_update_listener(mut eng, g.world, listener_m,
         math3d.vec3.new(0.0f32, 0.0f32, -1.0f32), math3d.vec3.zero()) else {
         destroy_voip_pipeline(take vp)
-        destroy_audio_engine(take eng)
+        miniaudio.close_device(take playback)
         return Error("engine_update_listener failed")
     }
     require(float.gt(reverb_env.reverb_wet_gain, 0.35f32),
@@ -182,13 +187,13 @@ fn law_6_talker_opus_voip_and_miniaudio_null_pump(
     let Ok(_) = engine_trigger_sfx(mut eng, g.world, g.mats, SfxRifleCrack,
         math3d.vec3.new(52.0f32, 5.5f32, 22.0f32), 0.5f32) else {
         destroy_voip_pipeline(take vp)
-        destroy_audio_engine(take eng)
+        miniaudio.close_device(take playback)
         return Error("engine_trigger_sfx SfxRifleCrack failed")
     }
     let Ok(_) = engine_trigger_sfx(mut eng, g.world, g.mats, SfxHitMarker, listener_m,
         0.35f32) else {
         destroy_voip_pipeline(take vp)
-        destroy_audio_engine(take eng)
+        miniaudio.close_device(take playback)
         return Error("engine_trigger_sfx SfxHitMarker failed")
     }
     // 6 simultaneous remote talkers: 3 Squad (2D radio) + 3 Proximity (3D spatialized).
@@ -208,9 +213,9 @@ fn law_6_talker_opus_voip_and_miniaudio_null_pump(
     let mut master = alloc_zero_bytes(STEREO_BLOCK_BYTES)
     // Start null-backend device and pump 4 consecutive 20 ms blocks (80 ms) so Opus SILK/Hybrid
     // lookahead warms up and full energy reaches the null-backend SPSC ring.
-    let Ok(_) = engine_start(mut eng) else {
+    let Ok(_) = miniaudio.start_device(mut playback) else {
         destroy_voip_pipeline(take vp)
-        destroy_audio_engine(take eng)
+        miniaudio.close_device(take playback)
         return Error("engine_start failed")
     }
     let mut total_pushed: u64 = 0u64
@@ -222,9 +227,9 @@ fn law_6_talker_opus_voip_and_miniaudio_null_pump(
             let pcm = synth_voice_tone_f32(freqs[ti], 0.45, VOIP_FRAME_SAMPLES)
             let Ok(vframe) = voip_encode_frame(mut vp, speaker_ids[ti], int.truncate(block),
                 is_squad[ti], pcm) else {
-                let _ = engine_stop(mut eng)
+                let _ = miniaudio.stop_device(mut playback)
                 destroy_voip_pipeline(take vp)
-                destroy_audio_engine(take eng)
+                miniaudio.close_device(take playback)
                 return Error("voip_encode_frame failed")
             }
             require(vframe.len > 0u16, "encoded Opus frame must be non-empty")?
@@ -262,12 +267,12 @@ fn law_6_talker_opus_voip_and_miniaudio_null_pump(
         }
         last_block_rms = stereo_rms(master, AUDIO_BLOCK_FRAMES)
         let pushed_pcm = bound bytes 0 {
-            miniaudio.push_playback(mut eng.dev, master)
+            miniaudio.push_playback(mut playback, master)
         }
         let Ok(Ok(pushed)) = pushed_pcm else {
-            let _ = engine_stop(mut eng)
+            let _ = miniaudio.stop_device(mut playback)
             destroy_voip_pipeline(take vp)
-            destroy_audio_engine(take eng)
+            miniaudio.close_device(take playback)
             return Error("miniaudio.push_playback failed")
         }
         require(pushed == AUDIO_BLOCK_FRAMES, "SPSC ring must accept all 960 frames")?
@@ -280,10 +285,10 @@ fn law_6_talker_opus_voip_and_miniaudio_null_pump(
     let mut pull_buf = alloc_zero_bytes(AUDIO_BLOCK_FRAMES * 2u64 * 4u64)
     let mut spins: u64 = 0u64
     while consumed_frames < target_frames && spins < 5000000u64 {
-        let Ok(got) = engine_pull_null_consumed(mut eng, mut pull_buf) else {
-            let _ = engine_stop(mut eng)
+        let Ok(got) = miniaudio.pull_null_consumed(mut playback, mut pull_buf) else {
+            let _ = miniaudio.stop_device(mut playback)
             destroy_voip_pipeline(take vp)
-            destroy_audio_engine(take eng)
+            miniaudio.close_device(take playback)
             return Error("engine_pull_null_consumed failed")
         }
         if got > 0u64 {
@@ -296,13 +301,13 @@ fn law_6_talker_opus_voip_and_miniaudio_null_pump(
         }
         spins += 1u64
     }
-    let Ok(stats) = engine_stats(eng) else {
-        let _ = engine_stop(mut eng)
+    let Ok(stats) = miniaudio.device_stats(playback) else {
+        let _ = miniaudio.stop_device(mut playback)
         destroy_voip_pipeline(take vp)
-        destroy_audio_engine(take eng)
+        miniaudio.close_device(take playback)
         return Error("engine_stats failed")
     }
-    let _ = engine_stop(mut eng)
+    let _ = miniaudio.stop_device(mut playback)
     let decoded_total = vp.frames_decoded
     let squad_total = vp.squad_frames_mixed
     let prox_total = vp.proximity_frames_mixed
@@ -319,7 +324,7 @@ fn law_6_talker_opus_voip_and_miniaudio_null_pump(
         stereo_rms(spatial_accum, AUDIO_BLOCK_FRAMES), 0.0f64),
         "the second squad packet must be audible on the voice bus in its own block")?
     destroy_voip_pipeline(take vp)
-    destroy_audio_engine(take eng)
+    miniaudio.close_device(take playback)
     require(total_pushed == AUDIO_BLOCK_FRAMES * 4u64, "expected 3840 frames pushed")?
     require(decoded_total == 24u64 && squad_total == 12u64 && prox_total == 12u64,
         "expected 24 decoded frames (12 squad + 12 proximity)")?
@@ -433,10 +438,9 @@ fn law_cue(cue: SfxCue, pos: math3d.Vec3, local: bool, gain: f32) -> SfxEvent no
 }
 
 @test
-fn law_254_distant_shooters_and_spatial_pump_allocate_zero(audio: Foreign[miniaudio.Audio]) ->
-    Result[(), String] waits {
+fn law_254_distant_shooters_and_spatial_pump_allocate_zero() -> Result[(), String] waits {
     let g = conquest_map.generate_riverfront_map(0x14008c01u64)
-    let Ok(take opened) = create_audio_engine(audio, true) else {
+    let Ok(take opened) = create_audio_engine() else {
         return Error("open null engine")
     }
     let mut eng = take opened
@@ -503,27 +507,34 @@ fn law_254_distant_shooters_and_spatial_pump_allocate_zero(audio: Foreign[miniau
     }
     let shot_frames = eng.sfx_voices[SPATIAL_VOICE_BASE].sample_cursor
     require(shot_frames == 81u64, "speed-of-sound delay must preserve the within-block onset")?
-    destroy_audio_engine(take eng)
     Ok(())
 }
 
+fn read_music_fixture(assets: Dir) -> Result[MusicPack, String] waits {
+    let mut contents: Bytes = list.new()
+    let Ok(()) = std.file.read_bounded(assets, mut contents, MUSIC_PACK_NAME,
+        MUSIC_PACK_MAX_BYTES) else {
+        return Error("could not read the music fixture")
+    }
+    match parse_music_pack(take contents) {
+        Ok(take pack) => Ok(take pack),
+        Error(_) => Error("could not parse the music fixture"),
+    }
+}
+
 @test
-fn law_blast_ducks_the_music_bus(audio: Foreign[miniaudio.Audio], opus: Foreign[opus_native.Opus],
-    assets: Dir) -> Result[(), String] waits {
+fn law_blast_ducks_the_music_bus(opus: Foreign[opus_native.Opus], assets: Dir) -> Result[(),
+    String] waits {
     let g = conquest_map.generate_riverfront_map(0x14008c02u64)
-    let Ok(take opened) = create_audio_engine(audio, true) else {
+    let Ok(take opened) = create_audio_engine() else {
         return Error("open HDR engine")
     }
     let mut eng = take opened
-    let Ok(take control_opened) = create_audio_engine(audio, true) else {
+    let Ok(take control_opened) = create_audio_engine() else {
         return Error("open blast-only reference")
     }
     let mut control = take control_opened
-    let pack = match read_music_pack(assets) {
-        Ok(take decoded) => take decoded,
-        Error(InvalidMusicPack) => return Error("invalid HDR law soundtrack"),
-        Error(_) => return Error("read HDR law soundtrack"),
-    }
+    let pack = read_music_fixture(assets)?
     let Ok(take music) = create_music_bus(opus, take pack) else {
         return Error("open soundtrack")
     }
@@ -575,14 +586,12 @@ fn law_blast_ducks_the_music_bus(audio: Foreign[miniaudio.Audio], opus: Foreign[
     require(float.gt(energy_ref, 0.07) && float.ge(gain_db, -10.0) && float.le(gain_db, -6.0),
         "the blast must attenuate the audible music contribution by 6–10 dB")?
     require(float.gt(eng.hdr.top, HDR_FLOOR_DB), "the blast must lift the HDR window")?
-    destroy_audio_engine(take control)
-    destroy_audio_engine(take eng)
     Ok(())
 }
 
-fn law_sfx_bands(audio: Foreign[miniaudio.Audio], world: voxel.World, mats: voxel.MaterialTable,
-    cue: SfxCue) -> Result[(f64, f64), String] waits {
-    let Ok(take opened) = create_audio_engine(audio, true) else {
+fn law_sfx_bands(world: voxel.World, mats: voxel.MaterialTable, cue: SfxCue) -> Result[(f64, f64),
+    String] {
+    let Ok(take opened) = create_audio_engine() else {
         return Error("open catalog engine")
     }
     let mut eng = take opened
@@ -614,13 +623,12 @@ fn law_sfx_bands(audio: Foreign[miniaudio.Audio], world: voxel.World, mats: voxe
             }
         }
     }
-    destroy_audio_engine(take eng)
     require(float.gt(energy, 0.01), "catalog signal must be audible")?
     Ok((high / energy, tail / energy))
 }
 
 @test
-fn law_surface_and_weapon_signatures(audio: Foreign[miniaudio.Audio]) -> Result[(), String] waits {
+fn law_surface_and_weapon_signatures() -> Result[(), String] {
     let mut world = voxel.world_new()
     let mats = conquest_map.conquest_material_table()
     let _ = voxel.world_set_voxel(mut world, 0i32, 2i32, 0i32, conquest_map.MAT_CONCRETE)
@@ -633,10 +641,10 @@ fn law_surface_and_weapon_signatures(audio: Foreign[miniaudio.Audio]) -> Result[
     require(floor == SurfaceConcrete && walkway == SurfaceSteel && canal == SurfaceWater &&
         debris == SurfaceRubble,
         "footsteps must read the voxel beneath the foot and detect the canal")?
-    let (concrete, concrete_tail) = law_sfx_bands(audio, world, mats, Footstep(floor))?
-    let (steel, steel_tail) = law_sfx_bands(audio, world, mats, Footstep(walkway))?
-    let (water, water_tail) = law_sfx_bands(audio, world, mats, Footstep(canal))?
-    let (rubble, rubble_tail) = law_sfx_bands(audio, world, mats, Footstep(debris))?
+    let (concrete, concrete_tail) = law_sfx_bands(world, mats, Footstep(floor))?
+    let (steel, steel_tail) = law_sfx_bands(world, mats, Footstep(walkway))?
+    let (water, water_tail) = law_sfx_bands(world, mats, Footstep(canal))?
+    let (rubble, rubble_tail) = law_sfx_bands(world, mats, Footstep(debris))?
     if !(float.gt(steel, concrete * 1.20) && float.gt(water, steel) && float.gt(steel_tail,
         concrete_tail * 10.0) && float.gt(water_tail, rubble_tail * 1.20) && float.gt(rubble_tail,
         steel_tail * 1.20) && float.gt(rubble, concrete)) {
@@ -653,7 +661,7 @@ fn law_surface_and_weapon_signatures(audio: Foreign[miniaudio.Audio]) -> Result[
         SniperRifle, Shotgun, RocketLauncher]
     let mut signatures: Inline[(f64, f64), 6] = [(0.0, 0.0); 6]
     for i in 0u64 .. 6u64 {
-        let (spectrum, tail) = law_sfx_bands(audio, world, mats, Gunshot(weapons[i]))?
+        let (spectrum, tail) = law_sfx_bands(world, mats, Gunshot(weapons[i]))?
         for j in 0u64 .. i {
             let (other_spectrum, other_tail) = signatures[j]
             require(float.gt(std.float.abs(other_spectrum - spectrum) + std.float.abs(other_tail -
@@ -667,11 +675,7 @@ fn law_surface_and_weapon_signatures(audio: Foreign[miniaudio.Audio]) -> Result[
 @test
 fn law_rsopus_real_stems_and_loop_crossfade(opus: Foreign[opus_native.Opus], assets: Dir) -> Result[
     (), String] waits {
-    let pack = match read_music_pack(assets) {
-        Ok(take decoded) => take decoded,
-        Error(InvalidMusicPack) => return Error("invalid Lyria pack"),
-        Error(_) => return Error("read the real Lyria pack"),
-    }
+    let pack = read_music_fixture(assets)?
     let mut malformed: Bytes = clone(pack.data)
     list.set_word_le(mut malformed, RSOP_INDEX_START + 4u64, 1276u16)
     let Error(InvalidMusicPack) = parse_music_pack(take malformed) else {
@@ -865,9 +869,9 @@ fn report_lufs(out: Stdout, label: String, value: f64) waits {
 }
 
 @test
-fn law_round_score_tape(audio: Foreign[miniaudio.Audio], opus: Foreign[opus_native.Opus],
-    assets: Dir, report: Stdout) -> Result[(), String] waits {
-    let Ok(take loaded) = read_music_pack(assets) else {
+fn law_round_score_tape(opus: Foreign[opus_native.Opus], assets: Dir, report: Stdout) -> Result[(),
+    String] waits {
+    let Ok(take loaded) = read_music_fixture(assets) else {
         return Error("open the shipped music pack")
     }
     let mut pack = take loaded
@@ -879,10 +883,10 @@ fn law_round_score_tape(audio: Foreign[miniaudio.Audio], opus: Foreign[opus_nati
     let Ok(take bus) = create_music_bus(opus, take pack) else {
         return Error("open the music bus")
     }
-    let Ok(take opened) = create_audio_engine(audio, true) else {
+    let Ok(take opened) = create_audio_engine() else {
         return Error("open the offline mixer")
     }
-    let Ok(take reference) = create_audio_engine(audio, true) else {
+    let Ok(take reference) = create_audio_engine() else {
         return Error("open the effects-only mixer")
     }
     let mut eng = take opened
@@ -1005,8 +1009,6 @@ fn law_round_score_tape(audio: Foreign[miniaudio.Audio], opus: Foreign[opus_nati
         report_lufs(report, "Gunfire window SFX ", sfx)
         require(float.le(music, sfx - 6.0), "gunfire must sit at least 6 dB above burst music")?
     }
-    destroy_audio_engine(take fx)
-    destroy_audio_engine(take eng)
     Ok(())
 }
 

@@ -5,27 +5,17 @@ pub type MixerVolumes: cross {
     voice: u8,
 }
 
-pub type BridgeMusic: key + cross = LobbyMusic | DeployMusic | MatchMusic | PausedMusic
-
 pub type AudioBridge {
+    playback: miniaudio.Device,
     engine: client_audio.AudioEngine,
+    game: client_audio.GameAudio,
     voip: client_audio.VoipPipeline,
     mic: Option[miniaudio.Device],
     capture: client_audio.VoiceCapture,
     mic_started: bool,
     mic_failed: bool,
     talking_until: u64,
-    stereo: Bytes,
-    radio: Bytes,
     output: Bytes,
-    vehicles: List[client_audio.VehicleAudioSource],
-    vehicle_previous: Inline[client_core.VehicleRender, 8],
-    previous_vehicle_ns: u64,
-    reload_progress: f32,
-    combat_heat: f32,
-    round_score: client_audio.RoundScore,
-    score_has_spawned: bool,
-    score_deploy_pending: bool,
     block_offset: u64,
     underruns: u64,
     started: bool,
@@ -36,19 +26,37 @@ pub fn default_mixer_volumes() -> MixerVolumes noalloc {
     MixerVolumes(master: 100u8, sfx: 100u8, music: 65u8, voice: 100u8)
 }
 
-pub fn new_audio_bridge(take engine: client_audio.AudioEngine,
-    take voip: client_audio.VoipPipeline) -> AudioBridge {
-    AudioBridge(engine: take engine, voip: take voip, mic: None,
+fn open_audio(grant: Foreign[miniaudio.Audio], opus: Foreign[opus_dnn.Opus], null_audio: bool) ->
+    Result[AudioBridge, String] waits {
+    let Ok(take engine) = client_audio.create_audio_engine() else {
+        return Error("could not open the playback device")
+    }
+    let Ok(take playback) = miniaudio.open_device(grant, Playback, client_audio.AUDIO_CHANNELS,
+        client_audio.AUDIO_RING_FRAMES, null_audio) else {
+        return Error("could not open the playback device")
+    }
+    let Ok(take voip) = client_audio.create_voip_pipeline(opus) else {
+        miniaudio.close_device(take playback)
+        return Error("could not open Opus decoders")
+    }
+    Ok(AudioBridge(playback: take playback, engine: take engine,
+        game: client_audio.new_game_audio(), voip: take voip, mic: None,
         capture: client_audio.new_voice_capture(), mic_started: false, mic_failed: false,
-        talking_until: 0u64, stereo: client_audio.alloc_zero_bytes(client_audio.STEREO_BLOCK_BYTES),
-        radio: client_audio.alloc_zero_bytes(client_audio.STEREO_BLOCK_BYTES),
-        output: client_audio.alloc_zero_bytes(client_audio.STEREO_BLOCK_BYTES),
-        vehicles: list.with_capacity(8u64),
-        vehicle_previous: [client_core.empty_vehicle_render(); 8], previous_vehicle_ns: 0u64,
-        reload_progress: 0.0f32, combat_heat: 0.0f32, round_score: client_audio.new_round_score(),
-        score_has_spawned: false, score_deploy_pending: false,
+        talking_until: 0u64, output: client_audio.alloc_zero_bytes(client_audio.STEREO_BLOCK_BYTES),
         block_offset: client_audio.AUDIO_BLOCK_FRAMES, underruns: 0u64, started: false,
-        frames_played: 0u64)
+        frames_played: 0u64))
+}
+
+fn read_desktop_music_pack(assets: Dir) -> Option[client_audio.MusicPack] waits {
+    let mut contents: Bytes = list.new()
+    let Ok(()) = std.file.read_bounded(assets, mut contents, client_audio.MUSIC_PACK_NAME,
+        client_audio.MUSIC_PACK_MAX_BYTES) else {
+        return None
+    }
+    match client_audio.parse_music_pack(take contents) {
+        Ok(take pack) => Some(take pack),
+        Error(_) => None,
+    }
 }
 
 /// Open the asset pack with the repository or installed game directory grant.
@@ -59,7 +67,7 @@ pub fn install_bridge_music(mut engine: client_audio.AudioEngine, root: Dir, cre
     let Ok(take assets) = host.open_dir(root, "assets") else {
         return Error("Could not open the music assets directory")
     }
-    let Ok(take pack) = client_audio.read_music_pack(assets) else {
+    let Some(take pack) = read_desktop_music_pack(assets) else {
         return Error("Could not read the stereo Opus music pack")
     }
     let Ok(take bus) = create(take pack) else {
@@ -72,7 +80,7 @@ pub fn install_bridge_music(mut engine: client_audio.AudioEngine, root: Dir, cre
 
 fn start_primed_bridge(mut bridge: AudioBridge) -> Result[(), String] waits {
     if !bridge.started {
-        if let Error(_) = client_audio.engine_start(mut bridge.engine) {
+        if let Error(_) = miniaudio.start_device(mut bridge.playback) {
             return Error("MUTED (DEVICE ERROR)")
         }
         bridge.started = true
@@ -81,12 +89,12 @@ fn start_primed_bridge(mut bridge: AudioBridge) -> Result[(), String] waits {
 }
 
 pub fn close_audio_bridge(take bridge: AudioBridge) waits {
-    let AudioBridge(engine: take engine, voip: take voip, mic: take mic, ..) = take bridge
+    let AudioBridge(playback: take playback, voip: take voip, mic: take mic, ..) = take bridge
     if let Some(take device) = take mic {
         miniaudio.close_device(take device)
     }
     client_audio.destroy_voip_pipeline(take voip)
-    client_audio.destroy_audio_engine(take engine)
+    miniaudio.close_device(take playback)
 }
 
 const MIC_FAILURE_NOTICE: String = "MIC UNAVAILABLE (CAPTURE ERROR)"
@@ -177,246 +185,10 @@ fn tick_bridge_voice(mut bridge: AudioBridge, requests: Sender[SessionRequest], 
     }
 }
 
-fn bridge_percent(value: u8) -> f32 noalloc {
-    let percent: f32 = float.from_int(order.min(value, 100u8))
-    percent * 0.01f32
-}
-
-fn bridge_cue(cue: client_audio.SfxCue, pos: math3d.Vec3, local: bool, volume: f32,
-    enemy_aimed: bool) -> client_audio.SfxEvent noalloc {
-    client_audio.SfxEvent(cue: cue, pos_m: pos, gain: volume, local: local,
-        enemy_aimed: enemy_aimed, dealt_damage: false)
-}
-
-fn forward_audio_event(event: client_core.AudioEvent, world: voxel.World, local_id: u16,
-    listener: math3d.Vec3, gain: f32) -> Option[client_audio.SfxEvent] {
-    match event {
-        EvLocalShot(weapon, pos) => Some(
-            bridge_cue(Gunshot(client_audio.weapon_sound(weapon)), pos, true, gain, false)),
-        EvRemoteShot(_, weapon, pos, direction) => {
-            let toward = math3d.vec3.sub(listener, pos)
-            let aimed = float.gt(math3d.vec3.dot(toward, direction), math3d.vec3.length(toward) *
-                0.94f32)
-            Some(bridge_cue(Gunshot(client_audio.weapon_sound(weapon)), pos, false, gain, aimed))
-        },
-        EvNearMiss(pos) => Some(bridge_cue(NearMiss, pos, false, gain, true)),
-        EvReload(id, weapon, pos) => {
-            if id == local_id {
-                None
-            } else {
-                Some(bridge_cue(Reload(client_audio.weapon_sound(weapon), MagRelease), pos, false,
-                    gain, false))
-            }
-        },
-        EvFootstep(id, _, pos) => {
-            let x = conquest_map.meters_to_voxel_floor(pos.x)
-            let y = conquest_map.meters_to_voxel_floor(pos.y)
-            let z = conquest_map.meters_to_voxel_floor(pos.z)
-            Some(bridge_cue(Footstep(client_audio.footstep_surface(world, x, y, z, false)), pos,
-                id == local_id, gain, false))
-        },
-        EvExplosion(weapon, pos, _) => {
-            let kind: client_audio.BlastSound = if weapon == game_rules.WPN_RPG7 {
-                RocketBlast
-            } else if weapon == game_rules.WPN_FRAG_GRENADE {
-                FragBlast
-            } else {
-                HeavyBlast
-            }
-            Some(bridge_cue(Explosion(kind), pos, false, gain, false))
-        },
-        EvVoxelCollapse(pos, removed) => Some(
-            bridge_cue(Collapse(int.widen(removed)), pos, false, gain, false)),
-        EvGlassBreak(glass) => Some(bridge_cue(GlassBreak(int.widen(glass.cells)),
-            math3d.vec3.scale(math3d.vec3.add(glass.lo, glass.hi), 0.5f32), false, gain, false)),
-        EvHitConfirm(headshot, kill, _) => {
-            let chime: client_audio.CombatChime = if kill {
-                ChimeKill
-            } else if headshot {
-                ChimeHeadshot
-            } else {
-                ChimeHitMarker
-            }
-            Some(bridge_cue(Chime(chime), listener, true, gain, false))
-        },
-        EvFlagState(captured, friendly, _) => {
-            let chime: client_audio.CombatChime = if captured && friendly {
-                ChimeFlagCaptured
-            } else {
-                ChimeFlagLost
-            }
-            Some(bridge_cue(Chime(chime), listener, true, gain, false))
-        },
-    }
-}
-
-fn bridge_combat_increment(event: client_core.AudioEvent, listener: math3d.Vec3) -> f32 noalloc {
-    match event {
-        EvLocalShot(..) => 0.10f32,
-        EvRemoteShot(_, _, pos, _) if float.lt(
-            math3d.vec3.length_squared(math3d.vec3.sub(pos, listener)), 3025.0f32) => 0.08f32,
-        EvExplosion(_, pos, _) if float.lt(
-            math3d.vec3.length_squared(math3d.vec3.sub(pos, listener)), 3025.0f32) => 0.30f32,
-        EvNearMiss(..) => 0.16f32,
-        EvHitConfirm(..) => 0.16f32,
-        _ => 0.0f32,
-    }
-}
-
-fn drain_bridge_events(mut engine: client_audio.AudioEngine, mut events: client_core.AudioEventRing,
-    world: voxel.World, mats: voxel.MaterialTable, local_id: u16, listener: math3d.Vec3,
-    gain: f32) -> (f32, Option[client_audio.ScoreCue]) {
-    let mut heat = 0.0f32
-    let mut objective: Option[client_audio.ScoreCue] = None
-    while let Some(event) = client_core.audio_event_pop(mut events) {
-        heat += bridge_combat_increment(event, listener)
-        match event {
-            EvFlagState(false, true, _) => {
-                objective = Some(ScoreLoss)
-            },
-            EvFlagState(true, true, _) if objective == None => {
-                objective = Some(ScoreCapture)
-            },
-            _ => {},
-        }
-        if float.gt(gain, 0.0f32) {
-            if let Some(cue) = forward_audio_event(event, world, local_id, listener, gain) {
-                let _ = client_audio.engine_queue_cue(mut engine, world, mats, cue)
-            }
-        }
-    }
-    (heat, objective)
-}
-
-fn bridge_reload(mut bridge: AudioBridge, map: conquest_map.GeneratedMap,
-    vm: client_core.HudViewModel, pos: math3d.Vec3, gain: f32) {
-    if vm.reloading && float.gt(gain, 0.0f32) {
-        let stages: Inline[client_audio.ReloadStage, 4] = [MagRelease, MagOut, MagIn, BoltRack]
-        for stage in stages {
-            if client_audio.reload_stage_crossed(bridge.reload_progress, vm.reload_progress,
-                vm.reload_tactical, stage) {
-                let cue = bridge_cue(Reload(client_audio.weapon_sound(vm.weapon_id), stage), pos,
-                    true, gain, false)
-                let _ = client_audio.engine_queue_cue(mut bridge.engine, map.world, map.mats, cue)
-            }
-        }
-    }
-    bridge.reload_progress = if vm.reloading {
-        vm.reload_progress
-    } else {
-        0.0f32
-    }
-}
-
-fn bridge_vehicle_sources(mut bridge: AudioBridge, interp: client_core.InterpView, now: u64) {
-    list.clear(mut bridge.vehicles)
-    let delta_ns = now - order.min(now, bridge.previous_vehicle_ns)
-    let delta: f32 = float.from_int(delta_ns)
-    let hz = if delta_ns != 0u64 && delta_ns <= 250000000u64 {
-        1000000000.0f32 / delta
-    } else {
-        0.0f32
-    }
-    for i in 0u64 .. 8u64 {
-        let v = interp.vehicles[i]
-        let prev = bridge.vehicle_previous[i]
-        bridge.vehicle_previous[i] = v
-        if !v.active || v.destroyed || v.occupied_mask == 0u8 {
-            continue
-        }
-        let rate = if prev.active && prev.slot == v.slot && prev.kind == v.kind {
-            hz
-        } else {
-            0.0f32
-        }
-        let cue: client_audio.VehicleSound = match v.kind {
-            1u8 => TankEngine,
-            2u8 => HelicopterEngine,
-            _ => JeepEngine,
-        }
-        let source = client_audio.VehicleAudioSource(id: int.widen(v.slot), kind: cue,
-            pos_m: math3d.vec3.new(v.x, v.y, v.z), velocity_mps: math3d.vec3.new((v.x - prev.x) *
-            rate, (v.y - prev.y) * rate, (v.z - prev.z) * rate), occupied: true,
-            turret_speed_rad_s: bridge_angular_speed(v.turret_yaw_rad, prev.turret_yaw_rad, rate),
-            rotor_speed_rad_s: bridge_angular_speed(v.rotor_angle_rad, prev.rotor_angle_rad, rate))
-        let _ = list.push_within(mut bridge.vehicles, source)
-    }
-    bridge.previous_vehicle_ns = now
-}
-
-fn bridge_angular_speed(angle: f32, previous: f32, rate: f32) -> f32 noalloc {
-    let arc = float.abs(angle - previous)
-    std.float.min_f32(arc, math3d.TAU - arc) * rate
-}
-
-fn bridge_reset_round(mut bridge: AudioBridge) {
-    bridge.round_score = client_audio.new_round_score()
-    bridge.score_has_spawned = false
-    bridge.score_deploy_pending = false
-    client_audio.engine_cancel_score(mut bridge.engine)
-}
-
-fn bridge_music_background(mode: BridgeMusic) -> Option[client_audio.MusicState] noalloc {
-    match mode {
-        LobbyMusic => Some(MusicChillLobby),
-        DeployMusic => Some(MusicDeployOverview),
-        MatchMusic | PausedMusic => None,
-    }
-}
-
-fn bridge_select_music(mut bridge: AudioBridge, mode: BridgeMusic, vm: client_core.HudViewModel,
-    now: u64, seconds_left: u64, objective: Option[client_audio.ScoreCue]) {
-    let playing = mode == MatchMusic || mode == PausedMusic
-    let spawned = playing && (bridge.score_deploy_pending || (!bridge.score_has_spawned &&
-        vm.life_state == game_rules.LIFE_ALIVE))
-    if spawned {
-        bridge.score_has_spawned = true
-        bridge.score_deploy_pending = false
-    }
-    let (ours, theirs) = if vm.local_team == game_rules.TEAM_B_U8 {
-        (vm.tickets_b, vm.tickets_a)
-    } else {
-        (vm.tickets_a, vm.tickets_b)
-    }
-    if let Some(cue) = client_audio.round_score_update(mut bridge.round_score, now, playing,
-        spawned, objective, seconds_left, ours, theirs) {
-        client_audio.engine_queue_score(mut bridge.engine, cue)
-    }
-    let background: Option[client_audio.MusicState] = if bridge.round_score.finished {
-        Some(MusicPostMatch)
-    } else {
-        bridge_music_background(mode)
-    }
-    client_audio.engine_set_music_background(mut bridge.engine, background)
-}
-
 const MUSIC_FAILURE_NOTICE: String = "MUSIC MUTED (SOUNDTRACK DECODE ERROR)"
 
-fn bridge_scale_pcm(mut pcm: Bytes, gain: f32) {
-    if !float.eq(gain, 1.0f32) {
-        for i in 0u64 .. (client_audio.AUDIO_BLOCK_FRAMES * 2u64) {
-            client_audio.write_f32_le(mut pcm, i, client_audio.read_f32_le(pcm, i) * gain)
-        }
-    }
-}
-
-fn mix_bridge_block(mut bridge: AudioBridge, volumes: MixerVolumes) -> Result[(), String] {
-    let voice = bridge_percent(volumes.voice)
-    bridge_scale_pcm(mut bridge.stereo, voice)
-    bridge_scale_pcm(mut bridge.radio, voice)
-    client_audio.engine_set_music_volume(mut bridge.engine, bridge_percent(volumes.music))
-    let Ok(_) = client_audio.engine_mix_block(mut bridge.engine, bridge.stereo, bridge.radio,
-        mut bridge.output) else {
-        return Error("Could not mix the HDR audio block")
-    }
-    bridge_scale_pcm(mut bridge.output, bridge_percent(volumes.master))
-    bridge.block_offset = 0u64
-    bridge.combat_heat *= 0.99667f32
-    Ok(())
-}
-
 fn bridge_refill(mut bridge: AudioBridge) -> Result[u64, String] {
-    let Ok(stats) = client_audio.engine_stats(bridge.engine) else {
+    let Ok(stats) = miniaudio.device_stats(bridge.playback) else {
         return Error("Could not read playback device status")
     }
     bridge.underruns = stats.playback_underruns
@@ -431,7 +203,7 @@ fn bridge_can_mix(bridge: AudioBridge, refill: u64) -> bool noalloc {
 
 fn write_bridge_block(mut bridge: AudioBridge) -> Result[u64, String] {
     let pcm = list.slice(bridge.output, bridge.block_offset * 8u64, client_audio.STEREO_BLOCK_BYTES)
-    let Ok(frames) = miniaudio.push_playback(mut bridge.engine.dev, pcm) else {
+    let Ok(frames) = miniaudio.push_playback(mut bridge.playback, pcm) else {
         return Error("Could not queue the HDR audio block")
     }
     bridge.frames_played += frames
@@ -439,17 +211,13 @@ fn write_bridge_block(mut bridge: AudioBridge) -> Result[u64, String] {
     Ok(frames)
 }
 
-fn pump_menu_blocks(mut bridge: AudioBridge, mode: BridgeMusic, volumes: MixerVolumes,
-    refill: u64) -> Result[(), String] {
+fn pump_bridge_blocks(mut bridge: AudioBridge, refill: u64, render: scoped fn(mut AudioBridge) ->
+    Result[(), String]) -> Result[(), String] {
     let mut remaining = refill
-    bridge.combat_heat = 0.0f32
-    bridge_reset_round(mut bridge)
-    client_audio.engine_set_music_background(mut bridge.engine, bridge_music_background(mode))
     while bridge_can_mix(bridge, remaining) {
         if bridge.block_offset == client_audio.AUDIO_BLOCK_FRAMES {
-            client_audio.clear_pcm_bytes(mut bridge.stereo)
-            client_audio.clear_pcm_bytes(mut bridge.radio)
-            mix_bridge_block(mut bridge, volumes)?
+            render(mut bridge)?
+            bridge.block_offset = 0u64
         }
         let written = write_bridge_block(mut bridge)?
         if bridge.block_offset < client_audio.AUDIO_BLOCK_FRAMES {
@@ -460,11 +228,16 @@ fn pump_menu_blocks(mut bridge: AudioBridge, mode: BridgeMusic, volumes: MixerVo
     Ok(())
 }
 
-pub fn tick_menu_audio_bridge(mut bridge: AudioBridge, mode: BridgeMusic, volumes: MixerVolumes,
-    _now: u64) -> Result[(), String] {
+pub fn tick_menu_audio_bridge(mut bridge: AudioBridge, mode: client_audio.AudioMode,
+    volumes: MixerVolumes, _now: u64) -> Result[(), String] {
     let refill = bridge_refill(mut bridge)?
     let work = bound bytes 0 {
-        pump_menu_blocks(mut bridge, mode, volumes, refill)
+        client_audio.observe_menu_audio(mut bridge.game, mut bridge.engine, mode)
+        pump_bridge_blocks(mut bridge, refill, scoped fn(mut block: AudioBridge) -> Result[(),
+            String] {
+            client_audio.render_menu_audio(mut block.game, mut block.engine, volumes.master,
+                volumes.music, mut block.output)
+        })
     }
     match take work {
         Ok(take result) => take result,
@@ -475,61 +248,26 @@ pub fn tick_menu_audio_bridge(mut bridge: AudioBridge, mode: BridgeMusic, volume
 fn bridge_match_tick(mut bridge: AudioBridge, map: conquest_map.GeneratedMap, client_id: u16,
     own: client_core.PredictedFrame, vm: client_core.HudViewModel, iv: client_core.InterpView,
     mut events: client_core.AudioEventRing, mut voip: client_core.VoipHookState,
-    cam: client_render.CameraParams, mode: BridgeMusic, volumes: MixerVolumes, now: u64,
+    cam: client_render.CameraParams, mode: client_audio.AudioMode, volumes: MixerVolumes, now: u64,
     seconds_left: u64, refill: u64) -> Result[(), String] {
-    let world = view map.world
-    let mats = view map.mats
-    let (sy, cy) = std.float.sin_cos_f32(cam.yaw_rad)
-    let (sp, cp) = std.float.sin_cos_f32(cam.pitch_rad)
-    let dir = math3d.vec3.new(cy * cp, sp, sy * cp)
     let vel = own.capsule.velocity
-    if let Error(_) = client_audio.engine_update_listener(mut bridge.engine, world, cam.pos_m, dir,
-        math3d.vec3.new(vel.x, vel.y, vel.z)) {
-        return Error("Could not update the HDR listener")
-    }
-    let gain = bridge_percent(volumes.sfx) * (match mode {
-        PausedMusic => 0.5f32,
-        _ => 1.0f32
-    })
-    let (heat, objective) = drain_bridge_events(mut bridge.engine, mut events, world, mats,
-        client_id, cam.pos_m, gain)
-    bridge.combat_heat = std.float.clamp_f32(bridge.combat_heat + heat, 0.0f32, 1.0f32)
-    bridge_reload(mut bridge, map, vm, cam.pos_m, gain)
-    bridge_select_music(mut bridge, mode, vm, now, seconds_left, objective)
+    let listener = client_audio.AudioListener(pos_m: cam.pos_m, yaw_rad: cam.yaw_rad,
+        pitch_rad: cam.pitch_rad, vel_mps: math3d.vec3.new(vel.x, vel.y, vel.z))
+    client_audio.observe_match_audio(mut bridge.game, mut bridge.engine, map, client_id, vm,
+        mut events, listener, mode, volumes.sfx, now, seconds_left)?
     if !bridge_can_mix(bridge, refill) {
         return Ok(())
     }
-    bridge_vehicle_sources(mut bridge, iv, now)
-    if let Error(_) = client_audio.engine_update_vehicles(mut bridge.engine, world, mats,
-        bridge.vehicles) {
-        return Error("Could not update vehicle audio")
-    }
-    client_audio.voip_clear_speaker_positions(mut bridge.voip)
-    for i in 0u64 .. int.widen(iv.count) {
-        let e = iv.entities[i]
-        client_audio.voip_set_speaker_position(mut bridge.voip, e.entity_id,
-            math3d.vec3.new(e.x, e.y, e.z))
-    }
-    let mut remaining = refill
-    while bridge_can_mix(bridge, remaining) {
-        if bridge.block_offset == client_audio.AUDIO_BLOCK_FRAMES {
-            client_audio.clear_pcm_bytes(mut bridge.stereo)
-            client_audio.clear_pcm_bytes(mut bridge.radio)
-            let _ = client_audio.voip_drain_and_mix(mut bridge.voip, mut voip, mut bridge.engine,
-                world, mats, mut bridge.stereo, mut bridge.radio)?
-            mix_bridge_block(mut bridge, volumes)?
-        }
-        let written = write_bridge_block(mut bridge)?
-        if bridge.block_offset < client_audio.AUDIO_BLOCK_FRAMES {
-            break
-        }
-        remaining -= order.min(remaining, written)
-    }
-    Ok(())
+    client_audio.observe_audio_sources(mut bridge.game, mut bridge.engine, mut bridge.voip, map, iv,
+        now)?
+    pump_bridge_blocks(mut bridge, refill, scoped fn(mut block: AudioBridge) -> Result[(), String] {
+        client_audio.render_match_audio(mut block.game, mut block.engine, mut block.voip, mut voip,
+            map.world, map.mats, volumes.master, volumes.music, volumes.voice, mut block.output)
+    })
 }
 
 pub fn tick_audio_bridge(mut bridge: AudioBridge, mut session: client_core.ClientSession,
-    cam: client_render.CameraParams, mode: BridgeMusic, volumes: MixerVolumes, now: u64,
+    cam: client_render.CameraParams, mode: client_audio.AudioMode, volumes: MixerVolumes, now: u64,
     seconds_left: u64) -> Result[(), String] {
     tick_match_audio(mut bridge, session.replica.map, session.client_id, session.predictor.current,
         session.hud.vm, session.iv, mut session.audio, mut session.voip, cam, mode, volumes, now,
@@ -539,7 +277,7 @@ pub fn tick_audio_bridge(mut bridge: AudioBridge, mut session: client_core.Clien
 fn tick_match_audio(mut bridge: AudioBridge, map: conquest_map.GeneratedMap, client_id: u16,
     own: client_core.PredictedFrame, vm: client_core.HudViewModel, iv: client_core.InterpView,
     mut events: client_core.AudioEventRing, mut voip: client_core.VoipHookState,
-    cam: client_render.CameraParams, mode: BridgeMusic, volumes: MixerVolumes, now: u64,
+    cam: client_render.CameraParams, mode: client_audio.AudioMode, volumes: MixerVolumes, now: u64,
     seconds_left: u64) -> Result[(), String] {
     let refill = bridge_refill(mut bridge)?
     let work = bound bytes 0 {

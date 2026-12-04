@@ -504,34 +504,55 @@ fn law_audio_bridge_routes_gunshot_and_blast_without_allocating(audio: Foreign[m
     opus: Foreign[opus_dnn.Opus], network: Net, clock: Clock, random: Random, tasks: Tasks) ->
     Result[(), String] waits {
     let mut game = open_match(network, clock, random, tasks, law_options())?
-    let Ok(take engine) = client_audio.create_audio_engine(audio, true) else {
-        return Error("Could not create null audio device")
-    }
-    let Ok(take voip) = client_audio.create_voip_pipeline(opus) else {
-        return Error("Could not open voice decoders")
-    }
-    let mut bridge = new_audio_bridge(take engine, take voip)
-    let Ok(()) = client_audio.engine_start(mut bridge.engine) else {
-        return Error("Could not start null audio device")
-    }
     let listener = math3d.vec3.new(0.0f32, 90.0f32, 0.0f32)
     let camera = client_render.CameraParams(pos_m: listener, yaw_rad: 0.0f32, pitch_rad: 0.0f32,
         fov_y_deg: 70.0f32, aspect: 16.0f32 / 9.0f32, z_near: 0.1f32, z_far: 256.0f32,
         cull_widen_rad: 0.20f32)
-    game.session.audio.slots[0u64] = Some(EvLocalShot(game_rules.WPN_ASSAULT_RIFLE, listener))
-    game.session.audio.slots[1u64] = Some(EvExplosion(game_rules.WPN_RPG7, listener, 8.0f32))
-    game.session.audio.count = 2u64
-    tick_audio_bridge(mut bridge, mut game.session, camera, MatchMusic, default_mixer_volumes(),
-        host.mono_ns(clock), 600u64)?
-    assert(float.gt(bridge.combat_heat, 0.35f32) && game.session.audio.count == 0u64)
-    let rms = client_audio.stereo_rms(bridge.output, client_audio.AUDIO_BLOCK_FRAMES)
-    assert(float.gt(rms, 0.0001) && float.lt(rms, 1.0))
-    assert(float.lt(bridge.engine.hdr.music_gain, 1.0))
-    for i in 0u64 .. (2u64 * client_audio.AUDIO_BLOCK_FRAMES) {
-        let sample = client_audio.read_f32_le(bridge.output, i)
-        assert(float.le(float.abs(sample), 0.985f32))
+    let rifle = game_rules.WPN_ASSAULT_RIFLE
+    let toward = math3d.vec3.new(-1.0f32, 0.0f32, 0.0f32)
+    let tape: Inline[client_core.AudioEvent, 4] = [
+        EvLocalShot(rifle, listener),
+        EvRemoteShot(1u16, rifle, math3d.vec3.new(2.0f32, 90.0f32, -4.0f32), toward),
+        EvRemoteShot(1u16, rifle, math3d.vec3.new(2.0f32, 90.0f32, 4.0f32), toward),
+        EvExplosion(game_rules.WPN_RPG7, listener, 8.0f32),
+    ]
+    for i in 0u64 .. 4u64 {
+        let mut bridge = open_audio(audio, opus, true)?
+        // Leave exactly one block free at the refill watermark so output is the event onset.
+        for _ in 0u64 .. 7u64 {
+            bridge.block_offset = 0u64
+            require(write_bridge_block(mut bridge)? == client_audio.AUDIO_BLOCK_FRAMES,
+                "null playback did not accept the priming block")?
+        }
+        let before = bridge.frames_played
+        game.session.audio.slots[game.session.audio.head] = Some(tape[i])
+        game.session.audio.count = 1u64
+        tick_audio_bridge(mut bridge, mut game.session, camera, MatchMusic, default_mixer_volumes(),
+            i * 20000000u64, 600u64)?
+        require(game.session.audio.count == 0u64 && bridge.frames_played == before +
+            client_audio.AUDIO_BLOCK_FRAMES,
+            "the native tick must drain the cue and render one block")?
+        let mut left: f64 = 0.0
+        let mut right: f64 = 0.0
+        for frame in 0u64 .. client_audio.AUDIO_BLOCK_FRAMES {
+            let l = float.widen(client_audio.read_f32_le(bridge.output, frame * 2u64))
+            let r = float.widen(client_audio.read_f32_le(bridge.output, frame * 2u64 + 1u64))
+            left += l * l
+            right += r * r
+            assert(float.le(float.abs(l), 0.985f64) && float.le(float.abs(r), 0.985f64))
+        }
+        require(float.gt(left + right, 0.001f64),
+            "the routed event must produce audible onset PCM")?
+        match i {
+            0u64 => require(float.eq(left, right), "the local rifle must be centered")?,
+            1u64 => require(float.gt(left, right * 1.1), "the left rifle must favor the left ear")?,
+            2u64 => require(float.gt(right, left * 1.1),
+                "the right rifle must favor the right ear")?,
+            _ => require(float.lt(bridge.engine.hdr.music_gain, 1.0),
+                "the blast must duck the music bus")?,
+        }
+        close_audio_bridge(take bridge)
     }
-    close_audio_bridge(take bridge)
     close_match(take game)
     Ok(())
 }
@@ -694,14 +715,14 @@ fn law_playback_keeps_48k_through_a_100ms_render_stall(audio: Foreign[miniaudio.
     require(events.count == 0u64, "match pump did not deliver the flag event")?
     let primed = bridge.frames_played
     start_primed_bridge(mut bridge)?
-    let Ok(before) = client_audio.engine_stats(bridge.engine) else {
+    let Ok(before) = miniaudio.device_stats(bridge.playback) else {
         return Error("could not read playback before the presenter stall")
     }
     let started = host.mono_ns(clock)
     // Withhold the presenter and its pump for 100 ms. Only the device callback can advance audio.
     host.sleep_until(clock, started + 100000000u64)
     let resumed = host.mono_ns(clock)
-    let Ok(during) = client_audio.engine_stats(bridge.engine) else {
+    let Ok(during) = miniaudio.device_stats(bridge.playback) else {
         return Error("could not read playback after the presenter stall")
     }
     let frames = during.callback_frames_total - before.callback_frames_total
@@ -713,12 +734,11 @@ fn law_playback_keeps_48k_through_a_100ms_render_stall(audio: Foreign[miniaudio.
     tick_match_audio(mut bridge, map, 0u16, predictor.current, hud.vm, iv, mut events, mut voip,
         camera, MatchMusic, volumes, resumed, 600u64)?
     require(bridge.frames_played > primed, "the resumed match pump did not refill the device")?
-    let Ok(()) = client_audio.engine_stop(mut bridge.engine) else {
+    let Ok(()) = miniaudio.stop_device(mut bridge.playback) else {
         return Error("could not stop the null playback device")
     }
     let mut consumed = client_audio.alloc_zero_bytes(client_audio.AUDIO_RING_FRAMES * 8u64)
-    let Ok(observed) = client_audio.engine_pull_null_consumed(mut bridge.engine,
-        mut consumed) else {
+    let Ok(observed) = miniaudio.pull_null_consumed(mut bridge.playback, mut consumed) else {
         return Error("could not read PCM consumed by the device callback")
     }
     close_audio_bridge(take bridge)
@@ -766,9 +786,9 @@ fn law_missing_music_leaves_audio_bridge_running(audio: Foreign[miniaudio.Audio]
 fn law_settings_music_level_sets_the_music_bus_gain(audio: Foreign[miniaudio.Audio], opus: Foreign[
     opus_dnn.Opus], stereo: Foreign[opus_native.Opus], assets: Dir) -> Result[(), String] waits {
     let mut bridge = open_audio(audio, opus, true)?
-    let pack = match client_audio.read_music_pack(assets) {
-        Ok(take decoded) => take decoded,
-        Error(_) => return Error("read the law soundtrack"),
+    let pack = match read_desktop_music_pack(assets) {
+        Some(take decoded) => take decoded,
+        None => return Error("read the law soundtrack"),
     }
     let Ok(take music) = client_audio.create_music_bus(stereo, take pack) else {
         return Error("open the law soundtrack")
