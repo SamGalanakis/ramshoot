@@ -2037,12 +2037,14 @@ fn law_alpha_only_glass_shards_reach_the_frame(graphics: Foreign[gfx.Gfx], clk: 
         "an alpha-only shard burst in front of the camera left the frame unchanged")
 }
 
-fn voice_law_client(network: Net, clk: Clock, tasks: Tasks, peer: Addr, key: Bytes, nonce: u64,
-    name: String) -> Result[(DesktopSession, SessionPicture), String] waits {
+fn voice_law_client(network: Net, clk: Clock, tasks: Tasks, peer: Addr, key: Bytes, epoch: u64,
+    nonce: u64, name: String) -> Result[(DesktopSession, SessionPicture), String] waits {
     let ticket = fleet_control.grant_join_ticket(clone(key), MATCH_ID, 11u64, name,
-        host.wall_ms(clk), fleet_control.DIRECTORY_TICKET_TTL_MS)
+        host.wall_ms(clk), fleet_control.DIRECTORY_TICKET_TTL_MS, fleet_control.GrantContext(
+        epoch: epoch, reservation: nonce, instance: std.sha256.hash(string.as_bytes(name)),
+        carrier: fleet_control.GRANT_NATIVE))
     let session = start_desktop_session(network, clk, tasks, SessionConnect(endpoint: peer,
-        grant: take ticket, nonce: nonce, team: game_rules.TEAM_A_U8,
+        grant: fleet_control.practice_grant(take ticket)?, nonce: nonce, team: game_rules.TEAM_A_U8,
         class_id: game_rules.CLASS_ASSAULT, choose_deploy: false))
     let deadline = host.mono_ns(clk) + HANDSHAKE_TIMEOUT_NS
     let Ok(take initial) = channel.receive_until(session.pictures, At(clk, deadline)) else {
@@ -2123,10 +2125,11 @@ fn law_native_squad_voice_gates_and_preserves_mic_level(network: Net, clk: Clock
         tick_hz: 60u32, shards: 1u64, bind_addr: Addr(ip: net.LOCALHOST_V4, port: 0u16),
         udp_buffer_bytes: server.DEFAULT_UDP_KERNEL_BUFFER_BYTES, cookie_k0: 123u64,
         cookie_k1: 456u64, ticket_key: clone(key), enable_fow: true, max_slots_per_source: 254u16)
+    let epoch = server.configured_match_epoch(config)
     let (peer, take worker) = start_practice_server(network, clk, tasks, take config, 0u16)?
-    let (take a, take source) = voice_law_client(network, clk, tasks, peer, key, 2601u64,
+    let (take a, take source) = voice_law_client(network, clk, tasks, peer, key, epoch, 2601u64,
         "voice-a")?
-    let (take b, take joined) = voice_law_client(network, clk, tasks, peer, key, 2602u64,
+    let (take b, take joined) = voice_law_client(network, clk, tasks, peer, key, epoch, 2602u64,
         "voice-b")?
     let mut listener = take joined
     require(source.client_id != listener.client_id && source.vm.local_team ==

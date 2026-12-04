@@ -176,7 +176,7 @@ with `hirsel.ai/gfx`.
 - **`Directory` Singleton Place (`store@1` + `runner@1`):**
   - Durable `matches` table (`match_id -> MatchListing` with region, map, mode, endpoint, players/max_players, tick_hz, heartbeat_ms, status).
   - Live `query` subscription streams server-browser updates directly to clients.
-  - The match server's own lobby (`POST /api/v1/tickets`, rate limited per client address) signs compact HMAC-SHA256 `JoinTicket` payloads bound to `(match_id, squad_id, player_id, issued_ms, expires_ms)` under a key random to that server's boot. The `Match` server verifies them in constant time via `std.hmac.equal` and admits each ticket once.
+  - The lobby limits ticket requests per client address. Each revision 4 ticket binds the match, epoch, reservation, squad, player, lifetime, carrier and recipient to the server's per-boot HMAC key. The HTTPS mint wraps separate client-send and server-send secrets for that recipient. The match authenticates the ticket and the client's connect proof before spending the reservation. An identical retry from the original peer can recover its accepted reply.
 - **Packed `Squad` Place (`store@1` + `runner@1` + `Room`):**
   - Durable `squads` table tracks up to 8 members per squad, leader, ready bitmask, selected region, and active `match_id` + `JoinTicket` assignment.
   - Live `query` syncs squad roster/ready state; `runner.room` provides ephemeral low-latency squad lobby/voice signaling (`SquadSignal`: `ReadyPing | VoiceOffer | ChatText | MatchReady`) with automatic roster revision tracking.
