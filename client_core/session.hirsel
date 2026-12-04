@@ -78,6 +78,7 @@ pub type ClientSession {
     sealer: packet.Sealer,
     opener: packet.Opener,
     predictor: MovementPredictor,
+    hull: HullPredictor,
     replica: VoxelReplica,
     clock_est: ServerClockEstimate,
     iv: InterpView,
@@ -337,6 +338,7 @@ pub fn finish_connection(take pc: PendingConnection) -> Result[ClientSession, St
         sealer: take c_sealer,
         opener: take c_opener,
         predictor: new_movement_predictor(tick_hz, response.class_id),
+        hull: new_hull_predictor(tick_hz),
         replica: take replica,
         clock_est: new_server_clock_estimate(tick_hz),
         iv: new_interp_view(),
@@ -505,17 +507,16 @@ pub fn session_next_audio_event(mut s: ClientSession) -> Option[AudioEvent] noal
 
 fn step_session_input(mut net: netcode.transport.NetClient, mut predictor: MovementPredictor,
     replica: VoxelReplica, now_ns: u64, raw_cmd: netcode.types.InputCmd, off: u8, frac: u8) ->
-    Result[(u32, netcode.types.InputCmd, PredictedFrame), String] {
+    Result[(u32, netcode.types.InputCmd), String] {
     let mut cmd = raw_cmd
-    let mut frame = predictor.current
     let Ok((seq, _)) = netcode.transport.client_step_and_build_input(mut net, now_ns, raw_cmd, off,
         frac, scoped fn(merged: netcode.types.InputCmd) {
         cmd = merged
-        frame = predictor_step(mut predictor, replica.map.world, merged)
+        let _ = predictor_step(mut predictor, replica.map.world, merged)
     }) else {
         return Error("client_step_and_build_input failed")
     }
-    Ok((seq, cmd, frame))
+    Ok((seq, cmd))
 }
 
 // One client tick: predicts locally, builds/seals/sends redundant input bundle, and flushes any
@@ -543,8 +544,15 @@ pub fn session_send_ordered_input(mut s: ClientSession, clk: Clock, raw_cmd: net
     let now_ns = host.mono_ns(clk)
     let (off, frac) = interp_report_offset(s.iv, int.wrapping_add(s.net.client_tick, 1u32))
     let previous = s.predictor.current
-    let (seq, cmd, frame) = step_session_input(mut s.net, mut s.predictor, s.replica, now_ns, input,
-        off, frac)?
+    let (seq, cmd) = step_session_input(mut s.net, mut s.predictor, s.replica, now_ns, input, off,
+        frac)?
+    if let Error(_) = bound bytes 0 {
+        hull_predict(mut s.hull, s.replica.map.world, cmd.tick, s.net.input_ring)
+        apply_driver_motion(mut s.predictor.current, s.hull)
+    } {
+        s.stats.bound_refusals += 1u64
+    }
+    let frame = s.predictor.current
     let sample = match press {
         Some(sample) => {
             s.fire_history[(int.widen(cmd.tick) : u64) & 63u64] = server.InputFire(tick: cmd.tick,
@@ -588,6 +596,54 @@ fn note_inbound_seq(mut s: ClientSession, pkt_seq: u32) noalloc {
         }
         s.stats.highest_pkt_seq = pkt_seq
     }
+}
+
+fn apply_driver_motion(mut frame: PredictedFrame, hull: HullPredictor) noalloc {
+    if hull.vehicle_id != 0u16 && frame.vehicle_id == hull.vehicle_id && frame.seat_idx == 0u8 {
+        let state = hull_state(hull)
+        frame.capsule.position = state.pos
+        frame.capsule.velocity = state.lin_vel
+    }
+}
+
+fn reconcile_driver(mut s: ClientSession, own: netcode.types.OwnPlayerState,
+    world: server.SnapshotWorld, state_tick: u32) noalloc {
+    let Some(driver) = world.driver else {
+        hull_release(mut s.hull)
+        return
+    }
+    let base = server.SERVER_VEHICLE_ENTITY_BASE
+    if own.vehicle_id < base || own.seat_idx != 0u8 {
+        hull_release(mut s.hull)
+        return
+    }
+    let slot: u64 = int.widen(own.vehicle_id - base)
+    let id: u64 = int.widen(own.vehicle_id)
+    if slot >= MAX_REPLICATED_VEHICLES || id >= list.len(s.net.remotes) ||
+        !s.lifetimes.vehicles[slot].live || s.net.remotes[id].count == 0u8 {
+        hull_release(mut s.hull)
+        return
+    }
+    let (_, kind, _, destroyed) = server.unpack_vehicle_status(
+        s.net.remotes[id].states[0u64].anim_stance_health)
+    if destroyed || kind > 2u8 {
+        hull_release(mut s.hull)
+        return
+    }
+    let generation = s.lifetimes.vehicles[slot].generation
+    let auth = hull_state_from_wire([own.veh_pos_x_mm, own.veh_pos_y_mm, own.veh_pos_z_mm], [
+        own.veh_vel_x_cms, own.veh_vel_y_cms, own.veh_vel_z_cms], driver.rot_lo, driver.rot_hi,
+        driver.ang_vel_mrads)
+    if s.hull.vehicle_id != own.vehicle_id || s.hull.generation != generation {
+        hull_seed(mut s.hull, own.vehicle_id, generation, kind, auth, state_tick)
+    } else {
+        hull_reconcile(mut s.hull, s.replica.map.world, state_tick, auth, s.net.input_ring)
+    }
+    if s.net.input_ring.has_latest {
+        hull_predict(mut s.hull, s.replica.map.world, s.net.input_ring.latest_tick,
+            s.net.input_ring)
+    }
+    apply_driver_motion(mut s.predictor.current, s.hull)
 }
 
 fn handle_snapshot(mut s: ClientSession, pkt_seq: u32, now_ns: u64) -> Result[(), String] {
@@ -667,6 +723,7 @@ fn handle_snapshot(mut s: ClientSession, pkt_seq: u32, now_ns: u64) -> Result[()
             s.stats.carves_applied += 1u64
             s.stats.carved_voxels += int.widen(removed)
             if removed != 0u32 {
+                hull_notify_carve(mut s.hull, cmd)
                 if let Error(_) = bound bytes 0 {
                     carve_audio_events(mut s.audio, s.replica, cmd, removed)
                 } {
@@ -690,6 +747,7 @@ fn handle_snapshot(mut s: ClientSession, pkt_seq: u32, now_ns: u64) -> Result[()
         s.predictor.current.weapon = weapon_predictor_row(s.predictor.weapon)
         predictor_seed(mut s.predictor, simulation_own, baseline, s.net.client_tick)
         s.local_audio_motion = empty_audio_motion()
+        hull_release(mut s.hull)
     }
     if newest {
         if let Error(_) = bound bytes 0 {
@@ -701,6 +759,11 @@ fn handle_snapshot(mut s: ClientSession, pkt_seq: u32, now_ns: u64) -> Result[()
     if newest {
         if let Error(()) = reconcile_bounded(mut s.predictor, s.replica.map.world, simulation_own,
             baseline, s.net.client_tick) {
+            s.stats.bound_refusals += 1u64
+        }
+        if let Error(_) = bound bytes 0 {
+            reconcile_driver(mut s, auth_own, world, snap_hdr.server_tick)
+        } {
             s.stats.bound_refusals += 1u64
         }
     }
@@ -797,12 +860,30 @@ pub fn session_poll(mut s: ClientSession, clk: Clock, timeout_ns: u64) -> Result
 
 // Per render frame: rebuild P3 interpolation and refresh
 // minimap/contacts/squad/capture/vehicle HUD, VoIP talkers, and net telemetry.
+fn render_driver_hull(mut iv: InterpView, hull: HullPredictor) -> Option[u64] noalloc {
+    if hull.vehicle_id == 0u16 {
+        return None
+    }
+    let slot: u64 = int.widen(hull.vehicle_id - server.SERVER_VEHICLE_ENTITY_BASE)
+    if !iv.vehicles[slot].active {
+        return None
+    }
+    let pose = hull_state(hull)
+    iv.vehicles[slot].x = pose.pos.x
+    iv.vehicles[slot].y = pose.pos.y
+    iv.vehicles[slot].z = pose.pos.z
+    iv.vehicles[slot].rotation = pose.rot
+    iv.vehicles[slot].sample_tick = hull.tick
+    Some(slot)
+}
+
 pub fn session_render(mut s: ClientSession, clk: Clock) {
     let now_ns = host.mono_ns(clk)
     s.last_snapshot_age_ms = session_snapshot_age_ms(s, now_ns)
     let est = clock_estimate_server_tick(s.clock_est, now_ns)
     interp_render_all(mut s.iv, s.net.remotes, s.lifetimes, est, s.client_id)
-    pose_view_vehicle_rigs(mut s.iv, mut s.rig, s.replica.map.world, s.terrain)
+    let driven = render_driver_hull(mut s.iv, s.hull)
+    pose_view_vehicle_rigs(mut s.iv, mut s.rig, s.replica.map.world, s.terrain, driven)
     let me = s.predictor.current
     hud_set_minimap(mut s.hud, me.capsule.position.x, me.capsule.position.z, me.cmd.yaw_q16, s.iv)
     voip_expire_talkers(mut s.voip, s.net.client_tick)

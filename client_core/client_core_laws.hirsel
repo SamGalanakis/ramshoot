@@ -1385,15 +1385,13 @@ fn hull_over_wire(bf: vehicles.Battlefield, slot: u32) -> HullState {
         round_i16_scaled(w.y, 1000.0f32), round_i16_scaled(w.z, 1000.0f32)])
 }
 
-fn drive_input(t: u32) -> physics.vehicle.VehicleInput {
-    let mut inp = physics.vehicle.VEHICLE_INPUT_ZERO
-    inp.throttle = 1.0f32
-    inp.steer = if t >= 150u32 && t < 230u32 {
-        0.4f32
-    } else {
-        0.0f32
+fn drive_input(t: u32) -> netcode.types.InputCmd {
+    let mut cmd = netcode.types.empty_input_cmd(t)
+    cmd.move_y = 127i8
+    if t >= 150u32 && t < 230u32 {
+        cmd.move_x = 51i8
     }
-    inp
+    cmd
 }
 
 // Hull error between the client's prediction and the server at the same tick, past `pos_tol`.
@@ -1439,12 +1437,16 @@ fn law_driver_hull_prediction_converges() -> Result[(), String] {
     for _ in 0u32 .. 90u32 {
         vehicles.step_battlefield(mut srv, grid, vehicles.TICK_DT)
     }
-    let mut hp = new_hull_predictor()
-    hull_seed(mut hp, 1u8, hull_over_wire(srv, slot), 90u32)
+    let mut hp = new_hull_predictor(60u32)
+    let mut ring = netcode.input.new_client_input_ring()
+    hull_seed(mut hp, server.SERVER_VEHICLE_ENTITY_BASE, 1u16, 1u8, hull_over_wire(srv, slot),
+        90u32)
     let mut sent: Inline[HullState, 16] = [hull_over_wire(srv, slot); 16]
     let mut shoved_off = false
     for t in 91u32 ..= 330u32 {
-        let input = drive_input(t)
+        let cmd = drive_input(t)
+        let _ = netcode.input.push_client_cmd(mut ring, cmd)
+        let input = server.vehicle_input_from_cmd(srv, slot, cmd)
         let _ = vehicles.set_drive_input(mut srv, slot, 7u16, input)
         vehicles.step_battlefield(mut srv, grid, vehicles.TICK_DT)
         if t == 200u32 {
@@ -1455,14 +1457,14 @@ fn law_driver_hull_prediction_converges() -> Result[(), String] {
                 math3d.vec3.add(v, math3d.Vec3(x: 0.0f32, y: 0.0f32, z: 2.0f32)), w)
         }
         sent[int.widen(t % 16u32)] = hull_over_wire(srv, slot)
-        hull_predict(mut hp, grid, t, input)
+        hull_predict(mut hp, grid, t, ring)
         if t == 93u32 {
             // An ack from before the seed has no recorded state and must neither move nor stall
             // the prediction.
-            hull_reconcile(mut hp, grid, 87u32, hull_over_wire(srv, slot))
+            hull_reconcile(mut hp, grid, 87u32, hull_over_wire(srv, slot), ring)
         }
         if t % 3u32 == 0u32 && t >= 96u32 {
-            hull_reconcile(mut hp, grid, t - 6u32, sent[int.widen((t - 6u32) % 16u32)])
+            hull_reconcile(mut hp, grid, t - 6u32, sent[int.widen((t - 6u32) % 16u32)], ring)
         }
         let truth = vehicles.vehicle_transform_phys(srv, slot)
         let tol = HULL_POS_FLOOR_M + math3d.vec3.length(vehicles.vehicle_velocity_mps(srv, slot)) *
@@ -1479,4 +1481,90 @@ fn law_driver_hull_prediction_converges() -> Result[(), String] {
     }
     require(shoved_off, "an unpredicted shove must show before its snapshot arrives")?
     require(hp.corrections >= 70u64, "every snapshot must correct the prediction")
+}
+
+@test
+fn law_live_session_predicts_then_corrects_driver_hull(clk: Clock, network: Net, tasks: Tasks) ->
+    Result[(), String] waits {
+    for hz in [60u32, 120u32] {
+        let now_ms = 27000u64
+        let match_id = 14049u64
+        let key = b"ramshoot-client-core-driver-law-key"
+        let cfg = server.MatchServerConfig(match_id: match_id, seed: LAW_SEED, zone: "eu-central",
+            tick_hz: hz, shards: 1u64, bind_addr: Addr(ip: net.LOCALHOST_V4, port: 0u16),
+            udp_buffer_bytes: server.DEFAULT_UDP_KERNEL_BUFFER_BYTES, cookie_k0: 0x14049u64,
+            cookie_k1: 0xe001u64, ticket_key: clone(key), enable_fow: false,
+            max_slots_per_source: 254u16)
+        let mut srv = result.unwrap(server.new_match_server(network, clk, tasks, cfg))
+        let grant = fleet_control.grant_join_ticket(key, match_id, 1u64, "driver", now_ms,
+            fleet_control.DIRECTORY_TICKET_TTL_MS)
+        let mut session = connect_session(network, clk, mut srv, take grant, 0xE001u64,
+            game_rules.TEAM_A_U8, game_rules.CLASS_ENGINEER, now_ms)?
+        let checked = run_live_driver(mut session, mut srv, clk, now_ms)
+        close_session(take session)
+        server.close_match_server(take srv)
+        checked?
+    }
+    Ok(())
+}
+
+fn run_live_driver(mut session: ClientSession, mut srv: server.MatchServer, clk: Clock,
+    now_ms: u64) -> Result[(), String] waits {
+    let jeep = vehicles.vehicle_position_m(srv.battlefield, 0u32)
+    game_rules.set_player_position(mut srv.rules, int.widen(session.client_id), jeep.x - 2.0f32,
+        4.0f32, jeep.z)
+    let id = server.SERVER_VEHICLE_ENTITY_BASE
+    for tick in 1u32 ..= 36u32 {
+        // Match the manually advanced server. Leave tick 22 starved so its state date differs
+        // from the last consumed input date.
+        let mut cmd = netcode.types.empty_input_cmd(tick)
+        if tick == 4u32 {
+            cmd.buttons = netcode.types.BTN_USE_SEAT
+        } else if tick >= 5u32 && tick < 30u32 {
+            cmd.move_y = 127i8
+            cmd.move_x = 32i8
+        } else if tick >= 30u32 {
+            cmd.weapon_slot = 1u8
+        }
+        let previous = session.predictor.current.capsule.position
+        session.net.client_tick = tick - 1u32
+        if tick != 22u32 {
+            let _ = session_send_input(mut session, clk, cmd)?
+            require(server.server_poll_udp(mut srv, clk, now_ms, 50000000u64, 4u64) == 1u64,
+                "driver input did not cross the socket")?
+        }
+        let predicted = session.predictor.current.capsule.position
+        if tick == 19u32 {
+            require(float.gt(math3d.vec3.length(math3d.vec3.sub(predicted, previous)), 0.001f32),
+                "the local camera anchor must move before the next snapshot")?
+            session_render(mut session, clk)
+            let draw = session.iv.vehicles[0u64]
+            let drawn = math3d.Vec3(x: draw.x, y: draw.y, z: draw.z)
+            require(draw.active && draw.sample_tick == tick && !float.gt(
+                math3d.vec3.length(math3d.vec3.sub(drawn, predicted)), 0.0001f32),
+                "the rendered driver hull must share the predicted camera anchor")?
+            let xf = vehicles.vehicle_transform_phys(srv.battlefield, 0u32)
+            let pushed = math3d.vec3.add(xf.p, math3d.Vec3(x: 0.0f32, y: 0.35f32, z: 0.0f32))
+            physics.body.set_transform(mut srv.battlefield.world.bodies,
+                srv.battlefield.slots[0u64].body, pushed, xf.q)
+        }
+        let rep = server.server_step_and_send_tick(mut srv, clk)
+        require(rep.bound_zero_ok, "the live driver server tick must allocate zero bytes")?
+        let _ = session_poll(mut session, clk, 50000000u64)?
+        if tick == 19u32 || tick == 22u32 {
+            let truth = vehicles.vehicle_position_m(srv.battlefield, 0u32)
+            let actual = session.predictor.current.capsule.position
+            require(session.hull.vehicle_id == id && session.hull.tick == tick && float.lt(
+                math3d.vec3.length(math3d.vec3.sub(truth, actual)), 0.001f32),
+                "the opened snapshot must reconcile the driver to its state tick")?
+            if tick == 19u32 {
+                require(float.gt(math3d.vec3.length(math3d.vec3.sub(truth, predicted)), 0.2f32),
+                    "the authoritative shove must separate the two poses before correction")?
+            }
+        }
+    }
+    require(session.predictor.current.vehicle_id == id && session.predictor.current.seat_idx ==
+        1u8 && session.hull.vehicle_id == 0u16,
+        "an authenticated passenger snapshot must release the driver predictor")?
+    require(session.stats.bound_refusals == 0u64, "driver prediction must allocate zero bytes")
 }
