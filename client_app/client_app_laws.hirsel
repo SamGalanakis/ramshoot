@@ -254,6 +254,51 @@ fn law_headless_live_udp_solo_60_frames(graphics: Foreign[gfx.Gfx], playback: Fo
     Ok(())
 }
 
+// A headless producer can outrun presentation. Cross the slot ring without an idle
+// between submissions and check the reused slot against a readback of the same view.
+@test
+fn law_headless_frame_slot_reuse_and_close(graphics: Foreign[gfx.Gfx], clk: Clock) -> Result[(),
+    String] waits {
+    let map = conquest_map.generate_riverfront_map(MAP_SEED)
+    let mut pool = client_render.new_chunk_page_pool(client_render.DEFAULT_PAGE_CAPACITY,
+        client_render.MAX_CHUNKS_TRACKED)
+    seed_pages(mut pool, map)?
+    let mut gpu = gfx_result(new_gpu(graphics, LAW_WIDTH, LAW_HEIGHT, true, true, pool))?
+    gfx_result(gpu_upload_pages(mut gpu, mut pool))?
+    let (cam, _) = hero_camera(4u32)
+    let (other, _) = hero_camera(2u32)
+    let iv = client_core.new_interp_view()
+    let predictor = client_core.new_weapon_predictor(game_rules.CLASS_ENGINEER, 60u32)
+    let weapon = client_core.weapon_predictor_row(predictor)
+    let hud = client_hud.new_hud_renderer()
+    let frame_bytes = (int.widen(LAW_WIDTH) : u64) * (int.widen(LAW_HEIGHT) : u64) * 4u64
+    let mut reference = client_audio.alloc_zero_bytes(frame_bytes)
+    let mut actual = client_audio.alloc_zero_bytes(frame_bytes)
+    capture_frame(mut gpu, pool, cam, iv, weapon, map.layout, hud.ctx.draw_list, clk,
+        mut reference)?
+    capture_frame(mut gpu, pool, other, iv, weapon, map.layout, hud.ctx.draw_list, clk, mut actual)?
+    require(actual != reference, "the two cameras must produce distinct frames")?
+    let slots = list.len(gpu.frames)
+    for i in 0u64 .. slots + 2u64 {
+        let view_cam = if i == slots {
+            cam
+        } else {
+            other
+        }
+        let now = host.mono_ns(clk)
+        require(gfx_result(gpu_begin(mut gpu))?, "headless frame slot was unavailable")?
+        gfx_result(gpu_encode(mut gpu, pool, view_cam, iv, weapon, map.layout, hud.ctx.draw_list))?
+        gfx_result(
+            gpu_submit(mut gpu, clk, view_cam.yaw_rad, view_cam.pitch_rad, view_cam.pos_m, now))?
+        if i == slots {
+            read_pixels(mut gpu, mut actual)?
+            require(actual == reference, "a reused slot must contain the newly submitted camera")?
+        }
+    }
+    // Return with the last submission outstanding, just as on an early exit from rendering.
+    Ok(())
+}
+
 // A suspended half-metre cube casts onto the point the camera sees at screen center.
 // Its model is above the camera frustum. Only the light pass can darken this patch.
 @test

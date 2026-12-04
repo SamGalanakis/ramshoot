@@ -47,7 +47,6 @@ type GpuFrame {
 }
 
 type Gpu {
-    ctx: gfx.Context,
     surface: gfx.SurfaceInfo,
     headless: bool,
     targets: TargetSize,
@@ -88,6 +87,9 @@ type Gpu {
     eye_delta_m: f32,
     uploaded_pages: u64,
     display: GpuDisplay,
+    // Fields drop in reverse order. Closing the context drains submitted frames before
+    // their pipelines, buffers and textures drop their retained device handles.
+    ctx: gfx.Context,
 }
 
 /// Presenter state the Video settings drive, and the measured interval between frame ends.
@@ -351,11 +353,11 @@ fn new_gpu(grant: Foreign[gfx.Gfx], width: u32, height: u32, headless: bool, cap
     use_frame_resources(mut ids, frames[0u64])
     let mut latch: List[f32] = list.with_capacity(64u64)
     list.fill(mut latch, 64u64, 0.0f32)
-    Ok(Gpu(ctx: take ctx, surface: surface, headless: headless, targets: targets,
-        frames: take frames, frame_slot: 0u64, quad_pool: take quad_pool,
-        quad_index: take quad_index, mesh_vertex: take mesh_vertex, fx_solid: take fx_solid,
-        fx_alpha: take fx_alpha, glass: take glass, fx: new_effects(), mesh_index: take mesh_index,
-        palette: take palette, decal_atlas: take decal_atlas, font: take font, solid: take solid,
+    Ok(Gpu(surface: surface, headless: headless, targets: targets, frames: take frames,
+        frame_slot: 0u64, quad_pool: take quad_pool, quad_index: take quad_index,
+        mesh_vertex: take mesh_vertex, fx_solid: take fx_solid, fx_alpha: take fx_alpha,
+        glass: take glass, fx: new_effects(), mesh_index: take mesh_index, palette: take palette,
+        decal_atlas: take decal_atlas, font: take font, solid: take solid,
         voxel_cull: take voxel_cull, voxel_opaque: take voxel_opaque, meshes: take meshes,
         voxel_sun: take voxel_sun, mesh_sun: take mesh_sun, sky: take sky, cloud: take cloud,
         water: take water, map_seed: None, occupancy: take occupancy, has_initial_occupancy: false,
@@ -364,7 +366,7 @@ fn new_gpu(grant: Foreign[gfx.Gfx], width: u32, height: u32, headless: bool, cap
         uploads: list.with_capacity(client_render.PAGE_BYTES), frame_in_flight: false,
         eye_delta_m: 0.0f32, uploaded_pages: 0u64, display: GpuDisplay(vsync: false,
         borderless: false, frame_cap_hz: 0u16, next_frame_ns: 0u64, last_frame_ns: 0u64,
-        frame_interval_ns: 0u64)))
+        frame_interval_ns: 0u64), ctx: take ctx))
 }
 
 // World uploads and the single Metal slot need all readers to retire before a CPU write.
@@ -425,10 +427,14 @@ fn gpu_upload_pages(mut gpu: Gpu, mut pool: client_render.ChunkPagePool) -> Resu
 }
 
 fn gpu_begin(mut gpu: Gpu) -> Result[bool, gfx.GfxError] waits {
-    let begin = match gfx.try_frame_begin(mut gpu.ctx)? {
-        Busy => return Ok(false),
-        NeedsRecreate => gfx.frame_begin(mut gpu.ctx)?,
-        Started(frame) => frame,
+    let begin = if gpu.headless {
+        gfx.frame_begin(mut gpu.ctx)?
+    } else {
+        match gfx.try_frame_begin(mut gpu.ctx)? {
+            Busy => return Ok(false),
+            NeedsRecreate => gfx.frame_begin(mut gpu.ctx)?,
+            Started(frame) => frame,
+        }
     }
     match begin {
         Ready(timing) => {
