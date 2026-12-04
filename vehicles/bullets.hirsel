@@ -1,0 +1,353 @@
+// Accepted bullets fly at match Hz. A launch is traced from the shooter's client-seen tick
+// through the present against the rewound `PoseRing` frames, then continues on later ticks
+// against live hitboxes and voxels until it hits, stops or retires (1 s or leaving the map).
+// Each step reports the voxel cells it contacted in path order, each cell at most once per shot.
+pub const BULLETS_PER_SHOOTER: u64 = 16u64
+
+pub const BULLET_LIFETIME_S: u32 = 1u32
+
+pub const BULLET_CELL_MEMORY: u64 = 16u64
+
+pub type BulletContact: cross {
+    x: i32,
+    y: i32,
+    z: i32,
+    material_id: u8,
+    point_m: math3d.Vec3,
+    normal: math3d.Vec3,
+}
+
+const BULLET_CONTACT_NONE: BulletContact = BulletContact(x: 0i32, y: 0i32, z: 0i32,
+    material_id: 0u8, point_m: math3d.Vec3(x: 0.0, y: 0.0, z: 0.0),
+    normal: math3d.Vec3(x: 0.0, y: 1.0, z: 0.0))
+
+pub type BulletEnd: cross =
+    BulletFlying
+    | BulletEntity(entity_id: u32, head: bool, tick: u32, point_m: math3d.Vec3, normal: math3d.Vec3)
+    | BulletStopped(contact: BulletContact, tick: u32)
+    | BulletRetired(point_m: math3d.Vec3)
+
+// One match tick of one bullet: its new cell contacts in path order, then how the tick ended.
+pub type BulletStep: cross {
+    owner: u16,
+    weapon_id: u8,
+    tag: u64,
+    origin_m: math3d.Vec3,
+    contact_count: u64,
+    contacts: Inline[BulletContact, 4],
+    end: BulletEnd,
+}
+
+type Bullet: cross {
+    live: bool,
+    owner: u16,
+    weapon_id: u8,
+    tag: u64,
+    origin_m: math3d.Vec3,
+    pos: math3d.Vec3,
+    vel: math3d.Vec3,
+    energy_j: f32,
+    bounces: u8,
+    ignore: u32,
+    gravity: math3d.Vec3,
+    next_tick: u32,
+    last_tick: u32,
+    cell_count: u64,
+    cells: Inline[i32, 48],
+}
+
+const BULLET_NONE: Bullet = Bullet(live: false, owner: 0u16, weapon_id: 0u8, tag: 0u64,
+    origin_m: math3d.Vec3(x: 0.0, y: 0.0, z: 0.0), pos: math3d.Vec3(x: 0.0, y: 0.0, z: 0.0),
+    vel: math3d.Vec3(x: 0.0, y: 0.0, z: 0.0), energy_j: 0.0, bounces: 0u8, ignore: 0u32,
+    gravity: math3d.Vec3(x: 0.0, y: 0.0, z: 0.0), next_tick: 0u32, last_tick: 0u32,
+    cell_count: 0u64, cells: [0i32; 48])
+
+// `BULLETS_PER_SHOOTER` slots per shooter id, so admission is checked before ammo is spent.
+pub type BulletPool {
+    bullets: List[Bullet],
+    shooters: u64,
+    live_count: u32,
+}
+
+pub fn new_bullet_pool(shooters: u64) -> BulletPool {
+    let n = shooters * BULLETS_PER_SHOOTER
+    let mut bullets: List[Bullet] = list.with_capacity(n)
+    list.fill(mut bullets, n, BULLET_NONE)
+    BulletPool(bullets: take bullets, shooters: shooters, live_count: 0u32)
+}
+
+pub fn bullet_pool_capacity(pool: BulletPool) -> u64 noalloc {
+    list.len(pool.bullets)
+}
+
+fn free_bullet_slot(pool: BulletPool, shooter: u16) -> Option[u64] noalloc {
+    let id: u64 = int.widen(shooter)
+    if id >= pool.shooters {
+        return None
+    }
+    let base = id * BULLETS_PER_SHOOTER
+    for k in 0u64 .. BULLETS_PER_SHOOTER {
+        if !pool.bullets[base + k].live {
+            return Some(base + k)
+        }
+    }
+    None
+}
+
+pub fn bullet_slot_free(pool: BulletPool, shooter: u16) -> bool noalloc {
+    option.is_some(free_bullet_slot(pool, shooter))
+}
+
+fn retire_bullet(mut pool: BulletPool, slot: u64) noalloc {
+    if pool.bullets[slot].live {
+        pool.bullets[slot].live = false
+        pool.live_count -= 1u32
+    }
+}
+
+// Drops a shooter's bullets when its id passes to a new player.
+pub fn clear_shooter_bullets(mut pool: BulletPool, shooter: u16) noalloc {
+    let id: u64 = int.widen(shooter)
+    if id < pool.shooters {
+        for k in 0u64 .. BULLETS_PER_SHOOTER {
+            retire_bullet(mut pool, id * BULLETS_PER_SHOOTER + k)
+        }
+    }
+}
+
+// Admits one accepted shot fired at client-seen `rewind_tick` (server tick = `bf.tick`). Speed and
+// drop come from the weapon row. Refused (None) when the rewind exceeds floor(0.180 x Hz) ticks
+// or the ring, or when the shooter has no free slot. Callers step the slot to the present at once.
+pub fn launch_bullet(
+    mut pool: BulletPool,
+    bf: Battlefield,
+    tick_hz: u32,
+    shooter: u16,
+    weapon_id: u8,
+    tag: u64,
+    origin_m: math3d.Vec3,
+    dir: math3d.Vec3,
+    rewind_tick: u32,
+) -> Option[u64] {
+    if rewind_tick > bf.tick {
+        return None
+    }
+    let delta = bf.tick - rewind_tick
+    if delta > max_rewind_ticks(tick_hz) || delta >= physics.ballistics.POSE_RING_TICKS {
+        return None
+    }
+    let Some(slot) = free_bullet_slot(pool, shooter) else {
+        return None
+    }
+    let spec = game_rules.weapon_spec(weapon_id)
+    let (seat_slot, _) = find_player_seat(bf, shooter)
+    // Seated shooters have no infantry capsule in the ring, so ignoring either the occupied hull
+    // (when seated) or `shooter` (when on foot) suffices.
+    let ignore: u32 = if seat_slot == NO_SLOT {
+        int.widen(shooter)
+    } else {
+        VEHICLE_ENTITY_BASE + seat_slot
+    }
+    pool.bullets[slot] = Bullet(live: true, owner: shooter, weapon_id: weapon_id, tag: tag,
+        origin_m: origin_m, pos: origin_m,
+        vel: physics.math.v3_scale(spec.muzzle_velocity_mps, physics.math.v3_normalize(dir)),
+        energy_j: SHOT_ENERGY_J, bounces: 1u8, ignore: ignore,
+        gravity: physics.math.v3_scale(spec.gravity_scale, bf.world.config.solver.gravity),
+        next_tick: rewind_tick, last_tick: rewind_tick + BULLET_LIFETIME_S * tick_hz - 1u32,
+        cell_count: 0u64, cells: [0i32; 48])
+    pool.live_count += 1u32
+    Some(slot)
+}
+
+// Records a cell against its bullet; false when this shot already counted it (or its memory is
+// full, so a contact is never counted twice).
+fn remember_bullet_cell(mut b: Bullet, x: i32, y: i32, z: i32) -> bool noalloc {
+    for i in 0u64 .. b.cell_count {
+        if b.cells[i * 3u64] == x && b.cells[i * 3u64 + 1u64] == y && b.cells[i * 3u64 + 2u64] ==
+            z {
+            return false
+        }
+    }
+    if b.cell_count >= BULLET_CELL_MEMORY {
+        return false
+    }
+    b.cells[b.cell_count * 3u64] = x
+    b.cells[b.cell_count * 3u64 + 1u64] = y
+    b.cells[b.cell_count * 3u64 + 2u64] = z
+    b.cell_count += 1u64
+    true
+}
+
+type LegEntityHit {
+    found: bool,
+    t: f32,
+    entity_id: u32,
+    normal: math3d.Vec3,
+    head: bool,
+}
+
+// Nearest hitbox the leg enters in the frame at `slot`. A capsule hit at or above its top sphere
+// centre is a head hit.
+fn leg_entity_hit(cb: CombatBridge, slot: u64, p0: math3d.Vec3, p1: math3d.Vec3, ignore: u32) ->
+    LegEntityHit noalloc {
+    let mut best = LegEntityHit(found: false, t: 2.0, entity_id: 0u32,
+        normal: physics.math.VEC3_AXIS_Y, head: false)
+    let f = view cb.ring.frames[slot]
+    let seg_aabb = math3d.Aabb(min: physics.math.v3_min(p0, p1), max: physics.math.v3_max(p0, p1))
+    for i in 0u64 .. int.widen(f.count) {
+        let hp = f.poses[i]
+        if hp.active && hp.entity_id != ignore && physics.math.aabb_overlaps(seg_aabb, hp.aabb) {
+            let (h, top): (Option[(f32, math3d.Vec3)], Option[f32]) = match hp.shape {
+                HitCapsule(cap) => (physics.ballistics.ray_vs_capsule(p0, p1, cap), if float.gt(
+                    cap.b.y, cap.a.y) {
+                    Some(cap.b.y)
+                } else {
+                    None
+                }),
+                HitObb(xf, half_extents: half) => (physics.ballistics.ray_vs_obb(p0, p1, xf, half),
+                    None),
+            }
+            if let Some((t, n)) = h {
+                if float.lt(t, best.t) {
+                    let at = physics.math.v3_lerp(p0, p1, t)
+                    let head = match top {
+                        Some(y) => float.ge(at.y, y),
+                        None => false,
+                    }
+                    best = LegEntityHit(found: true, t: t, entity_id: hp.entity_id, normal: n,
+                        head: head)
+                }
+            }
+        }
+    }
+    best
+}
+
+fn outside_map(p: math3d.Vec3) -> bool noalloc {
+    let x_max: f32 = float.from_int(conquest_map.MAP_SIZE_X)
+    let z_max: f32 = float.from_int(conquest_map.MAP_SIZE_Z)
+    float.lt(p.x, 0.0) || float.lt(p.z, 0.0) || float.lt(p.y, 0.0) || float.gt(p.x, x_max *
+        conquest_map.VOXEL_SIZE_M) || float.gt(p.z, z_max * conquest_map.VOXEL_SIZE_M)
+}
+
+// Advances bullet `slot` through its next match tick when that tick is at or before
+// `server_tick`. None when the slot is idle or already current. Legs are tested against the
+// hitboxes recorded for that tick before their voxel contact, so path order decides.
+pub fn step_bullet(
+    cb: CombatBridge,
+    mut pool: BulletPool,
+    slot: u64,
+    grid: voxel.World,
+    materials: Inline[physics.ballistics.MaterialBallistics, 16],
+    server_tick: u32,
+    tick_hz: u32,
+) -> Option[BulletStep] {
+    let b = pool.bullets[slot]
+    if !b.live || b.next_tick > server_tick {
+        return None
+    }
+    let tick = b.next_tick
+    let dt: f32 = 1.0f32 / float.from_int(tick_hz)
+    let (next_pos, next_vel) = physics.ballistics.integrate_ballistic_step(b.pos, b.vel, b.gravity,
+        SHOT_DRAG_K, dt)
+    let seg = physics.voxel_collide.with_static_world(grid, conquest_map.VOXEL_SIZE_M, fn(
+        sw: physics.shape.StaticWorld) -> physics.ballistics.SegmentResult noalloc {
+        physics.ballistics.trace_ballistic_segment(b.pos, next_pos, next_vel, b.energy_j, b.bounces,
+            sw, materials)
+    })
+    let mut step = BulletStep(owner: b.owner, weapon_id: b.weapon_id, tag: b.tag,
+        origin_m: b.origin_m, contact_count: 0u64, contacts: [BULLET_CONTACT_NONE; 4],
+        end: BulletFlying)
+    let frame: u64 = int.widen(tick & physics.ballistics.POSE_RING_MASK)
+    let frame_live = cb.ring.frames[frame].tick == tick
+    for li in 0u32 .. seg.leg_count {
+        let leg = seg.legs[li]
+        if frame_live {
+            let hit = leg_entity_hit(cb, frame, leg.start, leg.end, b.ignore)
+            if hit.found && (float.lt(hit.t, 1.0) || (!leg.touches_world && float.eq(hit.t, 1.0))) {
+                step.end = BulletEntity(entity_id: hit.entity_id, head: hit.head, tick: tick,
+                    point_m: physics.math.v3_lerp(leg.start, leg.end, hit.t), normal: hit.normal)
+                retire_bullet(mut pool, slot)
+                return Some(step)
+            }
+        }
+        // Every leg that touches the world ends at the event with the same index.
+        if leg.touches_world && li < seg.event_count && step.contact_count < 4u64 {
+            let ev = seg.events[li]
+            if remember_bullet_cell(mut pool.bullets[slot], ev.vx, ev.vy, ev.vz) {
+                let normal = match ev.kind {
+                    PenetrateExit => physics.math.v3_neg(ev.normal),
+                    _ => ev.normal,
+                }
+                step.contacts[step.contact_count] = BulletContact(x: ev.vx, y: ev.vy, z: ev.vz,
+                    material_id: ev.material_id, point_m: leg.end, normal: normal)
+                step.contact_count += 1u64
+            }
+        }
+    }
+    if seg.stopped {
+        // The cell that stopped the bullet is a contact too, unless a leg already counted it.
+        if let HitVoxel(vx, vy, vz, material_id) = seg.strike.target {
+            if seg.struck && step.contact_count < 4u64 && remember_bullet_cell(
+                mut pool.bullets[slot], vx, vy, vz) {
+                step.contacts[step.contact_count] = BulletContact(x: vx, y: vy, z: vz,
+                    material_id: material_id, point_m: seg.strike.point, normal: seg.strike.normal)
+                step.contact_count += 1u64
+            }
+        }
+        retire_bullet(mut pool, slot)
+        step.end = match seg.strike.target {
+            HitVoxel(vx, vy, vz, material_id) if seg.struck => BulletStopped(contact: BulletContact(
+                x: vx, y: vy, z: vz, material_id: material_id, point_m: seg.strike.point,
+                normal: seg.strike.normal), tick: tick),
+            _ => BulletRetired(point_m: seg.final_pos),
+        }
+        return Some(step)
+    }
+    pool.bullets[slot].pos = seg.final_pos
+    pool.bullets[slot].vel = seg.final_vel
+    pool.bullets[slot].energy_j = seg.final_energy_j
+    pool.bullets[slot].bounces = seg.bounces_left
+    pool.bullets[slot].next_tick = tick + 1u32
+    if tick >= b.last_tick || outside_map(seg.final_pos) || !float.gt(seg.final_energy_j, 0.0) {
+        retire_bullet(mut pool, slot)
+        step.end = BulletRetired(point_m: seg.final_pos)
+    }
+    Some(step)
+}
+
+// Applies an ended bullet's entity hit (player damage through `game_rules.apply_damage` with the
+// zone it struck, hull damage through `damage_vehicle`) and reports the outcome. None while the
+// bullet is still flying.
+pub fn apply_bullet_end(mut bf: Battlefield, mut m: game_rules.ConquestMatch, step: BulletStep) ->
+    Option[ShotOutcome] {
+    match step.end {
+        BulletFlying => None,
+        BulletRetired(point_m) => Some(ShotOutcome(hit: ShotMissed, hit_tick: 0u32,
+            hit_point_m: point_m, normal: physics.math.VEC3_AXIS_Y, head: false, damage: 0i32)),
+        BulletStopped(contact, tick) => Some(ShotOutcome(hit: ShotVoxel(contact.material_id),
+            hit_tick: tick, hit_point_m: contact.point_m, normal: contact.normal, head: false,
+            damage: 0i32)),
+        BulletEntity(entity_id, head, tick, point_m, normal) => {
+            let dist_m = physics.math.v3_dist(step.origin_m, point_m)
+            if entity_id >= VEHICLE_ENTITY_BASE {
+                let slot = entity_id - VEHICLE_ENTITY_BASE
+                let raw = round_damage(
+                    game_rules.weapon_damage_at(step.weapon_id, dist_m, HitTorso))
+                let damage = damage_vehicle(mut bf, mut m, slot, step.owner, step.weapon_id, raw)
+                return Some(ShotOutcome(hit: ShotVehicle(slot), hit_tick: tick,
+                    hit_point_m: point_m, normal: normal, head: false, damage: damage))
+            }
+            let victim: u16 = int.truncate(entity_id)
+            let zone: game_rules.HitZone = if head {
+                HitHead
+            } else {
+                HitTorso
+            }
+            let damage = game_rules.apply_damage(mut m, step.owner, victim, step.weapon_id, dist_m,
+                zone)
+            Some(ShotOutcome(hit: ShotPlayer(victim), hit_tick: tick, hit_point_m: point_m,
+                normal: normal, head: head, damage: damage))
+        },
+    }
+}

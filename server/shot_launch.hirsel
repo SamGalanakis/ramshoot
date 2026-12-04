@@ -54,16 +54,19 @@ fn accepted_shot_launch(srv: MatchServer, pid: u64, fire: game_rules.FireOutcome
         direction: math3d.vec3.new(aim.forward_x, aim.forward_y, aim.forward_z))
 }
 
-const SHOT_RECEIPT_CAPACITY: u64 = 8u64
+const SHOT_RECEIPT_CAPACITY: u64 = 32u64
 
+// A receipt joins its shooter's queue at launch and is offered, oldest first, once its bullet has
+// resolved (hit, stopped or retired). An unresolved head holds back the later receipts.
 type ShotReceiptQueue {
     head: u64,
     count: u64,
-    receipts: Inline[Option[ShotReceipt], 8],
+    receipts: Inline[Option[ShotReceipt], 32],
+    resolved: Inline[bool, 32],
 }
 
 fn empty_shot_receipt_queue() -> ShotReceiptQueue noalloc {
-    ShotReceiptQueue(head: 0u64, count: 0u64, receipts: [None; 8])
+    ShotReceiptQueue(head: 0u64, count: 0u64, receipts: [None; 32], resolved: [false; 32])
 }
 
 fn reset_dated_life(mut srv: MatchServer, pid: u64) noalloc {
@@ -75,19 +78,42 @@ fn reset_dated_life(mut srv: MatchServer, pid: u64) noalloc {
 }
 
 fn pending_shot_receipt(queue: ShotReceiptQueue) -> Option[ShotReceipt] noalloc {
+    if queue.count == 0u64 || !queue.resolved[queue.head] {
+        return None
+    }
     queue.receipts[queue.head]
 }
 
-fn queue_shot_receipt(mut queue: ShotReceiptQueue, shot: ShotReceipt) noalloc {
+fn queue_shot_receipt(mut queue: ShotReceiptQueue, shot: ShotReceipt, resolved: bool) noalloc {
     assert(queue.count < SHOT_RECEIPT_CAPACITY)
-    queue.receipts[(queue.head + queue.count) % SHOT_RECEIPT_CAPACITY] = Some(shot)
+    let at = (queue.head + queue.count) % SHOT_RECEIPT_CAPACITY
+    queue.receipts[at] = Some(shot)
+    queue.resolved[at] = resolved
     queue.count += 1u64
+}
+
+// Fills the impact of the queued receipt for this life's shot. A receipt already dropped by a
+// life reset is not found, and the impact goes unreported.
+fn resolve_shot_receipt(mut queue: ShotReceiptQueue, life: u32, shot_sequence: u32, impact: Option[
+    ShotImpact]) noalloc {
+    for k in 0u64 .. queue.count {
+        let at = (queue.head + k) % SHOT_RECEIPT_CAPACITY
+        if let Some(shot) = queue.receipts[at] {
+            if !queue.resolved[at] && shot.launch.identity.life_sequence == life &&
+                shot.launch.identity.shot_sequence == shot_sequence {
+                queue.receipts[at] = Some(ShotReceipt(launch: shot.launch, impact: impact))
+                queue.resolved[at] = true
+                return
+            }
+        }
+    }
 }
 
 fn acknowledge_shot_receipt(mut queue: ShotReceiptQueue, sequence: u32) noalloc {
     if let Some(shot) = pending_shot_receipt(queue) {
         if sequence == shot.launch.identity.shot_sequence {
             queue.receipts[queue.head] = None
+            queue.resolved[queue.head] = false
             queue.head = (queue.head + 1u64) % SHOT_RECEIPT_CAPACITY
             queue.count -= 1u64
         }

@@ -206,6 +206,7 @@ pub type MatchServer {
     peer_fire_action: Inline[DatedFireAction, 254],
     peer_press_history: List[Inline[InputFire, 64]],
     shot_receipts: List[ShotReceiptQueue],
+    bullets: vehicles.BulletPool,
     peer_vel_x: Inline[f32, 254],
     peer_vel_y: Inline[f32, 254],
     peer_vel_z: Inline[f32, 254],
@@ -488,6 +489,7 @@ pub fn new_match_server(
             raw_yaw_q16: 0u16, raw_pitch_q16: 0i16); 254],
         peer_press_history: take press_history,
         shot_receipts: take shot_receipts,
+        bullets: vehicles.new_bullet_pool(SERVER_MAX_PLAYERS),
         peer_vel_x: [0.0f32; 254],
         peer_vel_y: [0.0f32; 254],
         peer_vel_z: [0.0f32; 254],
@@ -1264,6 +1266,7 @@ fn relay_voip_packet(mut srv: MatchServer, speaker_slot: u64, now_ns: u64) waits
 fn release_peer(mut srv: MatchServer, slot: u64) waits {
     let id: u16 = int.truncate(slot)
     let _ = vehicles.exit_seat(mut srv.battlefield, id)
+    vehicles.clear_shooter_bullets(mut srv.bullets, id)
     let sid: u64 = int.widen(srv.rules.combatants.squad_id[slot])
     game_rules.squad_leave(mut srv.rules.squads, mut srv.rules.combatants, slot)
     if sid < 64u64 && srv.lobby_squad_map[sid] != 0u64 {
@@ -1865,23 +1868,71 @@ fn replay_deferred_explosions(mut srv: MatchServer) {
     list.clear(mut srv.deferred_explosions)
 }
 
-fn shot_hit_head(cb: vehicles.CombatBridge, shot: vehicles.ShotOutcome, victim: u16) ->
-    bool noalloc {
-    let index: u64 = int.widen(shot.hit_tick & physics.ballistics.POSE_RING_MASK)
-    let pose_frame = view cb.ring.frames[index]
-    if pose_frame.tick != shot.hit_tick {
-        return false
+// Steps every live bullet through the present tick in slot order, so a chip by one bullet is in
+// the grid for the next. Fresh launches catch up from their rewind tick here.
+fn step_bullets(mut srv: MatchServer) {
+    if srv.bullets.live_count == 0u32 {
+        return
     }
-    let entity_id: u32 = int.widen(victim)
-    for i in 0u64 .. int.widen(pose_frame.count) {
-        let pose = pose_frame.poses[i]
-        if pose.active && pose.entity_id == entity_id {
-            if let HitCapsule(cap) = pose.shape {
-                return float.gt(cap.b.y, cap.a.y) && float.ge(shot.hit_point_m.y, cap.b.y)
+    for slot in 0u64 .. vehicles.bullet_pool_capacity(srv.bullets) {
+        while let Some(step) = vehicles.step_bullet(srv.combat_bridge, mut srv.bullets, slot,
+            srv.map.world, srv.battlefield.world.projectiles.materials, srv.server_tick,
+            srv.rules.tick_hz) {
+            apply_bullet_step(mut srv, step)
+        }
+    }
+}
+
+// Counts the step's cell contacts (once per shot per cell, shared across shooters) and, when the
+// bullet ended, applies its damage, emits the hit event and resolves the shooter's receipt.
+fn apply_bullet_step(mut srv: MatchServer, step: vehicles.BulletStep) {
+    for i in 0u64 .. step.contact_count {
+        let c = step.contacts[i]
+        // A deferred removal is asked again by the cell's next contact, so it is not queued.
+        if let ChipRemoval(edit) = conquest_map.chip_cell(mut srv.map.world, mut srv.destruction,
+            srv.map.mats, c.x, c.y, c.z) {
+            if !edit.deferred {
+                record_explosion(mut srv, edit, NoImpactRubble)
             }
         }
     }
-    false
+    let Some(shot) = vehicles.apply_bullet_end(mut srv.battlefield, mut srv.rules, step) else {
+        return
+    }
+    let tick = srv.server_tick
+    let pid16 = step.owner
+    let wpn_id = step.weapon_id
+    let impact: Option[ShotImpact] = match shot.hit {
+        ShotPlayer(vid16) => {
+            let vid64: u64 = int.widen(vid16)
+            let bearing = if vid64 < SERVER_MAX_PLAYERS {
+                physics.math.b3_atan2(step.origin_m.z - srv.rules.combatants.pz[vid64],
+                    step.origin_m.x - srv.rules.combatants.px[vid64])
+            } else {
+                0.0f32
+            }
+            emit_hit_damage_event(mut srv, pid16, vid16, wpn_id, shot.damage, shot.head, false,
+                bearing)
+            Some(ShotImpact(tick: tick, kind: SHOT_IMPACT_PLAYER, target: vid16,
+                point_m: shot.hit_point_m, normal: wire_normal(shot.normal)))
+        },
+        ShotVehicle(vslot_hit) => {
+            emit_hit_damage_event(mut srv, pid16, int.truncate(vslot_hit), wpn_id, shot.damage,
+                false, true, 0.0f32)
+            Some(ShotImpact(tick: tick, kind: SHOT_IMPACT_VEHICLE,
+                target: SERVER_VEHICLE_ENTITY_BASE + int.narrow(vslot_hit),
+                point_m: shot.hit_point_m, normal: wire_normal(shot.normal)))
+        },
+        ShotVoxel(material) => Some(ShotImpact(tick: tick, kind: SHOT_IMPACT_VOXEL,
+            target: int.widen(material), point_m: shot.hit_point_m,
+            normal: wire_normal(shot.normal))),
+        _ => None,
+    }
+    let pid: u64 = int.widen(pid16)
+    if pid < SERVER_MAX_PLAYERS {
+        resolve_shot_receipt(mut srv.shot_receipts[pid], int.truncate(step.tag >> 32u64),
+            int.truncate(step.tag), impact)
+    }
 }
 
 fn emit_hit_damage_event(
@@ -2285,8 +2336,11 @@ fn prepare_movement(mut srv: MatchServer) {
             let weapon = weapon_for_command(option.unwrap(columns.get(srv.rules.weapons, pid)),
                 cmd.weapon_slot)
             let fire_held = cmd.buttons & netcode.types.BTN_FIRE != 0u16
-            let fire = srv.shot_receipts[pid].count < SHOT_RECEIPT_CAPACITY && (option.is_some(
-                press) || (fire_held && automatic_weapon(weapon)))
+            // A bullet weapon also needs a free flight slot, so a refused shot spends no ammo.
+            let bullet_room = game_rules.weapon_spec(weapon).carve.op != game_rules.CARVE_OP_NONE ||
+                vehicles.bullet_slot_free(srv.bullets, int.truncate(pid))
+            let fire = srv.shot_receipts[pid].count < SHOT_RECEIPT_CAPACITY && bullet_room &&
+                (option.is_some(press) || (fire_held && automatic_weapon(weapon)))
             game_rules.set_weapon_cmd(
                 mut srv.rules,
                 pid,
@@ -2435,8 +2489,8 @@ fn finish_gameplay(mut srv: MatchServer, sim_now_ns: u64) -> HotTickReport {
         let launch = accepted_shot_launch(srv, pid, fire)
         let wpn_id = launch.weapon_id
         let spec = game_rules.weapon_spec(wpn_id)
-        let mut impact: Option[ShotImpact] = None
         if spec.carve.op != game_rules.CARVE_OP_NONE {
+            let mut impact: Option[ShotImpact] = None
             let max_r = if wpn_id == game_rules.WPN_C4_CHARGE {
                 12.0f32
             } else {
@@ -2467,54 +2521,25 @@ fn finish_gameplay(mut srv: MatchServer, sim_now_ns: u64) -> HotTickReport {
                 apply_explosion_splash(mut srv, pid, wpn_id, hit_pos, spec.carve.splash_radius_m)
                 broadcast_explosion(mut srv, pid16, wpn_id, hit_pos)
             }
+            if srv.peers[pid].active {
+                queue_shot_receipt(mut srv.shot_receipts[pid], ShotReceipt(launch, impact), true)
+            }
         } else {
-            // Lag-compensated hit resolution via unified 262-slot `vehicles.CombatBridge` `PoseRing`!
-            let rewind_tick = player_rewind_tick(srv, pid)
-            let shot = vehicles.resolve_shot(
-                srv.combat_bridge,
-                mut srv.battlefield,
-                mut srv.rules,
-                srv.map.world,
-                pid16,
-                wpn_id,
-                launch.origin_m,
-                launch.direction,
-                rewind_tick,
-            )
-            match shot.hit {
-                ShotPlayer(vid16) => {
-                    impact = Some(ShotImpact(tick: tick, kind: SHOT_IMPACT_PLAYER, target: vid16,
-                        point_m: shot.hit_point_m, normal: wire_normal(shot.normal)))
-                    let vid64: u64 = int.widen(vid16)
-                    let bearing = if vid64 < SERVER_MAX_PLAYERS {
-                        physics.math.b3_atan2(launch.origin_m.z - srv.rules.combatants.pz[vid64],
-                            launch.origin_m.x - srv.rules.combatants.px[vid64])
-                    } else {
-                        0.0f32
-                    }
-                    let headshot = shot_hit_head(srv.combat_bridge, shot, vid16)
-                    emit_hit_damage_event(mut srv, pid16, vid16, wpn_id, shot.damage, headshot,
-                        false, bearing)
-                },
-                ShotVehicle(vslot_hit) => {
-                    impact = Some(ShotImpact(tick: tick, kind: SHOT_IMPACT_VEHICLE,
-                        target: SERVER_VEHICLE_ENTITY_BASE + int.narrow(vslot_hit),
-                        point_m: shot.hit_point_m, normal: wire_normal(shot.normal)))
-                    emit_hit_damage_event(mut srv, pid16, int.truncate(vslot_hit), wpn_id,
-                        shot.damage, false, true, 0.0f32)
-                },
-                ShotVoxel(material) => {
-                    impact = Some(ShotImpact(tick: tick, kind: SHOT_IMPACT_VOXEL,
-                        target: int.widen(material), point_m: shot.hit_point_m,
-                        normal: wire_normal(shot.normal)))
-                },
-                _ => {},
+            // The bullet flies from the shooter's client-seen tick against the rewound PoseRing
+            // (capped at 180 ms) and is stepped to the present with the live bullets below. Its
+            // receipt waits for that resolution.
+            let tag = (int.widen(launch.identity.life_sequence) << 32u64) | int.widen(
+                launch.identity.shot_sequence)
+            let launched = vehicles.launch_bullet(mut srv.bullets, srv.battlefield,
+                srv.rules.tick_hz, pid16, wpn_id, tag, launch.origin_m, launch.direction,
+                player_rewind_tick(srv, pid))
+            if srv.peers[pid].active {
+                queue_shot_receipt(mut srv.shot_receipts[pid], ShotReceipt(launch, impact: None),
+                    option.is_none(launched))
             }
         }
-        if srv.peers[pid].active {
-            queue_shot_receipt(mut srv.shot_receipts[pid], ShotReceipt(launch, impact))
-        }
     }
+    step_bullets(mut srv)
     // 5. Advance structural collapse, record voxel changes and spawn Box3D rubble.
     if conquest_map.collapse_active(srv.destruction) {
         let collapse = conquest_map.step_destruction(mut srv.map.world, mut srv.destruction,

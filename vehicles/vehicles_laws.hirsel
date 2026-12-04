@@ -386,6 +386,7 @@ fn run_rewind_scenario(seed: u64) -> Result[RewindRun, String] {
     let mut m = game_rules.new_conquest_match(seed, LAW_HZ, 0u32, 36000u32)
     let mut bf = new_battlefield()
     let mut cb = new_combat_bridge()
+    let mut pool = new_bullet_pool(16u64)
     let jeep = spawn_vehicle_on_pad(mut bf, g.layout.vehicle_pads[0])
     let tank = spawn_vehicle_on_pad(mut bf, g.layout.vehicle_pads[1])
     let heli = spawn_vehicle_on_pad(mut bf, g.layout.vehicle_pads[2])
@@ -449,24 +450,24 @@ fn run_rewind_scenario(seed: u64) -> Result[RewindRun, String] {
         // Shot aimed where the victim stood at t-10 (chest height, fired North -> South).
         let origin = v3(victim_x_at_aim, 5.2, 4.5)
         let dir = v3(0.0, 0.0, 1.0)
-        let unrewound = resolve_shot(cb, mut bf, mut m, g.world, shooter,
+        let unrewound = fly_shot(cb, mut pool, mut bf, mut m, g.world, shooter,
             game_rules.WPN_ASSAULT_RIFLE, origin, dir, server_tick)
-        let over_cap = resolve_shot(cb, mut bf, mut m, g.world, shooter,
+        let over_cap = fly_shot(cb, mut pool, mut bf, mut m, g.world, shooter,
             game_rules.WPN_ASSAULT_RIFLE, origin, dir, server_tick - (max_rewind_ticks(LAW_HZ) +
             1u32))
-        let rewound = resolve_shot(cb, mut bf, mut m, g.world, shooter,
+        let rewound = fly_shot(cb, mut pool, mut bf, mut m, g.world, shooter,
             game_rules.WPN_ASSAULT_RIFLE, origin, dir, server_tick - max_rewind_ticks(LAW_HZ))
         // Coax/top MG gunner on foot near the tank sprays the tank's neighbour: the jeep hull.
         let jp = vehicle_position_m(bf, jeep)
         let mg_origin = v3(jp.x - 6.0, jp.y, jp.z)
         let hp = bf.slots[jeep].hp
-        let friendly = resolve_shot(cb, mut bf, mut m, g.world, 2u16, game_rules.WPN_LMG, mg_origin,
-            v3(1.0, 0.0, 0.0), server_tick)
+        let friendly = fly_shot(cb, mut pool, mut bf, mut m, g.world, 2u16, game_rules.WPN_LMG,
+            mg_origin, v3(1.0, 0.0, 0.0), server_tick)
         let ShotVehicle(friendly_slot) = friendly.hit else {
             fail("friendly fire did not contact the jeep hull")
         }
         assert(friendly_slot == jeep && friendly.damage == 0i32 && bf.slots[jeep].hp == hp)
-        let hull = resolve_shot(cb, mut bf, mut m, g.world, mg, game_rules.WPN_LMG, mg_origin,
+        let hull = fly_shot(cb, mut pool, mut bf, mut m, g.world, mg, game_rules.WPN_LMG, mg_origin,
             v3(1.0, 0.0, 0.0), server_tick)
         assert(hull.damage > 0i32 && hp - bf.slots[jeep].hp == hull.damage)
         (rewound, unrewound, over_cap, hull)
@@ -531,7 +532,8 @@ fn law_lag_comp_rewind_hits_at_t_minus_10_bound_bytes_zero_deterministic() -> Re
     let mut bf = new_battlefield()
     let mut m = game_rules.new_conquest_match(0x14002c004u64, LAW_HZ, 0u32, 36000u32)
     let cb = new_combat_bridge()
-    let shot = resolve_shot(cb, mut bf, mut m, wall, 0u16, game_rules.WPN_ASSAULT_RIFLE,
+    let mut pool = new_bullet_pool(1u64)
+    let shot = fly_shot(cb, mut pool, mut bf, mut m, wall, 0u16, game_rules.WPN_ASSAULT_RIFLE,
         v3(1.5, 2.25, 2.25), v3(1.0, 0.0, 0.0), 0u32)
     let ShotVoxel(material) = shot.hit else {
         return Error("the steel-backed facing must stop the shot")
@@ -539,6 +541,86 @@ fn law_lag_comp_rewind_hits_at_t_minus_10_bound_bytes_zero_deterministic() -> Re
     require(
         material == conquest_map.MAT_WOOD && float.lt(float.abs(shot.hit_point_m.x - 2.0), 0.001),
         "the voxel impact must identify the material and position of the contacted face")
+}
+
+// Bullet chip: every accepted bullet counts once per cell it contacts, shared across shooters.
+// The 4th contact removes the cell with one air set; glass goes on the 1st. Shooters A, B, A
+// leave the wall standing at 3 counts and B's next shot removes it, at 60 and 120 Hz.
+@test
+fn law_bullet_chip_shared_across_shooters_and_glass_breaks_on_one_hit() -> Result[(), String] {
+    bullet_chip_at(60u32)?
+    bullet_chip_at(120u32)
+}
+
+fn bullet_chip_at(hz: u32) -> Result[(), String] {
+    let mut w = voxel.world_new()
+    let _ = voxel.world_ensure_mixed_chunk(mut w, voxel.ChunkCoord(x: 0i32, y: 0i32, z: 0i32))
+    for x in 8i32 .. 10i32 {
+        let _ = voxel.world_set_voxel(mut w, x, 4i32, 4i32, conquest_map.MAT_CONCRETE)
+    }
+    let _ = voxel.world_set_voxel(mut w, 8i32, 4i32, 10i32, conquest_map.MAT_GLASS)
+    let _ = voxel.world_set_voxel(mut w, 12i32, 4i32, 10i32, conquest_map.MAT_CONCRETE)
+    let _ = voxel.world_set_voxel(mut w, 13i32, 4i32, 10i32, conquest_map.MAT_CONCRETE)
+    let mats = conquest_map.conquest_material_table()
+    let mut d = conquest_map.new_destruction_state(w, mats)
+    let mut bf = new_battlefield()
+    let mut m = game_rules.new_conquest_match(0x14048c001u64, hz, 0u32, 36000u32)
+    let cb = new_combat_bridge()
+    let mut pool = new_bullet_pool(2u64)
+    let wall_origin = v3(1.0, 2.25, 2.25)
+    let east = v3(1.0, 0.0, 0.0)
+    let shooters: Inline[u16, 3] = [0u16, 1u16, 0u16]
+    for k in 0u64 .. 3u64 {
+        let removed = chip_shot(cb, mut pool, mut bf, mut m, mut w, mut d, mats, shooters[k],
+            wall_origin, east)
+        require(removed == 0u32 && voxel.world_is_solid(w, 8i32, 4i32, 4i32),
+            "the wall face must stand through three contacts")?
+        let count: u64 = k + 1u64
+        require(conquest_map.chip_count(d, 8i32, 4i32, 4i32) == int.truncate(count),
+            "each shot counts the face exactly once, whoever fires it")?
+    }
+    let fourth = chip_shot(cb, mut pool, mut bf, mut m, mut w, mut d, mats, 1u16, wall_origin, east)
+    require(fourth == 1u32 && !voxel.world_is_solid(w, 8i32, 4i32, 4i32) && conquest_map.chip_count(
+        d, 8i32, 4i32, 4i32) == 0u8, "the 4th contact removes the face cell and clears its count")?
+    require(voxel.world_is_solid(w, 9i32, 4i32, 4i32),
+        "the cell behind keeps standing: a chip removes one cell")?
+    let glass = chip_shot(cb, mut pool, mut bf, mut m, mut w, mut d, mats, 0u16, v3(1.0, 2.25,
+        5.25), east)
+    require(glass == 1u32 && !voxel.world_is_solid(w, 8i32, 4i32, 10i32),
+        "one hit on glass is one carve")?
+    require(voxel.world_is_solid(w, 12i32, 4i32, 10i32) && conquest_map.chip_count(d, 12i32, 4i32,
+        10i32) <= 1u8, "the bullet that broke the pane counts the wall behind it at most once")
+}
+
+// Flies one shot from `shooter` at the present tick and applies every cell contact as a chip.
+// Returns how many cells it removed.
+fn chip_shot(cb: CombatBridge, mut pool: BulletPool, mut bf: Battlefield,
+    mut m: game_rules.ConquestMatch, mut w: voxel.World, mut d: conquest_map.DestructionState,
+    mats: voxel.MaterialTable, shooter: u16, origin_m: math3d.Vec3, dir: math3d.Vec3) -> u32 {
+    let Some(slot) = launch_bullet(mut pool, bf, m.tick_hz, shooter, game_rules.WPN_ASSAULT_RIFLE,
+        0u64, origin_m, dir, bf.tick) else {
+        return 0u32
+    }
+    let mut removed = 0u32
+    let mut now = bf.tick
+    loop {
+        let Some(step) = step_bullet(cb, mut pool, slot, w, bf.world.projectiles.materials, now,
+            m.tick_hz) else {
+            now += 1u32
+            continue
+        }
+        for i in 0u64 .. step.contact_count {
+            let c = step.contacts[i]
+            if let ChipRemoval(edit) = conquest_map.chip_cell(mut w, mut d, mats, c.x, c.y, c.z) {
+                if edit.carved {
+                    removed += 1u32
+                }
+            }
+        }
+        if let Some(_) = apply_bullet_end(mut bf, mut m, step) {
+            return removed
+        }
+    }
 }
 
 // The 64 representatives are generation-tagged and retire by lifetime. A request while all 64
@@ -688,6 +770,29 @@ fn sleeping_rubble_falls_at(hz: u32) -> Result[(), String] {
 }
 
 // The server's tick order: terrain edits wake Box3D sleepers, then the battlefield steps.
+// Launches one accepted shot at client-seen `rewind_tick` and flies it to its end: through the
+// rewound frames to the present, then on against voxels only (no later frames are recorded).
+fn fly_shot(cb: CombatBridge, mut pool: BulletPool, mut bf: Battlefield,
+    mut m: game_rules.ConquestMatch, grid: voxel.World, shooter: u16, weapon_id: u8,
+    origin_m: math3d.Vec3, dir: math3d.Vec3, rewind_tick: u32) -> ShotOutcome {
+    let Some(slot) = launch_bullet(mut pool, bf, m.tick_hz, shooter, weapon_id, 0u64, origin_m, dir,
+        rewind_tick) else {
+        return ShotOutcome(hit: ShotRejected, hit_tick: 0u32, hit_point_m: origin_m,
+            normal: physics.math.VEC3_AXIS_Y, head: false, damage: 0i32)
+    }
+    let mut now = bf.tick
+    loop {
+        let Some(step) = step_bullet(cb, mut pool, slot, grid, bf.world.projectiles.materials, now,
+            m.tick_hz) else {
+            now += 1u32
+            continue
+        }
+        if let Some(outcome) = apply_bullet_end(mut bf, mut m, step) {
+            return outcome
+        }
+    }
+}
+
 fn law_step(mut bf: Battlefield, grid: voxel.World, mut d: conquest_map.DestructionState, dt: f32) {
     notify_terrain_edits(mut bf.world, mut d)
     step_battlefield(mut bf, grid, dt)
