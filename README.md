@@ -32,14 +32,14 @@ mkdir -p target
 ./target/ramshoot-client --solo
 ```
 
-To run a dedicated match and the local interactive homepage, start the server and open `http://127.0.0.1:8080/`. Join the match with the client from another terminal.
+To run a dedicated match and the local interactive homepage, start the server and open `http://127.0.0.1:8080/`. Join the match with the client from another terminal; `--connect` takes the lobby URL, mints a join ticket there and plays at the UDP endpoint the lobby returns.
 
 ```sh
 ./target/ramshoot-server --bind 127.0.0.1:27015 --http-bind 127.0.0.1:8080
 ```
 
 ```sh
-./target/ramshoot-client --connect 127.0.0.1:27015
+./target/ramshoot-client --connect http://127.0.0.1:8080
 ```
 
 Run `HIRSEL="$HIRSEL" python3 web_demo/build_web.py` with Binaryen 130 and Node to rebuild the WASM modules and embed them in the server. Pass `--embed-only` after edits to the poster or its assets.

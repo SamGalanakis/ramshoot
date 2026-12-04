@@ -1,11 +1,8 @@
 // Ramshoot Wave 1 — Flat Hirsel Fleet Control Plane: Singleton `Directory` Place.
 // Provides durable server-browser match listings (`store@1`), live browser query subscriptions
-// (`runner@1`), and HMAC-SHA256 signed `JoinTicket` minting + constant-time verification.
+// (`runner@1`), and HMAC-SHA256 signed `JoinTicket` verification. The signing key is random per
+// match-server boot; there is no shared or public key.
 pub const DIRECTORY_TICKET_TTL_MS: u64 = 30000u64
-
-pub fn directory_signing_key() -> Bytes {
-    b"ramshoot-wave1-directory-ticket-key-v1"
-}
 
 pub type MatchListing: codec + send {
     match_id: u64,
@@ -28,14 +25,8 @@ pub type JoinTicket: codec + send {
     mac: Inline[u8, 32],
 }
 
-pub type MintTicketReq: codec + send {
-    match_id: u64,
-    squad_id: u64,
-    player_id: String,
-    now_ms: u64,
-}
-
-pub type DirectoryError: codec + send = MatchNotFound | MatchFull | MatchClosed | InvalidRequest
+// The refused listing's match id.
+pub type DirectoryError: codec + send = InvalidListing(u64)
 
 pub type DirTables: shareable + send {
     matches: store.Table[u64, MatchListing],
@@ -100,29 +91,10 @@ pub fn upsert_match(mut tx: store.Tx, h: DirTables, _caller: runner.Caller,
     take listing: MatchListing) -> Result[MatchListing, DirectoryError] {
     if listing.max_players == 0u16 || listing.max_players > 254u16 || listing.players >
         listing.max_players {
-        return Error(InvalidRequest)
+        return Error(InvalidListing(listing.match_id))
     }
     result.unwrap(store.put(mut tx, h.matches, listing.match_id, clone(listing)))
     Ok(take listing)
-}
-
-pub fn mint_ticket(mut tx: store.Tx, h: DirTables, _caller: runner.Caller,
-    take req: MintTicketReq) -> Result[JoinTicket, DirectoryError] {
-    if list.len(string.as_bytes(req.player_id)) == 0u64 {
-        return Error(InvalidRequest)
-    }
-    let Some(listing) = result.unwrap(store.fetch(tx, h.matches, req.match_id)) else {
-        return Error(MatchNotFound)
-    }
-    if !listing.accepting {
-        return Error(MatchClosed)
-    }
-    if listing.players >= listing.max_players {
-        return Error(MatchFull)
-    }
-    let ticket = sign_join_ticket(directory_signing_key(), req.match_id, req.squad_id,
-        req.player_id, req.now_ms, DIRECTORY_TICKET_TTL_MS)
-    Ok(take ticket)
 }
 
 pub fn dir_matches_slot(h: DirTables) -> store.Table[u64, MatchListing] {
@@ -139,8 +111,6 @@ pub fn browse_matches(_tx: store.Tx, h: DirTables, take _input: ()) -> Result[ru
 pub fn dir_register(mut entries: runner.Registry[(), DirTables]) -> Result[(),
     runner.RegisterError] {
     runner.transact_recovered(mut entries, code.describe(upsert_match), 1048576u64,
-        runner.DEFAULT_STEPS)?
-    runner.transact_recovered(mut entries, code.describe(mint_ticket), 1048576u64,
         runner.DEFAULT_STEPS)?
     let slots = runner.table_slot("matches", code.describe(dir_matches_slot))?
     runner.query(mut entries, code.describe(browse_matches), take slots, 1048576u64,

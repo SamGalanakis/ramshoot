@@ -63,10 +63,17 @@ type LawWireReply {
 
 fn loopback_wire(network: Net, clk: Clock, addr: Addr, method: String, path: String, data: String,
     limit: u64) -> Result[LawWireReply, String] waits {
+    loopback_wire_with(network, clk, addr, method, path, "", data, limit)
+}
+
+// `extra` is whole header lines, each ending in CRLF.
+fn loopback_wire_with(network: Net, clk: Clock, addr: Addr, method: String, path: String,
+    extra: String, data: String, limit: u64) -> Result[LawWireReply, String] waits {
     let mut request = string.from(method)
     string.push(mut request, " ")
     string.push(mut request, path)
     string.push(mut request, " HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n")
+    string.push(mut request, extra)
     if method == "POST" {
         string.push(mut request, "Content-Type: application/json\r\nContent-Length: ")
         string.push_u64(mut request, string.byte_len(data))
@@ -251,6 +258,31 @@ fn law_poster_and_lobby_list_on_loopback(network: Net, clk: Clock, rnd: Random, 
         "{\"match_id\":1,\"player_id\":\"quick\"}")?
     assert(response.status == 200u16)
     law_verify_ticket(result.unwrap(lobby_fields(response.body)), key, 0u64, "quick")
+    stop_status_http(take http)
+    Ok(())
+}
+
+@test
+fn law_ticket_mints_are_rate_limited_per_client_address(network: Net, clk: Clock, rnd: Random,
+    tasks: Tasks, err: Stderr) -> Result[(), String] waits {
+    let http = law_http_start(network, clk, rnd, tasks, err, b"ramshoot-http-mint-limit-key")?
+    let body = "{\"match_id\":1,\"player_id\":\"farm\"}"
+    for _ in 0u64 .. 16u64 {
+        let minted = loopback_http(network, clk, http.addr, "POST", "/api/v1/tickets", body)?
+        if !(minted.status == 200u16) {
+            return Error("a mint inside the burst was refused")
+        }
+    }
+    let over = loopback_http(network, clk, http.addr, "POST", "/api/v1/tickets", body)?
+    if !(over.status == 429u16 && law_has(over.body, "RateLimited")) {
+        return Error("one address minted past its burst")
+    }
+    // Loopback is not Fly's proxy, so a forged Fly-Client-IP must not buy a fresh bucket.
+    let spoofed = loopback_wire_with(network, clk, http.addr, "POST", "/api/v1/tickets",
+        "Fly-Client-IP: 203.0.113.9\r\n", body, 32768u64)?
+    if !(spoofed.status == 429u16) {
+        return Error("a forged Fly-Client-IP reset the mint limit")
+    }
     stop_status_http(take http)
     Ok(())
 }

@@ -2,6 +2,21 @@ const LOBBY_BODY_MAX: u64 = 4096u64
 
 const LOBBY_QUEUE: u64 = 16u64
 
+// Ticket mints (quick play and squad deploy) per client IP: a burst of MINT_BURST, then one per
+// MINT_INTERVAL_MS. A client mints once per connect and each ticket admits once; the burst covers
+// two full squads sharing one address.
+const MINT_BURST: u64 = 16u64
+
+const MINT_INTERVAL_MS: u64 = 2000u64
+
+// Client IPs the mint limiter tracks at once. An entry is forgotten once its bucket refills; when
+// every entry is still draining, a mint from a new IP is refused as rate limited.
+const MINT_SOURCES_MAX: u64 = 4096u64
+
+// Fly's edge proxy connects to the machine from this private range and sets Fly-Client-IP to the
+// address it accepted the request from. From any other peer the header is client-controlled.
+const FLY_PROXY_PREFIX: String = "172.16.0.0/12"
+
 type MemberEdit: send =
     Ready(bool)
     | Loadout(u8, u8, Option[bool])
@@ -27,10 +42,12 @@ type LobbyReply: send =
     Snapshot(fleet_control.SquadRecord, Option[LobbyTicket])
     | Ticket(LobbyTicket)
     | Left
+    | RateLimited
 
 type LobbyCall: send {
     op: LobbyOp,
     can_join: bool,
+    source: Ip,
     reply: Sender[Result[LobbyReply, fleet_control.SquadError]],
 }
 
@@ -114,6 +131,39 @@ fn lobby_transaction(mut tx: store.Tx, input: (fleet_control.SquadTables, LobbyO
     }
 }
 
+// One GCRA bucket per client IP: `ready_ms` is when the bucket is full again.
+type MintSource {
+    ip: Ip,
+    ready_ms: u64,
+}
+
+fn admit_mint(mut sources: List[MintSource], ip: Ip, now_ms: u64) -> bool {
+    let span = (MINT_BURST - 1u64) * MINT_INTERVAL_MS
+    let mut i = 0u64
+    while i < list.len(sources) {
+        if sources[i].ip == ip {
+            let ready = order.max(sources[i].ready_ms, now_ms)
+            if ready - now_ms > span {
+                return false
+            }
+            sources[i].ready_ms = ready + MINT_INTERVAL_MS
+            return true
+        }
+        if sources[i].ready_ms <= now_ms {
+            let last = list.len(sources) - 1u64
+            sources[i] = sources[last]
+            list.truncate(mut sources, last)
+            continue
+        }
+        i += 1u64
+    }
+    if list.len(sources) >= MINT_SOURCES_MAX {
+        return false
+    }
+    list.push(mut sources, MintSource(ip: ip, ready_ms: now_ms + MINT_INTERVAL_MS))
+    true
+}
+
 fn serve_lobby(take job: LobbyJob) waits {
     let LobbyJob(inbox: take inbox, clock, random, ready: take ready, key: take key, match_id) =
         take job
@@ -130,8 +180,9 @@ fn serve_lobby(take job: LobbyJob) waits {
     }
     let _ = channel.try_send(ready, Ok(()))
     let _ = take ready
+    let mut mint_sources: List[MintSource] = list.with_capacity(MINT_SOURCES_MAX)
     while let Ok(take call) = channel.receive(inbox) {
-        let LobbyCall(op: take op, can_join, reply: take reply) = take call
+        let LobbyCall(op: take op, can_join, source, reply: take reply) = take call
         let needs_match = match op {
             Mint(..) => true,
             Edit(_, _, _, Deploy(..)) => true,
@@ -139,6 +190,9 @@ fn serve_lobby(take job: LobbyJob) waits {
         }
         let answer: Result[LobbyReply, fleet_control.SquadError] = if needs_match && !can_join {
             Error(SquadFull)
+        } else if needs_match && !admit_mint(mut mint_sources, source, host.mono_ns(clock) /
+            1000000u64) {
+            Ok(RateLimited)
         } else {
             match store.run(mut store_db, Some(10000000u64), (store.copy_env(tables), take op,
                 clone(key), match_id, host.wall_ms(clock)), lobby_transaction) {
@@ -506,13 +560,29 @@ fn append_squad(mut out: String, rec: fleet_control.SquadRecord, token: Option[B
     string.push(mut out, "}")
 }
 
+// The address mints are counted against: Fly-Client-IP when Fly's proxy is the peer, else the peer.
+fn client_ip(req: std.http.Request) -> Ip {
+    let peer = net.unmap_v4(std.http.peer_ip(req))
+    let Some(proxy) = net.parse_prefix(FLY_PROXY_PREFIX) else {
+        fail("FLY_PROXY_PREFIX is not a prefix")
+    }
+    if net.contains(proxy, peer) {
+        if let Some(raw) = std.http.field(req, b"fly-client-ip") {
+            if let Some(ip) = net.parse_canonical_ip(raw) {
+                return net.unmap_v4(ip)
+            }
+        }
+    }
+    peer
+}
+
 fn send_lobby_op(req: std.http.Request, state: StatusState, take op: LobbyOp, take token: Option[
     Bytes], since: Option[u64]) -> Result[std.http.Outcome, std.http.HandlerError] waits {
     let (take tx, take rx): (Sender[Result[LobbyReply, fleet_control.SquadError]], Receiver[Result[
         LobbyReply, fleet_control.SquadError]]) = channel.new(1u64)
     let live = latest.read(state.snapshot)
     if let Error(_) = channel.try_send(state.lobby, LobbyCall(op: take op, can_join: live.humans <
-        254u16, reply: take tx)) {
+        254u16, source: client_ip(req), reply: take tx)) {
         return lobby_error(Storage)
     }
     let Ok(take response) = channel.receive_until(rx,
@@ -523,6 +593,7 @@ fn send_lobby_op(req: std.http.Request, state: StatusState, take op: LobbyOp, ta
     match take response {
         Error(error) => return lobby_error(error),
         Ok(Left) => string.push(mut json, "{\"ok\":true}"),
+        Ok(RateLimited) => return json_reply(429u16, "{\"error\":\"RateLimited\"}"),
         Ok(Ticket(take ticket)) => append_ticket(mut json, ticket, state.identity),
         Ok(Snapshot(take record, take leader_ticket)) => {
             if since == Some(record.version) {

@@ -9,7 +9,7 @@ const HANDSHAKE_TIMEOUT_NS: u64 = 5000000000u64
 const SNAPSHOT_TIMEOUT_MS: u64 = 5000u64
 
 const USAGE: String =
-    "ramshoot-client [--solo | --connect HOST:PORT] [--headless] [--frames N] [--bots 0..253] [--null-audio]\nramshoot-client --headless --capture-hero DIR\n"
+    "ramshoot-client [--solo | --connect LOBBY_URL] [--headless] [--frames N] [--bots 0..253] [--null-audio]\nramshoot-client --headless --capture-hero DIR\n"
 
 type DirectEndpoint: key {
     name: String,
@@ -18,7 +18,8 @@ type DirectEndpoint: key {
 
 type Options {
     lobby: bool,
-    remote: Option[DirectEndpoint],
+    // The lobby origin a remote match mints its join ticket from.
+    remote: Option[String],
     bots: u16,
     frames: Option[u64],
     headless: bool,
@@ -40,18 +41,41 @@ fn parse_endpoint(raw: String) -> Result[DirectEndpoint, String] {
         std.string.split_once(raw, ":")
     }
     let Some((name, port_text)) = pair else {
-        return Error("--connect expects HOST:PORT or [IPv6]:PORT")
+        return Error("The lobby UDP endpoint is not HOST:PORT or [IPv6]:PORT")
     }
     if name == "" {
-        return Error("--connect requires a hostname or IP address")
+        return Error("The lobby UDP endpoint has no host")
     }
     let Ok(port) = (int.parse(port_text) : Result[u16, ParseError]) else {
-        return Error("--connect expects a port in 1..65535")
+        return Error("The lobby UDP endpoint port is not in 1..65535")
     }
     if port == 0u16 {
-        return Error("--connect expects a port in 1..65535")
+        return Error("The lobby UDP endpoint port is not in 1..65535")
     }
     Ok(DirectEndpoint(name: clone(name), port: port))
+}
+
+// `--connect` takes the origin of a match's lobby, such as https://ramshoot.hirsel.ai. The client
+// mints a join ticket there and plays at the UDP endpoint the lobby returns.
+fn parse_lobby_origin(raw: String) -> Result[String, String] {
+    let raw_bytes = string.as_bytes(raw)
+    let mut end = list.len(raw_bytes)
+    while end > 0u64 && raw_bytes[end - 1u64] == 47u8 {
+        end -= 1u64
+    }
+    let origin = string.slice(raw, 0u64, end)
+    let scheme = if std.string.starts_with(origin, "https://") {
+        8u64
+    } else if std.string.starts_with(origin, "http://") {
+        7u64
+    } else {
+        return Error("--connect expects a lobby URL such as https://ramshoot.hirsel.ai")
+    }
+    let host = string.slice(origin, scheme, end)
+    if host == "" || option.is_some(std.string.split_once(host, "/")) {
+        return Error("--connect expects a lobby origin with no path")
+    }
+    Ok(string.from(origin))
 }
 
 fn parse_options(argv: Args) -> Result[Options, String] {
@@ -74,10 +98,10 @@ fn parse_options(argv: Args) -> Result[Options, String] {
                 options.null_audio = true
             },
             "--connect" => {
-                let Some(endpoint) = args.get(argv, i) else {
-                    return Error("--connect requires an endpoint")
+                let Some(origin) = args.get(argv, i) else {
+                    return Error("--connect requires a lobby URL")
                 }
-                options.remote = Some(parse_endpoint(endpoint)?)
+                options.remote = Some(parse_lobby_origin(origin)?)
                 i += 1u64
             },
             "--capture-hero" => {
@@ -141,19 +165,6 @@ fn gfx_result[T](take result: Result[T, gfx.GfxError]) -> Result[T, String] {
     }
 }
 
-fn direct_address(network: Net, clk: Clock, endpoint: DirectEndpoint) -> Result[Addr,
-    String] waits {
-    if let Ok(ip) = std.net.parse_ip(endpoint.name) {
-        return Ok(Addr(ip: ip, port: endpoint.port))
-    }
-    let mut addresses: List[Ip] = list.with_capacity(16u64)
-    if let Error(_) = std.net.lookup(network, mut addresses, endpoint.name,
-        At(clk, host.mono_ns(clk) + HANDSHAKE_TIMEOUT_NS)) {
-        return Error("could not resolve the match hostname")
-    }
-    Ok(Addr(ip: addresses[0u64], port: endpoint.port))
-}
-
 fn player_name(rnd: Random) -> String {
     let mut random_id: Bytes = list.with_capacity(8u64)
     host.random(rnd, mut random_id)
@@ -175,7 +186,6 @@ fn prepare_match_connection(network: Net, clk: Clock, rnd: Random, tasks: Tasks,
     let mut entropy: Bytes = list.with_capacity(24u64)
     host.random(rnd, mut entropy)
     let nonce: u64 = list.word_be(entropy, 16u64)
-    let key = fleet_control.directory_signing_key()
     let mut local: Option[server.MatchServer] = None
     let mut practice_worker: Option[Task[Result[(), String]]] = None
     let hz = if let Some(rate) = practice_hz {
@@ -185,39 +195,38 @@ fn prepare_match_connection(network: Net, clk: Clock, rnd: Random, tasks: Tasks,
     }
     let mut team = game_rules.TEAM_A_U8
     let mut class = game_rules.CLASS_ENGINEER
-    let mut ticket = fleet_control.sign_join_ticket(clone(key), MATCH_ID, nonce, "desktop",
-        host.wall_ms(clk), fleet_control.DIRECTORY_TICKET_TTL_MS)
-    let endpoint = if let Some(direct) = options.remote {
-        if direct.name == LIVE_LOBBY_HOST && direct.port == 27015u16 {
-            let worker = start_lobby_network(network, clk, tasks, System, LIVE_LOBBY_URL)
-            let minted = request_direct_lobby_ticket(worker, clk, player_name(rnd))
-            stop_lobby_network(take worker)
-            let LobbyTicket(ticket: take sealed, address, team: chosen_team, class_id, ..) = minted?
-            team = chosen_team
-            class = class_id
-            ticket = take sealed
-            address
-        } else {
-            direct_address(network, clk, direct)?
-        }
+    let (take ticket, endpoint) = if let Some(origin) = options.remote {
+        let worker = start_lobby_network(network, clk, tasks, System, clone(origin))
+        let minted = request_direct_lobby_ticket(worker, clk, player_name(rnd))
+        stop_lobby_network(take worker)
+        let LobbyTicket(ticket: take sealed, address, team: chosen_team, class_id, ..) = minted?
+        team = chosen_team
+        class = class_id
+        (take sealed, address)
     } else {
+        // The loopback server's ticket key is random to this run, like a dedicated server's.
+        let mut key: Bytes = list.with_capacity(32u64)
+        host.random(rnd, mut key)
+        let ticket = fleet_control.sign_join_ticket(clone(key), MATCH_ID, 0u64, player_name(rnd),
+            host.wall_ms(clk), fleet_control.DIRECTORY_TICKET_TTL_MS)
         let config = server.MatchServerConfig(match_id: MATCH_ID, seed: MAP_SEED, zone: "solo",
             tick_hz: hz, shards: 1u64, bind_addr: Addr(ip: net.LOCALHOST_V4, port: 0u16),
             udp_buffer_bytes: server.DEFAULT_UDP_KERNEL_BUFFER_BYTES,
             cookie_k0: list.word_be(entropy, 0u64), cookie_k1: list.word_be(entropy, 8u64),
-            ticket_key: take key, enable_fow: true)
+            ticket_key: take key, enable_fow: true,
+            max_slots_per_source: server.DEFAULT_MAX_SLOTS_PER_SOURCE)
         if option.is_some(practice_hz) {
             let (addr, take worker) = start_practice_server(network, clk, tasks, take config,
                 options.bots)?
             practice_worker = Some(take worker)
-            addr
+            (take ticket, addr)
         } else {
             let Ok(take srv) = server.new_match_server(network, clk, tasks, take config) else {
                 return Error("could not initialize the loopback match server")
             }
             let addr = srv.bound_addr
             local = Some(take srv)
-            addr
+            (take ticket, addr)
         }
     }
     Ok((SessionConnect(endpoint: endpoint, ticket: take ticket, nonce: nonce, team: team,
