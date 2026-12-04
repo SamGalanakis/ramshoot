@@ -73,6 +73,8 @@ pub type CombatantRow: cross {
     score: u32,
     in_combat_ticks: u16,
     last_attacker: u16,
+    last_hit_weapon: u8,
+    last_hit_head: bool,
     assist_attacker: u16,
     respawn_cooldown_ticks: u16,
 }
@@ -406,6 +408,8 @@ pub fn new_conquest_match(
                 score: 0u32,
                 in_combat_ticks: 0u16,
                 last_attacker: INVALID_PLAYER_ID,
+                last_hit_weapon: 0u8,
+                last_hit_head: false,
                 assist_attacker: INVALID_PLAYER_ID,
                 respawn_cooldown_ticks: 0u16,
             ),
@@ -454,7 +458,14 @@ pub fn set_player_position(mut m: ConquestMatch, pid: u64, px: f32, py: f32, pz:
     }
 }
 
-fn finalize_bleedout_death(mut m: ConquestMatch, pid: u64, weapon_id: u8, headshot: bool) {
+pub fn clear_damage_attribution(mut m: ConquestMatch, pid: u64) {
+    m.combatants.last_attacker[pid] = INVALID_PLAYER_ID
+    m.combatants.last_hit_weapon[pid] = 0u8
+    m.combatants.last_hit_head[pid] = false
+    m.combatants.assist_attacker[pid] = INVALID_PLAYER_ID
+}
+
+fn finalize_bleedout_death(mut m: ConquestMatch, pid: u64) {
     m.combatants.life_state[pid] = LIFE_DEAD
     m.combatants.hp[pid] = 0i32
     m.combatants.bleeding[pid] = 0u8
@@ -486,9 +497,9 @@ fn finalize_bleedout_death(mut m: ConquestMatch, pid: u64, weapon_id: u8, headsh
         EvKill,
         killer_id,
         int.truncate(pid),
-        weapon_id,
+        m.combatants.last_hit_weapon[pid],
         killer_team,
-        headshot,
+        m.combatants.last_hit_head[pid],
     )
 }
 
@@ -544,6 +555,8 @@ pub fn apply_damage(
         HitHead => true,
         _ => false,
     }
+    m.combatants.last_hit_weapon[vid] = weapon_id
+    m.combatants.last_hit_head[vid] = is_head
     if new_hp <= 0i32 {
         // Transition to LIFE_DOWNED (revivable). Does NOT drain a team ticket yet!
         m.combatants.hp[vid] = 0i32
@@ -639,8 +652,7 @@ pub fn step_revive(mut m: ConquestMatch, medic_id: u64, target_id: u64) -> bool 
         m.combatants.bleeding[target_id] = 0u8
         m.combatants.downed_ticks[target_id] = 0u16
         m.combatants.revive_progress[target_id] = 0.0f32
-        m.combatants.last_attacker[target_id] = INVALID_PLAYER_ID
-        m.combatants.assist_attacker[target_id] = INVALID_PLAYER_ID
+        clear_damage_attribution(mut m, target_id)
         m.combatants.revives[medic_id] += 1u32
         m.combatants.score[medic_id] += SCORE_REVIVE
         m.total_revives = int.wrapping_add(m.total_revives, 1u64)
@@ -665,7 +677,7 @@ pub fn give_up(mut m: ConquestMatch, pid: u64) -> bool {
     if pid >= MAX_PLAYERS || m.combatants.life_state[pid] != LIFE_DOWNED {
         return false
     }
-    finalize_bleedout_death(mut m, pid, WPN_ASSAULT_RIFLE, false)
+    finalize_bleedout_death(mut m, pid)
     true
 }
 
@@ -780,8 +792,7 @@ pub fn spawn_player(mut m: ConquestMatch, pid: u64, target: SpawnTarget) -> Spaw
             m.combatants.downed_ticks[pid] = 0u16
             m.combatants.revive_progress[pid] = 0.0f32
             m.combatants.in_combat_ticks[pid] = 0u16
-            m.combatants.last_attacker[pid] = INVALID_PLAYER_ID
-            m.combatants.assist_attacker[pid] = INVALID_PLAYER_ID
+            clear_damage_attribution(mut m, pid)
             init_player_weapons(mut m.weapons, pid, m.combatants.class_id[pid])
             res
         },
@@ -835,9 +846,9 @@ pub fn step_conquest_tick(mut m: ConquestMatch) {
                             EvDowned,
                             m.combatants.last_attacker[pid],
                             int.truncate(pid),
-                            0u8,
+                            m.combatants.last_hit_weapon[pid],
                             TEAM_NONE_U8,
-                            false,
+                            m.combatants.last_hit_head[pid],
                         )
                     } else {
                         m.combatants.hp[pid] = next_hp
@@ -858,7 +869,7 @@ pub fn step_conquest_tick(mut m: ConquestMatch) {
                 m.combatants.downed_ticks[pid] -= 1u16
             }
             if m.combatants.downed_ticks[pid] == 0u16 {
-                finalize_bleedout_death(mut m, pid, 0u8, false)
+                finalize_bleedout_death(mut m, pid)
             }
         } else if m.combatants.respawn_cooldown_ticks[pid] > 0u16 {
             m.combatants.respawn_cooldown_ticks[pid] -= 1u16

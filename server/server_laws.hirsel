@@ -380,6 +380,7 @@ fn law_2_combat_ch0_events_and_ch1_destruction_udp(clk: Clock, network: Net, tas
     let mut carved_cmd = voxel.VoxelCarveCmd(op: 0u8, param: 0u8, flags: 0u16, x: 0i16, y: 0i16,
         z: 0i16, seq: 0u16)
     let mut saw_ch0_combat = false
+    let mut final_kills = 0u64
     let mut saw_ch0_flag = false
     let mut max_snap_wire: u64 = 0u64
     let mut snaps_decoded: u64 = 0u64
@@ -445,8 +446,15 @@ fn law_2_combat_ch0_events_and_ch1_destruction_udp(clk: Clock, network: Net, tas
         let _ = result.unwrap(netcode.transport.client_handle_snapshot_payload(mut cli0.net_cli,
             hdr0.pkt_seq, host.mono_ns(clk), open_plain, no_reconcile))
         while let Some(ev) = netcode.transport.client_next_control_event(mut cli0.net_cli) {
-            if ev.kind == CH0_EV_DOWNED || ev.kind == CH0_EV_KILL {
+            if ev.kind == CH0_EV_DOWNED && ev.target_id == 1u16 {
                 saw_ch0_combat = true
+                // Put the downed victim one tick from bleed-out inside this network fixture.
+                srv.rules.combatants.downed_ticks[1u64] = 1u16
+            }
+            if ev.kind == CH0_EV_KILL && ev.target_id == 1u16 {
+                require(ev.actor_id == 0u16 && ev.param_a == (int.widen(game_rules.WPN_RPG7) : u32),
+                    "terminal Ch 0 kill did not preserve the causal RPG shot")?
+                final_kills += 1u64
             }
             if ev.kind == CH0_EV_FLAG_CAPTURED {
                 saw_ch0_flag = true
@@ -477,7 +485,8 @@ fn law_2_combat_ch0_events_and_ch1_destruction_udp(clk: Clock, network: Net, tas
         "RPG wall impact must spawn an immediate blast of physics rubble")?
     require(saw_ch1_carve && carved_cmd.op == voxel.CMD_SPHERE_CARVE && carved_cmd.param == 5u8,
         "client did not receive reliable 12-byte RPG-7 VoxelCarveCmd on Ch 1")?
-    require(saw_ch0_combat, "client did not receive combat ControlEvent (EvDowned) on Ch 0")?
+    require(saw_ch0_combat && final_kills == 1u64,
+        "client must receive a downed event and one terminal Ch 0 kill")?
     require(saw_ch0_flag, "client did not receive Conquest EvFlagCaptured on Ch 0")?
     require(cli0.net_cli.clock_ctrl.synced && cli0.net_cli.clock_ctrl.rtt.samples >= 3u32,
         "client clock controller did not sync from server queue-depth feedback over UDP")?
