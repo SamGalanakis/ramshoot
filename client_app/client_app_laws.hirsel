@@ -14,6 +14,15 @@ fn law_options() -> Options {
         null_audio: true, capture_dir: None, capture_ui: false)
 }
 
+fn require_clean_vulkan_frames(ctx: gfx.Context, before: gfx.ValidationCounts) -> Result[
+    gfx.ValidationCounts, String] waits {
+    let after = gfx_result(gfx.validation_counts(ctx))?
+    require(after.errors == before.errors, "Vulkan validation reported errors during rendering")?
+    require(after.warnings == before.warnings,
+        "Vulkan validation reported warnings during rendering")?
+    Ok(after)
+}
+
 fn render_readback(mut gpu: Gpu, pool: client_render.ChunkPagePool, cam: client_render.CameraParams,
     session: client_core.ClientSession, dl: ui_im.DrawList, clk: Clock, mut rgba: Bytes) -> Result[
     (), String] waits {
@@ -110,7 +119,10 @@ fn law_headless_live_udp_solo_60_frames(graphics: Foreign[gfx.Gfx], playback: Fo
     let mut pool = client_render.new_chunk_page_pool(client_render.DEFAULT_PAGE_CAPACITY,
         client_render.MAX_CHUNKS_TRACKED)
     seed_pages(mut pool, game.session.replica.map)?
-    let mut gpu = gfx_result(new_gpu(graphics, LAW_WIDTH, LAW_HEIGHT, true, false, pool))?
+    let mut gpu = gfx_result(new_gpu_with_validation(graphics, LAW_WIDTH, LAW_HEIGHT, true, false,
+        gfx.FLAG_VALIDATION_INFO, pool))?
+    let validation_before = gfx_result(gfx.validation_counts(gpu.ctx))?
+    require(validation_before.info_enabled, "Vulkan validation INFO subscription is required")?
     gfx_result(gpu_upload_pages(mut gpu, mut pool))?
     prepare_scene_map(mut gpu, game.session.replica.map.layout)?
     let initial_pages = gpu.uploaded_pages
@@ -188,6 +200,7 @@ fn law_headless_live_udp_solo_60_frames(graphics: Foreign[gfx.Gfx], playback: Fo
         published += 1u64
     }
     gfx_result(gfx.wait_idle(mut gpu.ctx))?
+    let validation_after = require_clean_vulkan_frames(gpu.ctx, validation_before)?
     let active = if let Some(srv) = game.solo {
         server.match_status(srv)
     } else {
@@ -208,6 +221,8 @@ fn law_headless_live_udp_solo_60_frames(graphics: Foreign[gfx.Gfx], playback: Fo
     string.push_u64(mut line, gpu.uploaded_pages - initial_pages)
     string.push(mut line, " playback frames=")
     string.push_u64(mut line, audio.frames_played)
+    string.push(mut line, " validation INFO=")
+    string.push_u64(mut line, validation_after.info - validation_before.info)
     string.push(mut line, "\n")
     let _ = stdout.write(out, line)
     require(published == 60u64 && gpu.encoder.frames_encoded == 60u64 && gpu.encoder.late_latches ==
@@ -282,7 +297,10 @@ fn law_headless_frame_slot_reuse_and_close(graphics: Foreign[gfx.Gfx], clk: Cloc
     let mut pool = client_render.new_chunk_page_pool(client_render.DEFAULT_PAGE_CAPACITY,
         client_render.MAX_CHUNKS_TRACKED)
     seed_pages(mut pool, map)?
-    let mut gpu = gfx_result(new_gpu(graphics, LAW_WIDTH, LAW_HEIGHT, true, true, pool))?
+    let mut gpu = gfx_result(new_gpu_with_validation(graphics, LAW_WIDTH, LAW_HEIGHT, true, true,
+        gfx.FLAG_VALIDATION | gfx.FLAG_VALIDATION_INFO, pool))?
+    let validation_before = gfx_result(gfx.validation_counts(gpu.ctx))?
+    require(validation_before.info_enabled, "Vulkan validation INFO subscription is required")?
     gfx_result(gpu_upload_pages(mut gpu, mut pool))?
     let (cam, _) = hero_camera(4u32)
     let (other, _) = hero_camera(2u32)
@@ -314,6 +332,7 @@ fn law_headless_frame_slot_reuse_and_close(graphics: Foreign[gfx.Gfx], clk: Cloc
             require(actual == reference, "a reused slot must contain the newly submitted camera")?
         }
     }
+    let _ = require_clean_vulkan_frames(gpu.ctx, validation_before)?
     // Return with the last submission outstanding, just as on an early exit from rendering.
     Ok(())
 }
@@ -1792,29 +1811,34 @@ fn law_desktop_pointer_drain_splits_aim_at_press_and_clears_on_discontinuity() -
     require(a.raw_yaw_q16 == 3u16 && a.tick_fraction == 51u8 && b.raw_yaw_q16 > a.raw_yaw_q16 &&
         b.tick_fraction == 0u8,
         "two complete presses must retain independent angles and respect the half-open boundary")?
-    for motion_ns in [25u64, 1796362413249712000u64] {
-        let mut wayland = new_desktop_input()
+    let remote_clocks = [
+        (25u64, gfx.POINTER_CLOCK_WAYLAND_RELATIVE, gfx.POINTER_CLOCK_WAYLAND_BUTTON),
+        (1796362413249712000u64, gfx.POINTER_CLOCK_WAYLAND_RELATIVE,
+            gfx.POINTER_CLOCK_WAYLAND_BUTTON),
+        (25u64, gfx.POINTER_CLOCK_BROWSER, gfx.POINTER_CLOCK_BROWSER),
+    ]
+    for (motion_ns, motion_clock, button_clock) in remote_clocks {
+        let mut remote = new_desktop_input()
         let mut motion = law_pointer_motion(1u64, motion_ns, 4096i64, -4096i64)
-        motion.flags |= gfx.POINTER_CLOCK_WAYLAND_RELATIVE
+        motion.flags |= motion_clock
         let mut button = law_pointer_button(272u32, 1u32, 1u64, 25u64)
-        button.flags |= gfx.POINTER_CLOCK_WAYLAND_BUTTON
-        list.clear(mut wayland.pointer_samples)
-        append_law_pointer(mut wayland.pointer_samples, motion)
-        append_law_pointer(mut wayland.pointer_samples, button)
-        append_law_pointer(mut wayland.pointer_samples, motion)
-        desktop_pointer_cut(mut wayland, gfx.PointerPoll(count: 3u64, dropped_total: 0u64,
+        button.flags |= button_clock
+        list.clear(mut remote.pointer_samples)
+        append_law_pointer(mut remote.pointer_samples, motion)
+        append_law_pointer(mut remote.pointer_samples, button)
+        append_law_pointer(mut remote.pointer_samples, motion)
+        desktop_pointer_cut(mut remote, gfx.PointerPoll(count: 3u64, dropped_total: 0u64,
             epoch: 1u64, flags: GAME_POINTER_FLAGS), backend, true, 1i64)
-        let mut command = DesktopCommand(levels: input_levels(wayland.game),
-            taps: wayland.game.taps, fires: wayland.game.fires, capture: wayland.capture_sequence,
-            active: true)
+        let mut command = DesktopCommand(levels: input_levels(remote.game), taps: remote.game.taps,
+            fires: remote.game.fires, capture: remote.capture_sequence, active: true)
         let (_, fire_sample) = desktop_tick_command(mut command, hud.vm, 20u64, 30u64, 31u64)
-        let Some(wayland_press) = fire_sample else {
-            return Error("Wayland fire edge was lost")
+        let Some(remote_press) = fire_sample else {
+            return Error("fire edge from an unmapped clock was lost")
         }
-        require(wayland_press.tick_fraction == 0u8 && wayland_press.raw_yaw_q16 == 1u16 &&
-            wayland_press.raw_pitch_q16 == 3i16 && command.levels.yaw_q16 == 3u16 &&
+        require(remote_press.tick_fraction == 0u8 && remote_press.raw_yaw_q16 == 1u16 &&
+            remote_press.raw_pitch_q16 == 3i16 && command.levels.yaw_q16 == 3u16 &&
             command.levels.pitch_q16 == 6i16,
-            "Wayland clock origins must preserve edge order and use the command boundary")?
+            "unmapped clocks must preserve edge order and use the command boundary")?
     }
     changed.epoch = 3u64
     changed.count = 0u64
