@@ -2,7 +2,7 @@
 set -euo pipefail
 
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
-HIRSEL=/workspace/code/ramshoot-toolchain/CURRENT
+HIRSEL=${HIRSEL:-/workspace/code/ramshoot-toolchain/CURRENT/hirsel}
 app=hirsel-ramshoot
 org=personal
 domain=ramshoot.hirsel.ai

@@ -76,6 +76,7 @@ function observe() {
   const errors = [];
   const browser = await chromium.launch({
     executablePath: process.env.CHROMIUM || undefined,
+    chromiumSandbox: true,
     args: ['--use-angle=swiftshader', '--enable-unsafe-swiftshader'],
   });
   const page = async (label, address = url) => {

@@ -3,7 +3,6 @@ import argparse
 import base64
 import json
 import os
-import re
 from pathlib import Path
 import shutil
 import subprocess
@@ -13,8 +12,7 @@ import zlib
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
 BRAND = ROOT / "assets" / "brand"
-HIRSEL = os.environ.get("HIRSEL", "/workspace/code/ramshoot-toolchain/CURRENT")
-PACKAGES = ["conquest_map", "game_rules", "vehicles", "client_core", "client_audio", "client_render", "server"]
+HIRSEL = os.environ.get("HIRSEL", "/workspace/code/ramshoot-toolchain/CURRENT/hirsel")
 BRAND_ASSETS = [
     ("favicon.svg", "image/svg+xml", "favicon.svg"),
     ("favicon.ico", "image/x-icon", "favicon.ico"),
@@ -26,87 +24,15 @@ BRAND_ASSETS = [
     ("social-og-light.png", "image/png", "social-og-light.png"),
 ]
 
-def pure_sources(stage):
-    # Compute v2 rejects transitive capability-bearing manifests even when an
-    # export never calls their host functions. Stage the shared pure source.
-    for package, files, deps in [
-        ("client_render", ["rig_builder", "rig_catalog", "rig_pack", "rig_anim"], ["game_rules", "conquest_map", "math3d", "std", "client_core"]),
-        ("client_core", ["interp"], ["math3d"]),
-        ("client_audio", ["dsp", "sfx_synth", "acoustics", "mixer"], ["std", "math3d", "voxel", "game_rules", "conquest_map"]),
-        ("server", ["protocol"], ["conquest_map", "voxel", "physics", "math3d", "std"]),
-    ]:
-        dest = stage / package
-        source = (dest / "hirsel.hcfg").read_text()
-        dependencies = []
-        for dep in deps:
-            pattern = rf'\("{dep}", (?:Path|Published|Toolchain)\((?:(?!authority:).)*authority: \[\]\)\)'
-            match = re.search(pattern, source, re.S)
-            if dep == "client_core":
-                dependencies.append('("client_core", Path(package: "ramshoot.ai/client_core", major: 0, path: "../client_core", authority: []))')
-                continue
-            if not match:
-                raise ValueError(f"{package}: missing pure dependency {dep}")
-            dependencies.append(match[0])
-        rows = [f'("{stem}.hirsel","{package}")' for stem in files]
-        (dest / "hirsel.hcfg").write_text(f'''pkg_v1.Package(name:"ramshoot.ai/{package}",version:"0.1.0",min_hirsel:"0.4.4",
-            charge:ChargeV1,sources:[{",".join(rows)}],dependencies:[{",".join(dependencies)}])''')
-    def declarations(path, names):
-        source = (ROOT / path).read_text()
-        return "\n".join(re.search(r"^(?:pub )?(?:fn|type) " + name + r"\b.*?^}", source,
-                                    re.M | re.S)[0] for name in names)
-
-    (stage / "server/protocol.hirsel").write_text(declarations("server/protocol.hirsel",
-        ["default_player_capsule", "player_gravity", "step_player_capsule"]))
-    ray_limit = re.search(r"^pub const MAX_RAYCAST_DIST_M:.*$", (ROOT / "server/match_server.hirsel").read_text(), re.M)[0]
-    with (stage / "server/protocol.hirsel").open("a") as out:
-        out.write("\n" + ray_limit + "\n")
-    (stage / "client_core/interp.hirsel").write_text(declarations("client_core/interp.hirsel", ["RubbleRender"]))
-    mixer = declarations("client_audio/mixer.hirsel",
-        ["alloc_zero_bytes", "write_f32_le", "read_f32_le", "default_reverb_env"])
-    (stage / "client_audio/mixer.hirsel").write_text(mixer + (HERE / "audio_adapter.inc").read_text())
-    anim = stage / "client_render/rig_anim.hirsel"
-    source = anim.read_text()
-    for name in ["remote_soldier_anim_sample", "remote_vehicle_anim_sample"]:
-        source, count = re.subn(r"^pub fn " + name + r"\(.*?^}", "", source, flags=re.M | re.S)
-        assert count == 1, name
-    palette = declarations("client_render/chunk_pool.hirsel", ["rrggbbaa_to_gfx_rgba8",
-        "pack_gfx_rgba8", "gfx_warm_concrete", "gfx_signal_red", "gfx_cobalt_blue",
-        "gfx_enamel_green", "gfx_safety_ochre", "gfx_terracotta", "gfx_ink_slate", "material_gfx_rgba8"])
-    anim.write_text(source + palette + "\n" + declarations("client_render/scene_instances.hirsel", ["pack_glyph_and_flags", "soldier_primary_rgba8", "soldier_accent_rgba8"]))
-    # The native FX preparer observes network/audio rings and writes GPU scene buffers.
-    # Run its particle and light emitter against the WASM world's occupancy instead.
-    fx = (ROOT / "client_app/fx.hirsel").read_text().split("fn fx_prepare(")[0]
-    fx = fx.replace("server.EXPLOSION_TANK_HE", "vehicles.WPN_TANK_HE")
-    fx = fx.replace("client_render.ChunkPagePool", "voxel.World").replace(
-        "client_render.pool_l0_is_solid", "voxel.world_is_solid")
-    with (stage / "web_demo/demo.hirsel").open("a") as out:
-        out.write("\n" + fx)
-
-
-def build(update_lock):
-    # Path dependencies must all be declared workspace members on 3afc8843.
+def build():
     with tempfile.TemporaryDirectory(prefix="ramshoot-web-") as directory:
         stage = Path(directory)
-        for package in PACKAGES + ["web_demo"]:
-            dest = stage / package
-            dest.mkdir()
-            for source in (ROOT / package).iterdir():
-                if source.suffix in (".hcfg", ".hirsel"):
-                    shutil.copyfile(source, dest / source.name)
-        pure_sources(stage)
-        members = ", ".join(f'"{p}"' for p in PACKAGES + ["web_demo"])
-        (stage / "hirsel.hcfg").write_text(f"pkg_v1.Workspace(members: [{members}])\n")
-        if update_lock:
-            subprocess.run([HIRSEL, "lock", "."], cwd=stage, check=True)
-            shutil.copyfile(stage / "hirsel.lock", HERE / "hirsel.lock")
-        else:
-            shutil.copyfile(HERE / "hirsel.lock", stage / "hirsel.lock")
 
-        def compile_module(name):
+        def compile_module(package, name):
             raw = stage / "unoptimized.wasm"
             output = stage / name
-            subprocess.run([HIRSEL, "build", "web_demo", "--locked", "--target",
-                            "wasm32-unknown-unknown", "-o", str(raw)], cwd=stage, check=True)
+            subprocess.run([HIRSEL, "build", package, "--locked", "--target",
+                            "wasm32-unknown-unknown", "-o", str(raw)], cwd=ROOT, check=True)
             # Restrict Binaryen to stable browser features. Keep the compute descriptor intact.
             optimizer = os.environ.get("WASM_OPT", "wasm-opt")
             features = ["--enable-multivalue", "--enable-bulk-memory", "--enable-sign-ext",
@@ -130,14 +56,8 @@ def build(update_lock):
             if output.stat().st_size >= 2_000_000:
                 raise ValueError(f"{name} ({output.stat().st_size} bytes) exceeds the 2 MB browser asset budget")
 
-        compile_module("ramshoot_demo.wasm")
-        manifest = stage / "web_demo/hirsel.hcfg"
-        config = manifest.read_text().replace('"web_demo.Demo"', '"web_demo.Rigs"')
-        config = re.sub(r"compute_exports: Some\(\[.*?\]\)",
-                        'compute_exports: Some(["web_demo.init_rigs","web_demo.geometry","web_demo.actors","web_demo.sound"])',
-                        config, flags=re.S)
-        manifest.write_text(config.replace("memory_pages: 2048u32", "memory_pages: 512u32"))
-        compile_module("rigs.wasm")
+        compile_module("web_demo/rigs", "rigs.wasm")
+        compile_module("web_demo", "ramshoot_demo.wasm")
         for name in ["ramshoot_demo.wasm", "rigs.wasm"]:
             shutil.copyfile(stage / name, HERE / name)
 
@@ -183,9 +103,8 @@ def embed():
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
-    parser.add_argument("--update-lock", action="store_true")
     parser.add_argument("--embed-only", action="store_true")
     args = parser.parse_args()
     if not args.embed_only:
-        build(args.update_lock)
+        build()
     embed()

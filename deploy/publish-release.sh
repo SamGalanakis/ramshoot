@@ -2,7 +2,7 @@
 set -euo pipefail
 
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
-HIRSEL=${HIRSEL:-/workspace/code/ramshoot-toolchain/CURRENT}
+HIRSEL=${HIRSEL:-/workspace/code/ramshoot-toolchain/CURRENT/hirsel}
 repo=${RAMSHOOT_RELEASE_REPO:-SamGalanakis/ramshoot}
 
 if [[ $# != 1 || ( $1 == -* && $1 != --build-only ) ]]; then
@@ -10,6 +10,7 @@ if [[ $# != 1 || ( $1 == -* && $1 != --build-only ) ]]; then
     exit 2
 fi
 tag=$1
+HIRSEL=$(command -v -- "$HIRSEL")
 bundle=ramshoot-linux-x86_64
 target=x86_64-unknown-linux-gnu
 mkdir -p target/releases
@@ -29,7 +30,8 @@ if [[ -d "$toolchain/notices" ]]; then
     cp -a -- "$toolchain/notices" "$stage/libexec/notices"
 else
     mkdir -p "$stage/libexec/notices"
-    git -C "${HIRSEL_SOURCE:-/workspace/code/hirsellang}" archive 3afc8843 LICENSE NOTICES.md third-party |
+    commit=$(jq -er '.commit' "$toolchain/hirsel-build.json")
+    git -C "${HIRSEL_SOURCE:-/workspace/code/hirsellang}" archive "$commit" LICENSE NOTICES.md third-party |
         tar -x -C "$stage/libexec/notices"
 fi
 rm -f -- "$stage/libexec/ramshoot-game.hirsel-debug"

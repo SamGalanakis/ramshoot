@@ -35,7 +35,7 @@ pub type Demo {
     rubble: vehicles.RubbleRing,
     vehicle_inputs: List[physics.vehicle.VehicleInput],
     destruction: conquest_map.DestructionState,
-    fx: Effects,
+    fx: client_app.main.Effects,
     time: f32,
     eye: f32,
     ads: f32,
@@ -102,7 +102,7 @@ pub fn init() -> Demo {
         occupancy: take occupancy, map: take m, scratch: voxel.mesher_scratch_new(),
         output: voxel.mesh_output_new(16384), player: spawn_player(), world: take world,
         rubble: take rubble, vehicle_inputs: list.new(), destruction: take destruction,
-        fx: new_effects(), time: 0.0, eye: 1.55, ads: 0.0, recoil: 0.0,
+        fx: client_app.main.new_effects(), time: 0.0, eye: 1.55, ads: 0.0, recoil: 0.0,
         weapon: game_rules.WPN_ASSAULT_RIFLE, shots: 0, hits: 0, blasts: 0, cooldown: [0u16; 2],
         rounds: [30u16, 1u16], reload_ticks: 0, rocket: false, rocket_pos: math3d.vec3.zero(),
         rocket_vel: math3d.vec3.zero(), flight_ticks: 0, chip: voxel.VoxelCoord(x: -1, y: -1,
@@ -182,22 +182,31 @@ fn patrol_point(i: u64, time: f32) -> math3d.Vec3 {
     }
 }
 
-fn emit(mut d: Demo, kind: u32, p: math3d.Vec3, dir: math3d.Vec3) {
-    fx_spawn(mut d.fx, FxEvent(kind: kind, pos: p, dir: dir, time_s: d.time,
-        weapon_id: game_rules.WPN_ASSAULT_RIFLE), d.map.world, d.player.position)
+fn fx_spawn_from_world(mut fx: client_app.main.Effects, event: client_app.main.FxEvent,
+    world: voxel.World, eye: math3d.Vec3) {
+    client_app.main.fx_spawn(mut fx, event, scoped fn(p: math3d.Vec3) -> bool noalloc {
+        voxel.world_is_solid(world, conquest_map.meters_to_voxel_floor(p.x),
+            conquest_map.meters_to_voxel_floor(p.y), conquest_map.meters_to_voxel_floor(p.z))
+    }, eye)
 }
 
-fn flecks(mut fx: Effects, p: math3d.Vec3, t: f32, water: bool) {
+fn emit(mut d: Demo, kind: u32, p: math3d.Vec3, dir: math3d.Vec3) {
+    fx_spawn_from_world(mut d.fx, client_app.main.FxEvent(kind: kind, pos: p, dir: dir,
+        time_s: d.time, weapon_id: game_rules.WPN_ASSAULT_RIFLE), d.map.world, d.player.position)
+}
+
+fn flecks(mut fx: client_app.main.Effects, p: math3d.Vec3, t: f32, water: bool) {
     for i in 0u32 .. 8u32 {
-        let v = math3d.vec3.new(fx_rand(mut fx) * 4.0f32 - 2.0f32, 1.5f32 + fx_rand(mut fx) *
-            3.0f32, fx_rand(mut fx) * 4.0f32 - 2.0f32)
+        let v = math3d.vec3.new(client_app.main.fx_rand(mut fx) * 4.0f32 - 2.0f32, 1.5f32 +
+            client_app.main.fx_rand(mut fx) * 3.0f32, client_app.main.fx_rand(mut fx) * 4.0f32 -
+            2.0f32)
         let ink = if water {
             0xcce8e7aeu32
         } else {
             0xff63c5ffu32
         }
-        fx_store(mut fx, fx_particle(FX_SPARK, p, t, v, 0.38, math3d.vec3.new(0.0, -12.0, 0.0),
-            0.045, ink, i, 0.012))
+        client_app.main.fx_store(mut fx, client_app.main.fx_particle(client_app.main.FX_SPARK, p, t,
+            v, 0.38, math3d.vec3.new(0.0, -12.0, 0.0), 0.045, ink, i, 0.012))
     }
 }
 
@@ -229,8 +238,8 @@ fn carve(mut d: Demo, vx: i32, vy: i32, vz: i32, radius: u32, explosive: bool) {
     let dir = math3d.vec3.unit_y()
     d.blasts += 1u32
     flecks(mut d.fx, p, d.time, false)
-    emit(mut d, FX_SMOKE, p, dir)
-    emit(mut d, FX_DUST, p, dir)
+    emit(mut d, client_app.main.FX_SMOKE, p, dir)
+    emit(mut d, client_app.main.FX_DUST, p, dir)
     for i in 0u32 .. order.min(out.voxels_removed, 12u32) {
         let (s, c) = std.float.sin_cos_f32((float.from_int(i) : f32) * 2.39996f32)
         let v = math3d.vec3.new(c * 4.0f32 - dir.x * 3.0f32, 2.0f32 + (float.from_int(i %
@@ -251,8 +260,8 @@ pub fn peer_blast(mut d: Demo, vx: i32, vy: i32, vz: i32, radius: u32, w: u32) {
 pub fn peer_fire(mut d: Demo, x: f32, y: f32, z: f32, dx: f32, dy: f32, dz: f32, w: u32) {
     let dir = math3d.vec3.normalize(math3d.vec3.new(dx, dy, dz))
     let muzzle = math3d.vec3.add(math3d.vec3.new(x, y, z), math3d.vec3.scale(dir, 0.65))
-    fx_spawn(mut d.fx, FxEvent(kind: FX_FLASH, pos: muzzle, dir: dir, time_s: d.time,
-        weapon_id: if w == 1u32 {
+    fx_spawn_from_world(mut d.fx, client_app.main.FxEvent(kind: client_app.main.FX_FLASH,
+        pos: muzzle, dir: dir, time_s: d.time, weapon_id: if w == 1u32 {
         game_rules.WPN_RPG7
     } else {
         game_rules.WPN_ASSAULT_RIFLE
@@ -324,12 +333,13 @@ fn trace(mut d: Demo, p: math3d.Vec3, dir: math3d.Vec3, range: f32, explosive: b
             math3d.vec3.add(math3d.vec3.scale(side, 0.22f32), math3d.vec3.new(0.0, -0.18, 0.0)),
             1.0f32 - d.ads)
         let muzzle = math3d.vec3.add(p, math3d.vec3.add(offset, math3d.vec3.scale(dir, 1.05f32)))
-        emit(mut d, FX_FLASH, muzzle, math3d.vec3.normalize(math3d.vec3.sub(impact, muzzle)))
+        emit(mut d, client_app.main.FX_FLASH, muzzle,
+            math3d.vec3.normalize(math3d.vec3.sub(impact, muzzle)))
         // The native emitter traces the voxel page pool. End its tracer at a closer soldier.
         if let Some(_) = bot {
-            for j in 0u64 .. FX_COMBAT {
+            for j in 0u64 .. client_app.main.FX_COMBAT {
                 let particle = d.fx.particles[j]
-                if particle.kind == FX_TRACER && float.eq(particle.birth, d.time) {
+                if particle.kind == client_app.main.FX_TRACER && float.eq(particle.birth, d.time) {
                     d.fx.particles[j].vel = math3d.vec3.scale(math3d.vec3.sub(impact, muzzle),
                         10.0f32)
                 }
@@ -489,8 +499,9 @@ pub fn advance(mut d: Demo, dt: f32, keys: u32, yaw: f32, pitch: f32, mode: u32)
         if trace(mut d, start, dir, range, true) || d.flight_ticks >= 160u32 {
             d.rocket = false
         } else {
-            fx_store(mut d.fx, fx_particle(FX_SMOKE, d.rocket_pos, d.time, math3d.vec3.unit_y(),
-                0.55, math3d.vec3.zero(), 0.08, 0xad817968u32, d.flight_ticks, 0.31))
+            client_app.main.fx_store(mut d.fx, client_app.main.fx_particle(client_app.main.FX_SMOKE,
+                d.rocket_pos, d.time, math3d.vec3.unit_y(), 0.55, math3d.vec3.zero(), 0.08,
+                0xad817968u32, d.flight_ticks, 0.31))
             d.rocket_pos = math3d.vec3.add(d.rocket_pos, math3d.vec3.scale(dir, range))
         }
     }
@@ -640,7 +651,7 @@ pub type Sprite: codec {
 
 pub fn effects(mut d: Demo) -> List[Sprite] {
     let mut out: List[Sprite] = list.new()
-    for i in 0u64 .. FX_COMBAT {
+    for i in 0u64 .. client_app.main.FX_COMBAT {
         let p = d.fx.particles[i]
         if float.gt(p.life, 0.0f32) {
             let age = d.time - p.birth
