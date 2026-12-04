@@ -7,16 +7,12 @@ on:
         description: Server hostname or IP and UDP port
         type: string
         default: ramshoot.hirsel.ai:27015
-      hirsel_version:
-        description: Hirsel release tag or latest
-        type: string
-        default: latest
       include_server:
         description: Bundle the dedicated server
         type: boolean
         default: true
       build_macos:
-        description: Also build for Apple Silicon (requires embedded Metal shaders)
+        description: Also build for Apple Silicon
         type: boolean
         default: false
 
@@ -27,11 +23,12 @@ defaults:
   run:
     shell: bash
 
+env:
+  HIRSEL_SOURCE: f5e89a5b969ca09003e39a55f92a2e3d8684b0cd
+
 jobs:
   qualify:
     runs-on: ubuntu-latest
-    outputs:
-      hirsel_version: ${{ steps.release.outputs.version }}
     steps:
       - &checkout
         uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
@@ -44,29 +41,34 @@ jobs:
           sudo apt-get install -y libvulkan-dev libwayland-dev libxkbcommon-dev libpipewire-0.3-dev mesa-vulkan-drivers
           sudo sysctl -w net.core.rmem_max=4194304 net.core.wmem_max=4194304
 
-      - name: Install Hirsel
-        env:
-          HIRSEL_VERSION: ${{ inputs.hirsel_version }}
+      - name: Install pinned Hirsel
         run: &install_hirsel |
-          if [[ "$HIRSEL_VERSION" == latest ]]; then
-            unset HIRSEL_VERSION
-          fi
-          installer="$RUNNER_TEMP/install-hirsel.sh"
+          # Hirsel gap: the exact source pin has no published compiler release.
+          case "$RUNNER_OS/$RUNNER_ARCH" in
+            Linux/X64)
+              asset=hirsel-linux-x86_64.tar.gz
+              sha256=703d124096b499be751f9fcd08f97a67b9105d6e18473f81a6c436756dbb2c11
+              ;;
+            macOS/ARM64)
+              asset=hirsel-macos-arm64.tar.gz
+              sha256=ef5d5d4143e71e366c785787566223bc7f2413f94c3959836204ab66302fb07a
+              ;;
+            *) echo "Unsupported Hirsel host: $RUNNER_OS/$RUNNER_ARCH" >&2; exit 1 ;;
+          esac
+          archive="$RUNNER_TEMP/$asset"
+          prefix="$RUNNER_TEMP/hirsel"
           curl --proto '=https' --tlsv1.2 -fsSL \
-            https://github.com/hirsel-lang/hirsel/releases/download/v0.4.2-pre/install.sh -o "$installer"
-          printf '%s  %s\n' a3d0a2341d5f7f5b169ae0fe50eba697486bd0a3ae889b5502889f7176929778 "$installer" |
-            shasum -a 256 -c -
-          HIRSEL_INSTALL_DIR="$RUNNER_TEMP/hirsel" sh "$installer" --no-modify-path
-          printf '%s\n' "$RUNNER_TEMP/hirsel/bin" >> "$GITHUB_PATH"
-
-      - name: Record installed Hirsel release
-        id: release
-        run: |
-          selected=$(readlink "$RUNNER_TEMP/hirsel/current")
-          printf 'version=%s\n' "${selected##*/}" >> "$GITHUB_OUTPUT"
+            "https://github.com/hirsel-lang/ramshoot/releases/download/hirsel-toolchain-${HIRSEL_SOURCE:0:8}/$asset" \
+            -o "$archive"
+          printf '%s  %s\n' "$sha256" "$archive" | shasum -a 256 -c -
+          mkdir "$prefix"
+          tar -xzf "$archive" -C "$prefix"
+          rm "$archive"
+          "$prefix/hirsel" --version
+          printf '%s\n' "$prefix" >> "$GITHUB_PATH"
 
       # The workspace includes native headless Vulkan laws. Both artifact builds
-      # depend on this Linux run of the same commit and Hirsel release.
+      # depend on this Linux run of the same commit and toolchain source.
       - name: Qualify release source
         run: |
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
@@ -90,19 +92,35 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y libvulkan-dev libwayland-dev libxkbcommon-dev libpipewire-0.3-dev
 
-      - name: Check macOS build prerequisites
+      - name: Install pinned Hirsel
+        run: *install_hirsel
+
+      - name: Check out pinned gfx shaders
+        if: runner.os == 'macOS'
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          repository: hirsel-lang/gfx
+          ref: 7ee1794242921aee17b813844901efd8a69e237b
+          path: .ci/gfx-shaders
+          persist-credentials: false
+
+      - name: Embed Metal shaders
         if: runner.os == 'macOS'
         run: |
-          test "$(uname -m)" = arm64
-          if ! sed -n '/^fn metal_library(/,/^}/p' client_app/assets.hirsel | grep -F 'Some(' >/dev/null; then
-            echo '::error::The macOS client requires a precompiled Metal library embedded in client_app/assets.hirsel.'
-            exit 1
+          if ! xcrun -sdk macosx metal --version; then
+            xcodebuild -downloadComponent MetalToolchain
           fi
-
-      - name: Install Hirsel
-        env:
-          HIRSEL_VERSION: ${{ needs.qualify.outputs.hirsel_version }}
-        run: *install_hirsel
+          slang="$RUNNER_TEMP/slang"
+          archive="$RUNNER_TEMP/slang.tar.gz"
+          curl --proto '=https' --tlsv1.2 -fsSL \
+            https://github.com/shader-slang/slang/releases/download/v2026.23/slang-2026.23-macos-aarch64.tar.gz \
+            -o "$archive"
+          printf '%s  %s\n' 74cf600026e89e714540d07e200d59c9496be773b95fc39fe2495e8684216d88 "$archive" |
+            shasum -a 256 -c -
+          mkdir "$slang"
+          tar -xzf "$archive" -C "$slang"
+          python3 client_app/build_assets.py .ci/gfx-shaders --slangc "$slang/bin/slangc"
+          sed -n '/^fn metal_library(/,/^}/p' client_app/assets.hirsel | grep -F 'Some(' >/dev/null
 
       - name: Build client
         run: |
