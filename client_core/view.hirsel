@@ -1,0 +1,174 @@
+// The publishable client view: what a shell's presentation side reads from a running session
+// once per frame, and the eye camera that eases prediction corrections out of the picture. The
+// session side publishes a `ClientView` on demand; the presentation side owns the eye height and
+// keeps the session side's correction state.
+const EYE_SPEED_M_PER_S: f32 = 4.75f32
+
+const CAMERA_HALF_LIFE_NS: f32 = 40000000.0f32
+
+pub type ViewCamera {
+    eye_height_m: f32,
+    eye_updated_ns: Option[u64],
+    correction: math3d.Vec3,
+    correction_ns: u64,
+    reset_sequence: u64,
+}
+
+pub type CameraCheckpoint: cross {
+    seeded: bool,
+    feet: math3d.Vec3,
+    deploy_seq: u8,
+    life: u8,
+    vehicle_id: u16,
+    seat_idx: u8,
+    reconciliations: u64,
+    hard_resets: u64,
+}
+
+pub fn new_view_camera() -> ViewCamera noalloc {
+    ViewCamera(eye_height_m: server.PLAYER_EYE_HEIGHT_M, eye_updated_ns: None,
+        correction: math3d.vec3.zero(), correction_ns: 0u64, reset_sequence: 0u64)
+}
+
+pub fn camera_checkpoint(session: ClientSession) -> CameraCheckpoint noalloc {
+    let p = view session.predictor
+    let frame = view p.current
+    let pos = frame.capsule.position
+    CameraCheckpoint(seeded: p.seeded, feet: math3d.vec3.new(pos.x, pos.y, pos.z),
+        deploy_seq: session.deploy_seq, life: frame.life_state, vehicle_id: frame.vehicle_id,
+        seat_idx: frame.seat_idx, reconciliations: p.stats.snaps, hard_resets: p.stats.hard_resets)
+}
+
+pub fn camera_correction_at(camera: ViewCamera, now: u64) -> math3d.Vec3 noalloc {
+    let elapsed: f32 = float.from_int(now - order.min(now, camera.correction_ns))
+    let weight = std.float.exp2_f32(-elapsed / CAMERA_HALF_LIFE_NS)
+    math3d.vec3.scale(camera.correction, weight)
+}
+
+pub fn camera_reconcile(mut camera: ViewCamera, before: CameraCheckpoint, after: CameraCheckpoint,
+    now: u64) noalloc {
+    let gap = math3d.vec3.sub(before.feet, after.feet)
+    if !before.seeded || before.deploy_seq != after.deploy_seq || before.life != after.life ||
+        before.vehicle_id != after.vehicle_id || before.seat_idx != after.seat_idx ||
+        before.hard_resets != after.hard_resets {
+        let next = camera.reset_sequence + 1u64
+        camera = new_view_camera()
+        camera.reset_sequence = next
+        return
+    }
+    if before.reconciliations == after.reconciliations {
+        return
+    }
+    let correction = math3d.vec3.add(camera_correction_at(camera, now), gap)
+    if float.gt(math3d.vec3.length(gap), 1.0f32) || float.gt(math3d.vec3.length(correction),
+        1.0f32) {
+        let next = camera.reset_sequence + 1u64
+        camera = new_view_camera()
+        camera.reset_sequence = next
+        return
+    }
+    camera.correction = correction
+    camera.correction_ns = now
+}
+
+/// Keeps the presentation side's eye height and adopts the session side's correction, or the
+/// whole camera when the session side reset it.
+pub fn camera_adopt(mut camera: ViewCamera, published: ViewCamera) noalloc {
+    if camera.reset_sequence != published.reset_sequence {
+        camera = published
+    } else {
+        camera.correction = published.correction
+        camera.correction_ns = published.correction_ns
+    }
+}
+
+pub fn camera_eye(mut camera: ViewCamera, session: ClientSession, now: u64) -> math3d.Vec3 noalloc {
+    camera_eye_at(mut camera, session.replica.map.world, session.predictor.current,
+        session.hud.vm.stance, now)
+}
+
+pub fn camera_eye_at(mut camera: ViewCamera, world: voxel.World, own: PredictedFrame, stance: u8,
+    now: u64) -> math3d.Vec3 noalloc {
+    let target = server.stance_eye_height_m(stance)
+    if let Some(previous) = camera.eye_updated_ns {
+        let elapsed_s = (float.from_int(now - order.min(now, previous)) : f32) * 0.000000001f32
+        let max_step = EYE_SPEED_M_PER_S * elapsed_s
+        camera.eye_height_m += std.float.clamp_f32(target - camera.eye_height_m, -max_step,
+            max_step)
+    } else {
+        camera.eye_height_m = target
+    }
+    camera.eye_updated_ns = Some(now)
+    let position = own.capsule.position
+    let stance_eye = math3d.vec3.new(position.x, position.y + target, position.z)
+    let offset = camera_correction_at(camera, now)
+    let eye_offset = math3d.vec3.new(offset.x, offset.y + camera.eye_height_m - target, offset.z)
+    clip_presentation_eye(world, stance_eye, eye_offset)
+}
+
+pub type TerrainChange: send {
+    coord: voxel.ChunkCoord,
+    chunk: voxel.Chunk,
+}
+
+pub type ClientView: send {
+    map_seed: u64,
+    client_id: u16,
+    conn_id: u16,
+    tick_hz: u32,
+    input_tick: u32,
+    ack_tick: u32,
+    inputs_sent: u64,
+    own: PredictedFrame,
+    camera: ViewCamera,
+    vm: HudViewModel,
+    iv: InterpView,
+    clock_est: ServerClockEstimate,
+    deploy_seq: u8,
+    life_seed: u64,
+    shot_receipts: List[server.ShotReceipt],
+    shot_receipts_seen: u64,
+    predicted_shot_axis: Option[(u32, game_rules.AimSample)],
+    audio: AudioEventRing,
+    voip: VoipHookState,
+    terrain: List[TerrainChange],
+}
+
+/// One chunk revision per world slot, as last published.
+pub fn published_revisions(session: ClientSession) -> List[u32] {
+    let mut revisions: List[u32] = list.with_capacity(list.len(session.replica.map.world.chunks))
+    for chunk in session.replica.map.world.chunks {
+        list.push(mut revisions, chunk.rev)
+    }
+    revisions
+}
+
+/// Publishes the session's view and hands its drained audio events, shot receipts, inbound
+/// voice frames and changed chunks to the presentation side.
+pub fn publish_client_view(mut session: ClientSession, camera: ViewCamera, mut revisions: List[
+    u32]) -> ClientView {
+    let world = view session.replica.map.world
+    let mut terrain: List[TerrainChange] = list.new()
+    for i in 0u64 .. list.len(world.chunks) {
+        let c = view world.chunks[i]
+        if c.rev != revisions[i] {
+            list.push(mut terrain, TerrainChange(coord: world.coords[i], chunk: clone(c)))
+            revisions[i] = c.rev
+        }
+    }
+    let audio = replace(mut session.audio, new_audio_event_ring())
+    let receipts = replace(mut session.shot_receipts, list.with_capacity(32u64))
+    let voip = session.voip
+    session.voip.in_head = (session.voip.in_head + session.voip.in_count) & 7u64
+    session.voip.in_count = 0u64
+    ClientView(map_seed: session.map_seed, client_id: session.client_id, conn_id: session.conn_id,
+        tick_hz: session.tick_hz, input_tick: session.net.client_tick,
+        ack_tick: session.net.input_ring.last_acked_tick, inputs_sent: session.stats.inputs_sent,
+        own: session.predictor.current, camera: camera, vm: session.hud.vm, iv: session.iv,
+        clock_est: session.clock_est, deploy_seq: session.deploy_seq,
+        life_seed: server.aim_life_seed(session.match_epoch, session.client_id,
+        session.aim_baseline.life), shot_receipts: take receipts,
+        shot_receipts_seen: session.shot_receipts_seen,
+        predicted_shot_axis: session.predicted_shot_axis, audio: audio, voip: voip,
+        terrain: take terrain)
+}

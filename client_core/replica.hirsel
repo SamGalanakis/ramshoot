@@ -1,0 +1,56 @@
+// The presentation side's voxel replica: the world as rebuilt from published terrain changes,
+// and the chunks still waiting for a mesh rebuild. Each change dirties its chunk and the six face
+// neighbours, whose boundary faces it can expose or hide; the dirty set drains a bounded batch
+// per frame.
+pub type PresentedReplica {
+    replica: VoxelReplica,
+    pending_chunks: List[bool],
+}
+
+pub fn new_presented_replica(seed: u64) -> PresentedReplica {
+    let replica = new_voxel_replica(seed)
+    let mut pending_chunks: List[bool] = list.with_capacity(
+        voxel.world_chunk_count(replica.map.world))
+    for _ in 0u64 .. voxel.world_chunk_count(replica.map.world) {
+        list.push(mut pending_chunks, false)
+    }
+    PresentedReplica(replica: take replica, pending_chunks: take pending_chunks)
+}
+
+fn mark_pending_chunk(world: voxel.World, mut pending: List[bool], coord: voxel.ChunkCoord) {
+    if let Some(slot) = voxel.world_chunk_slot(world, coord) {
+        pending[slot] = true
+    }
+}
+
+pub fn apply_terrain_changes(mut presented: PresentedReplica, take changes: List[TerrainChange]) {
+    for take change in take changes {
+        let TerrainChange(coord, chunk: take chunk) = take change
+        let slot = voxel.world_set_chunk(mut presented.replica.map.world, coord, take chunk)
+        if slot == list.len(presented.pending_chunks) {
+            list.push(mut presented.pending_chunks, true)
+        } else {
+            presented.pending_chunks[slot] = true
+        }
+        let neighbor_steps: Inline[(i32, i32, i32), 6] = [(1i32, 0i32, 0i32), (-1i32, 0i32, 0i32), (
+            0i32, 1i32, 0i32), (0i32, -1i32, 0i32), (0i32, 0i32, 1i32), (0i32, 0i32, -1i32)]
+        for (x, y, z) in neighbor_steps {
+            mark_pending_chunk(presented.replica.map.world, mut presented.pending_chunks,
+                voxel.ChunkCoord(x: coord.x + x, y: coord.y + y, z: coord.z + z))
+        }
+    }
+}
+
+/// Moves pending chunks into the replica's dirty set until it holds `MAX_DIRTY_CHUNKS`.
+pub fn schedule_pending_chunks(mut presented: PresentedReplica) {
+    for i in 0u64 .. list.len(presented.pending_chunks) {
+        if int.widen(replica_dirty_count(presented.replica)) == conquest_map.MAX_DIRTY_CHUNKS {
+            break
+        }
+        if presented.pending_chunks[i] {
+            let _ = conquest_map.mark_chunk_dirty(mut presented.replica.dirty,
+                presented.replica.map.world.coords[i])
+            presented.pending_chunks[i] = false
+        }
+    }
+}

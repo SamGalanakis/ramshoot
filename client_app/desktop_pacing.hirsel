@@ -112,47 +112,19 @@ type SessionConnect: send {
     choose_deploy: bool,
 }
 
-type TerrainChange: send {
-    coord: voxel.ChunkCoord,
-    chunk: voxel.Chunk,
-}
-
-type SessionPicture: send {
-    map_seed: u64,
-    client_id: u16,
-    conn_id: u16,
-    tick_hz: u32,
-    input_tick: u32,
-    ack_tick: u32,
-    inputs_sent: u64,
-    own: client_core.PredictedFrame,
-    camera: DesktopCamera,
-    vm: client_core.HudViewModel,
-    iv: client_core.InterpView,
-    clock_est: client_core.ServerClockEstimate,
-    deploy_seq: u8,
-    life_seed: u64,
-    shot_receipts: List[server.ShotReceipt],
-    shot_receipts_seen: u64,
-    predicted_shot_axis: Option[(u32, game_rules.AimSample)],
-    audio: client_core.AudioEventRing,
-    voip: client_core.VoipHookState,
-    terrain: List[TerrainChange],
-}
-
 type SessionJob: send {
     network: Net,
     clock: Clock,
     connect: SessionConnect,
     requests: Receiver[SessionRequest],
     demand: Receiver[bool],
-    pictures: Sender[SessionPicture],
+    pictures: Sender[client_core.ClientView],
 }
 
 type DesktopSession {
     requests: Sender[SessionRequest],
     demand: Sender[bool],
-    pictures: Receiver[SessionPicture],
+    pictures: Receiver[client_core.ClientView],
     worker: Option[Task[Result[(), String]]],
 }
 
@@ -176,38 +148,10 @@ fn connect_desktop_session(network: Net, clock: Clock, take connect: SessionConn
     Error("UDP connection timed out")
 }
 
-fn session_picture(mut session: client_core.ClientSession, camera: DesktopCamera,
-    mut revisions: List[u32]) -> SessionPicture {
-    let world = view session.replica.map.world
-    let mut terrain: List[TerrainChange] = list.new()
-    for i in 0u64 .. list.len(world.chunks) {
-        let c = view world.chunks[i]
-        if c.rev != revisions[i] {
-            list.push(mut terrain, TerrainChange(coord: world.coords[i], chunk: clone(c)))
-            revisions[i] = c.rev
-        }
-    }
-    let audio = replace(mut session.audio, client_core.new_audio_event_ring())
-    let receipts = replace(mut session.shot_receipts, list.with_capacity(32u64))
-    let voip = session.voip
-    session.voip.in_head = (session.voip.in_head + session.voip.in_count) & 7u64
-    session.voip.in_count = 0u64
-    SessionPicture(map_seed: session.map_seed, client_id: session.client_id,
-        conn_id: session.conn_id, tick_hz: session.tick_hz, input_tick: session.net.client_tick,
-        ack_tick: session.net.input_ring.last_acked_tick, inputs_sent: session.stats.inputs_sent,
-        own: session.predictor.current, camera: camera, vm: session.hud.vm, iv: session.iv,
-        clock_est: session.clock_est, deploy_seq: session.deploy_seq,
-        life_seed: server.aim_life_seed(session.match_epoch, session.client_id,
-        session.aim_baseline.life), shot_receipts: take receipts,
-        shot_receipts_seen: session.shot_receipts_seen,
-        predicted_shot_axis: session.predicted_shot_axis, audio: audio, voip: voip,
-        terrain: take terrain)
-}
-
 fn poll_session_worker(mut session: client_core.ClientSession, clock: Clock, inbox: Receiver[
-    SessionRequest], demand: Receiver[bool], pictures: Sender[SessionPicture]) -> Result[(),
+    SessionRequest], demand: Receiver[bool], pictures: Sender[client_core.ClientView]) -> Result[(),
     String] waits {
-    let mut camera = new_desktop_camera()
+    let mut camera = client_core.new_view_camera()
     let mut command = client_core.neutral_control_command()
     let mut tick = tick_deadline(host.mono_ns(clock), session.tick_hz)
     // Snapshots acknowledge input 0 until the server consumes this session's first command, so
@@ -215,10 +159,7 @@ fn poll_session_worker(mut session: client_core.ClientSession, clock: Clock, inb
     let joined_tick = session.net.client_tick
     let mut previous_tick_ns = tick.next_ns
     advance_deadline(mut tick)
-    let mut revisions: List[u32] = list.with_capacity(list.len(session.replica.map.world.chunks))
-    for chunk in session.replica.map.world.chunks {
-        list.push(mut revisions, chunk.rev)
-    }
+    let mut revisions = client_core.published_revisions(session)
     loop {
         for _ in 0u64 .. 64u64 {
             match channel.try_receive(inbox) {
@@ -254,7 +195,7 @@ fn poll_session_worker(mut session: client_core.ClientSession, clock: Clock, inb
         }
         match channel.try_receive(demand) {
             Ok(_) => {
-                let picture = session_picture(mut session, camera, mut revisions)
+                let picture = client_core.publish_client_view(mut session, camera, mut revisions)
                 if let Error(_) = channel.try_send(pictures, take picture) {
                     return Error("Desktop picture receiver closed")
                 }
@@ -262,11 +203,12 @@ fn poll_session_worker(mut session: client_core.ClientSession, clock: Clock, inb
             Error(Closed) => return Ok(()),
             Error(Empty) => {},
         }
-        let before = camera_checkpoint(session)
+        let before = client_core.camera_checkpoint(session)
         let started = host.mono_ns(clock)
         let _ = client_core.session_poll(mut session, clock,
             tick.next_ns - order.min(tick.next_ns, started))?
-        camera_reconcile(mut camera, before, camera_checkpoint(session), host.mono_ns(clock))
+        client_core.camera_reconcile(mut camera, before, client_core.camera_checkpoint(session),
+            host.mono_ns(clock))
     }
 }
 
@@ -284,8 +226,8 @@ fn start_desktop_session(network: Net, clock: Clock, tasks: Tasks, take connect:
     let (take requests, take inbox): (Sender[SessionRequest], Receiver[SessionRequest]) =
         channel.new(64u64)
     let (take demand, take draw): (Sender[bool], Receiver[bool]) = channel.new(1u64)
-    let (take outbox, take pictures): (Sender[SessionPicture], Receiver[SessionPicture]) =
-        channel.new(1u64)
+    let (take outbox, take pictures): (Sender[client_core.ClientView], Receiver[
+        client_core.ClientView]) = channel.new(1u64)
     let _ = channel.try_send(demand, true)
     let take worker = task.spawn(tasks, bytes 268435456u64, SessionJob(network: network,
         clock: clock, connect: take connect, requests: take inbox, demand: take draw,
