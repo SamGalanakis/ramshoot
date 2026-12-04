@@ -127,18 +127,23 @@ fn law_poster_model(squad: bool) -> Result[LobbyOverlayModel, String] {
 fn law_poster_screens_fit_every_label_without_allocating() -> Result[(), String] {
     let keys = empty_lobby_keys()
     let screens: Inline[LobbyScreen, 6] = [Lobby(QuickPlay), Lobby(Servers), Lobby(Squad), Waking(
-        1240u64, StartingServer), DeploySelect(initial_deploy_choice()), Pause(
-        default_mixer_volumes())]
-    for squad in [false, true] {
-        let model = law_poster_model(squad)?
+        1240u64, StartingServer), DeploySelect(initial_deploy_choice()), Pause]
+    // Plain screen, leave prompt, then every settings tab, at 100 % and 200 % interface scale.
+    let states: Inline[(bool, bool, SettingsTab), 7] = [(false, false, ControlsTab), (true, false,
+        ControlsTab), (false, true, ControlsTab), (false, true, VideoTab), (false, true, AudioTab),
+        (false, true, HudTab), (false, true, AccessTab)]
+    for (squad, scale) in [(false, 1.0f32), (true, 1.0f32), (false, 2.0f32), (true, 2.0f32)] {
+        let mut model = law_poster_model(squad)?
+        model.desktop_settings.interface_scale = scale
         for (w, h) in [(640.0f32, 360.0f32), (1280.0f32, 720.0f32), (1920.0f32, 1080.0f32), (
             2560.0f32, 1440.0f32)] {
             let mut ui = new_lobby_overlay()
             for screen in screens {
-                for (confirm, settings) in [(false, false), (true, false), (false, true)] {
+                for (confirm, settings, tab) in states {
                     let mut active = screen
                     ui.confirm_leave = confirm
                     ui.settings_open = settings
+                    ui.settings_tab = tab
                     let Ok(LobbyIdle) = (bound bytes 0 {
                         menu_frame(mut ui, mut active, model, ui_im.empty_input(), keys, w, h)
                     }) else {
@@ -272,7 +277,7 @@ fn law_poster_overlay_handles_pointer_and_keyboard() -> Result[(), String] {
             h) else {
             return Error("Escape must pause a playing client")
         }
-        let mut pause: LobbyScreen = Pause(default_mixer_volumes())
+        let mut pause: LobbyScreen = Pause
         let LobbyIdle = law_poster_press(mut ui, mut pause, model, "Settings", w, h)? else {
             return Error("Pause settings must open without leaving the pause screen")
         }
@@ -280,7 +285,7 @@ fn law_poster_overlay_handles_pointer_and_keyboard() -> Result[(), String] {
             return Error("Choosing a settings tab must not act")
         }
         let master = law_poster_find(mut ui, mut pause, model, "Master", w, h)?
-        let SetMixerVolumes(volumes) = law_poster_input(mut ui, mut pause, model,
+        let EditDesktopSettings(SetVolumes(volumes)) = law_poster_input(mut ui, mut pause, model,
             law_poster_click_at(master, 0.5f32), w, h) else {
             return Error("Audio slider click must emit a mixer setting")
         }
@@ -357,7 +362,7 @@ fn law_settings_drag_edit(mut ui: LobbyOverlay, mut screen: LobbyScreen, model: 
 fn law_settings_page_delivers_one_edit_per_change_and_saves_only_on_save() -> Result[(), String] {
     let model = law_poster_model(false)?
     for (w, h) in [(640.0f32, 360.0f32), (1280.0f32, 720.0f32)] {
-        let hosts: Inline[LobbyScreen, 2] = [Pause(default_mixer_volumes()), Lobby(QuickPlay)]
+        let hosts: Inline[LobbyScreen, 2] = [Pause, Lobby(QuickPlay)]
         for host in hosts {
             let mut ui = new_lobby_overlay()
             let mut screen = host
@@ -389,6 +394,10 @@ fn law_settings_page_delivers_one_edit_per_change_and_saves_only_on_save() -> Re
             }
             require(float.eq(low, 0.01f32) && float.eq(high, 1.0f32) && float.eq(ads, 2.0f32) &&
                 float.eq(fov, 60.0f32), "Track ends must reach the stored setting range")?
+            let EditDesktopSettings(ResetTab(VideoTab)) = law_poster_press(mut ui, mut screen,
+                model, "Reset to defaults", w, h)? else {
+                return Error("Reset must restore the open tab and only that tab")
+            }
             let LobbyIdle = law_poster_press(mut ui, mut screen, model, "Controls", w, h)? else {
                 return Error("Choosing a settings tab must not act")
             }
@@ -413,7 +422,7 @@ fn law_settings_page_delivers_one_edit_per_change_and_saves_only_on_save() -> Re
                 h) else {
                 return Error("Escape must close settings without leaving the screen underneath")
             }
-            if let Pause(_) = host {
+            if let Pause = host {
                 let ResumeMatch = law_poster_input(mut ui, mut screen, model, law_poster_key(b'x'),
                     w, h) else {
                     return Error("Escape after closing settings must resume")
@@ -707,6 +716,46 @@ fn law_missing_music_leaves_audio_bridge_running(audio: Foreign[miniaudio.Audio]
     assert(notice == "MUSIC UNAVAILABLE")
     tick_menu_audio_bridge(mut bridge, LobbyMusic, default_mixer_volumes(), 0u64)?
     assert(bridge.frames_played >= client_audio.AUDIO_SAMPLE_RATE / 10u64)
+    close_audio_bridge(take bridge)
+    Ok(())
+}
+
+/// bug: a Music level set on the settings page never reaches the music bus (a second copy of the
+///      mixer levels, or the audio tick reading defaults).
+/// oracle: the bus gain is the level as a fraction of full scale, 25 % -> 0.25.
+@test
+fn law_settings_music_level_sets_the_music_bus_gain(audio: Foreign[miniaudio.Audio], opus: Foreign[
+    opus_dnn.Opus], stereo: Foreign[opus_native.Opus], assets: Dir) -> Result[(), String] waits {
+    let mut bridge = open_audio(audio, opus, true)?
+    let pack = match client_audio.read_music_pack(assets) {
+        Ok(take decoded) => take decoded,
+        Error(_) => return Error("read the law soundtrack"),
+    }
+    let Ok(take music) = client_audio.create_music_bus(stereo, take pack) else {
+        return Error("open the law soundtrack")
+    }
+    client_audio.engine_install_music(mut bridge.engine, take music)
+    let mut model = law_poster_model(false)?
+    let mut ui = new_lobby_overlay()
+    let mut screen: LobbyScreen = Lobby(QuickPlay)
+    let (w, h) = (1280.0f32, 720.0f32)
+    let LobbyIdle = law_poster_press(mut ui, mut screen, model, "Settings", w, h)? else {
+        return Error("Opening settings must not act")
+    }
+    let LobbyIdle = law_poster_press(mut ui, mut screen, model, "Audio", w, h)? else {
+        return Error("Choosing a settings tab must not act")
+    }
+    let track = law_poster_find(mut ui, mut screen, model, "Music", w, h)?
+    let EditDesktopSettings(edit) = law_poster_input(mut ui, mut screen, model,
+        law_poster_click_at(track, 0.25f32), w, h) else {
+        return Error("A Music click must deliver a settings edit")
+    }
+    require(edit_desktop_settings(mut model.desktop_settings, edit), "Music edit refused")?
+    tick_menu_audio_bridge(mut bridge, LobbyMusic, model.desktop_settings.volumes, 0u64)?
+    let Some(gain) = client_audio.engine_music_volume(bridge.engine) else {
+        return Error("the soundtrack left the engine")
+    }
+    require(float.eq(gain, 0.25f32), "the music bus gain must follow the Music level")?
     close_audio_bridge(take bridge)
     Ok(())
 }

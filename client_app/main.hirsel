@@ -443,6 +443,7 @@ fn render_match_hud(mut hud: client_hud.HudRenderer, vm: client_core.HudViewMode
     let mut model = vm
     model.scoreboard_open = input.scoreboard
     hud.show_telemetry = input.telemetry
+    apply_hud_settings(mut hud, input.settings, gpu.display.frame_interval_ns)
     let w: f32 = float.from_int(gpu.targets.width)
     let h: f32 = float.from_int(gpu.targets.height)
     let rendered = bound bytes 0 {
@@ -1183,6 +1184,9 @@ fn lobby_host_action(mut lobby: DesktopLobby, mut gpu: Gpu, mut pool: client_ren
             // Overlay actions arrive after the current input drain. The next drain uses these values.
             if edit_desktop_settings(mut input.settings, edit) {
                 lobby.flow.model.desktop_settings = input.settings
+                if let Error(take notice) = apply_display_settings(mut gpu, input.settings) {
+                    lobby.flow.model.desktop_settings_notice = take notice
+                }
             } else {
                 lobby.flow.model.desktop_settings_notice = "Desktop settings are out of range."
             }
@@ -1302,7 +1306,7 @@ fn update_deploy_state(mut lobby: DesktopLobby, life: u8, seq: u8, ended: bool, 
     }
     let in_match = match lobby.flow.screen {
         Playing => true,
-        Pause(_) => true,
+        Pause => true,
         _ => false,
     }
     if in_match && ended && !lobby.round_ended {
@@ -1375,6 +1379,9 @@ fn run_desktop_lobby(mut lobby: DesktopLobby, worker: LobbyNetwork, mut gpu: Gpu
     prepare_scene_map(mut gpu, layout)?
     let mut input = new_desktop_input()
     input.game.settings = lobby.flow.model.desktop_settings
+    if let Error(take notice) = apply_display_settings(mut gpu, input.game.settings) {
+        lobby.flow.model.desktop_settings_notice = take notice
+    }
     let mut hud = client_hud.new_hud_renderer()
     let mut locked = false
     let mut submitted = 0u64
@@ -1391,7 +1398,7 @@ fn run_desktop_lobby(mut lobby: DesktopLobby, worker: LobbyNetwork, mut gpu: Gpu
             reset_desktop_pointer(mut input)
             reset_desktop_game_capture(mut input)
             if let Error(_) = gfx.set_cursor_locked(mut gpu.ctx, desired) {
-                lobby.flow.screen = Pause(lobby.flow.model.volumes)
+                lobby.flow.screen = Pause
                 lobby.flow.model.notice = "POINTER LOCK UNAVAILABLE"
                 locked = false
             } else {
@@ -1408,7 +1415,7 @@ fn run_desktop_lobby(mut lobby: DesktopLobby, worker: LobbyNetwork, mut gpu: Gpu
             break
         }
         if locked && (input.focus_lost || input.ui.key_escape) {
-            lobby.flow.screen = Pause(lobby.flow.model.volumes)
+            lobby.flow.screen = Pause
             let _ = gfx.set_cursor_locked(mut gpu.ctx, false)
             reset_desktop_pointer(mut input)
             reset_desktop_game_capture(mut input)
@@ -1441,9 +1448,9 @@ fn run_desktop_lobby(mut lobby: DesktopLobby, worker: LobbyNetwork, mut gpu: Gpu
         let sound = if let Some(mut bridge) = audio {
             let result = if let Some(mut game) = lobby.game {
                 let camera = live_camera(mut game, input.game, gpu, now)
-                live_audio(mut bridge, mut game, camera, mode, lobby.flow.model.volumes, now)
+                live_audio(mut bridge, mut game, camera, mode, input.game.settings.volumes, now)
             } else {
-                tick_menu_audio_bridge(mut bridge, mode, lobby.flow.model.volumes, now)
+                tick_menu_audio_bridge(mut bridge, mode, input.game.settings.volumes, now)
             }
             lobby.flow.model.audio_underruns = bridge.underruns
             if client_audio.engine_take_music_failure(mut bridge.engine) {

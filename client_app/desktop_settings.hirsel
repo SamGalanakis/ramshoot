@@ -1,34 +1,151 @@
+/// Every player setting the settings screen edits. Each field applies live where its effect lives
+/// (input, camera, mixer, presenter, HUD) and persists through the settings saver.
 pub type DesktopSettings: cross {
+    // Controls
     sensitivity_deg_per_count: f32,
     ads_ratio: f32,
-    hip_fov_y_deg: f32,
     invert_y: bool,
+    ads_toggle: bool,
+    crouch_toggle: bool,
+    sprint_toggle: bool,
+    // Video
+    hip_fov_y_deg: f32,
+    borderless: bool,
+    vsync: bool,
+    frame_cap_hz: u16,
+    // Audio
+    volumes: MixerVolumes,
+    // HUD
+    interface_scale: f32,
+    crosshair: u8,
+    crosshair_colour: u8,
+    minimap: bool,
+    show_fps: bool,
+    show_ping: bool,
+    // Accessibility
+    colour_safe: bool,
 }
+
+pub type SettingsTab: key + cross = ControlsTab | VideoTab | AudioTab | HudTab | AccessTab
 
 pub type DesktopSettingsEdit: cross =
     SetSensitivity(f32)
     | SetAdsRatio(f32)
-    | SetHipFov(f32)
     | SetInvertY(bool)
+    | SetAdsToggle(bool)
+    | SetCrouchToggle(bool)
+    | SetSprintToggle(bool)
+    | SetHipFov(f32)
+    | SetBorderless(bool)
+    | SetVsync(bool)
+    | SetFrameCap(u16)
+    | SetVolumes(MixerVolumes)
+    | SetInterfaceScale(f32)
+    | SetCrosshair(u8)
+    | SetCrosshairColour(u8)
+    | SetMinimap(bool)
+    | SetShowFps(bool)
+    | SetShowPing(bool)
+    | SetColourSafe(bool)
+    | ResetTab(SettingsTab)
 
 const SETTINGS_FILE: String = "settings"
 
-const SETTINGS_V1: u32 = 0x01535352u32
+const SETTINGS_V2: u32 = 0x02535352u32
 
-const SETTINGS_V1_BYTES: u64 = 17u64
+const SETTINGS_V2_BYTES: u64 = 34u64
+
+/// Frame caps the Video tab offers; 0 is uncapped.
+const FRAME_CAPS: Inline[u16, 5] = [0u16, 60u16, 120u16, 144u16, 240u16]
+
+/// Crosshair colours offered (`client_hud.crosshair_colour`); shapes are `client_hud.CROSSHAIR_*`.
+const CROSSHAIR_COLOURS: u8 = 4u8
+
+const FLAG_INVERT_Y: u32 = 1u32
+
+const FLAG_ADS_TOGGLE: u32 = 2u32
+
+const FLAG_CROUCH_TOGGLE: u32 = 4u32
+
+const FLAG_SPRINT_TOGGLE: u32 = 8u32
+
+const FLAG_BORDERLESS: u32 = 16u32
+
+const FLAG_VSYNC: u32 = 32u32
+
+const FLAG_MINIMAP: u32 = 64u32
+
+const FLAG_SHOW_FPS: u32 = 128u32
+
+const FLAG_SHOW_PING: u32 = 256u32
+
+const FLAG_COLOUR_SAFE: u32 = 512u32
+
+const FLAGS_KNOWN: u32 = 1023u32
 
 fn default_desktop_settings() -> DesktopSettings noalloc {
-    DesktopSettings(sensitivity_deg_per_count: 0.1318359375f32, ads_ratio: 1.0f32,
-        hip_fov_y_deg: 90.0f32, invert_y: false)
+    DesktopSettings(sensitivity_deg_per_count: 0.1318359375f32, ads_ratio: 1.0f32, invert_y: false,
+        ads_toggle: false, crouch_toggle: false, sprint_toggle: false, hip_fov_y_deg: 90.0f32,
+        borderless: false, vsync: false, frame_cap_hz: 0u16, volumes: default_mixer_volumes(),
+        interface_scale: 1.0f32, crosshair: client_hud.CROSSHAIR_LINES, crosshair_colour: 0u8,
+        minimap: true, show_fps: false, show_ping: false, colour_safe: false)
+}
+
+/// Puts one tab's settings back to their defaults and leaves the other tabs alone.
+fn reset_settings_tab(mut s: DesktopSettings, tab: SettingsTab) noalloc {
+    let d = default_desktop_settings()
+    match tab {
+        ControlsTab => {
+            s.sensitivity_deg_per_count = d.sensitivity_deg_per_count
+            s.ads_ratio = d.ads_ratio
+            s.invert_y = d.invert_y
+            s.ads_toggle = d.ads_toggle
+            s.crouch_toggle = d.crouch_toggle
+            s.sprint_toggle = d.sprint_toggle
+        },
+        VideoTab => {
+            s.hip_fov_y_deg = d.hip_fov_y_deg
+            s.borderless = d.borderless
+            s.vsync = d.vsync
+            s.frame_cap_hz = d.frame_cap_hz
+        },
+        AudioTab => {
+            s.volumes = d.volumes
+        },
+        HudTab => {
+            s.interface_scale = d.interface_scale
+            s.crosshair = d.crosshair
+            s.crosshair_colour = d.crosshair_colour
+            s.minimap = d.minimap
+            s.show_fps = d.show_fps
+            s.show_ping = d.show_ping
+        },
+        AccessTab => {
+            s.colour_safe = d.colour_safe
+        },
+    }
 }
 
 fn setting_in_range(value: f32, low: f32, high: f32) -> bool noalloc {
     float.ge(value, low) && float.le(value, high)
 }
 
+fn valid_frame_cap(hz: u16) -> bool noalloc {
+    for cap in FRAME_CAPS {
+        if cap == hz {
+            return true
+        }
+    }
+    false
+}
+
 fn valid_desktop_settings(s: DesktopSettings) -> bool noalloc {
+    let v = s.volumes
     setting_in_range(s.sensitivity_deg_per_count, 0.01f32, 1.0f32) && setting_in_range(s.ads_ratio,
-        0.25f32, 2.0f32) && setting_in_range(s.hip_fov_y_deg, 60.0f32, 110.0f32)
+        0.25f32, 2.0f32) && setting_in_range(s.hip_fov_y_deg, 60.0f32, 110.0f32) &&
+        setting_in_range(s.interface_scale, 0.75f32, 2.0f32) && valid_frame_cap(s.frame_cap_hz) &&
+        s.crosshair <= client_hud.CROSSHAIR_BOTH && s.crosshair_colour < CROSSHAIR_COLOURS &&
+        v.master <= 100u8 && v.sfx <= 100u8 && v.music <= 100u8 && v.voice <= 100u8
 }
 
 fn edit_desktop_settings(mut settings: DesktopSettings, edit: DesktopSettingsEdit) -> bool noalloc {
@@ -40,12 +157,55 @@ fn edit_desktop_settings(mut settings: DesktopSettings, edit: DesktopSettingsEdi
         SetAdsRatio(value) => {
             next.ads_ratio = value
         },
-        SetHipFov(value) => {
-            next.hip_fov_y_deg = value
-        },
         SetInvertY(value) => {
             next.invert_y = value
         },
+        SetAdsToggle(value) => {
+            next.ads_toggle = value
+        },
+        SetCrouchToggle(value) => {
+            next.crouch_toggle = value
+        },
+        SetSprintToggle(value) => {
+            next.sprint_toggle = value
+        },
+        SetHipFov(value) => {
+            next.hip_fov_y_deg = value
+        },
+        SetBorderless(value) => {
+            next.borderless = value
+        },
+        SetVsync(value) => {
+            next.vsync = value
+        },
+        SetFrameCap(value) => {
+            next.frame_cap_hz = value
+        },
+        SetVolumes(value) => {
+            next.volumes = value
+        },
+        SetInterfaceScale(value) => {
+            next.interface_scale = value
+        },
+        SetCrosshair(value) => {
+            next.crosshair = value
+        },
+        SetCrosshairColour(value) => {
+            next.crosshair_colour = value
+        },
+        SetMinimap(value) => {
+            next.minimap = value
+        },
+        SetShowFps(value) => {
+            next.show_fps = value
+        },
+        SetShowPing(value) => {
+            next.show_ping = value
+        },
+        SetColourSafe(value) => {
+            next.colour_safe = value
+        },
+        ResetTab(tab) => reset_settings_tab(mut next, tab),
     }
     if !valid_desktop_settings(next) {
         return false
@@ -54,23 +214,63 @@ fn edit_desktop_settings(mut settings: DesktopSettings, edit: DesktopSettingsEdi
     true
 }
 
+fn settings_flag(on: bool, flag: u32) -> u32 noalloc {
+    if on {
+        flag
+    } else {
+        0u32
+    }
+}
+
+fn settings_flags(s: DesktopSettings) -> u32 noalloc {
+    settings_flag(s.invert_y, FLAG_INVERT_Y) | settings_flag(s.ads_toggle, FLAG_ADS_TOGGLE) |
+        settings_flag(s.crouch_toggle, FLAG_CROUCH_TOGGLE) | settings_flag(s.sprint_toggle,
+        FLAG_SPRINT_TOGGLE) | settings_flag(s.borderless, FLAG_BORDERLESS) | settings_flag(s.vsync,
+        FLAG_VSYNC) | settings_flag(s.minimap, FLAG_MINIMAP) | settings_flag(s.show_fps,
+        FLAG_SHOW_FPS) | settings_flag(s.show_ping, FLAG_SHOW_PING) | settings_flag(s.colour_safe,
+        FLAG_COLOUR_SAFE)
+}
+
+/// Record layout, little-endian: magic, sensitivity, ADS ratio, hip FOV, interface scale (f32
+/// bits), flags (u32), frame cap (u32), master, effects, music, voice, crosshair shape, crosshair
+/// colour (u8). Any other length, magic or out-of-range value is refused.
+fn decode_desktop_settings(raw: Bytes) -> Option[DesktopSettings] noalloc {
+    if list.len(raw) != SETTINGS_V2_BYTES || (list.word_le(raw, 0u64) : u32) != SETTINGS_V2 {
+        return None
+    }
+    let flags: u32 = list.word_le(raw, 20u64)
+    let cap: u32 = list.word_le(raw, 24u64)
+    if flags & ~FLAGS_KNOWN != 0u32 || cap > 240u32 {
+        return None
+    }
+    let s = DesktopSettings(sensitivity_deg_per_count: float.from_bits32(list.word_le(raw, 4u64)),
+        ads_ratio: float.from_bits32(list.word_le(raw, 8u64)), invert_y: flags & FLAG_INVERT_Y !=
+        0u32, ads_toggle: flags & FLAG_ADS_TOGGLE != 0u32, crouch_toggle: flags &
+        FLAG_CROUCH_TOGGLE != 0u32, sprint_toggle: flags & FLAG_SPRINT_TOGGLE != 0u32,
+        hip_fov_y_deg: float.from_bits32(list.word_le(raw, 12u64)), borderless: flags &
+        FLAG_BORDERLESS != 0u32, vsync: flags & FLAG_VSYNC != 0u32, frame_cap_hz: int.narrow(cap),
+        volumes: MixerVolumes(master: raw[28u64], sfx: raw[29u64], music: raw[30u64],
+        voice: raw[31u64]), interface_scale: float.from_bits32(list.word_le(raw, 16u64)),
+        crosshair: raw[32u64], crosshair_colour: raw[33u64], minimap: flags & FLAG_MINIMAP != 0u32,
+        show_fps: flags & FLAG_SHOW_FPS != 0u32, show_ping: flags & FLAG_SHOW_PING != 0u32,
+        colour_safe: flags & FLAG_COLOUR_SAFE != 0u32)
+    if valid_desktop_settings(s) {
+        Some(s)
+    } else {
+        None
+    }
+}
+
 fn load_desktop_settings(config: Dir) -> (DesktopSettings, String) waits {
-    let mut raw: Bytes = list.with_capacity(SETTINGS_V1_BYTES)
-    match std.file.read_bounded(config, mut raw, SETTINGS_FILE, SETTINGS_V1_BYTES) {
+    let mut raw: Bytes = list.with_capacity(SETTINGS_V2_BYTES)
+    match std.file.read_bounded(config, mut raw, SETTINGS_FILE, SETTINGS_V2_BYTES) {
         Error(ReadError(Io(NotFound))) => return (default_desktop_settings(), ""),
         Error(ReadError(_)) => return (default_desktop_settings(),
             "Could not read desktop settings. Using defaults."),
         _ => {},
     }
-    if list.len(raw) == SETTINGS_V1_BYTES && (list.word_le(raw, 0u64) : u32) == SETTINGS_V1 &&
-        raw[16u64] <= 1u8 {
-        let settings = DesktopSettings(
-            sensitivity_deg_per_count: float.from_bits32(list.word_le(raw, 4u64)),
-            ads_ratio: float.from_bits32(list.word_le(raw, 8u64)),
-            hip_fov_y_deg: float.from_bits32(list.word_le(raw, 12u64)), invert_y: raw[16u64] == 1u8)
-        if valid_desktop_settings(settings) {
-            return (settings, "")
-        }
+    if let Some(settings) = decode_desktop_settings(raw) {
+        return (settings, "")
     }
     (default_desktop_settings(), "Invalid or unsupported desktop settings. Using defaults.")
 }
@@ -79,16 +279,21 @@ fn save_desktop_settings(config: Dir, settings: DesktopSettings) -> Result[(), S
     if !valid_desktop_settings(settings) {
         return Error("Desktop settings are out of range.")
     }
-    let mut raw: Bytes = list.with_capacity(SETTINGS_V1_BYTES)
-    list.put_word_le(mut raw, SETTINGS_V1)
+    let v = settings.volumes
+    let mut raw: Bytes = list.with_capacity(SETTINGS_V2_BYTES)
+    list.put_word_le(mut raw, SETTINGS_V2)
     list.put_word_le(mut raw, float.to_bits32(settings.sensitivity_deg_per_count))
     list.put_word_le(mut raw, float.to_bits32(settings.ads_ratio))
     list.put_word_le(mut raw, float.to_bits32(settings.hip_fov_y_deg))
-    list.push(mut raw, if settings.invert_y {
-        1u8
-    } else {
-        0u8
-    })
+    list.put_word_le(mut raw, float.to_bits32(settings.interface_scale))
+    list.put_word_le(mut raw, settings_flags(settings))
+    list.put_word_le(mut raw, (int.widen(settings.frame_cap_hz) : u32))
+    list.push(mut raw, v.master)
+    list.push(mut raw, v.sfx)
+    list.push(mut raw, v.music)
+    list.push(mut raw, v.voice)
+    list.push(mut raw, settings.crosshair)
+    list.push(mut raw, settings.crosshair_colour)
     match std.file.replace(config, SETTINGS_FILE, raw) {
         Ok(()) => Ok(()),
         Error(NotReplaced(_)) => Error("Could not save desktop settings."),
@@ -177,4 +382,25 @@ fn close_desktop_settings_saver(take saver: DesktopSettingsSaver) -> Option[Stri
         }
     }
     None
+}
+
+/// Hands the HUD tab and the Accessibility palette to the HUD renderer, with the last frame
+/// interval for its FPS readout.
+fn apply_hud_settings(mut hud: client_hud.HudRenderer, s: DesktopSettings, frame_ns: u64) noalloc {
+    hud.ui_scale = s.interface_scale
+    hud.palette = settings_palette(s)
+    hud.crosshair = s.crosshair
+    hud.crosshair_colour = s.crosshair_colour
+    hud.show_minimap = s.minimap
+    hud.show_fps = s.show_fps
+    hud.show_ping = s.show_ping
+    client_hud.note_frame_interval(mut hud, frame_ns)
+}
+
+fn settings_palette(s: DesktopSettings) -> client_hud.TeamPalette noalloc {
+    if s.colour_safe {
+        client_hud.ColourSafeTeams
+    } else {
+        client_hud.StandardTeams
+    }
 }

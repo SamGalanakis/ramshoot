@@ -7,7 +7,7 @@ pub type LobbyScreen: cross =
     | Waking(u64, WakeStatus)
     | DeploySelect(DeployChoice)
     | Playing
-    | Pause(MixerVolumes)
+    | Pause
 
 pub type DeployChoice: cross {
     spawn_kind: u8,
@@ -51,7 +51,6 @@ pub type LobbyAction: cross =
     | CancelWake
     | SubmitLoadout(server.LoadoutRequest)
     | PauseMatch
-    | SetMixerVolumes(MixerVolumes)
     | ResumeMatch
     | RedeployMatch
     | DisconnectMatch
@@ -72,7 +71,6 @@ pub type LobbyOverlayModel {
     audio_underruns: u64,
     deploy_wait: u64,
     deploying: bool,
-    volumes: MixerVolumes,
     team: u8,
     flag_owners: Inline[u8, 5],
     flags_contested: Inline[bool, 5],
@@ -83,8 +81,6 @@ pub type LobbyOverlayModel {
 }
 
 type ServerSort: key = SortPlayers | SortTickRate | SortPing
-
-pub type SettingsTab: key + cross = ControlsTab | VideoTab | AudioTab
 
 /// Menu state that survives between frames. Controls are numbered in draw order each frame; `focus`
 /// and `armed` hold those numbers, with 0 meaning none.
@@ -123,9 +119,8 @@ pub type LobbyOverlay {
 
 pub fn empty_lobby_model() -> LobbyOverlayModel {
     LobbyOverlayModel(servers: list.new(), squad: None, player_id: "", notice: "", audio_notice: "",
-        audio_underruns: 0u64, deploy_wait: 0u64, deploying: false,
-        volumes: default_mixer_volumes(), team: game_rules.TEAM_NONE_U8, flag_owners: [0u8; 5],
-        flags_contested: [false; 5], flag_points: lobby_layout_flag_points(),
+        audio_underruns: 0u64, deploy_wait: 0u64, deploying: false, team: game_rules.TEAM_NONE_U8,
+        flag_owners: [0u8; 5], flags_contested: [false; 5], flag_points: lobby_layout_flag_points(),
         desktop_settings: default_desktop_settings(), desktop_settings_notice: "",
         squad_spawns: [None; 7])
 }
@@ -166,7 +161,7 @@ pub fn lobby_audio_mode(screen: LobbyScreen) -> BridgeMusic noalloc {
     match screen {
         DeploySelect(_) => DeployMusic,
         Playing => MatchMusic,
-        Pause(_) => PausedMusic,
+        Pause => PausedMusic,
         _ => LobbyMusic,
     }
 }
@@ -848,13 +843,19 @@ type MenuSetting: cross {
     high: f32,
     per_unit: f32,
     decimals: u64,
+    percent: bool,
 }
 
 fn menu_setting(i: u64) -> MenuSetting noalloc {
     match i {
-        0u64 => MenuSetting(low: 0.01f32, high: 1.0f32, per_unit: 1000.0f32, decimals: 3u64),
-        1u64 => MenuSetting(low: 0.25f32, high: 2.0f32, per_unit: 20.0f32, decimals: 2u64),
-        _ => MenuSetting(low: 60.0f32, high: 110.0f32, per_unit: 1.0f32, decimals: 0u64),
+        0u64 => MenuSetting(low: 0.01f32, high: 1.0f32, per_unit: 1000.0f32, decimals: 3u64,
+            percent: false),
+        1u64 => MenuSetting(low: 0.25f32, high: 2.0f32, per_unit: 20.0f32, decimals: 2u64,
+            percent: false),
+        3u64 => MenuSetting(low: 0.75f32, high: 2.0f32, per_unit: 20.0f32, decimals: 0u64,
+            percent: true),
+        _ => MenuSetting(low: 60.0f32, high: 110.0f32, per_unit: 1.0f32, decimals: 0u64,
+            percent: false),
     }
 }
 
@@ -886,7 +887,12 @@ fn menu_setting_slider(mut ui: LobbyOverlay, mut f: Flow, i: u64, label: String,
     }
     menu_track(mut ui, track, (shown - s.low) / (s.high - s.low))
     list.clear(mut ui.text)
-    menu_decimal(mut ui.text, shown, s.decimals)
+    if s.percent {
+        menu_decimal(mut ui.text, shown * 100.0f32, s.decimals)
+        menu_append(mut ui.text, "%")
+    } else {
+        menu_decimal(mut ui.text, shown, s.decimals)
+    }
     menu_field(mut ui, cells.field)
     if dragging && ui.ctx.input.pointer_released && !ui.ctx.input.pointer_down {
         ui.dragging_setting = None
@@ -897,22 +903,42 @@ fn menu_setting_slider(mut ui: LobbyOverlay, mut f: Flow, i: u64, label: String,
     None
 }
 
-/// Off | On segmented toggle; returns the new value when the other cell is chosen.
-fn menu_toggle_row(mut ui: LobbyOverlay, mut f: Flow, label: String, value: bool) -> Option[bool] {
+/// A segmented control of `n` cells `cell_w` units wide, right-aligned in the row; returns the
+/// index of a newly chosen cell.
+fn menu_segment_row(mut ui: LobbyOverlay, mut f: Flow, label: String, options: Inline[String, 5],
+    n: u64, selected: u64, cell_w: f32) -> Option[u64] {
     let cells = menu_setting_row(mut ui, mut f, label)
     let u = ui.u
     let t = client_hud.rule_px(u)
-    let seg_w = us(u, 144.0f32)
+    let count: f32 = float.from_int(n)
+    let seg_w = std.float.min_f32(us(u, cell_w) * count, cells.control.w)
     let seg = menu_band(ui_im.rect(cells.control.x + cells.control.w - seg_w, cells.control.y,
         seg_w, cells.control.h), us(u, CONTROL_H))
-    let off = menu_choice(mut ui, menu_cell(seg, 0u64, 2u64, t), "Off", label, !value, true)
-    let on = menu_choice(mut ui, menu_cell(seg, 1u64, 2u64, t), "On", label, value, true)
-    if off && value {
-        Some(false)
-    } else if on && !value {
-        Some(true)
-    } else {
-        None
+    let mut chosen: Option[u64] = None
+    for i in 0u64 .. n {
+        if menu_choice(mut ui, menu_cell(seg, i, n, t), options[i], label, i == selected, true) &&
+            i != selected {
+            chosen = Some(i)
+        }
+    }
+    chosen
+}
+
+/// Off | On segmented toggle; returns the new value when the other cell is chosen.
+fn menu_toggle_row(mut ui: LobbyOverlay, mut f: Flow, label: String, value: bool) -> Option[bool] {
+    let options: Inline[String, 5] = ["Off", "On", "", "", ""]
+    match menu_segment_row(mut ui, mut f, label, options, 2u64, menu_bool_index(value), 72.0f32) {
+        Some(i) => Some(i == 1u64),
+        None => None,
+    }
+}
+
+/// Hold | Toggle for an action; returns true for toggle when that cell is chosen.
+fn menu_mode_row(mut ui: LobbyOverlay, mut f: Flow, label: String, toggle: bool) -> Option[bool] {
+    let options: Inline[String, 5] = ["Hold", "Toggle", "", "", ""]
+    match menu_segment_row(mut ui, mut f, label, options, 2u64, menu_bool_index(toggle), 88.0f32) {
+        Some(i) => Some(i == 1u64),
+        None => None,
     }
 }
 
@@ -1113,13 +1139,67 @@ fn menu_settings_tab_name(tab: SettingsTab) -> String noalloc {
         ControlsTab => "Controls",
         VideoTab => "Video",
         AudioTab => "Audio",
+        HudTab => "HUD",
+        AccessTab => "Accessibility",
     }
 }
 
-/// Tabbed settings modal. Each slider release or toggle is one edit that applies at once; Save
-/// stores them. Escape or Done closes it without leaving the screen underneath.
-fn menu_settings(mut ui: LobbyOverlay, model: LobbyOverlayModel, volumes: MixerVolumes, vw: f32,
-    vh: f32) -> LobbyAction {
+/// Rows each tab lists, for paging when the modal is shorter than the tab.
+fn menu_settings_tab_rows(tab: SettingsTab) -> u64 noalloc {
+    match tab {
+        ControlsTab => 6u64,
+        VideoTab => 4u64,
+        AudioTab => 4u64,
+        HudTab => 6u64,
+        AccessTab => 2u64,
+    }
+}
+
+/// The window of settings rows on screen: rows `first ..< first + room` of the current tab.
+type SettingsRows: cross {
+    next: u64,
+    first: u64,
+    room: u64,
+}
+
+/// Counts off one row and says whether it is on screen. The first row on screen opens the list
+/// that keyboard focus pages through.
+fn menu_row_shown(mut ui: LobbyOverlay, mut rows: SettingsRows) -> bool {
+    let i = rows.next
+    rows.next += 1u64
+    let shown = i >= rows.first && i < rows.first + rows.room
+    if shown && ui.list_first == 0u64 {
+        ui.list_first = ui.next_id + 1u64
+    }
+    shown
+}
+
+fn menu_bool_index(value: bool) -> u64 noalloc {
+    if value {
+        1u64
+    } else {
+        0u64
+    }
+}
+
+fn menu_frame_cap_index(hz: u16) -> u64 noalloc {
+    for i in 0u64 .. 5u64 {
+        if FRAME_CAPS[i] == hz {
+            return i
+        }
+    }
+    0u64
+}
+
+/// The Video tab's frame-cap labels, in `FRAME_CAPS` order.
+fn menu_frame_cap_labels() -> Inline[String, 5] noalloc {
+    ["Off", "60", "120", "144", "240"]
+}
+
+/// Tabbed settings modal. Each slider release, level drag or segment choice is one edit that
+/// applies at once; Save stores them, Reset puts the open tab back to its defaults. Escape or Done
+/// closes it without leaving the screen underneath.
+fn menu_settings(mut ui: LobbyOverlay, model: LobbyOverlayModel, vw: f32, vh: f32) -> LobbyAction {
     menu_scrim(mut ui, vw, vh)
     let u = ui.u
     let pad = us(u, 24.0f32)
@@ -1128,7 +1208,8 @@ fn menu_settings(mut ui: LobbyOverlay, model: LobbyOverlayModel, volumes: MixerV
     let h = std.float.min_f32(us(u, 600.0f32), vh - 2.0f32 * margin)
     let x = client_hud.px((vw - w) * 0.5f32)
     let y = client_hud.px((vh - h) * 0.5f32)
-    ui_im.draw.rect_filled(mut ui.ctx, ui_im.rect(x, y, w, h), client_hud.col_paper())
+    let modal = ui_im.rect(x, y, w, h)
+    ui_im.draw.rect_filled(mut ui.ctx, modal, client_hud.col_paper())
     ui_im.draw.rect_filled(mut ui.ctx, ui_im.rect(x, y, w, us(u, 4.0f32)),
         client_hud.col_signal_red())
     if !ui.ctx.input.pointer_down && !ui.ctx.input.pointer_released {
@@ -1147,76 +1228,244 @@ fn menu_settings(mut ui: LobbyOverlay, model: LobbyOverlayModel, volumes: MixerV
     let tab_h = us(u, 40.0f32)
     menu_hline(mut ui, f.x, f.y + tab_h - client_hud.rule_px(u), f.w)
     let mut tabs = Flow(x: f.x, y: f.y, w: 0.0f32)
-    let all: Inline[SettingsTab, 3] = [ControlsTab, VideoTab, AudioTab]
+    let all: Inline[SettingsTab, 5] = [ControlsTab, VideoTab, AudioTab, HudTab, AccessTab]
     for tab in all {
         if menu_tab(mut ui, mut tabs, tab_h, menu_settings_tab_name(tab), ui.settings_tab == tab) {
             ui.settings_tab = tab
             ui.dragging_setting = None
             ui.dragging_volume = None
+            ui.first_row = 0u64
         }
+    }
+    if float.gt(tabs.x - us(u, 4.0f32), f.x + f.w + 0.5f32) {
+        ui.clipped += 1u64
     }
     flow_gap(mut f, tab_h + us(u, 8.0f32))
     let footer_h = us(u, BUTTON_H)
     let footer_y = y + h - pad - footer_h
+    // Rows that fit above the footer; a tab longer than that pages, with a line saying how many
+    // rows are below.
+    let row_h = us(u, SETTING_ROW_H)
+    let total = menu_settings_tab_rows(ui.settings_tab)
+    let floor = footer_y - us(u, 12.0f32)
+    let fit = menu_rows_in(floor - f.y, row_h)
+    let room = if fit >= total {
+        total
+    } else {
+        order.max(1u64, menu_rows_in(floor - f.y - us(u, LINE_SMALL), row_h))
+    }
+    let last = total - room
+    if ui_im.rect_contains(modal, ui.ctx.input.pointer) {
+        if float.lt(ui.ctx.input.scroll_delta.y, 0.0f32) {
+            ui.first_row += 1u64
+        } else if float.gt(ui.ctx.input.scroll_delta.y, 0.0f32) {
+            ui.first_row -= order.min(ui.first_row, 1u64)
+        }
+    }
+    ui.first_row = order.min(ui.first_row, last)
+    ui.list_more_above = ui.first_row > 0u64
+    ui.list_more_below = ui.first_row < last
+    let mut rows = SettingsRows(next: 0u64, first: ui.first_row, room: room)
     let current = model.desktop_settings
     let mut edit: Option[DesktopSettingsEdit] = None
-    let mut levels = volumes
     match ui.settings_tab {
         ControlsTab => {
-            if let Some(v) = menu_setting_slider(mut ui, mut f, 0u64, "Sensitivity",
-                current.sensitivity_deg_per_count) {
-                edit = Some(SetSensitivity(v))
+            if menu_row_shown(mut ui, mut rows) {
+                if let Some(v) = menu_setting_slider(mut ui, mut f, 0u64, "Sensitivity",
+                    current.sensitivity_deg_per_count) {
+                    edit = Some(SetSensitivity(v))
+                }
             }
-            if let Some(v) = menu_setting_slider(mut ui, mut f, 1u64, "ADS ratio",
-                current.ads_ratio) {
-                edit = Some(SetAdsRatio(v))
+            if menu_row_shown(mut ui, mut rows) {
+                if let Some(v) = menu_setting_slider(mut ui, mut f, 1u64, "ADS ratio",
+                    current.ads_ratio) {
+                    edit = Some(SetAdsRatio(v))
+                }
             }
-            if let Some(v) = menu_toggle_row(mut ui, mut f, "Invert Y", current.invert_y) {
-                edit = Some(SetInvertY(v))
+            if menu_row_shown(mut ui, mut rows) {
+                if let Some(v) = menu_toggle_row(mut ui, mut f, "Invert Y", current.invert_y) {
+                    edit = Some(SetInvertY(v))
+                }
+            }
+            if menu_row_shown(mut ui, mut rows) {
+                if let Some(v) = menu_mode_row(mut ui, mut f, "Aim down sights",
+                    current.ads_toggle) {
+                    edit = Some(SetAdsToggle(v))
+                }
+            }
+            if menu_row_shown(mut ui, mut rows) {
+                if let Some(v) = menu_mode_row(mut ui, mut f, "Crouch", current.crouch_toggle) {
+                    edit = Some(SetCrouchToggle(v))
+                }
+            }
+            if menu_row_shown(mut ui, mut rows) {
+                if let Some(v) = menu_mode_row(mut ui, mut f, "Sprint", current.sprint_toggle) {
+                    edit = Some(SetSprintToggle(v))
+                }
             }
         },
         VideoTab => {
-            if let Some(v) = menu_setting_slider(mut ui, mut f, 2u64, "Field of view",
-                current.hip_fov_y_deg) {
-                edit = Some(SetHipFov(v))
+            if menu_row_shown(mut ui, mut rows) {
+                if let Some(v) = menu_setting_slider(mut ui, mut f, 2u64, "Field of view",
+                    current.hip_fov_y_deg) {
+                    edit = Some(SetHipFov(v))
+                }
+            }
+            if menu_row_shown(mut ui, mut rows) {
+                let modes: Inline[String, 5] = ["Windowed", "Borderless", "", "", ""]
+                if let Some(i) = menu_segment_row(mut ui, mut f, "Display", modes, 2u64,
+                    menu_bool_index(current.borderless), 112.0f32) {
+                    edit = Some(SetBorderless(i == 1u64))
+                }
+            }
+            if menu_row_shown(mut ui, mut rows) {
+                if let Some(v) = menu_toggle_row(mut ui, mut f, "VSync", current.vsync) {
+                    edit = Some(SetVsync(v))
+                }
+            }
+            if menu_row_shown(mut ui, mut rows) {
+                if let Some(i) = menu_segment_row(mut ui, mut f, "Frame cap",
+                    menu_frame_cap_labels(), 5u64, menu_frame_cap_index(current.frame_cap_hz),
+                    64.0f32) {
+                    edit = Some(SetFrameCap(FRAME_CAPS[i]))
+                }
             }
         },
         AudioTab => {
-            levels.master = menu_volume_row(mut ui, mut f, 0u64, "Master", volumes.master)
-            levels.sfx = menu_volume_row(mut ui, mut f, 1u64, "Effects", volumes.sfx)
-            levels.music = menu_volume_row(mut ui, mut f, 2u64, "Music", volumes.music)
-            levels.voice = menu_volume_row(mut ui, mut f, 3u64, "Voice", volumes.voice)
+            let volumes = current.volumes
+            let mut levels = volumes
+            if menu_row_shown(mut ui, mut rows) {
+                levels.master = menu_volume_row(mut ui, mut f, 0u64, "Master", volumes.master)
+            }
+            if menu_row_shown(mut ui, mut rows) {
+                levels.sfx = menu_volume_row(mut ui, mut f, 1u64, "Effects", volumes.sfx)
+            }
+            if menu_row_shown(mut ui, mut rows) {
+                levels.music = menu_volume_row(mut ui, mut f, 2u64, "Music", volumes.music)
+            }
+            if menu_row_shown(mut ui, mut rows) {
+                levels.voice = menu_volume_row(mut ui, mut f, 3u64, "Voice", volumes.voice)
+            }
+            if levels.master != volumes.master || levels.sfx != volumes.sfx || levels.music !=
+                volumes.music || levels.voice != volumes.voice {
+                edit = Some(SetVolumes(levels))
+            }
+        },
+        HudTab => {
+            if menu_row_shown(mut ui, mut rows) {
+                if let Some(v) = menu_setting_slider(mut ui, mut f, 3u64, "Interface scale",
+                    current.interface_scale) {
+                    edit = Some(SetInterfaceScale(v))
+                }
+            }
+            if menu_row_shown(mut ui, mut rows) {
+                let shapes: Inline[String, 5] = ["Cross", "Dot", "Both", "", ""]
+                if let Some(i) = menu_segment_row(mut ui, mut f, "Crosshair", shapes, 3u64,
+                    int.widen(current.crosshair), 72.0f32) {
+                    edit = Some(SetCrosshair(int.narrow(i)))
+                }
+            }
+            if menu_row_shown(mut ui, mut rows) {
+                let colours: Inline[String, 5] = ["Paper", "Ochre", "Green", "Red", ""]
+                if let Some(i) = menu_segment_row(mut ui, mut f, "Crosshair colour", colours, 4u64,
+                    int.widen(current.crosshair_colour), 72.0f32) {
+                    edit = Some(SetCrosshairColour(int.narrow(i)))
+                }
+            }
+            if menu_row_shown(mut ui, mut rows) {
+                if let Some(v) = menu_toggle_row(mut ui, mut f, "Minimap", current.minimap) {
+                    edit = Some(SetMinimap(v))
+                }
+            }
+            if menu_row_shown(mut ui, mut rows) {
+                if let Some(v) = menu_toggle_row(mut ui, mut f, "FPS counter", current.show_fps) {
+                    edit = Some(SetShowFps(v))
+                }
+            }
+            if menu_row_shown(mut ui, mut rows) {
+                if let Some(v) = menu_toggle_row(mut ui, mut f, "Ping", current.show_ping) {
+                    edit = Some(SetShowPing(v))
+                }
+            }
+        },
+        AccessTab => {
+            if menu_row_shown(mut ui, mut rows) {
+                if let Some(v) = menu_toggle_row(mut ui, mut f, "Colour-blind teams",
+                    current.colour_safe) {
+                    edit = Some(SetColourSafe(v))
+                }
+            }
+            if menu_row_shown(mut ui, mut rows) {
+                menu_team_preview(mut ui, mut f, settings_palette(current))
+            }
         },
     }
-    if float.gt(f.y, footer_y - us(u, 8.0f32) + 0.5f32) {
+    if ui.list_first != 0u64 {
+        ui.list_last = ui.next_id
+    }
+    if ui.list_more_below {
+        list.clear(mut ui.text)
+        menu_number(mut ui.text, last - ui.first_row)
+        menu_append(mut ui.text, " more below")
+        menu_text(mut ui, client_hud.ts_small(u), flow_row(mut f, us(u, LINE_SMALL)),
+            client_hud.ALIGN_LEFT, client_hud.col_ink_muted(), false)
+    }
+    if float.gt(f.y, floor + 0.5f32) {
         ui.clipped += 1u64
     }
     menu_hline(mut ui, f.x, footer_y - us(u, 12.0f32), f.w)
-    let (notice_box, save_box) = menu_split_right(ui_im.rect(f.x, footer_y, f.w, footer_h),
-        us(u, 104.0f32), us(u, 16.0f32))
+    let (left, save_box) = menu_split_right(ui_im.rect(f.x, footer_y, f.w, footer_h),
+        us(u, 104.0f32), us(u, 8.0f32))
+    let (notice_box, reset_box) = menu_split_right(left, us(u, 168.0f32), us(u, 16.0f32))
     if model.desktop_settings_notice != "" {
         menu_name(mut ui, client_hud.ts_small(u), notice_box, model.desktop_settings_notice,
             client_hud.ALIGN_LEFT, client_hud.col_ink_muted())
     }
+    let reset = menu_button(mut ui, reset_box, "Reset to defaults", Secondary, true)
     let save = menu_button(mut ui, save_box, "Save", Primary, true)
     if done || ui.ctx.input.key_escape {
         ui.settings_open = false
         ui.dragging_setting = None
         ui.dragging_volume = None
+        ui.first_row = 0u64
         ui.focus = 0u64
         return LobbyIdle
     }
     if let Some(e) = edit {
         return EditDesktopSettings(e)
     }
-    if levels.master != volumes.master || levels.sfx != volumes.sfx || levels.music !=
-        volumes.music || levels.voice != volumes.voice {
-        return SetMixerVolumes(levels)
+    if reset {
+        return EditDesktopSettings(ResetTab(ui.settings_tab))
     }
     if save {
         return SaveDesktopSettings
     }
     LobbyIdle
+}
+
+fn menu_rows_in(height: f32, row_h: f32) -> u64 noalloc {
+    match (float.to_int(float.floor((height + 0.5f32) / row_h)) : Result[u64, FloatError]) {
+        Ok(n) => n,
+        Error(_) => 0u64,
+    }
+}
+
+/// The two team plates as the HUD and map will paint them under the chosen palette.
+fn menu_team_preview(mut ui: LobbyOverlay, mut f: Flow, pal: client_hud.TeamPalette) {
+    let cells = menu_setting_row(mut ui, mut f, "Preview")
+    let u = ui.u
+    let seg_w = us(u, 240.0f32)
+    let seg = menu_band(ui_im.rect(cells.control.x + cells.control.w - seg_w, cells.control.y,
+        seg_w, cells.control.h), us(u, CONTROL_H))
+    let gap = us(u, 8.0f32)
+    let teams: Inline[u8, 2] = [game_rules.TEAM_A_U8, game_rules.TEAM_B_U8]
+    let names: Inline[String, 2] = ["Team A", "Team B"]
+    for i in 0u64 .. 2u64 {
+        let r = client_hud.snap_rect(menu_column(seg, i, 2u64, gap))
+        ui_im.draw.rect_filled(mut ui.ctx, r, client_hud.team_plate(pal, teams[i]))
+        menu_label(mut ui, client_hud.ts_body_bold(u), r, names[i], client_hud.ALIGN_CENTER,
+            client_hud.team_on(pal, teams[i]))
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1995,7 +2244,7 @@ fn menu_screen_key(screen: LobbyScreen) -> u8 noalloc {
         Waking(..) => 4u8,
         DeploySelect(_) => 5u8,
         Playing => 6u8,
-        Pause(_) => 7u8,
+        Pause => 7u8,
     }
 }
 
@@ -2063,14 +2312,16 @@ fn menu_frame(mut ui: LobbyOverlay, mut screen: LobbyScreen, model: LobbyOverlay
     input: ui_im.InputState, keys: LobbyTabKeys, width: f32, height: f32) -> LobbyAction {
     ui_im.begin_frame(mut ui.ctx, width, height, input)
     menu_begin(mut ui, screen)
+    ui.ui_scale = model.desktop_settings.interface_scale
+    ui.palette = settings_palette(model.desktop_settings)
     ui.u = client_hud.ui_unit(width, height, ui.ui_scale)
     let settings_host = match screen {
         Lobby(_) => true,
-        Pause(_) => true,
+        Pause => true,
         _ => false,
     }
     let action = if ui.settings_open && settings_host {
-        menu_settings(mut ui, model, model.volumes, width, height)
+        menu_settings(mut ui, model, width, height)
     } else {
         match screen {
             Lobby(tab) => menu_lobby(mut ui, tab, model, keys, width, height),
@@ -2081,7 +2332,7 @@ fn menu_frame(mut ui: LobbyOverlay, mut screen: LobbyScreen, model: LobbyOverlay
             } else {
                 LobbyIdle
             },
-            Pause(_) => menu_pause(mut ui, model, width, height),
+            Pause => menu_pause(mut ui, model, width, height),
         }
     }
     menu_end(mut ui)

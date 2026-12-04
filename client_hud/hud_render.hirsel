@@ -49,6 +49,14 @@ pub type HudRenderer {
     // Player UI scale (1.0 = 100 %) and team palette, from the settings screen.
     ui_scale: f32,
     palette: TeamPalette,
+    // HUD settings: crosshair shape (`CROSSHAIR_*`) and colour index, minimap, FPS and ping.
+    crosshair: u8,
+    crosshair_colour: u8,
+    show_minimap: bool,
+    show_fps: bool,
+    show_ping: bool,
+    // Smoothed frame interval for the FPS readout; 0 until the host reports one.
+    frame_ns: f32,
     // Geometry of the last frame.
     layout: HudLayout,
 }
@@ -83,8 +91,43 @@ pub fn new_hud_renderer() -> HudRenderer {
         face: take face,
         ui_scale: 1.0f32,
         palette: StandardTeams,
+        crosshair: CROSSHAIR_LINES,
+        crosshair_colour: 0u8,
+        show_minimap: true,
+        show_fps: false,
+        show_ping: false,
+        frame_ns: 0.0f32,
         layout: layout,
     )
+}
+
+pub const CROSSHAIR_LINES: u8 = 0u8
+
+pub const CROSSHAIR_DOT: u8 = 1u8
+
+pub const CROSSHAIR_BOTH: u8 = 2u8
+
+/// Folds one host frame interval into the FPS readout (exponential average, 1/8 per frame).
+pub fn note_frame_interval(mut r: HudRenderer, ns: u64) noalloc {
+    if ns == 0u64 {
+        return
+    }
+    let sample: f32 = float.from_int(order.min(ns, 1000000000u64))
+    r.frame_ns = if float.le(r.frame_ns, 0.0f32) {
+        sample
+    } else {
+        r.frame_ns + (sample - r.frame_ns) * 0.125f32
+    }
+}
+
+/// Crosshair colours offered by the HUD settings, in their order there.
+pub fn crosshair_colour(i: u8) -> ui_im.Color noalloc {
+    match i {
+        1u8 => col_ochre(),
+        2u8 => col_green_tint(),
+        3u8 => col_signal_red(),
+        _ => col_paper(),
+    }
 }
 
 fn clamp01(v: f32) -> f32 noalloc {
@@ -344,16 +387,23 @@ pub fn render_hud_frame(mut r: HudRenderer, vm: client_core.HudViewModel,
     let l = r.layout
     let pal = r.palette
     ui_im.begin_frame(mut r.ctx, vw, vh, r.input)
-    draw_minimap(mut r.ctx, mut r.text, mut r.minimap_shapes, mut r.minimap_markers, r.face, pal, l,
-        vm, map)
+    if r.show_minimap {
+        draw_minimap(mut r.ctx, mut r.text, mut r.minimap_shapes, mut r.minimap_markers, r.face,
+            pal, l, vm, map)
+    }
     draw_conquest_strip(mut r.ctx, mut r.text, r.face, pal, l, vm)
     draw_compass(mut r.ctx, mut r.text, r.face, pal, l, vm)
     draw_killfeed(mut r.ctx, mut r.text, r.face, pal, l, vm)
-    draw_reticle(mut r.ctx, r.face, l, vm, vw, vh)
+    draw_reticle(mut r.ctx, r.face, l, vm, vw, vh, r.crosshair,
+        crosshair_colour(r.crosshair_colour))
     draw_status_panel(mut r.ctx, mut r.text, r.face, l, vm)
     draw_weapon_panel(mut r.ctx, mut r.text, r.face, l, vm)
     if r.show_telemetry {
         draw_net_strip(mut r.ctx, mut r.text, r.face, l, vm)
+    }
+    if r.show_fps || r.show_ping {
+        draw_perf_chip(mut r.ctx, mut r.text, r.face, l, vm, r.show_fps, r.show_ping, r.frame_ns,
+            r.show_telemetry)
     }
     if vm.scoreboard_open {
         draw_scoreboard(mut r.ctx, mut r.text, r.face, pal, l, vm, vw, vh)
@@ -619,17 +669,31 @@ fn draw_compass(
 // Paper strokes with an ink keyline; alpha follows `1 - ads_blend`, so the reticle is gone at full
 // ADS (SPEC-DESKTOP-FEEL: no crosshair while aiming down sights).
 fn draw_reticle(mut ctx: ui_im.UiContext, face: Typeface, l: HudLayout,
-    vm: client_core.HudViewModel, vw: f32, vh: f32) {
+    vm: client_core.HudViewModel, vw: f32, vh: f32, shape: u8, stroke: ui_im.Color) {
     let u = l.u
     let c = reticle_center(vw, vh)
     let spread = reticle_spread_px(vm, vh)
     let vis = 1.0f32 - clamp01(vm.ads_blend)
     let thick = std.float.max_f32(2.0f32, px(2.0f32 * u))
     if vm.life_state == game_rules.LIFE_ALIVE && float.gt(vis, 0.004f32) {
-        ui_im.hud.crosshair(mut ctx, c, ui_im.hud.CrosshairConfig(gap: px(4.0f32 * u),
-            length: px(9.0f32 * u), thickness: thick, spread_px: px(spread), dot_size: 0.0f32,
-            outline_px: 1.0f32, color: ui_im.color_scale_alpha(col_paper(), vis),
-            outline_color: ui_im.color_scale_alpha(col_ink(), vis)))
+        let fill = ui_im.color_scale_alpha(stroke, vis)
+        let keyline = ui_im.color_scale_alpha(col_ink(), vis)
+        let dot = if shape == CROSSHAIR_LINES {
+            0.0f32
+        } else {
+            std.float.max_f32(3.0f32, px(4.0f32 * u))
+        }
+        if shape == CROSSHAIR_DOT {
+            // ui_im.hud.crosshair would still key-line its four zero-length arms.
+            let d = ui_im.rect(px(c.x - dot * 0.5f32), px(c.y - dot * 0.5f32), dot, dot)
+            ui_im.draw.rect_filled(mut ctx,
+                ui_im.rect(d.x - 1.0f32, d.y - 1.0f32, d.w + 2.0f32, d.h + 2.0f32), keyline)
+            ui_im.draw.rect_filled(mut ctx, d, fill)
+        } else {
+            ui_im.hud.crosshair(mut ctx, c, ui_im.hud.CrosshairConfig(gap: px(4.0f32 * u),
+                length: px(9.0f32 * u), thickness: thick, spread_px: px(spread), dot_size: dot,
+                outline_px: 1.0f32, color: fill, outline_color: keyline))
+        }
     }
     // Hit marker: paper X on a hit, signal red on a kill, ochre on a headshot.
     let hm = vm.hit_marker
@@ -1040,6 +1104,61 @@ fn draw_killfeed(
         let _ = draw_text(mut ctx, face, small, t, pen, base, ALIGN_LEFT, target_c)
     }
     ui_im.layout.pop_clip(mut ctx)
+}
+
+// --- FPS / ping chip --------------------------------------------------------------------------
+// Bottom centre, content-sized; sits above the net strip when that is open.
+fn draw_perf_chip(mut ctx: ui_im.UiContext, mut t: Bytes, face: Typeface, l: HudLayout,
+    vm: client_core.HudViewModel, fps: bool, ping: bool, frame_ns: f32, above_net: bool) {
+    let u = l.u
+    let st = ts_small(u)
+    let pad = sp(u, 12.0f32)
+    let gap = sp(u, 4.0f32)
+    let sep = sp(u, 16.0f32)
+    let figure = str_width(face, st, "0000")
+    let mut w = pad * 2.0f32
+    if fps {
+        w = w + str_width(face, st, "FPS") + gap + figure
+    }
+    if ping {
+        if fps {
+            w = w + sep
+        }
+        w = w + str_width(face, st, "Ping") + gap + figure + str_width(face, st, " ms")
+    }
+    w = px(w)
+    let h = l.net.h
+    let y = if above_net {
+        l.net.y - sp(u, 8.0f32) - h
+    } else {
+        l.net.y
+    }
+    let s = ui_im.rect(px(l.net.x + (l.net.w - w) * 0.5f32), y, w, h)
+    ui_im.draw.rect_filled(mut ctx, s, col_plate())
+    let base = baseline_in(s.y, s.h, st)
+    let mut pen = s.x + pad
+    if fps {
+        pen += draw_str(mut ctx, face, st, "FPS", pen, base, ALIGN_LEFT, col_paper_muted()) + gap
+        let rate = if float.gt(frame_ns, 0.0f32) {
+            round_u64(1000000000.0f32 / frame_ns)
+        } else {
+            0u64
+        }
+        pen += draw_u64(mut ctx, mut t, face, st, rate, pen, base, ALIGN_LEFT, col_paper())
+        if ping {
+            pen += sep
+        }
+    }
+    if ping {
+        pen += draw_str(mut ctx, face, st, "Ping", pen, base, ALIGN_LEFT, col_paper_muted()) + gap
+        let rtt = if vm.net.synced {
+            round_u64(vm.net.rtt_ms)
+        } else {
+            0u64
+        }
+        pen += draw_u64(mut ctx, mut t, face, st, rtt, pen, base, ALIGN_LEFT, col_paper())
+        let _ = draw_str(mut ctx, face, st, " ms", pen, base, ALIGN_LEFT, col_paper_muted())
+    }
 }
 
 // --- Net telemetry strip ----------------------------------------------------------------------

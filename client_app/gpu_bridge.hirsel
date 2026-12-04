@@ -87,6 +87,17 @@ type Gpu {
     frame_in_flight: bool,
     eye_delta_m: f32,
     uploaded_pages: u64,
+    display: GpuDisplay,
+}
+
+/// Presenter state the Video settings drive, and the measured interval between frame ends.
+type GpuDisplay: cross {
+    vsync: bool,
+    borderless: bool,
+    frame_cap_hz: u16,
+    next_frame_ns: u64,
+    last_frame_ns: u64,
+    frame_interval_ns: u64,
 }
 
 fn new_texture(mut ctx: gfx.Context, width: u32, height: u32, format: u32, usage: u32,
@@ -351,7 +362,9 @@ fn new_gpu(grant: Foreign[gfx.Gfx], width: u32, height: u32, headless: bool, cap
         roof: take roof, sign_masks: take sign_masks, clouds: take clouds, ui: take ui,
         encoder: client_render.new_frame_encoder(ids), scene: take scene, latch: take latch,
         uploads: list.with_capacity(client_render.PAGE_BYTES), frame_in_flight: false,
-        eye_delta_m: 0.0f32, uploaded_pages: 0u64))
+        eye_delta_m: 0.0f32, uploaded_pages: 0u64, display: GpuDisplay(vsync: false,
+        borderless: false, frame_cap_hz: 0u16, next_frame_ns: 0u64, last_frame_ns: 0u64,
+        frame_interval_ns: 0u64)))
 }
 
 // World uploads and the single Metal slot need all readers to retire before a CPU write.
@@ -520,7 +533,7 @@ fn upload_frame(mut gpu: Gpu, hud: ui_im.DrawList) -> Result[(), gfx.GfxError] w
     gfx.frame_encode(mut gpu.ctx, gpu.encoder.cmd_buf)
 }
 
-fn gpu_submit(mut gpu: Gpu, _clk: Clock, yaw: f32, pitch: f32, pos: math3d.Vec3, _begin_ns: u64) ->
+fn gpu_submit(mut gpu: Gpu, clk: Clock, yaw: f32, pitch: f32, pos: math3d.Vec3, _begin_ns: u64) ->
     Result[(), gfx.GfxError] waits {
     let computed = bound bytes 0 {
         let eye = math3d.vec3.new(pos.x, pos.y + gpu.eye_delta_m, pos.z)
@@ -534,6 +547,53 @@ fn gpu_submit(mut gpu: Gpu, _clk: Clock, yaw: f32, pitch: f32, pos: math3d.Vec3,
     }
     gfx.frame_latch_and_submit(mut gpu.ctx, gpu.frames[gpu.frame_slot].camera, 0u64, gpu.latch)?
     gpu.frame_in_flight = true
+    pace_frame_cap(mut gpu.display, clk)
+    Ok(())
+}
+
+/// Holds the frame loop to the player's frame cap after a submit and records the frame interval.
+/// A frame that ran late restarts the cadence from now rather than bunching frames to catch up.
+fn pace_frame_cap(mut d: GpuDisplay, clk: Clock) waits {
+    let mut t = host.mono_ns(clk)
+    if d.frame_cap_hz != 0u16 {
+        let period = NS_PER_SECOND / (int.widen(d.frame_cap_hz) : u64)
+        if d.next_frame_ns > t {
+            std.clock.sleep_ns(clk, d.next_frame_ns - t)
+            t = host.mono_ns(clk)
+        }
+        d.next_frame_ns = if d.next_frame_ns + period > t {
+            d.next_frame_ns + period
+        } else {
+            t + period
+        }
+    }
+    if d.last_frame_ns != 0u64 {
+        d.frame_interval_ns = t - d.last_frame_ns
+    }
+    d.last_frame_ns = t
+}
+
+/// Applies the Video tab: VSync picks FIFO presentation over the default paced low-latency mode,
+/// borderless asks the window system for a fullscreen window, and the cap feeds `pace_frame_cap`.
+fn apply_display_settings(mut gpu: Gpu, s: DesktopSettings) -> Result[(), String] waits {
+    gpu.display.frame_cap_hz = s.frame_cap_hz
+    if s.vsync != gpu.display.vsync {
+        let mode = if s.vsync {
+            gfx.PRESENT_FIFO_VSYNC
+        } else {
+            gfx.PRESENT_LOW_LATENCY_PACED
+        }
+        if let Error(_) = gfx.set_present_mode(mut gpu.ctx, mode) {
+            return Error("VSync could not be changed on this display.")
+        }
+        gpu.display.vsync = s.vsync
+    }
+    if s.borderless != gpu.display.borderless {
+        if let Error(_) = gfx.set_fullscreen(mut gpu.ctx, s.borderless) {
+            return Error("The window system refused the display mode.")
+        }
+        gpu.display.borderless = s.borderless
+    }
     Ok(())
 }
 

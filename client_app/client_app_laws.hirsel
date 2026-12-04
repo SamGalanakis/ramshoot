@@ -146,6 +146,10 @@ fn law_headless_live_udp_solo_60_frames(graphics: Foreign[gfx.Gfx], playback: Fo
         }
         input.scoreboard = frame >= 24u64 && frame < 32u64
         input.telemetry = frame >= 32u64
+        if frame == 30u64 {
+            require(edit_desktop_settings(mut input.settings, SetHipFov(110.0f32)),
+                "hip FOV refused")?
+        }
         advance_presented_match(mut game, mut gpu, clk, input_command(input))?
         if frame == 0u64 {
             let p = game.session.predictor.current.capsule.position
@@ -154,6 +158,14 @@ fn law_headless_live_udp_solo_60_frames(graphics: Foreign[gfx.Gfx], playback: Fo
         let begin_ns = host.mono_ns(clk)
         require(gfx_result(gpu_begin(mut gpu))?, "headless frame did not begin")?
         let cam = camera_for(mut game, input, gpu, frame * 16666667u64)
+        // The Video tab's field of view is the hip projection's vertical FOV from the next frame.
+        let hip_fov = if frame < 30u64 {
+            90.0f32
+        } else {
+            110.0f32
+        }
+        require(float.lt(float.abs(cam.fov_y_deg - hip_fov), 0.001f32),
+            "the field-of-view setting must set the camera projection")?
         tick_audio_bridge(mut audio, mut game.session, cam, MatchMusic, default_mixer_volumes(),
             begin_ns, 600u64)?
         render_game_hud(mut hud, mut game.session, input, gpu)?
@@ -966,6 +978,24 @@ fn law_desktop_latches_taps_and_accepts_both_crouch_keys() -> Result[(), String]
     assert(input_command(input).buttons & netcode.types.BTN_CROUCH != 0u16)
     input_key(mut input, 29u32, false)
     assert(input_command(input).buttons & netcode.types.BTN_CROUCH == 0u16)
+    // Toggle modes: a fresh press flips the action and a release leaves it; either crouch key
+    // counts as a press; the ADS button toggles the same way.
+    input.settings.crouch_toggle = true
+    input.settings.ads_toggle = true
+    input_key(mut input, 46u32, true)
+    input_key(mut input, 46u32, false)
+    assert(input_command(input).buttons & netcode.types.BTN_CROUCH != 0u16)
+    input_key(mut input, 29u32, true)
+    assert(input_command(input).buttons & netcode.types.BTN_CROUCH == 0u16)
+    input_key(mut input, 29u32, false)
+    assert(input_command(input).buttons & netcode.types.BTN_CROUCH == 0u16)
+    input_mouse_button(mut input, 0u32, 273u32, true)
+    input_mouse_button(mut input, 0u32, 273u32, false)
+    assert(input_command(input).buttons & netcode.types.BTN_ADS != 0u16)
+    input_mouse_button(mut input, 0u32, 273u32, true)
+    assert(input_command(input).buttons & netcode.types.BTN_ADS == 0u16)
+    input_mouse_button(mut input, 0u32, 273u32, false)
+    input.settings = default_desktop_settings()
     input_key(mut input, 57u32, true)
     input_key(mut input, 57u32, false)
     input_key(mut input, 19u32, true)
@@ -995,6 +1025,19 @@ fn law_desktop_config_restores_angular_gain_and_replaces_bad_record(config: Dir,
     require(edit_desktop_settings(mut settings, SetAdsRatio(1.5f32)), "ADS ratio rejected")?
     require(edit_desktop_settings(mut settings, SetHipFov(105.0f32)), "hip FOV rejected")?
     require(edit_desktop_settings(mut settings, SetInvertY(true)), "inversion rejected")?
+    // One non-default value per tab, so a field the record drops or misplaces shows on reload.
+    require(edit_desktop_settings(mut settings, SetSprintToggle(true)), "sprint toggle rejected")?
+    require(edit_desktop_settings(mut settings, SetFrameCap(144u16)), "frame cap rejected")?
+    require(edit_desktop_settings(mut settings,
+        SetVolumes(MixerVolumes(master: 80u8, sfx: 70u8, music: 25u8, voice: 90u8))),
+        "volumes rejected")?
+    require(edit_desktop_settings(mut settings, SetInterfaceScale(1.5f32)), "scale rejected")?
+    require(edit_desktop_settings(mut settings, SetCrosshairColour(3u8)), "colour rejected")?
+    require(edit_desktop_settings(mut settings, SetMinimap(false)), "minimap rejected")?
+    require(edit_desktop_settings(mut settings, SetColourSafe(true)), "palette rejected")?
+    require(!edit_desktop_settings(mut settings, SetFrameCap(75u16)), "an unoffered cap accepted")?
+    require(!edit_desktop_settings(mut settings, SetCrosshair(3u8)),
+        "an unknown crosshair accepted")?
     require(!edit_desktop_settings(mut settings, SetAdsRatio(float.from_bits32(0x7fc00000u32))),
         "NaN ADS ratio accepted")?
     let mut saver = start_desktop_settings_saver(tasks, config)
@@ -1005,7 +1048,15 @@ fn law_desktop_config_restores_angular_gain_and_replaces_bad_record(config: Dir,
     let (loaded, notice) = load_desktop_settings(config)
     require(notice == "" && float.eq(loaded.sensitivity_deg_per_count, 0.5f32) && float.eq(
         loaded.ads_ratio, 1.5f32) && float.eq(loaded.hip_fov_y_deg, 105.0f32) && loaded.invert_y,
-        "the config must restore all four values")?
+        "the config must restore the control values")?
+    require(loaded.sprint_toggle && !loaded.crouch_toggle && loaded.frame_cap_hz == 144u16 &&
+        loaded.volumes.music == 25u8 && loaded.volumes.voice == 90u8 && float.eq(
+        loaded.interface_scale, 1.5f32) && loaded.crosshair_colour == 3u8 && !loaded.minimap &&
+        loaded.colour_safe, "the config must restore every tab's values")?
+    let mut reset = loaded
+    require(edit_desktop_settings(mut reset, ResetTab(AudioTab)), "audio reset refused")?
+    require(reset.volumes.music == default_mixer_volumes().music && reset.frame_cap_hz == 144u16 &&
+        reset.colour_safe, "resetting one tab must leave the others")?
     let optics = client_core.desktop_optic(game_rules.WPN_SNIPER_RIFLE, 1.0f32,
         loaded.hip_fov_y_deg, loaded.ads_ratio)
     require(float.gt(optics.fov_y_deg, 38.0f32) && float.lt(optics.fov_y_deg, 39.0f32),
@@ -1016,7 +1067,14 @@ fn law_desktop_config_restores_angular_gain_and_replaces_bad_record(config: Dir,
     input_mouse(mut input, 655360i64, 655360i64)
     require(input.yaw == 365i64 && input.pitch == 731i64,
         "scoped sensitivity and inversion must take effect on both axes")?
-    if let Error(_) = std.file.replace(config, SETTINGS_FILE, string.as_bytes("bad version")) {
+    // A version-1 record (magic, three f32 values, invert byte) is refused, not migrated.
+    let mut v1: Bytes = list.with_capacity(17u64)
+    list.put_word_le(mut v1, 0x01535352u32)
+    list.put_word_le(mut v1, float.to_bits32(0.5f32))
+    list.put_word_le(mut v1, float.to_bits32(1.5f32))
+    list.put_word_le(mut v1, float.to_bits32(105.0f32))
+    list.push(mut v1, 1u8)
+    if let Error(_) = std.file.replace(config, SETTINGS_FILE, v1) {
         return Error("could not install unsupported settings fixture")
     }
     let (defaults, unsupported) = load_desktop_settings(config)

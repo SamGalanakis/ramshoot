@@ -35,6 +35,7 @@ type InputState {
     taps: u16,
     crouch_keys: u16,
     sprint_keys: u16,
+    ads_down: bool,
     weapon_slot: u8,
     yaw: i64,
     pitch: i64,
@@ -51,10 +52,10 @@ type InputState {
 
 fn new_input() -> InputState {
     InputState(movement: 0u16, buttons: 0u16, taps: 0u16, crouch_keys: 0u16, sprint_keys: 0u16,
-        weapon_slot: game_rules.SLOT_PRIMARY, yaw: 0i64, pitch: 0i64, yaw_remainder: 0.0f64,
-        pitch_remainder: 0.0f64, settings: default_desktop_settings(), optic_gain: 1.0f32,
-        scoreboard: false, telemetry: false, telemetry_down: false, closed: false,
-        fires: empty_native_fire_queue())
+        ads_down: false, weapon_slot: game_rules.SLOT_PRIMARY, yaw: 0i64, pitch: 0i64,
+        yaw_remainder: 0.0f64, pitch_remainder: 0.0f64, settings: default_desktop_settings(),
+        optic_gain: 1.0f32, scoreboard: false, telemetry: false, telemetry_down: false,
+        closed: false, fires: empty_native_fire_queue())
 }
 
 fn set_bit(bits: u16, mask: u16, down: bool) -> u16 noalloc {
@@ -72,9 +73,30 @@ fn input_button(mut input: InputState, bit: u16, down: bool) noalloc {
     input.buttons = set_bit(input.buttons, bit, down)
 }
 
+/// A held action follows its keys; a toggled one flips on each fresh press and ignores releases.
+fn hold_or_toggle(buttons: u16, button: u16, held: bool, pressed: bool, toggle: bool) ->
+    u16 noalloc {
+    if !toggle {
+        set_bit(buttons, button, held)
+    } else if pressed {
+        buttons ^ button
+    } else {
+        buttons
+    }
+}
+
 fn input_crouch(mut input: InputState, bit: u16, down: bool) noalloc {
+    let pressed = down && input.crouch_keys & bit == 0u16
     input.crouch_keys = set_bit(input.crouch_keys, bit, down)
-    input.buttons = set_bit(input.buttons, netcode.types.BTN_CROUCH, input.crouch_keys != 0u16)
+    input.buttons = hold_or_toggle(input.buttons, netcode.types.BTN_CROUCH, input.crouch_keys !=
+        0u16, pressed, input.settings.crouch_toggle)
+}
+
+fn input_sprint(mut input: InputState, bit: u16, down: bool) noalloc {
+    let pressed = down && input.sprint_keys & bit == 0u16
+    input.sprint_keys = set_bit(input.sprint_keys, bit, down)
+    input.buttons = hold_or_toggle(input.buttons, netcode.types.BTN_SPRINT, input.sprint_keys !=
+        0u16, pressed, input.settings.sprint_toggle)
 }
 
 fn input_key(mut input: InputState, key: u32, down: bool) noalloc {
@@ -95,14 +117,10 @@ fn input_key(mut input: InputState, key: u32, down: bool) noalloc {
             input_button(mut input, netcode.types.BTN_JUMP, down)
         },
         42u32 => {
-            input.sprint_keys = set_bit(input.sprint_keys, 1u16, down)
-            input.buttons = set_bit(input.buttons, netcode.types.BTN_SPRINT, input.sprint_keys !=
-                0u16)
+            input_sprint(mut input, 1u16, down)
         },
         54u32 => {
-            input.sprint_keys = set_bit(input.sprint_keys, 2u16, down)
-            input.buttons = set_bit(input.buttons, netcode.types.BTN_SPRINT, input.sprint_keys !=
-                0u16)
+            input_sprint(mut input, 2u16, down)
         },
         29u32 => {
             input_crouch(mut input, 1u16, down)
@@ -232,7 +250,10 @@ fn input_mouse_button(mut input: InputState, backend: u32, code: u32, down: bool
     } else {
         273u32
     }) {
-        input.buttons = set_bit(input.buttons, netcode.types.BTN_ADS, down)
+        let pressed = down && !input.ads_down
+        input.ads_down = down
+        input.buttons = hold_or_toggle(input.buttons, netcode.types.BTN_ADS, down, pressed,
+            input.settings.ads_toggle)
     }
 }
 
@@ -243,6 +264,7 @@ fn reset_game_buttons(mut input: InputState) noalloc {
     input.fires = empty_native_fire_queue()
     input.crouch_keys = 0u16
     input.sprint_keys = 0u16
+    input.ads_down = false
     input.yaw_remainder = 0.0f64
     input.pitch_remainder = 0.0f64
     input.scoreboard = false
