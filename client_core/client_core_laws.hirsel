@@ -1121,7 +1121,7 @@ const TURRET_TOL: f32 = 0.0124f32
 
 fn render_at(buf: netcode.predict.RemoteInterpBuffer, tick: f64) -> Result[VehicleRender, String] {
     let d: f64 = float.from_int(buf.interp_delay_q8)
-    match interp_render_vehicle(0u8, buf, tick + d / 256.0) {
+    match interp_render_vehicle(0u8, buf, tick + d / 256.0, unbounded_body_window()) {
         Some(v) => Ok(v),
         None => Error("a ring with samples must render"),
     }
@@ -1204,11 +1204,12 @@ fn rig_fixture_height(step: bool, z: f32) -> f32 {
 
 // Every wheel of a hull at `centre`/`yaw` stands on the fixture: its drawn contact surface is
 // within 2 cm of the fixture surface under it, and its drawn hub one drawn radius above.
-fn require_rig_on_fixture(mut rig: VehicleRig, grid: voxel.World, step: bool, kind: u8, wheels: u8,
-    centre_y: f32, yaw: f32, what: String) -> Result[(), String] {
+fn require_rig_on_fixture(mut rig: VehicleRig, grid: voxel.World, history: TerrainHistory,
+    revision: u32, step: bool, kind: u8, wheels: u8, centre_y: f32, yaw: f32, what: String) ->
+    Result[(), String] {
     let pos = math3d.Vec3(x: 20.0f32, y: centre_y, z: 20.0f32)
     let rot = math3d.quat.from_rotation_y(yaw)
-    let pose = pose_vehicle_rig(mut rig, grid, kind, pos, rot)
+    let pose = pose_vehicle_rig(mut rig, grid, history, revision, kind, pos, rot)
     require(pose.wheel_count == wheels, clone(what))?
     let drawn_rot = catalog_rotation(rot)
     let up = math3d.quat.rotate_vec3(rot, math3d.Vec3(x: 0.0f32, y: 1.0f32, z: 0.0f32))
@@ -1233,15 +1234,20 @@ fn require_rig_on_fixture(mut rig: VehicleRig, grid: voxel.World, step: bool, ki
 @test
 fn law_vehicle_rig_contacts_sit_on_supports() -> Result[(), String] {
     let mut rig = new_vehicle_rig()
+    let none = new_terrain_history()
     let pad = rig_fixture(false)
-    require_rig_on_fixture(mut rig, pad, false, 0u8, 4u8, 5.628f32, 0.0f32, "jeep on pad")?
-    require_rig_on_fixture(mut rig, pad, false, 1u8, 8u8, 5.686f32, 0.0f32, "tank on pad")?
+    require_rig_on_fixture(mut rig, pad, none, 0u32, false, 0u8, 4u8, 5.628f32, 0.0f32,
+        "jeep on pad")?
+    require_rig_on_fixture(mut rig, pad, none, 0u32, false, 1u8, 8u8, 5.686f32, 0.0f32,
+        "tank on pad")?
     let step = rig_fixture(true)
-    require_rig_on_fixture(mut rig, step, true, 0u8, 4u8, 5.628f32, 0.3f32, "jeep on step")?
-    require_rig_on_fixture(mut rig, step, true, 1u8, 8u8, 5.686f32, 0.3f32, "tank on step")?
+    require_rig_on_fixture(mut rig, step, none, 0u32, true, 0u8, 4u8, 5.628f32, 0.3f32,
+        "jeep on step")?
+    require_rig_on_fixture(mut rig, step, none, 0u32, true, 1u8, 8u8, 5.686f32, 0.3f32,
+        "tank on step")?
     let air = math3d.Vec3(x: 20.0f32, y: 12.0f32, z: 20.0f32)
-    let jeep = pose_vehicle_rig(mut rig, pad, 0u8, air, math3d.quat.identity())
-    let tank = pose_vehicle_rig(mut rig, pad, 1u8, air, math3d.quat.identity())
+    let jeep = pose_vehicle_rig(mut rig, pad, none, 0u32, 0u8, air, math3d.quat.identity())
+    let tank = pose_vehicle_rig(mut rig, pad, none, 0u32, 1u8, air, math3d.quat.identity())
     for i in 0u64 .. 8u64 {
         if i < 4u64 {
             let j = jeep.wheels[i]
@@ -1252,6 +1258,101 @@ fn law_vehicle_rig_contacts_sit_on_supports() -> Result[(), String] {
         require(!t.grounded && !float.gt(float.abs(t.travel_m - 0.8f32), 0.0001f32),
             "lifted tank wheel must hang at full droop")?
     }
-    require(pose_vehicle_rig(mut rig, pad, 2u8, air, math3d.quat.identity()).wheel_count == 0u8,
-        "a helicopter has no wheels")
+    require(pose_vehicle_rig(mut rig, pad, none, 0u32, 2u8, air,
+        math3d.quat.identity()).wheel_count == 0u8, "a helicopter has no wheels")
+}
+
+fn remote_list() -> List[netcode.predict.RemoteInterpBuffer] {
+    let mut remotes: List[netcode.predict.RemoteInterpBuffer] = list.new()
+    list.fill(mut remotes, 326u64, netcode.predict.empty_remote_interp_buffer())
+    remotes
+}
+
+fn body_sample(x_m: f32, generation: u16) -> netcode.types.NetEntityState {
+    let mut s = vehicle_sample(0u32, 0u8, x_m, 0.0f32, 0.0f32)
+    s.vehicle_seat = generation
+    s
+}
+
+// The view at render time `render_t` (server ticks) for the rings' shared delay.
+fn view_at(remotes: List[netcode.predict.RemoteInterpBuffer], lt: BodyLifetimes, render_t: f64) ->
+    InterpView {
+    let mut iv = new_interp_view()
+    let d: f64 = float.from_int(remotes[254].interp_delay_q8)
+    interp_render_all(mut iv, remotes, lt, render_t + d / 256.0, 0xFFFFu16)
+    iv
+}
+
+// Law: no drawn pose bridges two lifetimes of a slot, and a delayed body stands on its terrain.
+// - Vehicle slot 2 is reused at tick 30 (generation 1 -> 2). A late packet of the old body (tick
+//   26) arrives after the reuse. At render time 28 nothing is drawn (bridging the late packet to
+//   the new body's first sample at 30 would draw a body 12 m -> 100 m); between the new body's
+//   samples at 30 (x 100) and 34 (x 104) the pose is x 102 at 32. After the slot empties at
+//   tick 40 the body holds its last sample until render time reaches 40, then is gone.
+// - Rubble slot 5, first seen holding generation 8 with a generation 7 record still in its ring:
+//   the old record never draws.
+// - A jeep sampled at a tick whose snapshot reported terrain revision 0 stands on the pad top
+//   (4.0 m) even after the client applied 45 chip commands that cleared that layer under it; at
+//   the current revision the same pose has no support in reach.
+@test
+fn law_body_lifetimes_and_terrain_revision() -> Result[(), String] {
+    let mut remotes = remote_list()
+    let mut lt = new_body_lifetimes()
+    let gens: Inline[u8, 8] = [0u8, 0u8, 1u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    netcode.predict.push_remote_sample(mut remotes[256], 10u32, body_sample(0.0f32, 0u16), false)
+    netcode.predict.push_remote_sample(mut remotes[256], 14u32, body_sample(4.0f32, 0u16), false)
+    body_lifetimes_observe(mut lt, mut remotes, 14u32, 4u8, gens, 0u64)
+    require(view_at(remotes, lt, 12.0).vehicles[2].active, "a live body draws")?
+    netcode.predict.push_remote_sample(mut remotes[256], 30u32, body_sample(100.0f32, 0u16), false)
+    let reused: Inline[u8, 8] = [0u8, 0u8, 2u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    body_lifetimes_observe(mut lt, mut remotes, 30u32, 4u8, reused, 0u64)
+    netcode.predict.push_remote_sample(mut remotes[256], 26u32, body_sample(12.0f32, 0u16), false)
+    require(!view_at(remotes, lt, 28.0).vehicles[2].active,
+        "nothing draws before the new body's first sample")?
+    netcode.predict.push_remote_sample(mut remotes[256], 34u32, body_sample(104.0f32, 0u16), false)
+    let mid = view_at(remotes, lt, 32.0).vehicles[2]
+    require(mid.active && !float.gt(float.abs(mid.x - 102.0f32), POS_TOL),
+        "the reused slot's pose bridged the old body")?
+    body_lifetimes_observe(mut lt, mut remotes, 40u32, 0u8, reused, 0u64)
+    let held = view_at(remotes, lt, 38.0).vehicles[2]
+    require(held.active && !float.gt(float.abs(held.x - 104.0f32), POS_TOL),
+        "a body holds its last live sample until its retirement")?
+    require(!view_at(remotes, lt, 40.0).vehicles[2].active, "a retired body must not draw")?
+    let eid = server.SERVER_RUBBLE_ENTITY_BASE + 5u64
+    netcode.predict.push_remote_sample(mut remotes[eid], 50u32, body_sample(1.0f32, 7u16), false)
+    netcode.predict.push_remote_sample(mut remotes[eid], 92u32, body_sample(9.0f32, 8u16), false)
+    body_lifetimes_observe(mut lt, mut remotes, 92u32, 0u8, reused, 32u64)
+    require(view_at(remotes, lt, 70.0).rubble_count == 0u8,
+        "an older generation's rubble record drew")?
+    let cube = view_at(remotes, lt, 93.0).rubble[5]
+    require(cube.live && !float.gt(float.abs(cube.x - 9.0f32), POS_TOL),
+        "the current rubble generation must draw")?
+    // Terrain revision: 45 single-cell chips clear the pad's top layer under the jeep.
+    let mut grid = rig_fixture(false)
+    let mut history = new_terrain_history()
+    let mut seq = 0u16
+    for vx in 38i16 ..= 42i16 {
+        for vz in 36i16 ..= 44i16 {
+            let cmd = voxel.make_voxel_set_cmd(vx, 7i16, vz, 0u8, seq)
+            terrain_history_stage(mut history, grid, cmd)
+            let _ = voxel.apply_carve_cmd(mut grid, cmd)
+            terrain_history_commit(mut history, grid)
+            seq += 1u16
+        }
+    }
+    require(history.revision == 45u32, "each Ch 1 command is one revision")?
+    terrain_history_note_snapshot(mut history, 100u32, 0u32)
+    terrain_history_note_snapshot(mut history, 130u32, 45u32)
+    require(terrain_revision_at(history, 115u32) == 0u32 && terrain_revision_at(history, 90u32) ==
+        0u32 && terrain_revision_at(history, 131u32) == 45u32,
+        "a sample tick maps to its snapshot's revision")?
+    let mut rig = new_vehicle_rig()
+    require_rig_on_fixture(mut rig, grid, history, terrain_revision_at(history, 115u32), false, 0u8,
+        4u8, 5.628f32, 0.0f32, "jeep sampled before the chips stands on the old pad top")?
+    let now = pose_vehicle_rig(mut rig, grid, history, 45u32, 0u8,
+        math3d.Vec3(x: 20.0f32, y: 5.628f32, z: 20.0f32), math3d.quat.identity())
+    for i in 0u64 .. 4u64 {
+        require(!now.wheels[i].grounded, "at the current revision the chipped layer is gone")?
+    }
+    Ok(())
 }

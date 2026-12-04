@@ -57,6 +57,8 @@ pub type VehicleRender {
     max_hp: u16,
     seats: u8,
     occupied_mask: u8,
+    // Server tick of the older bracket sample; selects the terrain revision the rig stands on.
+    sample_tick: u32,
     // Drawn wheel and track supports; filled by `pose_view_vehicle_rigs`.
     rig: VehicleRigPose,
 }
@@ -104,7 +106,7 @@ pub fn empty_vehicle_render() -> VehicleRender noalloc {
         team: game_rules.TEAM_NONE_U8, x: 0.0f32, y: 0.0f32, z: 0.0f32,
         rotation: math3d.quat.identity(), turret_yaw_rad: 0.0f32, turret_pitch_rad: 0.0f32,
         rotor_angle_rad: 0.0f32, hp: 0u16, max_hp: 0u16, seats: 0u8, occupied_mask: 0u8,
-        rig: empty_rig_pose())
+        sample_tick: 0u32, rig: empty_rig_pose())
 }
 
 pub fn empty_rubble_render() -> RubbleRender noalloc {
@@ -184,11 +186,84 @@ pub type PoseBracket {
 // `newest_sample` used arrival order (`predict.hirsel:539`, `:505`).
 pub fn remote_bracket(buf: netcode.predict.RemoteInterpBuffer, server_est_tick: f64) -> Option[
     PoseBracket] noalloc {
+    bracket_within(buf, server_est_tick, unbounded_body_window(), false, false)
+}
+
+// A replicated body's current lifetime as the snapshots' live masks and generations report it.
+// - Samples outside `[first_tick, end_tick)` belong to another lifetime and never bracket.
+// - `generation` is the slot's generation; rubble records carry it in `vehicle_seat`.
+pub type BodyWindow {
+    known: bool,
+    live: bool,
+    generation: u16,
+    first_tick: u32,
+    end_tick: u32,
+}
+
+pub const TICK_NEVER: u32 = 0xFFFF_FFFFu32
+
+pub fn unbounded_body_window() -> BodyWindow noalloc {
+    BodyWindow(known: false, live: true, generation: 0u16, first_tick: 0u32, end_tick: TICK_NEVER)
+}
+
+// Folds one newest snapshot's report for a slot (live bit and generation at `server_tick`).
+// - A generation change or a dead-to-live edge starts a lifetime at `server_tick`: a sample
+//   older than the report that reveals the new body cannot be told from the old body's.
+// - A live-to-dead edge ends the lifetime at `server_tick`.
+pub fn body_window_observe(mut w: BodyWindow, server_tick: u32, live: bool,
+    generation: u16) noalloc {
+    if !w.known {
+        w = BodyWindow(known: true, live: live, generation: generation, first_tick: 0u32,
+            end_tick: if live {
+            TICK_NEVER
+        } else {
+            server_tick
+        })
+        return
+    }
+    if live && (generation != w.generation || !w.live) {
+        w = BodyWindow(known: true, live: true, generation: generation, first_tick: server_tick,
+            end_tick: TICK_NEVER)
+    } else if !live && w.live {
+        w.live = false
+        w.end_tick = server_tick
+    }
+}
+
+// Drops every sample of `buf` from another lifetime than `w`.
+pub fn body_window_prune(mut buf: netcode.predict.RemoteInterpBuffer, w: BodyWindow,
+    match_generation: bool) noalloc {
+    let n: u64 = int.widen(buf.count)
+    for i in 0u64 .. n {
+        if buf.valid[i] && !in_window(buf.ticks[i], buf.states[i], w, match_generation) {
+            buf.valid[i] = false
+        }
+    }
+}
+
+fn in_window(t: u32, st: netcode.types.NetEntityState, w: BodyWindow, match_generation: bool) ->
+    bool noalloc {
+    t >= w.first_tick && t < w.end_tick && (!match_generation || st.vehicle_seat == w.generation)
+}
+
+// Brackets a body's samples of its current lifetime. A body is drawn only from a sample of that
+// lifetime at or before render time, and not once render time reaches its retirement.
+pub fn remote_body_bracket(buf: netcode.predict.RemoteInterpBuffer, server_est_tick: f64,
+    w: BodyWindow, match_generation: bool) -> Option[PoseBracket] noalloc {
+    bracket_within(buf, server_est_tick, w, match_generation, true)
+}
+
+fn bracket_within(buf: netcode.predict.RemoteInterpBuffer, server_est_tick: f64, w: BodyWindow,
+    match_generation: bool, require_lo: bool) -> Option[PoseBracket] noalloc {
     if buf.count == 0u8 {
         return None
     }
     let d_q8: f64 = float.from_int(buf.interp_delay_q8)
     let render_t = float.max(0.0, server_est_tick - d_q8 / 256.0)
+    let end_f: f64 = float.from_int(w.end_tick)
+    if w.end_tick != TICK_NEVER && float.ge(render_t, end_f) {
+        return None
+    }
     let n: u64 = int.widen(buf.count)
     let mut has_lo = false
     let mut lo_i: u64 = 0u64
@@ -197,7 +272,7 @@ pub fn remote_bracket(buf: netcode.predict.RemoteInterpBuffer, server_est_tick: 
     let mut hi_i: u64 = 0u64
     let mut hi_t: u32 = 0u32
     for i in 0u64 .. n {
-        if !buf.valid[i] {
+        if !buf.valid[i] || !in_window(buf.ticks[i], buf.states[i], w, match_generation) {
             continue
         }
         let t = buf.ticks[i]
@@ -213,7 +288,7 @@ pub fn remote_bracket(buf: netcode.predict.RemoteInterpBuffer, server_est_tick: 
             hi_i = i
         }
     }
-    if !has_lo && !has_hi {
+    if !has_lo && (!has_hi || require_lo) {
         return None
     }
     let floor_t = float.floor(render_t)
@@ -398,17 +473,81 @@ pub fn vehicle_render_from_bracket(slot: u8, b: PoseBracket) -> VehicleRender no
         max_hp: server.vehicle_max_hp(kind),
         seats: server.vehicle_seats(kind),
         occupied_mask: occupied,
+        sample_tick: b.lo_tick,
         rig: empty_rig_pose(),
     )
 }
 
-// Renders one vehicle entity ring (slots `254..262`) at `server_est_tick`.
+// Renders one vehicle entity ring (slots `254..262`) at `server_est_tick` within lifetime `w`.
 pub fn interp_render_vehicle(slot: u8, buf: netcode.predict.RemoteInterpBuffer,
-    server_est_tick: f64) -> Option[VehicleRender] noalloc {
-    let Some(b) = remote_bracket(buf, server_est_tick) else {
+    server_est_tick: f64, w: BodyWindow) -> Option[VehicleRender] noalloc {
+    let Some(b) = remote_body_bracket(buf, server_est_tick, w, false) else {
         return None
     }
     Some(vehicle_render_from_bracket(slot, b))
+}
+
+// Every replicated body slot's current lifetime.
+pub type BodyLifetimes {
+    vehicles: Inline[BodyWindow, 8],
+    rubble: Inline[BodyWindow, 64],
+}
+
+pub fn new_body_lifetimes() -> BodyLifetimes noalloc {
+    BodyLifetimes(vehicles: [unbounded_body_window(); 8], rubble: [unbounded_body_window(); 64])
+}
+
+// The generation the newest sample of a rubble ring carries.
+fn newest_rubble_generation(buf: netcode.predict.RemoteInterpBuffer) -> Option[u16] noalloc {
+    let n: u64 = int.widen(buf.count)
+    let mut found = false
+    let mut best_t: u32 = 0u32
+    let mut generation: u16 = 0u16
+    for i in 0u64 .. n {
+        if buf.valid[i] && (!found || buf.ticks[i] > best_t) {
+            found = true
+            best_t = buf.ticks[i]
+            generation = buf.states[i].vehicle_seat
+        }
+    }
+    if found {
+        Some(generation)
+    } else {
+        None
+    }
+}
+
+// Folds the newest snapshot's world section (live masks and vehicle generations at `server_tick`)
+// into every slot's lifetime and drops each ring's samples from other lifetimes.
+pub fn body_lifetimes_observe(mut lt: BodyLifetimes, mut remotes: List[
+    netcode.predict.RemoteInterpBuffer], server_tick: u32, vehicle_live: u8,
+    vehicle_generation: Inline[u8, 8], rubble_live: u64) noalloc {
+    let total = list.len(remotes)
+    let vbase: u64 = int.widen(server.SERVER_VEHICLE_ENTITY_BASE)
+    for vi in 0u64 .. MAX_REPLICATED_VEHICLES {
+        let bit: u8 = 1u8 << int.truncate(vi)
+        body_window_observe(mut lt.vehicles[vi], server_tick, (vehicle_live & bit) != 0u8,
+            int.widen(vehicle_generation[vi]))
+        if vbase + vi < total {
+            body_window_prune(mut remotes[vbase + vi], lt.vehicles[vi], false)
+        }
+    }
+    for ri in 0u64 .. MAX_REPLICATED_RUBBLE {
+        let eid = server.SERVER_RUBBLE_ENTITY_BASE + ri
+        let live = ((rubble_live >> ri) & 1u64) != 0u64
+        let generation = if eid < total {
+            match newest_rubble_generation(remotes[eid]) {
+                Some(g) => g,
+                None => lt.rubble[ri].generation,
+            }
+        } else {
+            lt.rubble[ri].generation
+        }
+        body_window_observe(mut lt.rubble[ri], server_tick, live, generation)
+        if eid < total {
+            body_window_prune(mut remotes[eid], lt.rubble[ri], true)
+        }
+    }
 }
 
 // The whole rubble cube pose from one bracket.
@@ -424,7 +563,7 @@ pub fn rubble_render_from_bracket(b: PoseBracket) -> RubbleRender noalloc {
 
 // Rebuilds the compacted render view of soldiers (`0..254`) and replicated vehicles (`254..262`).
 pub fn interp_render_all(mut iv: InterpView, remotes: List[netcode.predict.RemoteInterpBuffer],
-    server_est_tick: f64, skip_id: u16) {
+    lifetimes: BodyLifetimes, server_est_tick: f64, skip_id: u16) {
     let total_remotes = list.len(remotes)
     let n = order.min(total_remotes, MAX_REMOTE_ENTITIES)
     let mut count: u64 = 0u64
@@ -449,8 +588,8 @@ pub fn interp_render_all(mut iv: InterpView, remotes: List[netcode.predict.Remot
     for vi in 0u64 .. MAX_REPLICATED_VEHICLES {
         let eid = vbase + vi
         if eid < total_remotes && remotes[eid].count > 0u8 {
-            if let Some(vr) = interp_render_vehicle(int.truncate(vi), remotes[eid],
-                server_est_tick) {
+            if let Some(vr) = interp_render_vehicle(int.truncate(vi), remotes[eid], server_est_tick,
+                lifetimes.vehicles[vi]) {
                 iv.vehicles[vi] = vr
                 vcount += 1u8
             } else {
@@ -468,7 +607,8 @@ pub fn interp_render_all(mut iv: InterpView, remotes: List[netcode.predict.Remot
         if eid >= total_remotes || remotes[eid].count == 0u8 {
             continue
         }
-        if let Some(b) = remote_bracket(remotes[eid], server_est_tick) {
+        if let Some(b) = remote_body_bracket(remotes[eid], server_est_tick, lifetimes.rubble[ri],
+            true) {
             iv.rubble[ri] = rubble_render_from_bracket(b)
             rubble_count += 1u8
         }
