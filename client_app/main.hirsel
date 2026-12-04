@@ -10,8 +10,6 @@ const HANDSHAKE_TIMEOUT_NS: u64 = 5000000000u64
 
 const SNAPSHOT_TIMEOUT_MS: u64 = 5000u64
 
-const EYE_SPEED_M_PER_S: f32 = 4.75f32
-
 const USAGE: String =
     "ramshoot-client [--solo | --connect HOST:PORT] [--headless] [--frames N] [--bots 0..253] [--null-audio]\nramshoot-client --headless --capture-hero DIR\n"
 
@@ -33,8 +31,7 @@ type Options {
 type Match {
     solo: Option[server.MatchServer],
     session: client_core.ClientSession,
-    eye_height_m: f32,
-    eye_updated_ns: Option[u64],
+    camera: DesktopCamera,
 }
 
 fn parse_endpoint(raw: String) -> Result[DirectEndpoint, String] {
@@ -227,8 +224,8 @@ fn open_match(network: Net, clk: Clock, rnd: Random, tasks: Tasks, options: Opti
                         return Error("could not populate the requested bots")
                     }
                 }
-                return Ok(Match(solo: take local, session: take session,
-                    eye_height_m: server.PLAYER_EYE_HEIGHT_M, eye_updated_ns: None))
+                return Ok(
+                    Match(solo: take local, session: take session, camera: new_desktop_camera()))
             },
             Rejected(_) => return Error("server rejected the client handshake"),
             _ => {},
@@ -251,7 +248,9 @@ fn advance_match(mut game: Match, clk: Clock, cmd: netcode.types.InputCmd) -> Re
     } else {
         0u64
     }
+    let before = camera_checkpoint(game.session)
     let _ = client_core.session_poll(mut game.session, clk, wait)?
+    camera_reconcile(mut game.camera, before, camera_checkpoint(game.session), host.mono_ns(clk))
     client_core.session_render(mut game.session, clk)
     Ok(())
 }
@@ -327,22 +326,13 @@ fn match_optic(game: Match, settings: DesktopSettings) -> client_core.DesktopOpt
 
 fn camera_for(mut game: Match, input: InputState, gpu: Gpu, now: u64) ->
     client_render.CameraParams noalloc {
-    let target = server.stance_eye_height_m(game.session.hud.vm.stance)
-    if let Some(previous) = game.eye_updated_ns {
-        let elapsed_s = (float.from_int(now - order.min(now, previous)) : f32) * 0.000000001f32
-        let max_step = EYE_SPEED_M_PER_S * elapsed_s
-        game.eye_height_m += std.float.clamp_f32(target - game.eye_height_m, -max_step, max_step)
-    } else {
-        game.eye_height_m = target
-    }
-    game.eye_updated_ns = Some(now)
+    let eye = camera_eye(mut game.camera, game.session, now)
     let (yaw, pitch) = camera_angles(input)
-    let me = game.session.predictor.current.capsule.position
     let w: f32 = float.from_int(gpu.targets.width)
     let h: f32 = float.from_int(gpu.targets.height)
-    client_render.CameraParams(pos_m: math3d.vec3.new(me.x, me.y + game.eye_height_m, me.z),
-        yaw_rad: yaw, pitch_rad: pitch, fov_y_deg: match_optic(game, input.settings).fov_y_deg,
-        aspect: w / h, z_near: 0.1f32, z_far: 256.0f32, cull_widen_rad: 0.20f32)
+    client_render.CameraParams(pos_m: eye, yaw_rad: yaw, pitch_rad: pitch,
+        fov_y_deg: match_optic(game, input.settings).fov_y_deg, aspect: w / h, z_near: 0.1f32,
+        z_far: 256.0f32, cull_widen_rad: 0.20f32)
 }
 
 fn seed_pages(mut pool: client_render.ChunkPagePool, map: conquest_map.GeneratedMap) -> Result[(),
@@ -750,8 +740,8 @@ fn poll_lobby_handshake(mut lobby: DesktopLobby, mut gpu: Gpu,
                     prepare_lobby_match(mut gpu, mut pool, session)?
                     lobby.next_tick = host.mono_ns(clk)
                     lobby_deploy_targets(mut lobby.flow.model, session.hud.vm, session.iv)
-                    lobby.game = Some(Match(solo: None, session: take session,
-                        eye_height_m: server.PLAYER_EYE_HEIGHT_M, eye_updated_ns: None))
+                    lobby.game = Some(
+                        Match(solo: None, session: take session, camera: new_desktop_camera()))
                     lobby_flow_connected(mut lobby.flow, choice)
                 },
                 Error(take message) => lobby_flow_connection_failed(mut lobby.flow, take message),

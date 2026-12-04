@@ -714,3 +714,35 @@ fn law_desktop_config_restores_angular_gain_and_replaces_bad_record(config: Dir)
     let (_, replaced_notice) = load_desktop_settings(config)
     require(replaced_notice == "", "explicit save must replace an unsupported record")
 }
+
+@test
+fn law_desktop_camera_reconciles_then_decays_and_snaps_on_deploy() -> Result[(), String] {
+    let mut camera = new_desktop_camera()
+    let before = CameraCheckpoint(seeded: true, feet: math3d.vec3.new(10.4f32, 3.0f32, 4.0f32),
+        deploy_seq: 7u8, life: game_rules.LIFE_ALIVE, vehicle_id: 0u16, seat_idx: 0u8,
+        reconciliations: 4u64, hard_resets: 0u64)
+    let mut after = before
+    after.feet.x = 10.0f32
+    after.reconciliations += 1u64
+    let now = 1000000000u64
+    camera_reconcile(mut camera, before, after, now)
+    let initial = camera_correction_at(camera, now)
+    let half = camera_correction_at(camera, now + 40000000u64)
+    let faded = camera_correction_at(camera, now + 200000000u64)
+    require(float.lt(float.abs(initial.x - 0.4f32), 0.00001f32) && float.lt(float.abs(half.x -
+        0.2f32), 0.00001f32) && float.lt(faded.x, 0.02f32),
+        "0.40 m correction must halve at 40 ms and fall below 2 cm by 200 ms")?
+    let map = conquest_map.generate_riverfront_map(MAP_SEED)
+    let eye = math3d.vec3.new(62.0f32, 2.0f32, 64.0f32)
+    let clipped = client_core.clip_presentation_eye(map.world, eye,
+        math3d.vec3.new(0.0f32, -3.0f32, 0.0f32))
+    require(float.gt(clipped.y, 0.0f32), "correction ray must stop before confirmed terrain")?
+    camera.eye_updated_ns = Some(now)
+    camera.eye_height_m = 0.55f32
+    let mut deployed = after
+    deployed.deploy_seq += 1u8
+    camera_reconcile(mut camera, after, deployed, now + 40000000u64)
+    let snapped = camera_correction_at(camera, now + 40000000u64)
+    require(float.eq(math3d.vec3.length(snapped), 0.0f32) && option.is_none(camera.eye_updated_ns),
+        "deploy must clear both correction and stance interpolation")
+}

@@ -1,0 +1,82 @@
+const EYE_SPEED_M_PER_S: f32 = 4.75f32
+
+const CAMERA_HALF_LIFE_NS: f32 = 40000000.0f32
+
+type DesktopCamera {
+    eye_height_m: f32,
+    eye_updated_ns: Option[u64],
+    correction: math3d.Vec3,
+    correction_ns: u64,
+}
+
+type CameraCheckpoint: cross {
+    seeded: bool,
+    feet: math3d.Vec3,
+    deploy_seq: u8,
+    life: u8,
+    vehicle_id: u16,
+    seat_idx: u8,
+    reconciliations: u64,
+    hard_resets: u64,
+}
+
+fn new_desktop_camera() -> DesktopCamera noalloc {
+    DesktopCamera(eye_height_m: server.PLAYER_EYE_HEIGHT_M, eye_updated_ns: None,
+        correction: math3d.vec3.zero(), correction_ns: 0u64)
+}
+
+fn camera_checkpoint(session: client_core.ClientSession) -> CameraCheckpoint noalloc {
+    let p = view session.predictor
+    let frame = view p.current
+    let pos = frame.capsule.position
+    CameraCheckpoint(seeded: p.seeded, feet: math3d.vec3.new(pos.x, pos.y, pos.z),
+        deploy_seq: session.deploy_seq, life: frame.life_state, vehicle_id: frame.vehicle_id,
+        seat_idx: frame.seat_idx, reconciliations: p.stats.snaps, hard_resets: p.stats.hard_resets)
+}
+
+fn camera_correction_at(camera: DesktopCamera, now: u64) -> math3d.Vec3 noalloc {
+    let elapsed: f32 = float.from_int(now - order.min(now, camera.correction_ns))
+    let weight = std.float.exp2_f32(-elapsed / CAMERA_HALF_LIFE_NS)
+    math3d.vec3.scale(camera.correction, weight)
+}
+
+fn camera_reconcile(mut camera: DesktopCamera, before: CameraCheckpoint, after: CameraCheckpoint,
+    now: u64) noalloc {
+    let gap = math3d.vec3.sub(before.feet, after.feet)
+    if !before.seeded || before.deploy_seq != after.deploy_seq || before.life != after.life ||
+        before.vehicle_id != after.vehicle_id || before.seat_idx != after.seat_idx ||
+        before.hard_resets != after.hard_resets {
+        camera = new_desktop_camera()
+        return
+    }
+    if before.reconciliations == after.reconciliations {
+        return
+    }
+    let correction = math3d.vec3.add(camera_correction_at(camera, now), gap)
+    if float.gt(math3d.vec3.length(gap), 1.0f32) || float.gt(math3d.vec3.length(correction),
+        1.0f32) {
+        camera = new_desktop_camera()
+        return
+    }
+    camera.correction = correction
+    camera.correction_ns = now
+}
+
+fn camera_eye(mut camera: DesktopCamera, session: client_core.ClientSession, now: u64) ->
+    math3d.Vec3 noalloc {
+    let target = server.stance_eye_height_m(session.hud.vm.stance)
+    if let Some(previous) = camera.eye_updated_ns {
+        let elapsed_s = (float.from_int(now - order.min(now, previous)) : f32) * 0.000000001f32
+        let max_step = EYE_SPEED_M_PER_S * elapsed_s
+        camera.eye_height_m += std.float.clamp_f32(target - camera.eye_height_m, -max_step,
+            max_step)
+    } else {
+        camera.eye_height_m = target
+    }
+    camera.eye_updated_ns = Some(now)
+    let position = session.predictor.current.capsule.position
+    let stance_eye = math3d.vec3.new(position.x, position.y + target, position.z)
+    let offset = camera_correction_at(camera, now)
+    let eye_offset = math3d.vec3.new(offset.x, offset.y + camera.eye_height_m - target, offset.z)
+    client_core.clip_presentation_eye(session.replica.map.world, stance_eye, eye_offset)
+}
