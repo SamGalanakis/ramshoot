@@ -569,8 +569,8 @@ fn law_blast_ducks_the_music_bus(audio: Foreign[miniaudio.Audio], opus: Foreign[
         }
     }
     let gain_db = 10.0 * std.float.log10(energy_ducked / energy_ref)
-    require(float.gt(energy_ref, 0.3) && float.gt(gain_db, -13.1) && float.lt(gain_db, -11.0),
-        "the blast must attenuate the audible music contribution by about 12 dB")?
+    require(float.gt(energy_ref, 0.07) && float.ge(gain_db, -10.0) && float.le(gain_db, -6.0),
+        "the blast must attenuate the audible music contribution by 6–10 dB")?
     require(float.gt(eng.hdr.top, HDR_FLOOR_DB), "the blast must lift the HDR window")?
     destroy_audio_engine(take control)
     destroy_audio_engine(take eng)
@@ -662,7 +662,7 @@ fn law_surface_and_weapon_signatures(audio: Foreign[miniaudio.Audio]) -> Result[
 }
 
 @test
-fn law_rsopus_real_stems_and_bar_crossfade(opus: Foreign[opus_native.Opus], assets: Dir) -> Result[
+fn law_rsopus_real_stems_and_loop_crossfade(opus: Foreign[opus_native.Opus], assets: Dir) -> Result[
     (), String] waits {
     let pack = match read_music_pack(assets) {
         Ok(take decoded) => take decoded,
@@ -680,24 +680,23 @@ fn law_rsopus_real_stems_and_bar_crossfade(opus: Foreign[opus_native.Opus], asse
     let mut bus = take opened
     let mut out = alloc_zero_bytes(STEREO_BLOCK_BYTES)
     let bar = bus.pack.bar_packets
-    for track in 0u64 .. 9u64 {
+    let sources: Inline[MusicSource, 9] = [Loop(MusicMenuWorks), Burst(ScoreDeploy), Burst(
+        ScoreCapture), Burst(ScoreOvertime), Burst(ScoreVictory), Burst(ScoreDefeat), Loop(
+        MusicChillLobby), Loop(MusicDeployOverview), Loop(MusicPostMatch)]
+    for source in sources {
         let lane = 1u64 - bus.active
-        let first = if is_stinger(track) {
-            1u64
-        } else {
-            bus.pack.tracks[track].loop_start
-        }
+        let (first, _) = music_span(bus.pack, source)
         bus.primed = 0u64
         let Ok(Ok(())) = (bound bytes 0 {
-            music_prime(mut bus, lane, track, first, 2u64)
+            music_prime(mut bus, lane, source, first, 2u64)
         }) else {
             return Error("Lyria packet pre-roll must allocate zero bytes")
         }
         let mut energy: f64 = 0.0
-        let samples = if is_stinger(track) {
+        let samples = if is_stinger(music_track(source)) {
             bar * 2u64
         } else {
-            bar * 8u64
+            bar * 4u64
         }
         for _ in 0u64 .. samples {
             let Ok(Ok(())) = (bound bytes 0 {
@@ -712,64 +711,43 @@ fn law_rsopus_real_stems_and_bar_crossfade(opus: Foreign[opus_native.Opus], asse
         let rms = std.float.sqrt(energy / total)
         if !float.gt(rms, 0.02) {
             let mut msg = "packed track RMS below 0.02 at track "
-            string.push_u64(mut msg, track)
+            string.push_u64(mut msg, music_track(source))
             string.push(mut msg, ": ")
             std.float.push_f64(mut msg, rms)
             return Error(take msg)
         }
     }
     bus.primed = 0u64
-    music_set_volume(mut bus, 0.50f32)
-    music_request(mut bus, MusicPatrolSkirmish)
-    let mut previous: Inline[f32, 2] = [0.0f32; 2]
-    let mut max_seam_delta: f64 = 0.0
-    let mut energy: f64 = 0.0
-    for block in 0u64 .. (bar * 2u64 + 1u64) {
-        if block == 50u64 {
-            music_request(mut bus, MusicContestedAssault)
-        }
+    music_set_background(mut bus, Some(MusicChillLobby))
+    for _ in 0u64 .. 50u64 {
         let Ok(Ok(())) = (bound bytes 0 {
             music_mix_block(mut bus, mut out)
         }) else {
-            return Error("decode and crossfade within the zero-byte bound")
-        }
-        if block == 50u64 {
-            require(bus.cursors[bus.active].track == 1u64 && bus.fade_frames == 0u64,
-                "a combat transition must wait for the next bar")?
-        }
-        if block == bar {
-            require(bus.fade_frames == bar * AUDIO_BLOCK_FRAMES && bus.cursors[1u64 -
-                bus.active].track == 2u64 && bus.primed == 2u64,
-                "assault must start at the corresponding bar with two Opus priming packets")?
-        }
-        if block >= bar {
-            let rms = stereo_rms(out, AUDIO_BLOCK_FRAMES)
-            energy += rms * rms
-            for ch in 0u64 .. 2u64 {
-                let first = read_f32_le(out, ch)
-                max_seam_delta = std.float.max(max_seam_delta, std.float.abs(float.widen(first -
-                    previous[ch])))
-            }
-        }
-        for ch in 0u64 .. 2u64 {
-            previous[ch] = read_f32_le(out, (AUDIO_BLOCK_FRAMES - 1u64) * 2u64 + ch)
+            return Error("menu decode must allocate zero bytes")
         }
     }
-    let blocks: f64 = float.from_int(bar + 1u64)
-    let fade_rms = std.float.sqrt(energy / blocks)
-    if !(bus.cursors[bus.active].track == 2u64 && bus.fade_frames == 0u64 && float.gt(fade_rms,
-        0.02) && float.lt(max_seam_delta, 0.08)) {
-        let mut msg = "bar-aligned crossfade RMS "
-        std.float.push_f64(mut msg, fade_rms)
-        string.push(mut msg, ", max seam delta ")
-        std.float.push_f64(mut msg, max_seam_delta)
-        return Error(take msg)
+    let old = bus.active
+    music_set_background(mut bus, Some(MusicDeployOverview))
+    for block in 0u64 .. 6u64 {
+        let Ok(Ok(())) = (bound bytes 0 {
+            music_mix_block(mut bus, mut out)
+        }) else {
+            return Error("menu crossfade must allocate zero bytes")
+        }
+        let expected = if block < 5u64 {
+            old
+        } else {
+            1u64 - old
+        }
+        require(bus.active == expected && bus.cursors[1u64 - old].source == Loop(
+            MusicDeployOverview) && bus.cursors[1u64 - old].next_packet == 104u64 + block,
+            "deploy must crossfade from the first bar, then own the loop")?
     }
     let active = bus.active
-    let track = bus.pack.tracks[2u64]
+    let track = bus.pack.tracks[7u64]
     bus.primed = 0u64
     let Ok(Ok(())) = (bound bytes 0 {
-        music_prime(mut bus, active, 2u64, track.loop_end - 1u64, 2u64)
+        music_prime(mut bus, active, Loop(MusicDeployOverview), track.loop_end - 1u64, 2u64)
     }) else {
         return Error("seek to the last block of a real stem")
     }
@@ -791,7 +769,274 @@ fn law_rsopus_real_stems_and_bar_crossfade(opus: Foreign[opus_native.Opus], asse
         }
     }
     require(bus.active != active && bus.cursors[bus.active].next_packet == track.loop_start + 2u64,
-        "the overlap must land at the first bar without shifting the packet grid")
+        "the overlap must land at the first bar without shifting the packet grid")?
+    music_set_background(mut bus, None)
+    music_queue_score(mut bus, ScoreOvertime)
+    for _ in 0u64 .. 360u64 {
+        let Ok(Ok(())) = (bound bytes 0 {
+            music_mix_block(mut bus, mut out)
+        }) else {
+            return Error("render a pending overtime excerpt")
+        }
+    }
+    let overtime_lane = bus.active
+    require(bus.cursors[overtime_lane].source == Burst(ScoreOvertime),
+        "overtime must still be playing six bars")?
+    music_queue_score(mut bus, ScoreDraw)
+    music_cancel_score(mut bus)
+    music_set_background(mut bus, Some(MusicPostMatch))
+    for block in 0u64 .. 103u64 {
+        let Ok(Ok(())) = (bound bytes 0 {
+            music_mix_block(mut bus, mut out)
+        }) else {
+            return Error("crossfade a result within the zero-byte bound")
+        }
+        require(bus.cursors[1u64 - overtime_lane].source == Burst(ScoreDraw) && bus.cursors[1u64 -
+            overtime_lane].next_packet == 516u64 + block,
+            "a result must start from its own phrase even when leaving the match")?
+        require(bus.active == (if block < 102u64 {
+            overtime_lane
+        } else {
+            1u64 - overtime_lane
+        }), "outgoing burst must receive a 2.06-second fade when the result interrupts it")?
+    }
+    Ok(())
+}
+
+// BS.1770 K weighting at 48 kHz. We report ungated interval loudness and
+// three-second short-term loudness, both from the actual output PCM.
+type LoudnessFilter: cross {
+    x1: f64,
+    x2: f64,
+    y1: f64,
+    y2: f64,
+}
+
+type LoudnessMeter: cross {
+    shelf: Inline[LoudnessFilter, 2],
+    highpass: Inline[LoudnessFilter, 2],
+    energy: f64,
+    frames: u64,
+}
+
+fn new_loudness_meter() -> LoudnessMeter noalloc {
+    let zero = LoudnessFilter(x1: 0.0, x2: 0.0, y1: 0.0, y2: 0.0)
+    LoudnessMeter(shelf: [zero; 2], highpass: [zero; 2], energy: 0.0, frames: 0u64)
+}
+
+fn loudness_filter(mut filter: LoudnessFilter, x: f64, b: Inline[f64, 3], a: Inline[f64, 2]) ->
+    f64 noalloc {
+    let y = b[0u64] * x + b[1u64] * filter.x1 + b[2u64] * filter.x2 - a[0u64] * filter.y1 -
+        a[1u64] * filter.y2
+    filter.x2 = filter.x1
+    filter.x1 = x
+    filter.y2 = filter.y1
+    filter.y1 = y
+    y
+}
+
+fn measure_loudness(mut meter: LoudnessMeter, pcm: Bytes, subtract: Bytes) {
+    for frame in 0u64 .. AUDIO_BLOCK_FRAMES {
+        for ch in 0u64 .. 2u64 {
+            let at = frame * 2u64 + ch
+            let x = float.widen(read_f32_le(pcm, at) - read_f32_le(subtract, at))
+            let shelf = loudness_filter(mut meter.shelf[ch], x, [1.53512485958697,
+                -2.69169618940638, 1.19839281085285], [-1.69065929318241, 0.73248077421585])
+            let y = loudness_filter(mut meter.highpass[ch], shelf, [1.0, -2.0, 1.0], [
+                -1.99004745483398, 0.99007225036621])
+            meter.energy += y * y
+        }
+    }
+    meter.frames += AUDIO_BLOCK_FRAMES
+}
+
+fn meter_lufs(meter: LoudnessMeter) -> f64 noalloc {
+    -0.691 + 10.0 * std.float.log10(meter.energy / (float.from_int(meter.frames) : f64))
+}
+
+fn report_lufs(out: Stdout, label: String, value: f64) waits {
+    let mut line = string.from(label)
+    std.float.push_f64(mut line, value)
+    string.push(mut line, " LUFS\n")
+    let _ = stdout.write(out, line)
+}
+
+@test
+fn law_round_score_tape(audio: Foreign[miniaudio.Audio], opus: Foreign[opus_native.Opus],
+    assets: Dir, report: Stdout) -> Result[(), String] waits {
+    let Ok(take loaded) = read_music_pack(assets) else {
+        return Error("open the shipped music pack")
+    }
+    let mut pack = take loaded
+    // Corrupt a packet three seconds into the post-match loop, after all five bursts.
+    let packet = pack.tracks[8u64].first + pack.tracks[8u64].loop_start + 150u64
+    let at = pack.blob + music_u32(pack.data, RSOP_INDEX_START + packet * 8u64)
+    pack.data[at] = 255u8
+    pack.data[at + 1u64] = 255u8
+    let Ok(take bus) = create_music_bus(opus, take pack) else {
+        return Error("open the music bus")
+    }
+    let Ok(take opened) = create_audio_engine(audio, true) else {
+        return Error("open the offline mixer")
+    }
+    let Ok(take reference) = create_audio_engine(audio, true) else {
+        return Error("open the effects-only mixer")
+    }
+    let mut eng = take opened
+    let mut fx = take reference
+    engine_install_music(mut eng, take bus)
+    let world = voxel.world_new()
+    let mats = conquest_map.conquest_material_table()
+    let shot = law_cue(Gunshot(AssaultRifle), math3d.vec3.zero(), true, 0.65f32)
+    let silence = alloc_zero_bytes(STEREO_BLOCK_BYTES)
+    let mut mixed = alloc_zero_bytes(STEREO_BLOCK_BYTES)
+    let mut fx_only = alloc_zero_bytes(STEREO_BLOCK_BYTES)
+    let mut score = new_round_score()
+    let mut clock = client_core.new_server_clock_estimate(120u32)
+    clock.valid = true
+    let mut bursts = new_loudness_meter()
+    let mut gun_music = [new_loudness_meter(); 2]
+    let mut gun_sfx = [new_loudness_meter(); 2]
+    let mut diagnostics = 0u64
+    // 20 ms blocks. Four bars at 116 BPM take 412 packets and six take 618.
+    // The stinger takes 300 packets. Play 60+ seconds of silence after deploy.
+    for block in 0u64 .. 9500u64 {
+        let expected: Option[ScoreCue] = match block {
+            0u64 => Some(ScoreDeploy),
+            3500u64 => Some(ScoreCapture),
+            6050u64 | 8300u64 => Some(ScoreOvertime),
+            9000u64 => Some(ScoreDefeat),
+            _ => None,
+        }
+        let objective: Option[ScoreCue] = match block {
+            3500u64 | 6050u64 => Some(ScoreCapture),
+            4250u64 => Some(ScoreLoss),
+            _ => None,
+        }
+        let ours = if block >= 9000u64 {
+            0i32
+        } else if block >= 8300u64 {
+            100i32
+        } else {
+            350i32
+        }
+        clock.newest_tick = game_rules.DEFAULT_ROUND_TICKS - 25320u32 + (int.narrow(block * 12u64 /
+            5u64) : u32)
+        let seconds = round_score_seconds(clock, 120u32)
+        // The defeat arrives after the UI has already selected Deploy.
+        let cue = round_score_update(mut score, block * 20000000u64, block < 9000u64, block ==
+            0u64 || block == 8300u64, objective, seconds, ours, 450i32)
+        require(cue == expected,
+            "the round must merge events and honor cooldown and result priority")?
+        if let Some(selected) = cue {
+            engine_queue_score(mut eng, selected)
+        }
+        engine_set_music_background(mut eng, if score.finished {
+            Some(MusicPostMatch)
+        } else {
+            None
+        })
+        let gun_window = if block >= 3650u64 && block < 3800u64 {
+            Some(0u64)
+        } else if block >= 6250u64 && block < 6400u64 {
+            Some(1u64)
+        } else {
+            None
+        }
+        if block % 5u64 == 0u64 && (gun_window != None || block >= 9445u64) {
+            let Ok(_) = engine_queue_cue(mut eng, world, mats, shot) else {
+                return Error("queue the fixed gunfire tape")
+            }
+            let Ok(_) = engine_queue_cue(mut fx, world, mats, shot) else {
+                return Error("queue the reference gunfire tape")
+            }
+        }
+        let Ok(Ok(_)) = (bound bytes 0 {
+            engine_mix_block(mut eng, silence, silence, mut mixed)
+        }) else {
+            return Error("the round tape must render without allocating")
+        }
+        let Ok(_) = engine_mix_block(mut fx, silence, silence, mut fx_only) else {
+            return Error("render the reference gunfire tape")
+        }
+        let active = block < 412u64 || (block >= 3500u64 && block < 3912u64) || (block >= 6050u64 &&
+            block < 6668u64) || (block >= 8300u64 && block < 8918u64) || (block >= 9000u64 &&
+            block < 9300u64)
+        if active {
+            require(float.gt(stereo_rms(eng.bus_music, AUDIO_BLOCK_FRAMES), 0.0),
+                "the selected excerpt must play through its last scheduled block")?
+            measure_loudness(mut bursts, mixed, fx_only)
+        } else if block < 9000u64 {
+            require(float.eq(stereo_rms(eng.bus_music, AUDIO_BLOCK_FRAMES), 0.0),
+                "the in-match music bus must be silent between bursts")?
+        }
+        if block == 3799u64 || block == 6399u64 {
+            let duck_db = 20.0 * std.float.log10(eng.hdr.music_gain)
+            require(float.ge(duck_db, -10.0) && float.le(duck_db, -6.0),
+                "nearby gunfire must duck burst music by 6–10 dB")?
+        }
+        if let Some(window) = gun_window {
+            measure_loudness(mut gun_music[window], mixed, fx_only)
+            measure_loudness(mut gun_sfx[window], fx_only, silence)
+        }
+        if engine_take_music_failure(mut eng) {
+            diagnostics += 1u64
+            require(block == 9450u64, "the diagnostic must occur at the damaged packet")?
+        }
+        if block >= 9450u64 {
+            require(float.eq(stereo_rms(eng.bus_music, AUDIO_BLOCK_FRAMES), 0.0) && float.gt(
+                stereo_rms(mixed, AUDIO_BLOCK_FRAMES), 0.0001),
+                "a late damaged packet must silence music while the gunfire keeps rendering")?
+        } else if block == 9350u64 {
+            require(float.gt(stereo_rms(eng.bus_music, AUDIO_BLOCK_FRAMES), 0.0),
+                "the post-match loop must play after the defeat stinger")?
+        }
+    }
+    require(diagnostics == 1u64, "one decode failure must produce one diagnostic")?
+    report_lufs(report, "Bursts ", meter_lufs(bursts))
+    let _ = stdout.write(report, "Between bursts -inf LUFS (exact silence)\n")
+    for window in 0u64 .. 2u64 {
+        let music = meter_lufs(gun_music[window])
+        let sfx = meter_lufs(gun_sfx[window])
+        report_lufs(report, "Gunfire window music ", music)
+        report_lufs(report, "Gunfire window SFX ", sfx)
+        require(float.le(music, sfx - 6.0), "gunfire must sit at least 6 dB above burst music")?
+    }
+    destroy_audio_engine(take fx)
+    destroy_audio_engine(take eng)
+    Ok(())
+}
+
+@test
+fn law_round_score_results_once_per_round() -> Result[(), String] {
+    for hz in [60u32, 120u32] {
+        let threshold = game_rules.DEFAULT_ROUND_TICKS - 90u32 * hz
+        let mut clock = client_core.new_server_clock_estimate(hz)
+        clock.newest_tick = threshold - 1u32
+        clock.valid = true
+        require(round_score_seconds(clock, hz) == 91u64, "a partial second rounds up")?
+        clock.newest_tick = threshold
+        require(round_score_seconds(clock, hz) == 90u64, "the final clock cue uses match ticks")?
+        clock.newest_tick = game_rules.DEFAULT_ROUND_TICKS
+        require(round_score_seconds(clock, hz) == 0u64, "the countdown ends at the match deadline")?
+    }
+    let finals: Inline[(i32, i32, ScoreCue), 5] = [
+        (3i32, 0i32, ScoreVictory),
+        (0i32, 3i32, ScoreDefeat),
+        (0i32, 0i32, ScoreDraw),
+        (12i32, 7i32, ScoreVictory),
+        (12i32, 12i32, ScoreDraw),
+    ]
+    for (ours, theirs, result) in finals {
+        let mut score = new_round_score()
+        require(round_score_update(mut score, 0u64, true, true, None, 91u64, 101i32, 101i32) ==
+            Some(ScoreDeploy), "a new round must admit its first deploy")?
+        require(round_score_update(mut score, 1u64, false, false, Some(ScoreLoss), 0u64, ours,
+            theirs) == Some(result), "the local result must override a deploy screen and cooldown")?
+        require(round_score_update(mut score, 50000000000u64, true, true, Some(ScoreCapture), 0u64,
+            ours, theirs) == None, "a finished round must emit its result only once")?
+    }
+    Ok(())
 }
 
 @test

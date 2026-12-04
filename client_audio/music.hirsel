@@ -8,14 +8,86 @@ const HALF_PI: f64 = 1.5707963267948966
 
 pub type MusicState: key + send + cross =
     MusicMenuWorks
-    | MusicPatrolSkirmish
-    | MusicContestedAssault
-    | MusicOvertimeLast100
-    | MusicStingerVictory
-    | MusicStingerDefeat
     | MusicChillLobby
     | MusicDeployOverview
     | MusicPostMatch
+
+pub type ScoreCue: key + send + cross =
+    ScoreDeploy
+    | ScoreCapture
+    | ScoreLoss
+    | ScoreOvertime
+    | ScoreVictory
+    | ScoreDefeat
+    | ScoreDraw
+
+pub type RoundScore: cross {
+    next_burst_ns: u64,
+    final_clock: bool,
+    final_tickets: bool,
+    finished: bool,
+}
+
+pub fn new_round_score() -> RoundScore noalloc {
+    RoundScore(next_burst_ns: 0u64, final_clock: false, final_tickets: false, finished: false)
+}
+
+/// Conquest starts its countdown at server tick zero, with no warmup.
+pub fn round_score_seconds(clock: client_core.ServerClockEstimate, tick_hz: u32) -> u64 noalloc {
+    let duration: u64 = int.widen(game_rules.DEFAULT_ROUND_TICKS)
+    let hz: u64 = int.widen(tick_hz)
+    let elapsed: u64 = if clock.valid {
+        int.widen(clock.newest_tick)
+    } else {
+        0u64
+    }
+    let remaining = duration - order.min(duration, elapsed)
+    (remaining + hz - 1u64) / hz
+}
+
+/// Called once per round observation, after collecting all of its objective events.
+pub fn round_score_update(mut score: RoundScore, now: u64, playing: bool, spawned: bool,
+    objective: Option[ScoreCue], seconds_left: u64, ours: i32, theirs: i32) -> Option[
+    ScoreCue] noalloc {
+    if score.finished {
+        return None
+    }
+    if seconds_left == 0u64 || ours <= 0i32 || theirs <= 0i32 {
+        score.finished = true
+        return Some(if ours > theirs {
+            ScoreVictory
+        } else if ours < theirs {
+            ScoreDefeat
+        } else {
+            ScoreDraw
+        })
+    }
+    if !playing {
+        return None
+    }
+    let final_clock = seconds_left <= 90u64 && !score.final_clock
+    let final_tickets = order.min(ours, theirs) <= 100i32 && !score.final_tickets
+    score.final_clock = score.final_clock || final_clock
+    score.final_tickets = score.final_tickets || final_tickets
+    if now < score.next_burst_ns {
+        return None
+    }
+    let cue = if final_clock || final_tickets {
+        Some(ScoreOvertime)
+    } else if let Some(_) = objective {
+        objective
+    } else if spawned {
+        Some(ScoreDeploy)
+    } else {
+        None
+    }
+    if let Some(_) = cue {
+        score.next_burst_ns = now + 45000000000u64
+    }
+    cue
+}
+
+type MusicSource: key + cross = Silent | Loop(MusicState) | Burst(ScoreCue)
 
 pub type MusicError: send =
     InvalidMusicPack
@@ -38,7 +110,7 @@ pub opaque type MusicPack {
 }
 
 type MusicCursor: cross {
-    track: u64,
+    source: MusicSource,
     next_packet: u64,
 }
 
@@ -48,11 +120,12 @@ pub opaque type MusicBus {
     pcm: List[Bytes],
     cursors: Inline[MusicCursor, 2],
     active: u64,
-    desired: u64,
+    background: MusicSource,
+    pending: Option[ScoreCue],
+    cancel_burst: bool,
     fade_pos: u64,
     fade_frames: u64,
     primed: u64,
-    active_blocks: u64,
     volume: f32,
     volume_smoothed: f32,
 }
@@ -115,12 +188,12 @@ pub fn parse_music_pack(take data: Bytes) -> Result[MusicPack, MusicError] {
             return Error(InvalidMusicPack)
         }
         if !is_stinger(i) {
-            if flags != 1u64 || start < bar || start % bar != 0u64 || end <= start || end % bar !=
-                0u64 || end + bar > count || (i > 0u64 && end - start != tracks[0u64].loop_end -
-                tracks[0u64].loop_start) {
+            if flags != 1u64 || start < bar || start % bar != 0u64 || end <= start || end - start <
+                8u64 * bar || end % bar != 0u64 || end + bar > count || (i > 0u64 && end - start !=
+                tracks[0u64].loop_end - tracks[0u64].loop_start) {
                 return Error(InvalidMusicPack)
             }
-        } else if flags != 0u64 || start != 0u64 || end != 0u64 {
+        } else if flags != 0u64 || start != 0u64 || end != 0u64 || count < 301u64 {
             return Error(InvalidMusicPack)
         }
         tracks[i] = MusicTrack(first: first, count: count, loop_start: start, loop_end: end)
@@ -149,21 +222,36 @@ fn is_stinger(track: u64) -> bool noalloc {
     track == 4u64 || track == 5u64
 }
 
-fn is_menu_music(track: u64) -> bool noalloc {
-    track == 0u64 || track >= 6u64
+fn music_track(source: MusicSource) -> u64 noalloc {
+    match source {
+        Loop(MusicMenuWorks) | Silent => 0u64,
+        Burst(ScoreDeploy) | Burst(ScoreLoss) => 1u64,
+        Burst(ScoreCapture) => 2u64,
+        Burst(ScoreOvertime) => 3u64,
+        Burst(ScoreVictory) => 4u64,
+        Burst(ScoreDefeat) => 5u64,
+        Loop(MusicChillLobby) => 6u64,
+        Loop(MusicDeployOverview) => 7u64,
+        Loop(MusicPostMatch) | Burst(ScoreDraw) => 8u64,
+    }
 }
 
-fn music_track(state: MusicState) -> u64 noalloc {
-    match state {
-        MusicMenuWorks => 0u64,
-        MusicPatrolSkirmish => 1u64,
-        MusicContestedAssault => 2u64,
-        MusicOvertimeLast100 => 3u64,
-        MusicStingerVictory => 4u64,
-        MusicStingerDefeat => 5u64,
-        MusicChillLobby => 6u64,
-        MusicDeployOverview => 7u64,
-        MusicPostMatch => 8u64,
+fn music_span(pack: MusicPack, source: MusicSource) -> (u64, u64) noalloc {
+    let track = pack.tracks[music_track(source)]
+    let bar = pack.bar_packets
+    match source {
+        Silent => (0u64, 0u64),
+        Loop(_) => (track.loop_start, track.loop_end),
+        Burst(ScoreVictory) | Burst(ScoreDefeat) => (1u64, 301u64),
+        Burst(cue) => {
+            let (offset, bars) = match cue {
+                ScoreLoss | ScoreDraw => (4u64, 4u64),
+                ScoreOvertime => (0u64, 6u64),
+                _ => (0u64, 4u64),
+            }
+            let start = track.loop_start + offset * bar
+            (start, start + bars * bar)
+        },
     }
 }
 
@@ -171,7 +259,6 @@ pub fn create_music_bus(opus: Foreign[opus_native.Opus], take pack: MusicPack) -
     MusicError] {
     let mut decoders: List[opus_native.Decoder] = list.with_capacity(2u64)
     let mut pcm: List[Bytes] = list.with_capacity(2u64)
-    let start = pack.tracks[0u64].loop_start
     for _ in 0u64 .. 2u64 {
         let decoder = match opus_native.decoder(opus, Stereo) {
             Ok(take handle) => take handle,
@@ -180,50 +267,52 @@ pub fn create_music_bus(opus: Foreign[opus_native.Opus], take pack: MusicPack) -
         list.push(mut decoders, take decoder)
         list.push(mut pcm, alloc_zero_bytes(STEREO_BLOCK_BYTES))
     }
-    let mut bus = MusicBus(pack: take pack, decoders: take decoders, pcm: take pcm,
-        cursors: [MusicCursor(track: 0u64, next_packet: start - 2u64); 2], active: 0u64,
-        desired: 0u64, fade_pos: 0u64, fade_frames: 0u64, primed: 0u64, active_blocks: 0u64,
-        volume: 0.65f32, volume_smoothed: 0.0f32)
-    music_decode_next(mut bus, 0u64)?
-    music_decode_next(mut bus, 0u64)?
-    Ok(take bus)
+    Ok(MusicBus(pack: take pack, decoders: take decoders, pcm: take pcm,
+        cursors: [MusicCursor(source: Silent, next_packet: 0u64); 2], active: 0u64,
+        background: Loop(MusicMenuWorks), pending: None, cancel_burst: false, fade_pos: 0u64,
+        fade_frames: 0u64, primed: 0u64, volume: 0.65f32, volume_smoothed: 0.0f32))
 }
 
-pub fn music_request(mut bus: MusicBus, state: MusicState) {
-    bus.desired = music_track(state)
+fn music_set_background(mut bus: MusicBus, state: Option[MusicState]) {
+    bus.background = match state {
+        Some(loop_state) => Loop(loop_state),
+        None => Silent,
+    }
+}
+
+fn music_queue_score(mut bus: MusicBus, cue: ScoreCue) {
+    bus.pending = Some(cue)
+}
+
+fn score_is_result(cue: ScoreCue) -> bool noalloc {
+    match cue {
+        ScoreVictory | ScoreDefeat | ScoreDraw => true,
+        _ => false,
+    }
+}
+
+fn music_cancel_score(mut bus: MusicBus) {
+    if let Some(cue) = bus.pending {
+        if !score_is_result(cue) {
+            bus.pending = None
+        }
+    }
+    bus.cancel_burst = true
 }
 
 pub fn music_set_volume(mut bus: MusicBus, gain: f32) {
     bus.volume = std.float.clamp_f32(gain, 0.0f32, 1.0f32)
 }
 
-/// Selects a match state using local ticket orientation and the current heat estimate.
-pub fn music_update_match(mut bus: MusicBus, playing: bool, our_tickets: u64, their_tickets: u64,
-    seconds_left: u64, contested: bool, combat_heat: f32) {
-    if !playing {
-        if !is_menu_music(bus.desired) {
-            music_request(mut bus, MusicMenuWorks)
-        }
-    } else if their_tickets == 0u64 || our_tickets == 0u64 {
-        music_request(mut bus, if our_tickets == 0u64 {
-            MusicStingerDefeat
-        } else {
-            MusicStingerVictory
-        })
-    } else if bus.desired == 3u64 || bus.cursors[bus.active].track == 3u64 || our_tickets <=
-        100u64 || their_tickets <= 100u64 || seconds_left <= 90u64 {
-        music_request(mut bus, MusicOvertimeLast100)
-    } else if contested || float.ge(combat_heat, 0.45f32) {
-        music_request(mut bus, MusicContestedAssault)
-    } else {
-        music_request(mut bus, MusicPatrolSkirmish)
-    }
-}
-
 fn music_decode_next(mut bus: MusicBus, lane: u64) -> Result[(), MusicError] {
     let cursor = bus.cursors[lane]
-    let track = bus.pack.tracks[cursor.track]
-    if cursor.next_packet >= track.count {
+    let track = bus.pack.tracks[music_track(cursor.source)]
+    let (_, source_end) = music_span(bus.pack, cursor.source)
+    let stop = match cursor.source {
+        Loop(_) => track.count,
+        _ => source_end,
+    }
+    if cursor.next_packet >= stop {
         clear_pcm_bytes(mut bus.pcm[lane])
         return Ok(())
     }
@@ -242,56 +331,78 @@ fn music_decode_next(mut bus: MusicBus, lane: u64) -> Result[(), MusicError] {
     Ok(())
 }
 
-fn music_fade_plan(bus: MusicBus, ahead: u64) -> (u64, u64, u64) {
+fn music_fade_plan(bus: MusicBus, ahead: u64) -> (MusicSource, u64, u64) {
     let cursor = bus.cursors[bus.active]
-    let track = bus.pack.tracks[cursor.track]
-    let requested = bus.desired
+    let (start, end) = music_span(bus.pack, cursor.source)
     let edge = cursor.next_packet + ahead
-    if is_stinger(requested) && requested != cursor.track {
-        return (requested, 1u64, 6u64)
-    }
-    if is_stinger(cursor.track) {
-        if !is_stinger(requested) && (requested != 8u64 || edge >= track.count) {
-            return (requested, bus.pack.tracks[requested].loop_start, 6u64)
+    if let Some(cue) = bus.pending {
+        let next = Burst(cue)
+        let (first, _) = music_span(bus.pack, next)
+        let fade = match cursor.source {
+            Burst(_) if edge < end => SCORE_FADE_OUT_BLOCKS,
+            _ => MUSIC_TRANSITION_BLOCKS,
         }
-        return (cursor.track, edge, 0u64)
+        return (next, first, fade)
     }
-    if requested != cursor.track && is_menu_music(requested) {
-        return (requested, bus.pack.tracks[requested].loop_start, 6u64)
+    if let Burst(cue) = cursor.source {
+        if edge < end {
+            if bus.cancel_burst && !score_is_result(cue) {
+                let (first, _) = music_span(bus.pack, bus.background)
+                return (bus.background, first, SCORE_FADE_OUT_BLOCKS)
+            }
+            return (cursor.source, edge, 0u64)
+        }
     }
-    let bar = bus.pack.bar_packets
-    let relative = edge - track.loop_start
-    if requested != cursor.track && relative % bar == 0u64 && (cursor.track != 2u64 || requested !=
-        1u64 || bus.active_blocks + ahead >= 400u64) {
-        let target = bus.pack.tracks[requested]
-        let phase = relative % (track.loop_end - track.loop_start)
-        return (requested, target.loop_start + phase, if is_menu_music(cursor.track) {
-            50u64
-        } else {
-            bar
-        })
+    if cursor.source != bus.background {
+        let (first, _) = music_span(bus.pack, bus.background)
+        return (bus.background, first, MUSIC_TRANSITION_BLOCKS)
     }
-    if edge == track.loop_end {
-        return (cursor.track, track.loop_start, 1u64)
+    if let Loop(_) = cursor.source {
+        if edge == end {
+            return (cursor.source, start, 1u64)
+        }
     }
-    (cursor.track, edge, 0u64)
+    (cursor.source, edge, 0u64)
+}
+
+const MUSIC_TRANSITION_BLOCKS: u64 = 6u64
+
+const SCORE_FADE_OUT_BLOCKS: u64 = 103u64
+
+fn music_level(bus: MusicBus, cursor: MusicCursor, packet: u64) -> f32 noalloc {
+    match cursor.source {
+        Silent => 0.0f32,
+        Loop(_) => 0.50f32,
+        Burst(_) => {
+            let (start, end) = music_span(bus.pack, cursor.source)
+            let attack: f32 = float.from_int(order.min(50u64, packet - start))
+            let release: f32 = float.from_int(
+                order.min(SCORE_FADE_OUT_BLOCKS, end - order.min(end, packet)))
+            // A one-second swell and a 2.06-second tail, both on the packet clock.
+            0.16f32 * (attack / 50.0f32) * (release / 103.0f32)
+        },
+    }
 }
 
 // Reset at each new seek, then warm the decoder with the packets before the target.
-fn music_prime(mut bus: MusicBus, lane: u64, track: u64, packet: u64, target: u64) -> Result[(),
-    MusicError] {
+fn music_prime(mut bus: MusicBus, lane: u64, source: MusicSource, packet: u64, target: u64) ->
+    Result[(), MusicError] {
+    if source == Silent {
+        bus.cursors[lane] = MusicCursor(source: Silent, next_packet: 0u64)
+        return Ok(())
+    }
     let start = if packet >= 2u64 {
         packet - 2u64
     } else {
         0u64
     }
     let needed = packet - start
-    if bus.primed == 0u64 || bus.cursors[lane].track != track || bus.cursors[lane].next_packet !=
+    if bus.primed == 0u64 || bus.cursors[lane].source != source || bus.cursors[lane].next_packet !=
         start + bus.primed || bus.primed > needed {
         if let Error(e) = opus_native.decoder_reset(mut bus.decoders[lane]) {
             return Error(MusicDecode(e))
         }
-        bus.cursors[lane] = MusicCursor(track: track, next_packet: start)
+        bus.cursors[lane] = MusicCursor(source: source, next_packet: start)
         bus.primed = 0u64
     }
     while bus.primed < target && bus.primed < needed {
@@ -308,11 +419,18 @@ pub fn music_mix_block(mut bus: MusicBus, mut stereo: Bytes) -> Result[(), Music
     let active = bus.active
     let spare = 1u64 - active
     if bus.fade_frames == 0u64 {
-        let (track, packet, blocks) = music_fade_plan(bus, 0u64)
+        let (source, packet, blocks) = music_fade_plan(bus, 0u64)
+        if source == Silent && blocks == 0u64 {
+            clear_pcm_bytes(mut stereo)
+            bus.volume_smoothed = bus.volume
+            return Ok(())
+        }
         if blocks != 0u64 {
-            music_prime(mut bus, spare, track, packet, 2u64)?
+            music_prime(mut bus, spare, source, packet, 2u64)?
             bus.fade_pos = 0u64
             bus.fade_frames = blocks * AUDIO_BLOCK_FRAMES
+            bus.pending = None
+            bus.cancel_burst = false
         } else {
             let (next_track, next_packet, after_one) = music_fade_plan(bus, 1u64)
             if after_one != 0u64 {
@@ -327,63 +445,55 @@ pub fn music_mix_block(mut bus: MusicBus, mut stereo: Bytes) -> Result[(), Music
             }
         }
     }
+    let outgoing = bus.cursors[active]
+    let incoming = bus.cursors[spare]
     music_decode_next(mut bus, active)?
     if bus.fade_frames != 0u64 {
         music_decode_next(mut bus, spare)?
     }
-    let expedite = bus.fade_frames != 0u64 && is_stinger(bus.desired) &&
-        bus.cursors[active].track != bus.desired && bus.cursors[spare].track != bus.desired
-    let choose_spare = !expedite || bus.fade_pos * 2u64 >= bus.fade_frames
-    let (angle_start, angle_end): (f64, f64) = if bus.fade_frames == 0u64 {
-        (0.0, 0.0)
+    let angle: f64 = if bus.fade_frames == 0u64 {
+        0.0
     } else {
-        let start_frames: f64 = float.from_int(bus.fade_pos)
-        let end_frames: f64 = float.from_int(bus.fade_pos + AUDIO_BLOCK_FRAMES)
-        let total: f64 = float.from_int(bus.fade_frames)
-        let end = if expedite {
-            if choose_spare {
-                HALF_PI
-            } else {
-                0.0
-            }
-        } else {
-            HALF_PI * end_frames / total
-        }
-        (HALF_PI * start_frames / total, end)
+        HALF_PI / (float.from_int(bus.fade_frames) : f64)
+    }
+    let outgoing_start = music_level(bus, outgoing, outgoing.next_packet)
+    let outgoing_end = music_level(bus, outgoing, outgoing.next_packet + 1u64)
+    let (incoming_start, incoming_end) = if bus.fade_frames == 0u64 {
+        (0.0f32, 0.0f32)
+    } else {
+        (music_level(bus, incoming, incoming.next_packet), music_level(bus, incoming,
+            incoming.next_packet + 1u64))
     }
     let start_gain = bus.volume_smoothed
     let end_gain = bus.volume
     let frame_count: f64 = float.from_int(AUDIO_BLOCK_FRAMES)
     for i in 0u64 .. AUDIO_BLOCK_FRAMES {
         let fi: f64 = float.from_int(i)
-        let volume = start_gain + (end_gain - start_gain) * float.narrow(fi / frame_count)
+        let t: f32 = float.narrow(fi / frame_count)
+        let volume = start_gain + (end_gain - start_gain) * t
+        let outgoing_gain = outgoing_start + (outgoing_end - outgoing_start) * t
+        let incoming_gain = incoming_start + (incoming_end - incoming_start) * t
         let (a, b) = if bus.fade_frames == 0u64 {
             (1.0f32, 0.0f32)
         } else {
-            let angle = angle_start + (angle_end - angle_start) * fi / frame_count
-            let (sin, cos) = std.float.sin_cos(angle)
+            let fade_frame: f64 = float.from_int(bus.fade_pos + i)
+            let (sin, cos) = std.float.sin_cos(angle * fade_frame)
             (float.narrow(cos), float.narrow(sin))
         }
         for channel in 0u64 .. 2u64 {
             let at = i * 2u64 + channel
-            let mut sample = read_f32_le(bus.pcm[active], at) * a
+            let mut sample = read_f32_le(bus.pcm[active], at) * a * outgoing_gain
             if bus.fade_frames != 0u64 {
-                sample += read_f32_le(bus.pcm[spare], at) * b
+                sample += read_f32_le(bus.pcm[spare], at) * b * incoming_gain
             }
             write_f32_le(mut stereo, at, volume * sample)
         }
     }
     bus.volume_smoothed = end_gain
-    bus.active_blocks += 1u64
     if bus.fade_frames != 0u64 {
         bus.fade_pos += AUDIO_BLOCK_FRAMES
-        if expedite || bus.fade_pos >= bus.fade_frames {
-            if choose_spare {
-                if bus.cursors[active].track != bus.cursors[spare].track {
-                    bus.active_blocks = bus.fade_pos / AUDIO_BLOCK_FRAMES
-                }
-                bus.active = spare
-            }
+        if bus.fade_pos >= bus.fade_frames {
+            bus.active = spare
             bus.fade_frames = 0u64
             bus.primed = 0u64
         }

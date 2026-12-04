@@ -5,7 +5,7 @@ pub type MixerVolumes: cross {
     voice: u8,
 }
 
-pub type BridgeMusic: cross = LobbyMusic | DeployMusic | MatchMusic | PausedMusic | PostMatchMusic
+pub type BridgeMusic: key + cross = LobbyMusic | DeployMusic | MatchMusic | PausedMusic
 
 pub type AudioBridge {
     engine: client_audio.AudioEngine,
@@ -18,6 +18,9 @@ pub type AudioBridge {
     previous_vehicle_ns: u64,
     reload_progress: f32,
     combat_heat: f32,
+    round_score: client_audio.RoundScore,
+    score_has_spawned: bool,
+    score_deploy_pending: bool,
     block_offset: u64,
     underruns: u64,
     started: bool,
@@ -36,8 +39,10 @@ pub fn new_audio_bridge(take engine: client_audio.AudioEngine,
         output: client_audio.alloc_zero_bytes(client_audio.STEREO_BLOCK_BYTES),
         vehicles: list.with_capacity(8u64),
         vehicle_previous: [client_core.empty_vehicle_render(); 8], previous_vehicle_ns: 0u64,
-        reload_progress: 0.0f32, combat_heat: 0.0f32, block_offset: client_audio.AUDIO_BLOCK_FRAMES,
-        underruns: 0u64, started: false, frames_played: 0u64)
+        reload_progress: 0.0f32, combat_heat: 0.0f32, round_score: client_audio.new_round_score(),
+        score_has_spawned: false, score_deploy_pending: false,
+        block_offset: client_audio.AUDIO_BLOCK_FRAMES, underruns: 0u64, started: false,
+        frames_played: 0u64)
 }
 
 /// Open the asset pack with the repository or installed game directory grant.
@@ -55,7 +60,7 @@ pub fn install_bridge_music(mut engine: client_audio.AudioEngine, root: Dir, cre
         return Error("Could not initialize the stereo Opus music decoders")
     }
     client_audio.engine_install_music(mut engine, take bus)
-    client_audio.engine_request_music(mut engine, MusicChillLobby)
+    client_audio.engine_set_music_background(mut engine, Some(MusicChillLobby))
     Ok(())
 }
 
@@ -161,17 +166,27 @@ fn bridge_combat_increment(event: client_core.AudioEvent, listener: math3d.Vec3)
 
 fn drain_bridge_events(mut engine: client_audio.AudioEngine, mut events: client_core.AudioEventRing,
     world: voxel.World, mats: voxel.MaterialTable, local_id: u16, listener: math3d.Vec3,
-    gain: f32) -> f32 {
+    gain: f32) -> (f32, Option[client_audio.ScoreCue]) {
     let mut heat = 0.0f32
+    let mut objective: Option[client_audio.ScoreCue] = None
     while let Some(event) = client_core.audio_event_pop(mut events) {
         heat += bridge_combat_increment(event, listener)
+        match event {
+            EvFlagState(false, true, _) => {
+                objective = Some(ScoreLoss)
+            },
+            EvFlagState(true, true, _) if objective == None => {
+                objective = Some(ScoreCapture)
+            },
+            _ => {},
+        }
         if float.gt(gain, 0.0f32) {
             if let Some(cue) = forward_audio_event(event, world, local_id, listener, gain) {
                 let _ = client_audio.engine_queue_cue(mut engine, world, mats, cue)
             }
         }
     }
-    heat
+    (heat, objective)
 }
 
 fn bridge_reload(mut bridge: AudioBridge, map: conquest_map.GeneratedMap,
@@ -235,37 +250,48 @@ fn bridge_angular_speed(angle: f32, previous: f32, rate: f32) -> f32 noalloc {
     std.float.min_f32(arc, math3d.TAU - arc) * rate
 }
 
-fn bridge_ticket_count(value: i32) -> u64 noalloc {
-    let count: Option[u32] = int.try_narrow(value)
-    match count {
-        Some(n) => int.widen(n),
-        None => 0u64,
+fn bridge_reset_round(mut bridge: AudioBridge) {
+    bridge.round_score = client_audio.new_round_score()
+    bridge.score_has_spawned = false
+    bridge.score_deploy_pending = false
+    client_audio.engine_cancel_score(mut bridge.engine)
+}
+
+fn bridge_music_background(mode: BridgeMusic) -> Option[client_audio.MusicState] noalloc {
+    match mode {
+        LobbyMusic => Some(MusicChillLobby),
+        DeployMusic => Some(MusicDeployOverview),
+        MatchMusic | PausedMusic => None,
     }
 }
 
 fn bridge_select_music(mut bridge: AudioBridge, mode: BridgeMusic, vm: client_core.HudViewModel,
-    seconds_left: u64) {
-    match mode {
-        LobbyMusic => client_audio.engine_request_music(mut bridge.engine, MusicChillLobby),
-        DeployMusic => client_audio.engine_request_music(mut bridge.engine, MusicDeployOverview),
-        PostMatchMusic => client_audio.engine_request_music(mut bridge.engine, MusicPostMatch),
-        _ => {
-            let a = bridge_ticket_count(vm.tickets_a)
-            let b = bridge_ticket_count(vm.tickets_b)
-            let (ours, theirs) = if vm.local_team == game_rules.TEAM_B_U8 {
-                (b, a)
-            } else {
-                (a, b)
-            }
-            let mut contested = vm.contested
-            for flag in vm.flags {
-                contested = contested || flag.contested
-            }
-            client_audio.engine_update_music_for_match(mut bridge.engine, true, ours, theirs,
-                seconds_left, contested, bridge.combat_heat)
-        },
+    now: u64, seconds_left: u64, objective: Option[client_audio.ScoreCue]) {
+    let playing = mode == MatchMusic || mode == PausedMusic
+    let spawned = playing && (bridge.score_deploy_pending || (!bridge.score_has_spawned &&
+        vm.life_state == game_rules.LIFE_ALIVE))
+    if spawned {
+        bridge.score_has_spawned = true
+        bridge.score_deploy_pending = false
     }
+    let (ours, theirs) = if vm.local_team == game_rules.TEAM_B_U8 {
+        (vm.tickets_b, vm.tickets_a)
+    } else {
+        (vm.tickets_a, vm.tickets_b)
+    }
+    if let Some(cue) = client_audio.round_score_update(mut bridge.round_score, now, playing,
+        spawned, objective, seconds_left, ours, theirs) {
+        client_audio.engine_queue_score(mut bridge.engine, cue)
+    }
+    let background: Option[client_audio.MusicState] = if bridge.round_score.finished {
+        Some(MusicPostMatch)
+    } else {
+        bridge_music_background(mode)
+    }
+    client_audio.engine_set_music_background(mut bridge.engine, background)
 }
+
+const MUSIC_FAILURE_NOTICE: String = "MUSIC MUTED (SOUNDTRACK DECODE ERROR)"
 
 fn bridge_scale_pcm(mut pcm: Bytes, gain: f32) {
     if !float.eq(gain, 1.0f32) {
@@ -318,12 +344,8 @@ fn pump_menu_blocks(mut bridge: AudioBridge, mode: BridgeMusic, volumes: MixerVo
     refill: u64) -> Result[(), String] {
     let mut remaining = refill
     bridge.combat_heat = 0.0f32
-    let state: client_audio.MusicState = match mode {
-        DeployMusic => MusicDeployOverview,
-        PostMatchMusic => MusicPostMatch,
-        _ => MusicChillLobby,
-    }
-    client_audio.engine_request_music(mut bridge.engine, state)
+    bridge_reset_round(mut bridge)
+    client_audio.engine_set_music_background(mut bridge.engine, bridge_music_background(mode))
     while bridge_can_mix(bridge, remaining) {
         if bridge.block_offset == client_audio.AUDIO_BLOCK_FRAMES {
             client_audio.clear_pcm_bytes(mut bridge.stereo)
@@ -370,10 +392,11 @@ fn bridge_match_tick(mut bridge: AudioBridge, map: conquest_map.GeneratedMap, cl
         PausedMusic => 0.5f32,
         _ => 1.0f32
     })
-    let heat = drain_bridge_events(mut bridge.engine, mut events, world, mats, client_id, cam.pos_m,
-        gain)
+    let (heat, objective) = drain_bridge_events(mut bridge.engine, mut events, world, mats,
+        client_id, cam.pos_m, gain)
     bridge.combat_heat = std.float.clamp_f32(bridge.combat_heat + heat, 0.0f32, 1.0f32)
     bridge_reload(mut bridge, map, vm, cam.pos_m, gain)
+    bridge_select_music(mut bridge, mode, vm, now, seconds_left, objective)
     if !bridge_can_mix(bridge, refill) {
         return Ok(())
     }
@@ -387,7 +410,6 @@ fn bridge_match_tick(mut bridge: AudioBridge, map: conquest_map.GeneratedMap, cl
         client_audio.voip_set_speaker_position(mut bridge.voip, e.entity_id,
             math3d.vec3.new(e.x, e.y, e.z))
     }
-    bridge_select_music(mut bridge, mode, vm, seconds_left)
     let mut remaining = refill
     while bridge_can_mix(bridge, remaining) {
         if bridge.block_offset == client_audio.AUDIO_BLOCK_FRAMES {

@@ -42,8 +42,6 @@ pub type SfxKind: key + send + cross =
     | SfxFootstep
     | SfxVehicleEngine
 
-pub type AudioMixError = AudioBackend(miniaudio.Error) | AudioMusic(MusicError)
-
 type SfxQueue {
     voices: Inline[SfxVoice, 64],
     write: u64,
@@ -63,6 +61,7 @@ pub type AudioEngine {
     distant: DistantBattleBed,
     hdr: HdrMixer,
     music: Option[MusicBus],
+    music_decode_failed: bool,
     mono_scratch: Bytes,
     bus_dry: Bytes,
     bus_spatial: Bytes,
@@ -148,7 +147,7 @@ pub fn create_audio_engine(audio_f: Foreign[miniaudio.Audio], use_null_backend: 
         listener_vel: zero, reverb: default_reverb_env(), sfx_voices: [empty_sfx_voice(); 20],
         vehicle_voices: [empty_vehicle_voice(); 4],
         delayed: SfxQueue(voices: [empty_sfx_voice(); 64], write: 0u64, count: 0u64),
-        distant: new_distant_bed(), hdr: new_hdr(), music: None,
+        distant: new_distant_bed(), hdr: new_hdr(), music: None, music_decode_failed: false,
         mono_scratch: alloc_zero_bytes(AUDIO_BLOCK_FRAMES * 4u64),
         bus_dry: alloc_zero_bytes(STEREO_BLOCK_BYTES),
         bus_spatial: alloc_zero_bytes(STEREO_BLOCK_BYTES),
@@ -167,18 +166,27 @@ pub fn engine_install_music(mut eng: AudioEngine, take bus: MusicBus) {
     eng.music = Some(take bus)
 }
 
-pub fn engine_request_music(mut eng: AudioEngine, state: MusicState) {
+pub fn engine_set_music_background(mut eng: AudioEngine, state: Option[MusicState]) {
     if let Some(mut bus) = eng.music {
-        music_request(mut bus, state)
+        music_set_background(mut bus, state)
     }
 }
 
-pub fn engine_update_music_for_match(mut eng: AudioEngine, playing: bool, our_tickets: u64,
-    their_tickets: u64, seconds_left: u64, contested: bool, combat_heat: f32) {
+pub fn engine_queue_score(mut eng: AudioEngine, cue: ScoreCue) {
     if let Some(mut bus) = eng.music {
-        music_update_match(mut bus, playing, our_tickets, their_tickets, seconds_left, contested,
-            combat_heat)
+        music_queue_score(mut bus, cue)
     }
+}
+
+pub fn engine_cancel_score(mut eng: AudioEngine) {
+    if let Some(mut bus) = eng.music {
+        music_cancel_score(mut bus)
+    }
+}
+
+/// Consumes the notification without removing the playback engine.
+pub fn engine_take_music_failure(mut eng: AudioEngine) -> bool noalloc {
+    replace(mut eng.music_decode_failed, false)
 }
 
 pub fn engine_set_music_volume(mut eng: AudioEngine, gain: f32) {
@@ -422,16 +430,17 @@ fn begin_due_voice(mut eng: AudioEngine, voice: SfxVoice) -> Result[(), miniaudi
     if !voice.dry {
         miniaudio.reset_voice(mut eng.mixer, slot)?
     }
-    let blast = match voice.cue {
-        Explosion(_) => true,
-        Collapse(_) => true,
-        _ => false,
-    }
-    if blast && float.lt(voice.distance, 18.0) {
-        eng.hdr.blast_hold = 4u64
-        if float.lt(voice.distance, 10.0) {
-            eng.hdr.concussion_hold = 1u64
-        }
+    match voice.cue {
+        Gunshot(_) if float.lt(voice.distance, 35.0) => {
+            eng.hdr.gunfire_hold = 8u64
+        },
+        Explosion(_) | Collapse(_) if float.lt(voice.distance, 18.0) => {
+            eng.hdr.blast_hold = 4u64
+            if float.lt(voice.distance, 10.0) {
+                eng.hdr.concussion_hold = 1u64
+            }
+        },
+        _ => {},
     }
     eng.sfx_voices[slot] = voice
     Ok(())
@@ -498,25 +507,28 @@ fn mix_effects(mut eng: AudioEngine) -> Result[u64, miniaudio.Error] {
     Ok(mixed)
 }
 
-fn render_audio_buses(mut eng: AudioEngine, mut output: Bytes) -> Result[u64, AudioMixError] {
+fn render_audio_buses(mut eng: AudioEngine, mut output: Bytes) -> Result[u64, miniaudio.Error] {
     if list.len(output) != STEREO_BLOCK_BYTES {
-        return Error(AudioBackend(BadArg))
+        return Error(BadArg)
     }
-    let mixed = match mix_effects(mut eng) {
-        Ok(count) => count,
-        Error(e) => return Error(AudioBackend(e)),
-    }
-    if let Error(e) = miniaudio.apply_reverb(mut eng.mixer, mut eng.bus_spatial) {
-        return Error(AudioBackend(e))
-    }
+    let mixed = mix_effects(mut eng)?
+    miniaudio.apply_reverb(mut eng.mixer, mut eng.bus_spatial)?
     if eng.hdr.blast_hold == 0u64 && transient_peak(eng.bus_dry, eng.bus_spatial) {
         eng.hdr.blast_hold = 4u64
     }
     radio_filter(mut eng.hdr, mut eng.bus_radio)
-    if let Some(mut music) = eng.music {
-        if let Error(e) = music_mix_block(mut music, mut eng.bus_music) {
-            return Error(AudioMusic(e))
+    let failed = if let Some(mut music) = eng.music {
+        match music_mix_block(mut music, mut eng.bus_music) {
+            Ok(()) => false,
+            Error(_) => true,
         }
+    } else {
+        false
+    }
+    if failed {
+        eng.music = None
+        eng.music_decode_failed = true
+        clear_pcm_bytes(mut eng.bus_music)
     }
     master_mix(mut eng.hdr, eng.bus_dry, eng.bus_spatial, eng.bus_distant, eng.bus_radio,
         eng.bus_music, mut output)
@@ -525,9 +537,9 @@ fn render_audio_buses(mut eng: AudioEngine, mut output: Bytes) -> Result[u64, Au
 
 /// Renders the five buses after proximity and squad Opus have been accumulated for this block.
 pub fn engine_mix_block(mut eng: AudioEngine, spatial: Bytes, radio: Bytes, mut output: Bytes) ->
-    Result[u64, AudioMixError] {
+    Result[u64, miniaudio.Error] {
     if list.len(spatial) != STEREO_BLOCK_BYTES || list.len(radio) != STEREO_BLOCK_BYTES {
-        return Error(AudioBackend(BadArg))
+        return Error(BadArg)
     }
     copy_pcm(mut eng.bus_spatial, spatial)
     copy_pcm(mut eng.bus_radio, radio)
@@ -558,11 +570,7 @@ pub fn engine_mix_sfx_into(mut eng: AudioEngine, mut stereo_accum: Bytes) -> Res
     }
     copy_pcm(mut eng.bus_spatial, stereo_accum)
     clear_pcm_bytes(mut eng.bus_radio)
-    match render_audio_buses(mut eng, mut stereo_accum) {
-        Ok(mixed) => Ok(mixed),
-        Error(AudioBackend(err)) => Error(err),
-        Error(AudioMusic(_)) => Error(InvalidState),
-    }
+    render_audio_buses(mut eng, mut stereo_accum)
 }
 
 /// Pulls frames consumed by the null-backend callback thread (for deterministic headless tests).

@@ -528,6 +528,7 @@ type LiveMatch {
     pending_chunks: List[bool],
     camera: DesktopCamera,
     last_controls: DesktopCommand,
+    score_deploy_seq: Option[u8],
 }
 
 fn new_live_match(take session: DesktopSession, take practice_worker: Option[Task[Result[(),
@@ -541,7 +542,7 @@ fn new_live_match(take session: DesktopSession, take practice_worker: Option[Tas
     let _ = channel.try_send(session.demand, true)
     LiveMatch(session: take session, practice_worker: take practice_worker, picture: take picture,
         replica: take replica, pending_chunks: take pending_chunks, camera: new_desktop_camera(),
-        last_controls: neutral_desktop_command())
+        last_controls: neutral_desktop_command(), score_deploy_seq: None)
 }
 
 fn open_live_match(network: Net, clk: Clock, rnd: Random, tasks: Tasks, options: Options,
@@ -667,9 +668,19 @@ fn live_camera(mut game: LiveMatch, input: InputState, gpu: Gpu, now: u64) ->
 
 fn live_audio(mut bridge: AudioBridge, mut game: LiveMatch, camera: client_render.CameraParams,
     mode: BridgeMusic, volumes: MixerVolumes, now: u64) -> Result[(), String] {
+    let seq = game.picture.deploy_seq
+    match replace(mut game.score_deploy_seq, Some(seq)) {
+        None => bridge_reset_round(mut bridge),
+        Some(previous) if previous != seq => {
+            bridge.score_deploy_pending = true
+        },
+        _ => {},
+    }
+    let seconds_left = client_audio.round_score_seconds(game.picture.clock_est,
+        game.picture.tick_hz)
     tick_match_audio(mut bridge, game.replica.map, game.picture.client_id, game.picture.own,
         game.picture.vm, game.picture.iv, mut game.picture.audio, mut game.picture.voip, camera,
-        mode, volumes, now, 600u64)
+        mode, volumes, now, seconds_left)
 }
 
 fn render_live_match(mut gpu: Gpu, mut game: LiveMatch, mut pool: client_render.ChunkPagePool,
@@ -709,8 +720,13 @@ fn run_match(mut game: LiveMatch, mut gpu: Gpu, mut audio: Option[AudioBridge],
         let now = host.mono_ns(clk)
         let sound = if let Some(mut bridge) = audio {
             let camera = live_camera(mut game, input, gpu, now)
-            match live_audio(mut bridge, mut game, camera, MatchMusic, default_mixer_volumes(),
-                now) {
+            let result = live_audio(mut bridge, mut game, camera, MatchMusic,
+                default_mixer_volumes(), now)
+            if client_audio.engine_take_music_failure(mut bridge.engine) {
+                let _ = stdout.write(out, MUSIC_FAILURE_NOTICE)
+                let _ = stdout.write(out, "\n")
+            }
+            match result {
                 Ok(()) => start_primed_bridge(mut bridge),
                 Error(_) => Error("MUTED (PLAYBACK ERROR)"),
             }
@@ -1399,6 +1415,9 @@ fn run_desktop_lobby(mut lobby: DesktopLobby, worker: LobbyNetwork, mut gpu: Gpu
                 tick_menu_audio_bridge(mut bridge, mode, lobby.flow.model.volumes, now)
             }
             lobby.flow.model.audio_underruns = bridge.underruns
+            if client_audio.engine_take_music_failure(mut bridge.engine) {
+                lobby.flow.model.audio_notice = MUSIC_FAILURE_NOTICE
+            }
             match result {
                 Ok(()) => start_primed_bridge(mut bridge),
                 Error(_) => Error("MUTED (PLAYBACK ERROR)"),
