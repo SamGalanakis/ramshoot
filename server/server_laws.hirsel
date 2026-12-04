@@ -1272,6 +1272,34 @@ fn law_lobby_squad_cohesion_and_sealed_loadout(clk: Clock, network: Net, tasks: 
         SERVER_MAX_DATAGRAM_BYTES, seen, no_extra, mut plain) {
         return Error("bravo could not open its own session datagram")
     }
+    // A speaker flooding squad voice is cut to its bucket before fan-out to alpha.
+    let received_before = srv.stats.voip_packets_received
+    let relayed_before = srv.stats.voip_packets_relayed
+    let flood_start = host.mono_ns(clk)
+    let mut voice = VoipWirePacket(seq: 0u16, speaker_id: 0u16, squad: true, payload_len: 32u16,
+        payload: [0x5Au8; 160])
+    let mut voice_plain: Bytes = list.with_capacity(VOIP_WIRE_HEADER_BYTES + VOIP_MAX_PAYLOAD_BYTES)
+    for i in 0u64 .. 40u64 {
+        voice.seq = int.truncate(i)
+        let _ = encode_voip_wire(mut voice_plain, voice)?
+        let vh = netcode.types.PacketOuterHeader(pkt_type: PKT_VOIP, conn_id: b.net_cli.conn_id,
+            pkt_seq: int.truncate(i + 2u64))
+        result.unwrap(netcode.wire.seal_packet(mut b.sealer, vh, i + 2u64,
+            SERVER_MAX_DATAGRAM_BYTES, voice_plain, [], mut sealed))
+        let _ = send_one_udp(mut b.sock, srv.bound_addr, sealed, mut metadata)?
+    }
+    let mut drained = 0u64
+    while drained < 40u64 {
+        let got = server_poll_udp(mut srv, clk, now, 50000000u64, 8u64)
+        if got == 0u64 {
+            break
+        }
+        drained += got
+    }
+    let refill = (host.mono_ns(clk) - flood_start) * VOIP_SPEAKER_RATE_PPS / 1000000000u64
+    require(srv.stats.voip_packets_received - received_before == 40u64 &&
+        srv.stats.voip_packets_relayed - relayed_before <= VOIP_SPEAKER_BURST + refill + 1u64,
+        "one speaker's voice flood was relayed past its bucket")?
     close_match_server(take srv)
     Ok(())
 }
