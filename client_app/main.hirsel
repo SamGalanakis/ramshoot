@@ -30,6 +30,7 @@ type Options {
 
 type Match {
     solo: Option[server.MatchServer],
+    practice_worker: Option[Task[Result[(), String]]],
     session: client_core.ClientSession,
     camera: DesktopCamera,
 }
@@ -164,29 +165,33 @@ fn player_name(rnd: Random) -> String {
     take name
 }
 
+// Render laws install their authoritative fixtures before stepping a manual loopback match.
 fn open_match(network: Net, clk: Clock, rnd: Random, tasks: Tasks, options: Options) -> Result[
     Match, String] waits {
+    open_match_with_clock(network, clk, rnd, tasks, options, None)
+}
+
+fn open_timed_match(network: Net, clk: Clock, rnd: Random, tasks: Tasks, options: Options) ->
+    Result[Match, String] waits {
+    open_match_with_clock(network, clk, rnd, tasks, options, Some(SOLO_HZ))
+}
+
+fn open_match_with_clock(network: Net, clk: Clock, rnd: Random, tasks: Tasks, options: Options,
+    practice_hz: Option[u32]) -> Result[Match, String] waits {
     let mut entropy: Bytes = list.with_capacity(24u64)
     host.random(rnd, mut entropy)
     let nonce: u64 = list.word_be(entropy, 16u64)
     let key = fleet_control.directory_signing_key()
-    let mut local = if option.is_some(options.remote) {
-        None
+    let mut local: Option[server.MatchServer] = None
+    let mut practice_worker: Option[Task[Result[(), String]]] = None
+    let mut hz = if let Some(rate) = practice_hz {
+        rate
     } else {
-        let config = server.MatchServerConfig(match_id: MATCH_ID, seed: MAP_SEED, zone: "solo",
-            tick_hz: SOLO_HZ, shards: 1u64, bind_addr: Addr(ip: net.LOCALHOST_V4, port: 0u16),
-            udp_buffer_bytes: server.DEFAULT_UDP_KERNEL_BUFFER_BYTES,
-            cookie_k0: list.word_be(entropy, 0u64), cookie_k1: list.word_be(entropy, 8u64),
-            ticket_key: clone(key), enable_fow: true)
-        let Ok(take srv) = server.new_match_server(network, clk, tasks, config) else {
-            return Error("could not initialize the loopback match server")
-        }
-        Some(take srv)
+        SOLO_HZ
     }
-    let mut hz = SOLO_HZ
     let mut team = game_rules.TEAM_A_U8
     let mut class = game_rules.CLASS_ENGINEER
-    let mut ticket = fleet_control.sign_join_ticket(key, MATCH_ID, nonce, "desktop",
+    let mut ticket = fleet_control.sign_join_ticket(clone(key), MATCH_ID, nonce, "desktop",
         host.wall_ms(clk), fleet_control.DIRECTORY_TICKET_TTL_MS)
     let endpoint = if let Some(direct) = options.remote {
         if direct.name == LIVE_LOBBY_HOST && direct.port == 27015u16 {
@@ -204,10 +209,25 @@ fn open_match(network: Net, clk: Clock, rnd: Random, tasks: Tasks, options: Opti
             hz = REMOTE_HZ
             direct_address(network, clk, direct)?
         }
-    } else if let Some(srv) = local {
-        srv.bound_addr
     } else {
-        return Error("missing match endpoint")
+        let config = server.MatchServerConfig(match_id: MATCH_ID, seed: MAP_SEED, zone: "solo",
+            tick_hz: hz, shards: 1u64, bind_addr: Addr(ip: net.LOCALHOST_V4, port: 0u16),
+            udp_buffer_bytes: server.DEFAULT_UDP_KERNEL_BUFFER_BYTES,
+            cookie_k0: list.word_be(entropy, 0u64), cookie_k1: list.word_be(entropy, 8u64),
+            ticket_key: take key, enable_fow: true)
+        if option.is_some(practice_hz) {
+            let (addr, take worker) = start_practice_server(network, clk, tasks, take config,
+                options.bots)?
+            practice_worker = Some(take worker)
+            addr
+        } else {
+            let Ok(take srv) = server.new_match_server(network, clk, tasks, take config) else {
+                return Error("could not initialize the loopback match server")
+            }
+            let addr = srv.bound_addr
+            local = Some(take srv)
+            addr
+        }
     }
     let mut pending = client_core.begin_connection(network, endpoint, take ticket, nonce, team,
         class)?
@@ -224,8 +244,8 @@ fn open_match(network: Net, clk: Clock, rnd: Random, tasks: Tasks, options: Opti
                         return Error("could not populate the requested bots")
                     }
                 }
-                return Ok(
-                    Match(solo: take local, session: take session, camera: new_desktop_camera()))
+                return Ok(Match(solo: take local, practice_worker: take practice_worker,
+                    session: take session, camera: new_desktop_camera()))
             },
             Rejected(_) => return Error("server rejected the client handshake"),
             _ => {},
@@ -236,6 +256,15 @@ fn open_match(network: Net, clk: Clock, rnd: Random, tasks: Tasks, options: Opti
 
 fn advance_match(mut game: Match, clk: Clock, cmd: netcode.types.InputCmd) -> Result[(),
     String] waits {
+    if let Some(take worker) = replace(mut game.practice_worker, None) {
+        match task.try_join(take worker) {
+            Ok(Ok(Error(take error))) => return Error(take error),
+            Ok(_) => return Error("loopback match server stopped"),
+            Error(take running) => {
+                game.practice_worker = Some(take running)
+            },
+        }
+    }
     let _ = client_core.session_send_input(mut game.session, clk, cmd)?
     let wait = if let Some(mut srv) = game.solo {
         let _ = server.server_poll_udp(mut srv, clk, host.wall_ms(clk), 5000000u64, 4u64)
@@ -256,8 +285,11 @@ fn advance_match(mut game: Match, clk: Clock, cmd: netcode.types.InputCmd) -> Re
 }
 
 fn close_match(take game: Match) waits {
-    let Match(solo: take solo, session: take session, ..) = take game
+    let Match(solo: take solo, practice_worker: take worker, session: take session, ..) = take game
     client_core.close_session(take session)
+    if let Some(take running) = take worker {
+        let _ = std.task.cancel_join(take running)
+    }
     if let Some(take srv) = take solo {
         server.close_match_server(take srv)
     }
@@ -740,8 +772,8 @@ fn poll_lobby_handshake(mut lobby: DesktopLobby, mut gpu: Gpu,
                     prepare_lobby_match(mut gpu, mut pool, session)?
                     lobby.next_tick = host.mono_ns(clk)
                     lobby_deploy_targets(mut lobby.flow.model, session.hud.vm, session.iv)
-                    lobby.game = Some(
-                        Match(solo: None, session: take session, camera: new_desktop_camera()))
+                    lobby.game = Some(Match(solo: None, practice_worker: None,
+                        session: take session, camera: new_desktop_camera()))
                     lobby_flow_connected(mut lobby.flow, choice)
                 },
                 Error(take message) => lobby_flow_connection_failed(mut lobby.flow, take message),
@@ -796,7 +828,7 @@ fn lobby_host_action(mut lobby: DesktopLobby, mut gpu: Gpu, mut pool: client_ren
         StartPractice => {
             let options = Options(lobby: false, remote: None, bots: 8u16, frames: None,
                 headless: false, null_audio: false, capture_dir: None)
-            match open_match(network, clk, rnd, tasks, options) {
+            match open_timed_match(network, clk, rnd, tasks, options) {
                 Ok(take game) => {
                     let mut choice = initial_deploy_choice()
                     choice.class_id = game_rules.CLASS_ENGINEER
@@ -1119,7 +1151,7 @@ fn run_client_mode(options: Options, mut gpu: Gpu, mut audio: Option[AudioBridge
     mut pool: client_render.ChunkPagePool, network: Net, clk: Clock, rnd: Random, tasks: Tasks,
     audio_notice: String, out: Stdout, settings: DesktopSettings) -> Result[u64, String] waits {
     if options.headless {
-        let mut game = open_match(network, clk, rnd, tasks, options)?
+        let mut game = open_timed_match(network, clk, rnd, tasks, options)?
         let result = run_match(mut game, mut gpu, mut audio, mut pool, clk, out, options.frames,
             settings)
         close_match(take game)
@@ -1129,7 +1161,7 @@ fn run_client_mode(options: Options, mut gpu: Gpu, mut audio: Option[AudioBridge
     let game = if options.lobby {
         None
     } else {
-        Some(open_match(network, clk, rnd, tasks, options)?)
+        Some(open_timed_match(network, clk, rnd, tasks, options)?)
     }
     let mut flow = new_lobby_flow(player_name(rnd))
     flow.model.audio_notice = clone(audio_notice)

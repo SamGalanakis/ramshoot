@@ -746,3 +746,52 @@ fn law_desktop_camera_reconciles_then_decays_and_snaps_on_deploy() -> Result[(),
     require(float.eq(math3d.vec3.length(snapped), 0.0f32) && option.is_none(camera.eye_updated_ns),
         "deploy must clear both correction and stance interpolation")
 }
+
+fn practice_ticks_during_stall(network: Net, clk: Clock, rnd: Random, tasks: Tasks, hz: u32) ->
+    Result[(), String] waits {
+    let mut options = law_options()
+    options.bots = 0u16
+    let mut game = open_match_with_clock(network, clk, rnd, tasks, options, Some(hz))?
+    let startup = host.mono_ns(clk) + 500000000u64
+    while !game.session.clock_est.valid && host.mono_ns(clk) < startup {
+        let _ = client_core.session_poll(mut game.session, clk, 50000000u64)?
+    }
+    require(game.session.clock_est.valid,
+        "timed practice did not publish an authenticated snapshot")?
+    let start = game.session.clock_est.newest_tick
+    let received_at = game.session.clock_est.newest_recv_ns
+    let stall_end = received_at + 150000000u64
+    let second_end = received_at + NS_PER_SECOND
+    let mut now = host.mono_ns(clk)
+    while now < stall_end {
+        let _ = client_core.session_poll(mut game.session, clk, stall_end - now)?
+        now = host.mono_ns(clk)
+    }
+    let during_stall = game.session.clock_est.newest_tick - start
+    let expected = hz * 15u32 / 100u32
+    while now < second_end {
+        let _ = client_core.session_poll(mut game.session, clk, second_end - now)?
+        now = host.mono_ns(clk)
+    }
+    let during_second = game.session.clock_est.newest_tick - start
+    close_match(take game)
+    require(during_stall + 1u32 >= expected && during_stall <= expected + 1u32,
+        "practice server tick count during the presenter stall is outside tolerance")?
+    require(during_second + 1u32 >= hz && during_second <= hz + 1u32,
+        "practice server tick count over one second is outside tolerance")
+}
+
+@test
+fn law_practice_server_deadlines_survive_a_stalled_presenter(network: Net, clk: Clock, rnd: Random,
+    tasks: Tasks) -> Result[(), String] waits {
+    for hz in [60u32, 120u32] {
+        let mut deadline = tick_deadline(45u64, hz)
+        let steps: u64 = int.widen(hz)
+        for i in 1u64 .. steps + 1u64 {
+            advance_deadline(mut deadline)
+            assert(deadline.next_ns == 45u64 + i * 1000000000u64 / steps)
+        }
+        practice_ticks_during_stall(network, clk, rnd, tasks, hz)?
+    }
+    Ok(())
+}

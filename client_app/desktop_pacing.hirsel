@@ -1,0 +1,90 @@
+const NS_PER_SECOND: u64 = 1000000000u64
+
+type TickDeadline {
+    next_ns: u64,
+    whole_ns: u64,
+    step_remainder: u64,
+    remainder: u64,
+    hz: u64,
+}
+
+fn tick_deadline(start_ns: u64, tick_hz: u32) -> TickDeadline noalloc {
+    let hz: u64 = int.widen(tick_hz)
+    TickDeadline(next_ns: start_ns, whole_ns: NS_PER_SECOND / hz, step_remainder: NS_PER_SECOND %
+        hz, remainder: 0u64, hz: hz)
+}
+
+fn advance_deadline(mut deadline: TickDeadline) noalloc {
+    deadline.next_ns += deadline.whole_ns
+    deadline.remainder += deadline.step_remainder
+    if deadline.remainder >= deadline.hz {
+        deadline.next_ns += 1u64
+        deadline.remainder -= deadline.hz
+    }
+}
+
+type PracticeJob: send {
+    network: Net,
+    clock: Clock,
+    tasks: Tasks,
+    config: server.MatchServerConfig,
+    bots: u16,
+    ready: Sender[Result[Addr, String]],
+}
+
+fn practice_server(take job: PracticeJob) -> Result[(), String] waits {
+    let PracticeJob(network, clock, tasks, config: take config, bots, ready: take ready) = take job
+    let hz = config.tick_hz
+    let Ok(take opened) = server.new_match_server(network, clock, tasks, take config) else {
+        let _ = channel.send(ready, Error("could not initialize the loopback match server"))
+        return Error("could not initialize the loopback match server")
+    }
+    let mut srv = take opened
+    if let Error(_) = server.fill_bots(mut srv, bots) {
+        let _ = channel.send(ready, Error("could not populate the requested bots"))
+        server.close_match_server(take srv)
+        return Error("could not populate the requested bots")
+    }
+    if let Error(_) = channel.send(ready, Ok(srv.bound_addr)) {
+        server.close_match_server(take srv)
+        return Ok(())
+    }
+    let mut deadlines = tick_deadline(host.mono_ns(clock), hz)
+    advance_deadline(mut deadlines)
+    loop {
+        let now = host.mono_ns(clock)
+        if now < deadlines.next_ns {
+            let _ = server.server_poll_udp(mut srv, clock, host.wall_ms(clock), deadlines.next_ns -
+                now, 1u64)
+        } else {
+            let _ = server.server_poll_udp(mut srv, clock, host.wall_ms(clock), 0u64, 1u64)
+            let _ = server.server_step_fow(mut srv, host.wall_ms(clock))
+            if !server.server_step_and_send_tick(mut srv, clock).bound_zero_ok {
+                server.close_match_server(take srv)
+                return Error("solo server tick refused its allocation bound")
+            }
+            advance_deadline(mut deadlines)
+        }
+    }
+}
+
+fn start_practice_server(network: Net, clock: Clock, tasks: Tasks,
+    take config: server.MatchServerConfig, bots: u16) -> Result[(Addr, Task[Result[(), String]]),
+    String] waits {
+    let (take ready, take startup): (Sender[Result[Addr, String]], Receiver[Result[Addr, String]]) =
+        channel.new(1u64)
+    let take worker = task.spawn(tasks, bytes 268435456u64, PracticeJob(network: network,
+        clock: clock, tasks: tasks, config: take config, bots: bots, ready: take ready),
+        practice_server)
+    match channel.receive(startup) {
+        Ok(Ok(addr)) => Ok((addr, take worker)),
+        Ok(Error(take message)) => {
+            let _ = task.join(take worker)
+            Error(take message)
+        },
+        Error(_) => {
+            let _ = task.join(take worker)
+            Error("loopback match server stopped before startup")
+        },
+    }
+}
