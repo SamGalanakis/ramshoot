@@ -405,7 +405,7 @@ fn anim_law_vehicle(slot: u64, kind: conquest_map.VehicleKind) -> VehicleAnimSam
     VehicleAnimSample(slot: slot, generation: 1u64, kind: kind, time_s: 0.0,
         position: math3d.vec3.zero(), rotation: math3d.quat.identity(), destroyed: false,
         discontinuity: false, turret_yaw: 0.0f32, turret_pitch: 0.0f32, rotor_angle: 0.0f32,
-        he_sequence: None)
+        he_sequence: None, rig: client_core.empty_rig_pose())
 }
 
 @test
@@ -419,7 +419,7 @@ fn law_jeep_tank_and_heli_animation() -> Result[(), String] {
     let Some(roll) = vehicle_animation_pose(mut pool, jeep, origin) else {
         return Error("missing Jeep")
     }
-    for i in 3u64 .. 7u64 {
+    for i in 5u64 .. 9u64 {
         require(law_near(roll.joints[i].rotation.x, std.float.sin_f32(-0.50f32)),
             "Jeep wheel did not roll one radian")?
     }
@@ -442,7 +442,7 @@ fn law_jeep_tank_and_heli_animation() -> Result[(), String] {
     let Some(gap) = vehicle_animation_pose(mut pool, jeep, origin) else {
         return Error("missing Jeep after gap")
     }
-    require(law_near(gap.joints[3].rotation.x, 0.0f32),
+    require(law_near(gap.joints[5].rotation.x, 0.0f32),
         "Jeep retained roll across interpolation gap")?
     jeep.time_s += 0.01
     jeep.position.z += 0.20f32
@@ -461,7 +461,7 @@ fn law_jeep_tank_and_heli_animation() -> Result[(), String] {
     let Some(he) = vehicle_animation_pose(mut pool, tank, origin) else {
         return Error("missing tank recoil pose")
     }
-    require(law_near(he.joints[3].slide, 0.18f32) && law_near(he.aux[0], -1.39f32 * 0.40f32 /
+    require(law_near(he.joints[3].slide, 0.18f32) && law_near(he.aux[0], -1.5f32 * 0.40f32 /
         0.26f32) && law_near(he.aux[1], -he.aux[0]),
         "turn-in-place tracks or tank HE recoil disagrees with the pose law")?
     tank.time_s += 0.08
@@ -831,4 +831,177 @@ fn law_all_seven_sights_hold_the_view_axis_during_motion() -> Result[(), String]
         }
     }
     Ok(())
+}
+
+// A 0.5 m voxel pad whose top is y = 4.0 m, raised to 4.5 m where z >= 20 m when `step` is set.
+fn wheel_law_fixture(step: bool) -> voxel.World {
+    let mut grid = voxel.world_new()
+    for vx in 20i32 .. 60i32 {
+        for vz in 20i32 .. 60i32 {
+            let top: i32 = if step && vz >= 40i32 {
+                9i32
+            } else {
+                8i32
+            }
+            for vy in 0i32 .. top {
+                let _ = voxel.world_set_voxel(mut grid, vx, vy, vz, 1u8)
+            }
+        }
+    }
+    grid
+}
+
+fn wheel_law_ground(step: bool, z: f32) -> f32 noalloc {
+    if step && !float.lt(z, 20.0f32) {
+        4.5f32
+    } else {
+        4.0f32
+    }
+}
+
+// Lowest point where the packed, posed model meets the vertical line through (x, z), sampled on a
+// 3 x 3 grid 3 mm apart so a line through a shared edge cannot slip between two triangles.
+fn wheel_law_floor(catalog: RigCatalog, model: RigModel, frame: RigFrame, pose: AnimatedRigPose,
+    x: f32, z: f32) -> Result[Option[f32], String] {
+    let vertex_data = rig_vertex_bytes(catalog)
+    let index_data = rig_index_bytes(catalog)
+    let first: u64 = int.widen(model.first_vertex)
+    let count: u64 = int.widen(model.vertex_count)
+    let mut world: List[math3d.Vec3] = list.with_capacity(count)
+    for v in 0u64 .. count {
+        let vertex = law_rig_vertex(vertex_data, first + v)
+        let joint_id: u64 = int.widen(vertex.tag & 255u32)
+        let Some(rows) = unpack_pose_joint(rig_pose_bytes(frame), joint_id *
+            POSE_JOINT_BYTES) else {
+            return Error("vehicle pose is missing a joint")
+        }
+        list.push(mut world, law_pose_point(pose.root, law_pose_point(rows, vertex.pos)))
+    }
+    let up = point(0.0f32, 1.0f32, 0.0f32)
+    let mut lowest: Option[f32] = None
+    let begin: u64 = int.widen(model.first_index)
+    for probe in 0u64 .. 9u64 {
+        let px = x + 0.003f32 * ((float.from_int(probe % 3u64) : f32) - 1.0f32)
+        let pz = z + 0.003f32 * ((float.from_int(probe / 3u64) : f32) - 1.0f32)
+        let start = point(px, -10.0f32, pz)
+        for tri in 0u64 .. (int.widen(model.index_count) : u64) / 3u64 {
+            let slot = begin + tri * 3u64
+            let a = world[law_rig_index(index_data, slot) - first]
+            let e1 = math3d.vec3.sub(world[law_rig_index(index_data, slot + 1u64) - first], a)
+            let e2 = math3d.vec3.sub(world[law_rig_index(index_data, slot + 2u64) - first], a)
+            let h = math3d.vec3.cross(up, e2)
+            let det = math3d.vec3.dot(e1, h)
+            if float.lt(float.abs(det), 0.0000000001f32) {
+                continue
+            }
+            let inv = 1.0f32 / det
+            let sv = math3d.vec3.sub(start, a)
+            let u = math3d.vec3.dot(sv, h) * inv
+            if float.lt(u, 0.0f32) || float.gt(u, 1.0f32) {
+                continue
+            }
+            let q = math3d.vec3.cross(sv, e1)
+            let w = math3d.vec3.dot(up, q) * inv
+            if float.lt(w, 0.0f32) || float.gt(u + w, 1.0f32) {
+                continue
+            }
+            let y = -10.0f32 + math3d.vec3.dot(e2, q) * inv
+            lowest = match lowest {
+                Some(low) if !float.lt(y, low) => Some(low),
+                _ => Some(y),
+            }
+        }
+    }
+    Ok(lowest)
+}
+
+// Drives one hull across four wheel-spin phases (0, 5, 10 and 15 degrees of jeep roll: vertex-down
+// to flat-down on the 12-sided tire) and requires every drawn contact surface, read from the packed
+// geometry under each decoded support, to sit within 2 cm of the fixture surface there.
+fn require_wheels_on_fixture(catalog: RigCatalog, mut frame: RigFrame, mut batch: RigAnimBatch,
+    slot: u64, kind: conquest_map.VehicleKind, step: bool, centre_y: f32, yaw: f32, what: String) ->
+    Result[(), String] {
+    let wire: u8 = match kind {
+        Tank => 1u8,
+        _ => 0u8,
+    }
+    let Some(model) = rig_model(catalog, rig_vehicle_model(kind)) else {
+        return Error("vehicle model missing")
+    }
+    let grid = wheel_law_fixture(step)
+    let history = client_core.new_terrain_history()
+    let mut rig = client_core.new_vehicle_rig()
+    let mut pool = new_vehicle_anim_pool()
+    let rotation = math3d.quat.from_rotation_y(yaw)
+    let forward = math3d.quat.rotate_vec3(rotation, point(0.0f32, 0.0f32, 1.0f32))
+    for phase in 0u64 .. 4u64 {
+        let along = 0.034f32 * (float.from_int(phase) : f32)
+        let position = point(20.0f32 + forward.x * along, centre_y, 20.0f32 + forward.z * along)
+        let supports = client_core.pose_vehicle_rig(mut rig, grid, history, 0u32, wire, position,
+            rotation)
+        let mut sample = anim_law_vehicle(slot, kind)
+        sample.time_s = 0.1 * (float.from_int(phase) : f64)
+        sample.position = position
+        sample.rotation = rotation
+        sample.rig = supports
+        let Some(pose) = vehicle_animation_pose(mut pool, sample, math3d.vec3.zero()) else {
+            return Error("vehicle pose refused")
+        }
+        begin_rig_animation(mut batch)
+        let style = law_rig_root(pose.mesh_id, 0u32, false, None).actor
+        if let Error(_) = append_world_animation(mut batch, catalog, style, pose, false) {
+            return Error("vehicle pose refused by animation batch")
+        }
+        if let Error(_) = pack_animated_rig_frame(mut frame, catalog, batch) {
+            return Error("vehicle pose refused by rig packer")
+        }
+        let drawn = client_core.catalog_rotation(rotation)
+        for wi in 0u64 .. int.widen(supports.wheel_count) {
+            let contact = math3d.vec3.add(position,
+                math3d.quat.rotate_vec3(drawn, supports.wheels[wi].contact))
+            let ground = wheel_law_ground(step, contact.z)
+            let mut msg: String = clone(what)
+            string.push(mut msg, ": wheel ")
+            string.push_u64(mut msg, wi)
+            string.push(mut msg, " at spin phase ")
+            string.push_u64(mut msg, phase)
+            match wheel_law_floor(catalog, model, frame, pose, contact.x, contact.z)? {
+                Some(floor) => {
+                    require(supports.wheels[wi].grounded && !float.gt(float.abs(floor - ground),
+                        0.02f32), take msg)?
+                },
+                None => {
+                    string.push(mut msg, " has no drawn surface over its support")
+                    return Error(take msg)
+                },
+            }
+        }
+    }
+    Ok(())
+}
+
+// Law: every drawn jeep tire and tank belt stands on the support the client decoded for it.
+// - On DIAG's measured pads (top 4.0 m; jeep centre 5.628 m, tank 5.686 m) the packed geometry under
+//   each support is on the pad within 2 cm at every spin phase. A rig that ignores the supports
+//   floats the drawn wheels a metre clear of the pad.
+// - On a 0.5 m step the yawed hull straddles front to back, and the hull turned across it straddles
+//   left to right, so a wheel drawn at another mount's place or level lands on the wrong level.
+@test
+fn law_drawn_wheels_and_tracks_stand_on_their_supports() -> Result[(), String] {
+    let catalog = law_rig_catalog()?
+    let mut frame = new_rig_frame()
+    let mut batch = new_rig_anim_batch()
+    let quarter = math3d.PI * 0.5f32
+    require_wheels_on_fixture(catalog, mut frame, mut batch, 0u64, Jeep, false, 5.628f32, 0.0f32,
+        "jeep on pad")?
+    require_wheels_on_fixture(catalog, mut frame, mut batch, 1u64, Tank, false, 5.686f32, 0.0f32,
+        "tank on pad")?
+    require_wheels_on_fixture(catalog, mut frame, mut batch, 0u64, Jeep, true, 5.628f32, 0.3f32,
+        "jeep across step")?
+    require_wheels_on_fixture(catalog, mut frame, mut batch, 1u64, Tank, true, 5.686f32, 0.3f32,
+        "tank across step")?
+    require_wheels_on_fixture(catalog, mut frame, mut batch, 0u64, Jeep, true, 5.628f32, quarter -
+        0.2f32, "jeep side-on to step")?
+    require_wheels_on_fixture(catalog, mut frame, mut batch, 1u64, Tank, true, 5.686f32, quarter -
+        0.2f32, "tank side-on to step")
 }

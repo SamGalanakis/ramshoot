@@ -881,9 +881,76 @@ fn build_gadget(mut b: RigBuilder, mesh_id: u32) -> Result[RigSockets, RigBuildE
     Ok(held_sockets(parts, launcher))
 }
 
+// Drawn wheel mounts, in the drawn catalog frame (physics-local turned 180 deg about +Y), listed in
+// the physics controller's wheel order (`client_core.VehicleRigPose.wheels`).
+// - x/z: the physics mount (`vehicles.make_controller`: jeep axles 0.85 m out at the bumpers,
+//   1.9 m fore and aft; tank road wheels 1.5 m out at +-2.8 and +-0.933 m).
+// - y: the hub at DIAG's measured ride height (jeep centre 1.628 m and tank centre 1.686 m over a
+//   pad), so a hull without decoded supports stands on level ground.
+pub const JEEP_AXLE_X: f32 = 0.85f32
+
+pub const JEEP_AXLE_Z: f32 = 1.9f32
+
+pub const JEEP_REST_HUB_Y: f32 = -1.238f32
+
+pub const TANK_TRACK_X: f32 = 1.5f32
+
+pub const TANK_REST_HUB_Y: f32 = -1.4f32
+
+fn tank_wheel_z(k: u64) -> f32 noalloc {
+    match k {
+        0u64 => -2.8f32,
+        1u64 => -0.9333333f32,
+        2u64 => 0.9333333f32,
+        _ => 2.8f32,
+    }
+}
+
+// Rest hub of physics wheel `wi` of `kind`; helicopters have none.
+pub fn rig_wheel_mount(kind: conquest_map.VehicleKind, wi: u64) -> math3d.Vec3 noalloc {
+    match kind {
+        Jeep => {
+            let x = if wi % 2u64 == 0u64 {
+                JEEP_AXLE_X
+            } else {
+                -JEEP_AXLE_X
+            }
+            let z = if wi < 2u64 {
+                -JEEP_AXLE_Z
+            } else {
+                JEEP_AXLE_Z
+            }
+            point(x, JEEP_REST_HUB_Y, z)
+        },
+        Tank => {
+            let x = if wi < 4u64 {
+                TANK_TRACK_X
+            } else {
+                -TANK_TRACK_X
+            }
+            point(x, TANK_REST_HUB_Y, tank_wheel_z(wi % 4u64))
+        },
+        Heli => math3d.vec3.zero(),
+    }
+}
+
+// A suspension upright from just under the hub to `height` above it, inboard of the wheel.
+fn wheel_strut(mut b: RigBuilder, mount: u8, hub: math3d.Vec3, inboard_x: f32, height: f32) ->
+    Result[(), RigBuildError] {
+    mounted_block(mut b, mount, point(inboard_x - 0.045f32, hub.y - 0.045f32, hub.z - 0.045f32),
+        point(inboard_x + 0.045f32, hub.y + height, hub.z + 0.045f32), 0.012f32, SWATCH_STEEL)?
+    let (lo, hi) = if float.lt(inboard_x, hub.x) {
+        (inboard_x, hub.x)
+    } else {
+        (hub.x, inboard_x)
+    }
+    mounted_tube(mut b, mount, point(lo, hub.y, hub.z), point(hi, hub.y, hub.z), 0.04f32, RigX,
+        6u64, SWATCH_STEEL)
+}
+
 fn jeep_wheel(mut b: RigBuilder, part: u8, side: f32) -> Result[(), RigBuildError] {
-    tube(mut b, part, point(-0.141f32, 0.0f32, 0.0f32), point(0.141f32, 0.0f32, 0.0f32), 0.39f32,
-        RigX, 12u64, SWATCH_RUBBER)?
+    tube(mut b, part, point(-0.141f32, 0.0f32, 0.0f32), point(0.141f32, 0.0f32, 0.0f32),
+        client_core.drawn_contact_radius(0u8), RigX, 12u64, SWATCH_RUBBER)?
     let outer = side * 0.155f32
     let inner = side * 0.128f32
     let lo = if float.lt(outer, inner) {
@@ -900,20 +967,31 @@ fn jeep_wheel(mut b: RigBuilder, part: u8, side: f32) -> Result[(), RigBuildErro
         SWATCH_STEEL)
 }
 
+// Joint order: root; the four wheel mounts in physics wheel order (the front pair steers, every
+// mount slides along +Y to its decoded hub); the four rolling tires in the same order; roof,
+// windshield, bumper.
 fn build_jeep(mut b: RigBuilder) -> Result[(), RigBuildError] {
     let zero = math3d.vec3.zero()
     let root = rig_pivot(mut b, RIG_NO_PARENT, zero)?
-    let left_steer = rig_pivot(mut b, root, point(-0.85f32, -0.25f32, -1.28f32))?
-    let right_steer = rig_pivot(mut b, root, point(0.85f32, -0.25f32, -1.28f32))?
-    let front_left = rig_pivot(mut b, left_steer, zero)?
-    let front_right = rig_pivot(mut b, right_steer, zero)?
-    let rear_left = rig_pivot(mut b, root, point(-0.85f32, -0.25f32, 1.28f32))?
-    let rear_right = rig_pivot(mut b, root, point(0.85f32, -0.25f32, 1.28f32))?
-    let spare = rig_pivot(mut b, root, point(0.15f32, 0.24f32, 1.88f32))?
+    let mut mounts: Inline[u8, 4] = [0u8; 4]
+    for wi in 0u64 .. 4u64 {
+        mounts[wi] = joint_with_slide(mut b, root, rig_wheel_mount(Jeep, wi),
+            math3d.quat.identity(), math3d.vec3.unit_y())?
+    }
+    for wi in 0u64 .. 4u64 {
+        let tire = rig_pivot(mut b, mounts[wi], zero)?
+        let hub = rig_wheel_mount(Jeep, wi)
+        let side = if float.lt(hub.x, 0.0f32) {
+            -1.0f32
+        } else {
+            1.0f32
+        }
+        jeep_wheel(mut b, tire, side)?
+        wheel_strut(mut b, mounts[wi], hub, side * 0.63f32, 1.1f32)?
+    }
     let roof = rig_pivot(mut b, root, point(0.0f32, 0.92f32, 0.97f32))?
     let windshield = rig_pivot(mut b, root, point(0.0f32, 0.43f32, -0.49f32))?
     let bumper = rig_pivot(mut b, root, point(0.0f32, -0.24f32, -1.92f32))?
-    let seats = rig_pivot(mut b, root, point(0.0f32, 0.25f32, 0.19f32))?
     prism(mut b, root, point(-0.95f32, -0.45f32, -1.93f32), point(0.95f32, 0.18f32, 1.93f32),
         0.165f32, 0.095f32, RigY, SWATCH_PRIMARY, FACE_ORDINARY)?
     block(mut b, root, point(-0.76f32, 0.16f32, -1.86f32), point(0.76f32, 0.45f32, -0.46f32),
@@ -930,22 +1008,15 @@ fn build_jeep(mut b: RigBuilder) -> Result[(), RigBuildError] {
         } else {
             1.0f32
         }
-        let (front_wheel, rear_wheel) = if i == 0u64 {
-            (front_left, rear_left)
-        } else {
-            (front_right, rear_right)
-        }
         let x = side * 0.695f32
-        jeep_wheel(mut b, front_wheel, side)?
-        jeep_wheel(mut b, rear_wheel, side)?
         trim(mut b, root, point(x - 0.122f32, 0.050f32, -1.912f32),
             point(x + 0.122f32, 0.245f32, -1.862f32), SWATCH_CREAM)?
         mounted_tube(mut b, windshield, point(x, 0.354f32, -0.54f32), point(x, 1.035f32, -0.37f32),
             0.047f32, RigY, 6u64, SWATCH_PRIMARY)?
         mounted_tube(mut b, roof, point(x, 0.08f32, 1.57f32), point(x, 1.038f32, 1.49f32), 0.041f32,
             RigY, 6u64, SWATCH_ACCENT)?
-        mounted_block(mut b, seats, point(side * 0.31f32 - 0.19f32, 0.17f32, 0.12f32), point(side *
-            0.31f32 + 0.19f32, 0.65f32, 0.33f32), 0.06f32, SWATCH_INK)?
+        block(mut b, root, point(side * 0.31f32 - 0.19f32, 0.17f32, 0.12f32), point(side * 0.31f32 +
+            0.19f32, 0.65f32, 0.33f32), 0.06f32, SWATCH_INK)?
     }
     for i in 0u64 .. 5u64 {
         let j: f32 = float.from_int(i)
@@ -959,63 +1030,127 @@ fn build_jeep(mut b: RigBuilder) -> Result[(), RigBuildError] {
         point(0.782f32, 1.112f32, 1.68f32), 0.105f32, 0.025f32, RigY, SWATCH_CREAM, FACE_ORDINARY)?
     mounted_block(mut b, roof, point(-0.757f32, 0.26f32, 1.53f32),
         point(0.757f32, 1.043f32, 1.65f32), 0.071f32, SWATCH_CREAM)?
-    tube(mut b, spare, point(0.0f32, 0.0f32, -0.064f32), point(0.0f32, 0.0f32, 0.206f32), 0.34f32,
+    tube(mut b, root, point(0.15f32, 0.24f32, 1.816f32), point(0.15f32, 0.24f32, 2.086f32), 0.34f32,
         RigZ, 12u64, SWATCH_RUBBER)?
-    tube(mut b, spare, point(0.0f32, 0.0f32, 0.192f32), point(0.0f32, 0.0f32, 0.221f32), 0.22f32,
+    tube(mut b, root, point(0.15f32, 0.24f32, 2.072f32), point(0.15f32, 0.24f32, 2.101f32), 0.22f32,
         RigZ, 8u64, SWATCH_STEEL)
 }
 
-fn tank_track(mut b: RigBuilder, track: u8, skirt: u8, side: f32) -> Result[(), RigBuildError] {
-    let x = side * 1.39f32
-    mounted_prism(mut b, track, point(x - 0.31f32, -0.60f32, -3.04f32),
-        point(x + 0.31f32, 0.043f32, 3.04f32), 0.253f32, 0.032f32, RigX, SWATCH_RUBBER,
-        FACE_TREAD_PATTERN)?
-    for i in 0u64 .. 6u64 {
-        let j: f32 = float.from_int(i)
-        let z = -2.40f32 + 0.96f32 * j
-        let outer = x + side * 0.334f32
-        let inner = x + side * 0.294f32
-        let lo = if float.lt(outer, inner) {
-            outer
-        } else {
-            inner
-        }
-        let hi = if float.gt(outer, inner) {
-            outer
-        } else {
-            inner
-        }
-        mounted_tube(mut b, track, point(lo, -0.314f32, z), point(hi, -0.314f32, z), 0.241f32, RigX,
-            8u64, SWATCH_STEEL)?
-    }
-    mounted_prism(mut b, skirt, point(x - 0.335f32, -0.14f32, -2.98f32),
-        point(x + 0.335f32, 0.268f32, 2.98f32), 0.118f32, 0.014f32, RigX, SWATCH_ACCENT,
-        FACE_ORDINARY)
+fn same_corner(a: math3d.Vec3, b: math3d.Vec3) -> bool noalloc {
+    float.eq(a.x, b.x) && float.eq(a.y, b.y)
 }
 
+// One belt run extruded along x over [x_lo, x_hi], its side profile spanning y_lo..y_hi and
+// z_lo..z_hi in model coordinates, with the outer corners of a track end cut back by `cut`.
+fn belt_run(mut b: RigBuilder, part: u8, x_lo: f32, x_hi: f32, y_lo: f32, y_hi: f32, z_lo: f32,
+    z_hi: f32, cut_lo: f32, cut_hi: f32) -> Result[(), RigBuildError] {
+    let o = joint_origin(b, part)
+    // Profile (u, v) = (y, z), counter-clockwise.
+    let corners: Inline[math3d.Vec3, 8] = [
+        math3d.vec3.new(y_lo + cut_lo, z_lo, 0.0f32),
+        math3d.vec3.new(y_hi - cut_lo, z_lo, 0.0f32),
+        math3d.vec3.new(y_hi, z_lo + cut_lo, 0.0f32),
+        math3d.vec3.new(y_hi, z_hi - cut_hi, 0.0f32),
+        math3d.vec3.new(y_hi - cut_hi, z_hi, 0.0f32),
+        math3d.vec3.new(y_lo + cut_hi, z_hi, 0.0f32),
+        math3d.vec3.new(y_lo, z_hi - cut_hi, 0.0f32),
+        math3d.vec3.new(y_lo, z_lo + cut_lo, 0.0f32),
+    ]
+    let mut low = Ring(points: [o; 12], count: 0u64)
+    let mut high = low
+    for i in 0u64 .. 8u64 {
+        let c = corners[i]
+        // An uncut end repeats its corner; keep each corner once.
+        if (i > 0u64 && same_corner(corners[i - 1u64], c)) || (i == 7u64 && same_corner(corners[0],
+            c)) {
+            continue
+        }
+        low.points[low.count] = from_profile(math3d.vec3.new(c.x - o.y, c.y - o.z, x_lo - o.x),
+            RigX)
+        high.points[low.count] = from_profile(math3d.vec3.new(c.x - o.y, c.y - o.z, x_hi - o.x),
+            RigX)
+        low.count += 1u64
+    }
+    high.count = low.count
+    stitch_rings(mut b, part, low, high, SWATCH_RUBBER, FACE_TREAD_PATTERN)?
+    emit_cap(mut b, part, low, RigX, false, SWATCH_RUBBER, FACE_TREAD_PATTERN)?
+    emit_cap(mut b, part, high, RigX, true, SWATCH_RUBBER, FACE_TREAD_PATTERN)
+}
+
+// One road wheel of a track and the belt run under it, on the wheel's sliding mount. The run spans
+// half way to each neighbouring wheel, or to the rounded track end.
+fn tank_track_run(mut b: RigBuilder, mount: u8, wi: u64) -> Result[(), RigBuildError] {
+    let hub = rig_wheel_mount(Tank, wi)
+    let side = if float.lt(hub.x, 0.0f32) {
+        -1.0f32
+    } else {
+        1.0f32
+    }
+    let k = wi % 4u64
+    let z_lo = if k == 0u64 {
+        -3.04f32
+    } else {
+        0.5f32 * (tank_wheel_z(k - 1u64) + hub.z)
+    }
+    let z_hi = if k == 3u64 {
+        3.04f32
+    } else {
+        0.5f32 * (tank_wheel_z(k + 1u64) + hub.z)
+    }
+    let end_cut = 0.253f32
+    belt_run(mut b, mount, hub.x - 0.31f32, hub.x + 0.31f32, hub.y -
+        client_core.drawn_contact_radius(1u8), hub.y + 0.357f32, z_lo, z_hi, if k == 0u64 {
+        end_cut
+    } else {
+        0.0f32
+    }, if k == 3u64 {
+        end_cut
+    } else {
+        0.0f32
+    })?
+    let outer = hub.x + side * 0.334f32
+    let inner = hub.x + side * 0.294f32
+    let (lo, hi) = if float.lt(outer, inner) {
+        (outer, inner)
+    } else {
+        (inner, outer)
+    }
+    mounted_tube(mut b, mount, point(lo, hub.y, hub.z), point(hi, hub.y, hub.z), 0.241f32, RigX,
+        8u64, SWATCH_STEEL)?
+    mounted_block(mut b, mount, point(hub.x - 0.06f32, hub.y + 0.357f32, hub.z - 0.1f32),
+        point(hub.x + 0.06f32, hub.y + 1.5f32, hub.z + 0.1f32), 0.015f32, SWATCH_STEEL)
+}
+
+// Joint order: root, turret, gun pitch, recoil slide, then one sliding road-wheel mount per physics
+// wheel in physics wheel order (four per side, each carrying its belt run).
 fn build_tank(mut b: RigBuilder) -> Result[(), RigBuildError] {
     let zero = math3d.vec3.zero()
     let root = rig_pivot(mut b, RIG_NO_PARENT, zero)?
     let turret = rig_pivot(mut b, root, point(0.0f32, 0.53f32, 0.23f32))?
     let pitch = rig_pivot(mut b, turret, point(0.0f32, 0.35f32, -1.02f32))?
     let recoil = joint_with_slide(mut b, pitch, zero, math3d.quat.identity(), math3d.vec3.unit_z())?
-    let left_track = rig_pivot(mut b, root, point(-1.39f32, -0.314f32, 0.0f32))?
-    let right_track = rig_pivot(mut b, root, point(1.39f32, -0.314f32, 0.0f32))?
-    let left_skirt = rig_pivot(mut b, root, point(-1.51f32, 0.0f32, 0.0f32))?
-    let right_skirt = rig_pivot(mut b, root, point(1.51f32, 0.0f32, 0.0f32))?
-    let hatch = rig_pivot(mut b, turret, point(-0.36f32, 0.70f32, 0.39f32))?
-    let cupola = rig_pivot(mut b, turret, point(0.40f32, 0.63f32, 0.33f32))?
-    let left_cheek = rig_pivot(mut b, turret, point(-0.80f32, 0.32f32, -0.43f32))?
-    let right_cheek = rig_pivot(mut b, turret, point(0.80f32, 0.32f32, -0.43f32))?
+    for wi in 0u64 .. 8u64 {
+        let mount = joint_with_slide(mut b, root, rig_wheel_mount(Tank, wi), math3d.quat.identity(),
+            math3d.vec3.unit_y())?
+        tank_track_run(mut b, mount, wi)?
+    }
     prism(mut b, root, point(-1.70f32, -0.47f32, -3.20f32), point(1.70f32, 0.60f32, 3.20f32),
         0.35f32, 0.21f32, RigY, SWATCH_CREAM, FACE_ORDINARY)?
-    tank_track(mut b, left_track, left_skirt, -1.0f32)?
-    tank_track(mut b, right_track, right_skirt, 1.0f32)?
+    for i in 0u64 .. 2u64 {
+        let x = if i == 0u64 {
+            -TANK_TRACK_X
+        } else {
+            TANK_TRACK_X
+        }
+        prism(mut b, root, point(x - 0.335f32, -0.14f32, -2.98f32),
+            point(x + 0.335f32, 0.268f32, 2.98f32), 0.118f32, 0.014f32, RigX, SWATCH_ACCENT,
+            FACE_ORDINARY)?
+    }
     mounted_prism(mut b, turret, point(-0.99f32, 0.57f32, -1.19f32),
         point(0.99f32, 1.22f32, 1.56f32), 0.28f32, 0.15f32, RigY, SWATCH_CREAM, FACE_ORDINARY)?
-    mounted_block(mut b, left_cheek, point(-1.095f32, 0.69f32, -1.018f32),
+    mounted_block(mut b, turret, point(-1.095f32, 0.69f32, -1.018f32),
         point(-0.64f32, 1.084f32, 0.79f32), 0.106f32, SWATCH_CREAM)?
-    mounted_block(mut b, right_cheek, point(0.64f32, 0.69f32, -1.018f32),
+    mounted_block(mut b, turret, point(0.64f32, 0.69f32, -1.018f32),
         point(1.095f32, 1.084f32, 0.79f32), 0.106f32, SWATCH_CREAM)?
     mounted_prism(mut b, pitch, point(-0.31f32, 0.67f32, -1.26f32),
         point(0.31f32, 1.10f32, -0.70f32), 0.083f32, 0.024f32, RigZ, SWATCH_CREAM, FACE_ORDINARY)?
@@ -1029,9 +1164,9 @@ fn build_tank(mut b: RigBuilder) -> Result[(), RigBuildError] {
     mounted_profile(mut b, recoil, round_end(muzzle, 0.071f32, 0.071f32),
         round_end(point(0.0f32, 0.88f32, -4.179f32), 0.071f32, 0.071f32), RigZ, 8u64,
         SWATCH_EMISSIVE, FACE_MUZZLE_CORE)?
-    mounted_block(mut b, hatch, point(-0.65f32, 1.195f32, 0.21f32),
+    mounted_block(mut b, turret, point(-0.65f32, 1.195f32, 0.21f32),
         point(-0.067f32, 1.263f32, 0.86f32), 0.09f32, SWATCH_STEEL)?
-    mounted_tube(mut b, cupola, point(0.40f32, 1.177f32, 0.65f32), point(0.40f32, 1.321f32,
+    mounted_tube(mut b, turret, point(0.40f32, 1.177f32, 0.65f32), point(0.40f32, 1.321f32,
         0.65f32), 0.194f32, RigY, 8u64, SWATCH_CREAM)
 }
 
