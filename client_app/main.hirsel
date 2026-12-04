@@ -661,7 +661,7 @@ fn reset_desktop_pointer(mut input: DesktopInput) noalloc {
     input.ui.pointer_released = false
 }
 
-fn poll_desktop(mut gpu: Gpu, mut input: DesktopInput, locked: bool) -> Result[(), String] waits {
+fn clear_desktop_ui_events(mut input: DesktopInput) {
     let text = replace(mut input.ui.text_input, list.new())
     input.ui = ui_im.InputState(pointer: input.ui.pointer, pointer_down: input.ui.pointer_down,
         pointer_pressed: false, pointer_released: false, scroll_delta: math3d.vec2.zero(),
@@ -669,6 +669,9 @@ fn poll_desktop(mut gpu: Gpu, mut input: DesktopInput, locked: bool) -> Result[(
         key_escape: false, key_tab: false, key_backspace: false, text_input: take text)
     list.clear(mut input.ui.text_input)
     input.keys = empty_lobby_keys()
+}
+
+fn poll_desktop(mut gpu: Gpu, mut input: DesktopInput, locked: bool) -> Result[(), String] waits {
     let poll = gfx_result(gfx.poll_input(mut gpu.ctx, mut input.game.events))?
     let backend = gpu.surface.backend_id
     input.focus_lost = false
@@ -711,7 +714,7 @@ fn poll_desktop(mut gpu: Gpu, mut input: DesktopInput, locked: bool) -> Result[(
         input_mouse(mut input.game, poll.mouse)
         input.blocked_mouse_buttons &= poll.mouse.buttons_mask
     } else if !locked {
-        input.ui.scroll_delta.y = -(float.from_int(poll.mouse.wheel_y_fp16) : f32) / 65536.0f32
+        input.ui.scroll_delta.y -= (float.from_int(poll.mouse.wheel_y_fp16) : f32) / 65536.0f32
     }
     Ok(())
 }
@@ -859,10 +862,23 @@ fn recover_stalled_match(mut lobby: DesktopLobby, now: u64) waits {
 }
 
 fn lobby_host_action(mut lobby: DesktopLobby, mut gpu: Gpu, mut pool: client_render.ChunkPagePool,
-    take action: LobbyHostAction, network: Net, rnd: Random, clk: Clock, tasks: Tasks, out: Stdout,
-    now: u64) -> Result[(), String] waits {
+    mut input: InputState, mut saver: DesktopSettingsSaver, take action: LobbyHostAction,
+    network: Net, rnd: Random, clk: Clock, tasks: Tasks, out: Stdout, now: u64) -> Result[(),
+    String] waits {
     match take action {
         NoLobbyHostAction => {},
+        EditDesktopSettings(edit) => {
+            // Overlay actions arrive after the current input drain. The next drain uses these values.
+            if edit_desktop_settings(mut input.settings, edit) {
+                lobby.flow.model.desktop_settings = input.settings
+            } else {
+                lobby.flow.model.desktop_settings_notice = "Desktop settings are out of range."
+            }
+        },
+        SaveDesktopSettings => {
+            lobby.flow.model.desktop_settings_notice = request_desktop_settings_save(mut saver,
+                input.settings)
+        },
         StartPractice => {
             let options = Options(lobby: false, remote: None, bots: 8u16, frames: None,
                 headless: false, null_audio: false, capture_dir: None)
@@ -1048,7 +1064,7 @@ fn lobby_camera(gpu: Gpu, now: u64) -> client_render.CameraParams noalloc {
 
 fn run_desktop_lobby(mut lobby: DesktopLobby, worker: LobbyNetwork, mut gpu: Gpu, mut audio: Option[
     AudioBridge], mut pool: client_render.ChunkPagePool, network: Net, clk: Clock, rnd: Random,
-    tasks: Tasks, out: Stdout, limit: Option[u64], settings: DesktopSettings) -> Result[u64,
+    tasks: Tasks, out: Stdout, limit: Option[u64], mut saver: DesktopSettingsSaver) -> Result[u64,
     String] waits {
     let mut layout = if let Some(game) = lobby.game {
         seed_pages(mut pool, game.session.replica.map)?
@@ -1064,7 +1080,7 @@ fn run_desktop_lobby(mut lobby: DesktopLobby, worker: LobbyNetwork, mut gpu: Gpu
     prepare_scene_map(mut gpu, layout)?
     lobby.next_tick = host.mono_ns(clk)
     let mut input = new_desktop_input()
-    input.game.settings = settings
+    input.game.settings = lobby.flow.model.desktop_settings
     let mut hud = client_hud.new_hud_renderer()
     let mut locked = false
     let mut submitted = 0u64
@@ -1072,8 +1088,12 @@ fn run_desktop_lobby(mut lobby: DesktopLobby, worker: LobbyNetwork, mut gpu: Gpu
     let menu_weapon = client_core.weapon_predictor_row(
         client_core.new_weapon_predictor(game_rules.CLASS_ASSAULT, SOLO_HZ))
     loop {
+        if let Some(take notice) = desktop_settings_save_notice(mut saver) {
+            lobby.flow.model.desktop_settings_notice = take notice
+        }
         let desired = lobby_pointer_locked(lobby.flow.screen)
         if desired != locked {
+            clear_desktop_ui_events(mut input)
             reset_desktop_pointer(mut input)
             reset_desktop_game_capture(mut input)
             let raw = gfx_result(gfx.drain_raw_mouse(mut gpu.ctx))?
@@ -1145,6 +1165,7 @@ fn run_desktop_lobby(mut lobby: DesktopLobby, worker: LobbyNetwork, mut gpu: Gpu
             action = render_overlay(mut lobby.overlay, mut lobby.flow.screen, lobby.flow.model,
                 input.ui, input.keys, float.from_int(gpu.targets.width),
                 float.from_int(gpu.targets.height))
+            clear_desktop_ui_events(mut input)
             if let Some(mut game) = lobby.game {
                 layout = game.session.replica.map.layout
                 let draw = if locked {
@@ -1176,8 +1197,8 @@ fn run_desktop_lobby(mut lobby: DesktopLobby, worker: LobbyNetwork, mut gpu: Gpu
         }
         let host_action = tick_lobby_flow(mut lobby.flow, worker, lobby_quick_loadout(
             lobby.overlay), action, now)
-        lobby_host_action(mut lobby, mut gpu, mut pool, take host_action, network, rnd, clk, tasks,
-            out, now)?
+        lobby_host_action(mut lobby, mut gpu, mut pool, mut input.game, mut saver, take host_action,
+            network, rnd, clk, tasks, out, now)?
         poll_lobby_handshake(mut lobby, mut gpu, mut pool, clk, now)?
     }
     Ok(submitted)
@@ -1191,11 +1212,12 @@ fn print_error(err: Stderr, message: String) waits {
 
 fn run_client_mode(options: Options, mut gpu: Gpu, mut audio: Option[AudioBridge],
     mut pool: client_render.ChunkPagePool, network: Net, clk: Clock, rnd: Random, tasks: Tasks,
-    audio_notice: String, out: Stdout, settings: DesktopSettings) -> Result[u64, String] waits {
+    audio_notice: String, out: Stdout, config: DesktopSettingsStartup) -> Result[u64,
+    String] waits {
     if options.headless {
         let mut game = open_timed_match(network, clk, rnd, tasks, options)?
         let result = run_match(mut game, mut gpu, mut audio, mut pool, clk, out, options.frames,
-            settings)
+            config.values)
         close_match(take game)
         return result
     }
@@ -1207,15 +1229,22 @@ fn run_client_mode(options: Options, mut gpu: Gpu, mut audio: Option[AudioBridge
     }
     let mut flow = new_lobby_flow(player_name(rnd))
     flow.model.audio_notice = clone(audio_notice)
+    flow.model.desktop_settings = config.values
+    flow.model.desktop_settings_notice = clone(config.notice)
     if !options.lobby {
         flow.screen = Playing
         flow.last_deploy.class_id = game_rules.CLASS_ENGINEER
         flow.last_deploy.weapon_id = game_rules.class_spec(game_rules.CLASS_ENGINEER).primary_weapon
     }
     let worker = start_lobby_network(network, clk, tasks, System, LIVE_LOBBY_URL)
+    let mut saver = start_desktop_settings_saver(tasks, config.dir)
     let mut lobby = new_desktop_lobby(take flow, take game)
     let result = run_desktop_lobby(mut lobby, worker, mut gpu, mut audio, mut pool, network, clk,
-        rnd, tasks, out, options.frames, settings)
+        rnd, tasks, out, options.frames, mut saver)
+    if let Some(take notice) = close_desktop_settings_saver(take saver) {
+        let _ = stdout.write(out, notice)
+        let _ = stdout.write(out, "\n")
+    }
     close_lobby_match(mut lobby)
     stop_lobby_network(take worker)
     result
@@ -1223,8 +1252,8 @@ fn run_client_mode(options: Options, mut gpu: Gpu, mut audio: Option[AudioBridge
 
 fn start_client(options: Options, network: Net, clk: Clock, rnd: Random, tasks: Tasks,
     graphics: Foreign[gfx.Gfx], playback: Foreign[miniaudio.Audio], opus: Foreign[opus_dnn.Opus],
-    stereo_opus: Foreign[opus_native.Opus], cwd: Dir, out: Stdout, settings: DesktopSettings) ->
-    Result[u64, String] waits {
+    stereo_opus: Foreign[opus_native.Opus], cwd: Dir, out: Stdout,
+    config: DesktopSettingsStartup) -> Result[u64, String] waits {
     let mut pool = client_render.new_chunk_page_pool(client_render.DEFAULT_PAGE_CAPACITY,
         client_render.MAX_CHUNKS_TRACKED)
     let mut gpu = gfx_result(
@@ -1236,7 +1265,7 @@ fn start_client(options: Options, network: Net, clk: Clock, rnd: Random, tasks: 
         let _ = stdout.write(out, "\n")
     }
     let result = run_client_mode(options, mut gpu, mut audio, mut pool, network, clk, rnd, tasks,
-        audio_notice, out, settings)
+        audio_notice, out, config)
     let idle = gfx_result(gfx.wait_idle(mut gpu.ctx))
     disable_audio(mut audio)
     let frames = result?
@@ -1268,12 +1297,12 @@ pub fn main(argv: Args, network: Net, clk: Clock, rnd: Random, tasks: Tasks, gra
             capture_heroes(cwd, dir, graphics, clk)
         }
     } else {
-        let (settings, notice) = load_desktop_settings(config)
-        if notice != "" {
+        let (settings, take notice) = load_desktop_settings(config)
+        if options.headless && notice != "" {
             print_error(err, notice)
         }
         start_client(options, network, clk, rnd, tasks, graphics, playback, opus, stereo_opus, cwd,
-            out, settings)
+            out, DesktopSettingsStartup(values: settings, notice: take notice, dir: config))
     }
     match result {
         Ok(frames) => {

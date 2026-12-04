@@ -49,6 +49,8 @@ pub type LobbyAction: cross =
     | ResumeMatch
     | RedeployMatch
     | DisconnectMatch
+    | EditDesktopSettings(DesktopSettingsEdit)
+    | SaveDesktopSettings
 
 pub type InviteInput: cross {
     letters: Inline[u8, 6],
@@ -68,6 +70,8 @@ pub type LobbyOverlayModel {
     team: u8,
     flag_owners: Inline[u8, 5],
     flags_contested: Inline[bool, 5],
+    desktop_settings: DesktopSettings,
+    desktop_settings_notice: String,
     squad_spawns: Inline[Option[SpawnMarker], 7],
 }
 
@@ -85,6 +89,8 @@ pub type LobbyOverlay {
     descending: bool,
     first_row: u64,
     dragging_volume: Option[u64],
+    settings_open: bool,
+    dragging_setting: Option[u64],
     screen_key: u8,
     next_id: u64,
     control_count: u64,
@@ -118,7 +124,8 @@ pub fn empty_lobby_model() -> LobbyOverlayModel {
     LobbyOverlayModel(servers: list.new(), squad: None, player_id: "", notice: "", audio_notice: "",
         audio_underruns: 0u64, deploy_wait: 0u64, deploying: false,
         volumes: default_mixer_volumes(), team: game_rules.TEAM_NONE_U8, flag_owners: [0u8; 5],
-        flags_contested: [false; 5], squad_spawns: [None; 7])
+        flags_contested: [false; 5], desktop_settings: default_desktop_settings(),
+        desktop_settings_notice: "", squad_spawns: [None; 7])
 }
 
 pub fn initial_deploy_choice() -> DeployChoice noalloc {
@@ -134,9 +141,10 @@ pub fn new_lobby_overlay() -> LobbyOverlay {
     LobbyOverlay(ctx: take ctx, text: list.with_capacity(128u64),
         quick_choice: initial_deploy_choice(), code: InviteInput(letters: [0u8; 6], count: 0u64),
         editing_code: false, sort_by: SortPing, descending: false, first_row: 0u64,
-        dragging_volume: None, screen_key: 0u8, next_id: 0u64, control_count: 0u64, focus: 0u64,
-        keyboard: false, armed: 0u64, list_first: 0u64, list_last: 0u64, list_more_above: false,
-        list_more_below: false, confirm_leave: false, clipped: 0u64, probe: "", probe_hit: None)
+        dragging_volume: None, settings_open: false, dragging_setting: None, screen_key: 0u8,
+        next_id: 0u64, control_count: 0u64, focus: 0u64, keyboard: false, armed: 0u64,
+        list_first: 0u64, list_last: 0u64, list_more_above: false, list_more_below: false,
+        confirm_leave: false, clipped: 0u64, probe: "", probe_hit: None)
 }
 
 pub fn empty_lobby_keys() -> LobbyTabKeys noalloc {
@@ -555,6 +563,10 @@ fn poster_quick_play(mut ui: LobbyOverlay, mut p: PosterLayout, model: LobbyOver
     poster_space(mut p, p.gap)
     poster_label(mut ui, poster_row(mut p, p.cell), "WASD MOVE  E INTERACT", p.scale, poster_ink())
     poster_label(mut ui, poster_row(mut p, p.cell), "C CROUCH  ESC MENU", p.scale, poster_ink())
+    if poster_button(mut ui, p, poster_row(mut p, poster_control_h(p)), "SETTINGS", poster_rule(),
+        poster_ink(), true) {
+        return poster_open_settings(mut ui)
+    }
     if live || (enabled && poster_enter(ui)) {
         JoinLiveMatch
     } else if practice {
@@ -1030,6 +1042,152 @@ fn poster_slider(mut ui: LobbyOverlay, mut p: PosterLayout, i: u64, label: Strin
     selected
 }
 
+/// One desktop setting slider: its valid range, its steps per unit and the decimals shown.
+type PosterSetting: cross {
+    low: f32,
+    high: f32,
+    per_unit: f32,
+    decimals: u64,
+}
+
+fn poster_setting(i: u64) -> PosterSetting noalloc {
+    match i {
+        0u64 => PosterSetting(low: 0.01f32, high: 1.0f32, per_unit: 1000.0f32, decimals: 3u64),
+        1u64 => PosterSetting(low: 0.25f32, high: 2.0f32, per_unit: 20.0f32, decimals: 2u64),
+        _ => PosterSetting(low: 60.0f32, high: 110.0f32, per_unit: 1.0f32, decimals: 0u64),
+    }
+}
+
+/// Maps a track position to a stepped value inside the setting's range. Dividing a whole step
+/// count by whole steps per unit lands exactly on the range's bounds.
+fn poster_setting_value(s: PosterSetting, fraction: f32) -> f32 noalloc {
+    let raw = s.low + std.float.clamp_f32(fraction, 0.0f32, 1.0f32) * (s.high - s.low)
+    std.float.clamp_f32(float.round(raw * s.per_unit) / s.per_unit, s.low, s.high)
+}
+
+fn poster_decimal(mut out: Bytes, value: f32, decimals: u64) {
+    let mut unit = 1u64
+    for _ in 0u64 .. decimals {
+        unit *= 10u64
+    }
+    let scaled = match (float.to_int(float.round(value * ui_im.f32_of(unit))) : Result[u64,
+        FloatError]) {
+        Ok(n) => n,
+        Error(_) => 0u64,
+    }
+    poster_number(mut out, scaled / unit)
+    if decimals == 0u64 {
+        return
+    }
+    let _ = list.push_within(mut out, b'.')
+    let mut place = unit / 10u64
+    while place > 0u64 {
+        let _ = list.push_within(mut out, b'0' + (int.narrow(scaled / place % 10u64) : u8))
+        place /= 10u64
+    }
+}
+
+/// A drag previews its value and emits it once, on release. A press and release in one poll is a
+/// click at that position.
+fn poster_setting_slider(mut ui: LobbyOverlay, mut p: PosterLayout, i: u64, label: String,
+    value: f32) -> Option[f32] {
+    let s = poster_setting(i)
+    let row = poster_row(mut p, p.cell + 2.0f32 * p.gap)
+    let (rest, number) = poster_split_right(p, row, 5.0f32)
+    let name = ui_im.rect(rest.x, rest.y, 6.0f32 * p.cell, rest.h)
+    let track = ui_im.rect(rest.x + name.w + p.gap, rest.y, rest.w - name.w - p.gap, rest.h)
+    poster_label(mut ui, name, label, p.scale, poster_ink())
+    poster_probe(mut ui, label, track)
+    let pointer = ui.ctx.input.pointer
+    if ui.ctx.input.pointer_pressed && ui_im.rect_contains(track, pointer) {
+        ui.dragging_setting = Some(i)
+    }
+    let dragging = ui.dragging_setting == Some(i)
+    let at = poster_setting_value(s, (pointer.x - track.x) / track.w)
+    let shown = if dragging {
+        at
+    } else {
+        value
+    }
+    let bar = float.floor(p.cell * 0.5f32)
+    ui_im.draw.progress_bar(mut ui.ctx, ui_im.rect(track.x, float.floor(track.y + (track.h - bar) *
+        0.5f32), track.w, bar), (shown - s.low) / (s.high - s.low), poster_rule(), poster_blue())
+    list.clear(mut ui.text)
+    poster_decimal(mut ui.text, shown, s.decimals)
+    poster_text(mut ui, number, p.scale, poster_ink(), false, false)
+    if dragging && ui.ctx.input.pointer_released && !ui.ctx.input.pointer_down {
+        ui.dragging_setting = None
+        if !float.eq(at, value) {
+            return Some(at)
+        }
+    }
+    None
+}
+
+/// Mouse and view settings. Each slider release or toggle is one edit; only SAVE stores them.
+/// Escape closes the page without leaving the screen underneath.
+fn poster_settings(mut ui: LobbyOverlay, mut p: PosterLayout, model: LobbyOverlayModel) ->
+    LobbyAction {
+    poster_title(mut ui, mut p, "SETTINGS")
+    if !ui.ctx.input.pointer_down && !ui.ctx.input.pointer_released {
+        ui.dragging_setting = None
+    }
+    let current = model.desktop_settings
+    let mut edit: Option[DesktopSettingsEdit] = None
+    if let Some(v) = poster_setting_slider(mut ui, mut p, 0u64, "SENS",
+        current.sensitivity_deg_per_count) {
+        edit = Some(SetSensitivity(v))
+    }
+    if let Some(v) = poster_setting_slider(mut ui, mut p, 1u64, "ADS", current.ads_ratio) {
+        edit = Some(SetAdsRatio(v))
+    }
+    if let Some(v) = poster_setting_slider(mut ui, mut p, 2u64, "FOV", current.hip_fov_y_deg) {
+        edit = Some(SetHipFov(v))
+    }
+    let invert = poster_button(mut ui, p, poster_row(mut p, poster_control_h(p)),
+        if current.invert_y {
+        "INVERT Y ON"
+    } else {
+        "INVERT Y OFF"
+    }, poster_toggle(current.invert_y), poster_ink(), true)
+    if invert {
+        edit = Some(SetInvertY(!current.invert_y))
+    }
+    poster_space(mut p, p.gap)
+    let row = poster_row(mut p, poster_primary_h(p))
+    let save = poster_button(mut ui, p, poster_column(p, row, 0u64, 2u64), "SAVE", poster_red(),
+        poster_cream(), true)
+    let back = poster_button(mut ui, p, poster_column(p, row, 1u64, 2u64), "BACK", poster_rule(),
+        poster_ink(), true)
+    if model.desktop_settings_notice != "" {
+        poster_name(mut ui, poster_row(mut p, p.cell), model.desktop_settings_notice, p.scale,
+            poster_ink())
+    }
+    if float.gt(p.top - p.gap, p.floor) {
+        ui.clipped += 1u64
+    }
+    if back || ui.ctx.input.key_escape {
+        ui.settings_open = false
+        ui.dragging_setting = None
+        ui.focus = 0u64
+        return LobbyIdle
+    }
+    if let Some(e) = edit {
+        return EditDesktopSettings(e)
+    }
+    if save {
+        return SaveDesktopSettings
+    }
+    LobbyIdle
+}
+
+fn poster_open_settings(mut ui: LobbyOverlay) -> LobbyAction {
+    ui.settings_open = true
+    ui.dragging_setting = None
+    ui.focus = 0u64
+    LobbyIdle
+}
+
 fn poster_pause(mut ui: LobbyOverlay, mut p: PosterLayout, volumes: MixerVolumes) -> LobbyAction {
     poster_title(mut ui, mut p, "LIVE MATCH")
     if ui.confirm_leave {
@@ -1054,8 +1212,13 @@ fn poster_pause(mut ui: LobbyOverlay, mut p: PosterLayout, volumes: MixerVolumes
         poster_cream(), true) {
         return RedeployMatch
     }
-    if poster_button(mut ui, p, poster_row(mut p, poster_control_h(p)), "LEAVE MATCH",
-        poster_rule(), poster_ink(), true) {
+    let lower = poster_row(mut p, poster_control_h(p))
+    if poster_button(mut ui, p, poster_column(p, lower, 0u64, 2u64), "SETTINGS", poster_rule(),
+        poster_ink(), true) {
+        return poster_open_settings(mut ui)
+    }
+    if poster_button(mut ui, p, poster_column(p, lower, 1u64, 2u64), "LEAVE MATCH", poster_rule(),
+        poster_ink(), true) {
         ui.confirm_leave = true
         ui.focus = 0u64
         return LobbyIdle
@@ -1125,6 +1288,8 @@ fn poster_begin(mut ui: LobbyOverlay, screen: LobbyScreen) {
         ui.confirm_leave = false
         ui.editing_code = false
         ui.dragging_volume = None
+        ui.settings_open = false
+        ui.dragging_setting = None
         ui.list_first = 0u64
         ui.list_last = 0u64
         ui.list_more_above = false
@@ -1170,16 +1335,9 @@ fn poster_end(mut ui: LobbyOverlay) {
     }
 }
 
-fn poster_frame(mut ui: LobbyOverlay, mut screen: LobbyScreen, model: LobbyOverlayModel,
-    input: ui_im.InputState, keys: LobbyTabKeys, width: f32, height: f32) -> LobbyAction {
-    ui_im.begin_frame(mut ui.ctx, width, height, input)
-    poster_begin(mut ui, screen)
-    let mut p = poster_layout(width, height)
-    if !lobby_pointer_locked(screen) {
-        ui_im.draw.rect_filled(mut ui.ctx, ui_im.rect(0.0f32, 0.0f32, p.panel, height),
-            poster_cream())
-    }
-    let action = match screen {
+fn poster_screen(mut ui: LobbyOverlay, mut p: PosterLayout, mut screen: LobbyScreen,
+    model: LobbyOverlayModel, keys: LobbyTabKeys) -> LobbyAction {
+    match screen {
         Lobby(tab) => {
             let picked = poster_tabs(mut ui, mut p, tab, keys)
             let body = match tab {
@@ -1201,6 +1359,27 @@ fn poster_frame(mut ui: LobbyOverlay, mut screen: LobbyScreen, model: LobbyOverl
             LobbyIdle
         },
         Pause(volumes) => poster_pause(mut ui, mut p, volumes),
+    }
+}
+
+fn poster_frame(mut ui: LobbyOverlay, mut screen: LobbyScreen, model: LobbyOverlayModel,
+    input: ui_im.InputState, keys: LobbyTabKeys, width: f32, height: f32) -> LobbyAction {
+    ui_im.begin_frame(mut ui.ctx, width, height, input)
+    poster_begin(mut ui, screen)
+    let mut p = poster_layout(width, height)
+    if !lobby_pointer_locked(screen) {
+        ui_im.draw.rect_filled(mut ui.ctx, ui_im.rect(0.0f32, 0.0f32, p.panel, height),
+            poster_cream())
+    }
+    let settings_host = match screen {
+        Lobby(_) => true,
+        Pause(_) => true,
+        _ => false,
+    }
+    let action = if ui.settings_open && settings_host {
+        poster_settings(mut ui, mut p, model)
+    } else {
+        poster_screen(mut ui, mut p, mut screen, model, keys)
     }
     if !lobby_pointer_locked(screen) {
         poster_notice(mut ui, p, model.notice)

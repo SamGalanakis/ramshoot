@@ -109,6 +109,7 @@ fn law_poster_model(squad: bool) -> Result[LobbyOverlayModel, String] {
     model.player_id = "P-ALPHA"
     model.notice = "SERVER TIMEOUT (5000 MS). JOIN AGAIN OR PICK ANOTHER SERVER FROM THE LIST."
     model.audio_notice = "MUTED (PLAYBACK ERROR)"
+    model.desktop_settings_notice = "SETTINGS NOT SAVED (DISK FULL)"
     model.deploy_wait = 5u64
     if squad {
         let mut members: List[LobbyMember] = list.new()
@@ -134,9 +135,10 @@ fn law_poster_screens_fit_every_label_without_allocating() -> Result[(), String]
             2560.0f32, 1440.0f32)] {
             let mut ui = new_lobby_overlay()
             for screen in screens {
-                for confirm in [false, true] {
+                for (confirm, settings) in [(false, false), (true, false), (false, true)] {
                     let mut active = screen
                     ui.confirm_leave = confirm
+                    ui.settings_open = settings
                     let Ok(LobbyIdle) = (bound bytes 0 {
                         poster_frame(mut ui, mut active, model, ui_im.empty_input(), keys, w, h)
                     }) else {
@@ -193,11 +195,12 @@ fn law_poster_overlay_handles_pointer_and_keyboard() -> Result[(), String] {
             h) else {
             return Error("Enter without keyboard focus should join the live match")
         }
+        let mut fresh = new_lobby_overlay()
         let mut reached = false
         for _ in 0u64 .. 8u64 {
-            let _ = law_poster_input(mut ui, mut play, model, law_poster_key(b't'), w, h)
-            if let PlayPractice = law_poster_input(mut ui, mut play, model, law_poster_key(b'e'), w,
-                h) {
+            let _ = law_poster_input(mut fresh, mut play, model, law_poster_key(b't'), w, h)
+            if let PlayPractice = law_poster_input(mut fresh, mut play, model, law_poster_key(b'e'),
+                w, h) {
                 reached = true
                 break
             }
@@ -285,6 +288,126 @@ fn law_poster_overlay_handles_pointer_and_keyboard() -> Result[(), String] {
         }
         let DisconnectMatch = law_poster_press(mut ui, mut pause, model, "LEAVE", w, h)? else {
             return Error("Confirmed leave must disconnect")
+        }
+    }
+    Ok(())
+}
+
+fn law_poster_pointer(r: ui_im.Rect, fx: f32, pressed: bool, down: bool, released: bool) ->
+    ui_im.InputState {
+    let mut input = ui_im.empty_input()
+    input.pointer = math3d.Vec2(x: r.x + r.w * fx, y: r.y + r.h * 0.5f32)
+    input.pointer_pressed = pressed
+    input.pointer_down = down
+    input.pointer_released = released
+    take input
+}
+
+/// Drags `label`'s track from the middle to `fx`, over several polls, and returns every action.
+fn law_settings_drag(mut ui: LobbyOverlay, mut screen: LobbyScreen, model: LobbyOverlayModel,
+    label: String, fx: f32, w: f32, h: f32) -> Result[Inline[LobbyAction, 4], String] {
+    let track = law_poster_find(mut ui, mut screen, model, label, w, h)?
+    Ok([law_poster_input(mut ui, mut screen, model,
+        law_poster_pointer(track, 0.5f32, true, true, false), w, h), law_poster_input(mut ui,
+        mut screen, model, law_poster_pointer(track, 0.7f32, false, true, false), w, h),
+        law_poster_input(mut ui, mut screen, model,
+        law_poster_pointer(track, fx, false, false, true), w, h), law_poster_input(mut ui,
+        mut screen, model, law_poster_pointer(track, fx, false, false, false), w, h)])
+}
+
+/// A drag delivers its edit once, on release; the edit at either end of a track is the range
+/// bound `edit_desktop_settings` accepts.
+fn law_settings_drag_edit(mut ui: LobbyOverlay, mut screen: LobbyScreen, model: LobbyOverlayModel,
+    label: String, fx: f32, w: f32, h: f32) -> Result[DesktopSettingsEdit, String] {
+    let actions = law_settings_drag(mut ui, mut screen, model, label, fx, w, h)?
+    let mut edit: Option[DesktopSettingsEdit] = None
+    for action in actions {
+        match action {
+            LobbyIdle => {},
+            EditDesktopSettings(e) => {
+                if let Some(_) = edit {
+                    return Error("A settings drag delivered more than one edit")
+                }
+                edit = Some(e)
+            },
+            _ => return Error("A settings drag delivered a non-settings action"),
+        }
+    }
+    let Some(e) = edit else {
+        return Error("A settings drag delivered no edit")
+    }
+    let mut applied = model.desktop_settings
+    if !edit_desktop_settings(mut applied, e) {
+        return Error("The settings page delivered an edit outside the stored range")
+    }
+    Ok(e)
+}
+
+@test
+fn law_settings_page_delivers_one_edit_per_change_and_saves_only_on_save() -> Result[(), String] {
+    let model = law_poster_model(false)?
+    for (w, h) in [(640.0f32, 360.0f32), (1280.0f32, 720.0f32)] {
+        let hosts: Inline[LobbyScreen, 2] = [Pause(default_mixer_volumes()), Lobby(QuickPlay)]
+        for host in hosts {
+            let mut ui = new_lobby_overlay()
+            let mut screen = host
+            let LobbyIdle = law_poster_press(mut ui, mut screen, model, "SETTINGS", w, h)? else {
+                return Error("Opening settings must not act on the screen underneath")
+            }
+            let LobbyIdle = law_poster_input(mut ui, mut screen, model, law_poster_key(b'e'), w,
+                h) else {
+                return Error("Enter on the settings page must not resume, join or save")
+            }
+            let SetSensitivity(low) = law_settings_drag_edit(mut ui, mut screen, model, "SENS",
+                -0.5f32, w, h)? else {
+                return Error("SENS must edit sensitivity")
+            }
+            let SetSensitivity(high) = law_settings_drag_edit(mut ui, mut screen, model, "SENS",
+                1.5f32, w, h)? else {
+                return Error("SENS must edit sensitivity")
+            }
+            let SetAdsRatio(ads) = law_settings_drag_edit(mut ui, mut screen, model, "ADS", 1.5f32,
+                w, h)? else {
+                return Error("ADS must edit the aim ratio")
+            }
+            let SetHipFov(fov) = law_settings_drag_edit(mut ui, mut screen, model, "FOV", -0.5f32,
+                w, h)? else {
+                return Error("FOV must edit the hip field of view")
+            }
+            require(float.eq(low, 0.01f32) && float.eq(high, 1.0f32) && float.eq(ads, 2.0f32) &&
+                float.eq(fov, 60.0f32), "Track ends must reach the stored setting range")?
+            let EditDesktopSettings(SetInvertY(true)) = law_poster_press(mut ui, mut screen, model,
+                "INVERT Y OFF", w, h)? else {
+                return Error("The invert toggle must deliver one flipped edit")
+            }
+            let sens = law_poster_find(mut ui, mut screen, model, "SENS", w, h)?
+            let LobbyIdle = law_poster_input(mut ui, mut screen, model,
+                law_poster_pointer(sens, 0.5f32, true, true, false), w, h) else {
+                return Error("Pressing a settings track must not edit before release")
+            }
+            let LobbyIdle = law_poster_input(mut ui, mut screen, model, ui_im.empty_input(), w,
+                h) else {
+                return Error("A drag lost without a release must not edit")
+            }
+            let SaveDesktopSettings = law_poster_press(mut ui, mut screen, model, "SAVE", w,
+                h)? else {
+                return Error("SAVE after a lost drag must save, not finish the old drag")
+            }
+            let LobbyIdle = law_poster_input(mut ui, mut screen, model, law_poster_key(b'x'), w,
+                h) else {
+                return Error("Escape must close settings without leaving the screen underneath")
+            }
+            if let Pause(_) = host {
+                let ResumeMatch = law_poster_input(mut ui, mut screen, model, law_poster_key(b'x'),
+                    w, h) else {
+                    return Error("Escape after closing settings must resume")
+                }
+            } else {
+                let PlayPractice = law_poster_press(mut ui, mut screen, model, "PRACTICE VS BOTS",
+                    w, h)? else {
+                    return Error("Closing settings must return to the play tab")
+                }
+            }
         }
     }
     Ok(())
