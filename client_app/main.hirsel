@@ -386,22 +386,18 @@ fn seed_pages(mut pool: client_render.ChunkPagePool, map: conquest_map.Generated
     }
 }
 
-fn update_pages(mut pool: client_render.ChunkPagePool, mut replica: client_core.VoxelReplica) ->
-    Result[(), String] {
-    let prior = pool.out_of_pages_count
-    let allocated = pool.total_allocated_pages
+fn update_pages(mut pool: client_render.ChunkPagePool, mut replica: client_core.VoxelReplica,
+    clock: Clock) -> Result[(), String] {
     let update = bound bytes 0 {
         let _ = client_render.pool_begin_frame(mut pool)
-        let _ = client_render.pool_drain_replica_dirty(mut pool, mut replica, false)
+        let until = host.mono_ns(clock) + 500000u64
+        let remeshed = client_render.pool_schedule_replica_dirty(mut pool, mut replica)
+        if remeshed != 0u32 && host.mono_ns(clock) < until {
+            let _ = client_render.pool_schedule_replica_dirty(mut pool, mut replica)
+        }
     }
     if let Error(_) = update {
         return Error("dirty chunk meshing refused its allocation bound")
-    }
-    if prior != pool.out_of_pages_count {
-        return Error("dirty chunk meshing ran out of resident pages")
-    }
-    if pool.total_allocated_pages - allocated != list.len(pool.upload_spans) {
-        return Error("dirty chunk mesh exceeds page staging capacity")
     }
     Ok(())
 }
@@ -443,7 +439,7 @@ fn render_match(mut gpu: Gpu, mut game: Match, mut pool: client_render.ChunkPage
 fn render_match_frame(mut gpu: Gpu, mut game: Match, mut pool: client_render.ChunkPagePool,
     mut input: InputState, draw: ui_im.DrawList, locked: bool, clk: Clock,
     cam: client_render.CameraParams, begin_ns: u64) -> Result[(), String] waits {
-    update_pages(mut pool, mut game.session.replica)?
+    update_pages(mut pool, mut game.session.replica, clk)?
     gfx_result(gpu_upload_pages(mut gpu, mut pool))?
     let map = game.session.replica.map.layout
     let prediction = view game.session.predictor.current

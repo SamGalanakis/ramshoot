@@ -617,117 +617,74 @@ fn pool_mesh_chunk_core(
     coord: voxel.ChunkCoord,
     mats: voxel.MaterialTable,
     emit_quad4: bool,
+    word_limit: u64,
 ) -> bool {
     let Some(slot_idx) = pool_slot_index(w, coord, pool.max_chunks) else {
         return false
     }
-    // 0. Keep client-only 512 KiB L0 occupancy mirror at the exact same revision as remeshed pages.
-    pool_sync_chunk_l0(mut pool, w, coord, slot_idx)
-    // 1. Run binary greedy mesher strictly inside preallocated scratch & output (`bound bytes 0`).
     voxel.mesh_world_chunk(w, coord, mats, emit_quad4, mut pool.mesher_scratch, mut pool.mesh_out)
-    pool.total_remeshes += 1u64
-    // 2. Retire old pages owned by this chunk into the current frame's retire bucket.
-    let old_page_count: u64 = int.widen(pool.chunks[slot_idx].page_count)
-    for pi in 0u64 .. old_page_count {
-        let old_pid = pool.chunks[slot_idx].pages[pi]
-        if old_pid != INVALID_PAGE {
-            retire_active_page(mut pool, old_pid)
-            pool.chunks[slot_idx].pages[pi] = INVALID_PAGE
-        }
-    }
-    pool.chunks[slot_idx].page_count = 0u32
-    pool.chunks[slot_idx].quad_count = 0u32
-    pool.chunks[slot_idx].quad4_count = 0u32
-    pool.chunks[slot_idx].occupied = true
-    pool.chunks[slot_idx].coord = coord
-    pool.chunks[slot_idx].face_begin = pool.mesh_out.face_begin
-    pool.chunks[slot_idx].face_count = pool.mesh_out.face_count
-    pool.chunks[slot_idx].face_aabb_min = pool.mesh_out.face_aabb_min
-    pool.chunks[slot_idx].face_aabb_max = pool.mesh_out.face_aabb_max
-    pool.chunks[slot_idx].remesh_rev += 1u32
     let total_quads = pool.mesh_out.quad_count
-    if total_quads == 0u32 {
-        return true
-    }
     let total_quads64: u64 = int.widen(total_quads)
-    let pages_needed64 = (total_quads64 + QUADS_PER_PAGE - 1u64) / QUADS_PER_PAGE
-    if pages_needed64 > MAX_PAGES_PER_CHUNK {
-        return false
-    }
-    let pages_needed: u32 = int.truncate(pages_needed64)
-    if pool.free_top < pages_needed {
+    let pages_needed = (total_quads64 + QUADS_PER_PAGE - 1u64) / QUADS_PER_PAGE
+    let stage_quad4 = emit_quad4 && list.len(pool.mesh_out.quad4_bytes) == total_quads64 *
+        QUAD4_BYTES
+    if pages_needed > MAX_PAGES_PER_CHUNK || pages_needed > (int.widen(pool.free_top) : u64) {
         pool.out_of_pages_count += 1u64
         return false
     }
-    // 3. Allocate pages and stage little-endian u32 words + `hgfx_upload_u32` spans.
-    let mut q_cursor: u64 = 0u64
-    let mut allocated: u32 = 0u32
-    for pi in 0u64 .. pages_needed64 {
-        let Some(pid) = pop_free_page(mut pool) else {
-            break
-        }
-        pool.chunks[slot_idx].pages[pi] = pid
-        allocated += 1u32
-        let rem = total_quads64 - q_cursor
-        let chunk_q = if rem > QUADS_PER_PAGE {
-            QUADS_PER_PAGE
-        } else {
-            rem
-        }
+    if list.len(pool.upload_words) + 2u64 * total_quads64 > word_limit || list.len(
+        pool.upload_spans) + pages_needed > list.capacity(pool.upload_spans) || (stage_quad4 &&
+        (list.len(pool.quad4_words) + total_quads64 > list.capacity(pool.quad4_words) || list.len(
+        pool.quad4_spans) + pages_needed > list.capacity(pool.quad4_spans))) {
+        return false
+    }
+    let mut new_pages: Inline[u32, 32] = [INVALID_PAGE; 32]
+    let mut q_cursor = 0u64
+    for pi in 0u64 .. pages_needed {
+        let pid = option.unwrap(pop_free_page(mut pool))
+        new_pages[pi] = pid
+        let chunk_q = order.min(QUADS_PER_PAGE, total_quads64 - q_cursor)
         let word_start = list.len(pool.upload_words)
-        let word_count = chunk_q * 2u64
-        if word_start + word_count <= list.capacity(pool.upload_words) {
-            for qi in 0u64 .. chunk_q {
-                let byte_off = (q_cursor + qi) * QUAD8_BYTES
-                let w0: u32 = list.word_le(pool.mesh_out.quad8_bytes, byte_off)
-                let w1: u32 = list.word_le(pool.mesh_out.quad8_bytes, byte_off + 4u64)
-                let _ = list.push_within(mut pool.upload_words, w0)
-                let _ = list.push_within(mut pool.upload_words, w1)
-            }
-            let pid64: u64 = int.widen(pid)
-            let _ = list.push_within(
-                mut pool.upload_spans,
-                PageUploadSpan(
-                    page_id: pid,
-                    dst_byte_offset: pid64 * PAGE_BYTES,
-                    src_word_offset: word_start,
-                    word_count: word_count,
-                    quad_count: int.truncate(chunk_q),
-                    is_quad4: false,
-                ),
-            )
+        for qi in 0u64 .. chunk_q {
+            let byte_off = (q_cursor + qi) * QUAD8_BYTES
+            let w0: u32 = list.word_le(pool.mesh_out.quad8_bytes, byte_off)
+            let w1: u32 = list.word_le(pool.mesh_out.quad8_bytes, byte_off + 4u64)
+            assert(list.push_within(mut pool.upload_words, w0))
+            assert(list.push_within(mut pool.upload_words, w1))
         }
-        if emit_quad4 && list.len(pool.mesh_out.quad4_bytes) >= (q_cursor + chunk_q) * QUAD4_BYTES {
+        let pid64: u64 = int.widen(pid)
+        assert(list.push_within(mut pool.upload_spans, PageUploadSpan(page_id: pid,
+            dst_byte_offset: pid64 * PAGE_BYTES, src_word_offset: word_start, word_count: chunk_q *
+            2u64, quad_count: int.truncate(chunk_q), is_quad4: false)))
+        if stage_quad4 {
             let q4_start = list.len(pool.quad4_words)
-            if q4_start + chunk_q <= list.capacity(pool.quad4_words) {
-                for qi in 0u64 .. chunk_q {
-                    let byte_off = (q_cursor + qi) * QUAD4_BYTES
-                    let q4: u32 = list.word_le(pool.mesh_out.quad4_bytes, byte_off)
-                    let _ = list.push_within(mut pool.quad4_words, q4)
-                }
-                let pid64: u64 = int.widen(pid)
-                let _ = list.push_within(
-                    mut pool.quad4_spans,
-                    PageUploadSpan(
-                        page_id: pid,
-                        dst_byte_offset: pid64 * (PAGE_BYTES / 2u64),
-                        src_word_offset: q4_start,
-                        word_count: chunk_q,
-                        quad_count: int.truncate(chunk_q),
-                        is_quad4: true,
-                    ),
-                )
+            for qi in 0u64 .. chunk_q {
+                let byte_off = (q_cursor + qi) * QUAD4_BYTES
+                let q4: u32 = list.word_le(pool.mesh_out.quad4_bytes, byte_off)
+                assert(list.push_within(mut pool.quad4_words, q4))
             }
+            assert(list.push_within(mut pool.quad4_spans, PageUploadSpan(page_id: pid,
+                dst_byte_offset: pid64 * (PAGE_BYTES / 2u64), src_word_offset: q4_start,
+                word_count: chunk_q, quad_count: int.truncate(chunk_q), is_quad4: true)))
         }
         q_cursor += chunk_q
     }
-    pool.chunks[slot_idx].page_count = allocated
-    pool.chunks[slot_idx].quad_count = total_quads
-    pool.chunks[slot_idx].quad4_count = if emit_quad4 {
+    let old_page_count: u64 = int.widen(pool.chunks[slot_idx].page_count)
+    for pi in 0u64 .. old_page_count {
+        retire_active_page(mut pool, pool.chunks[slot_idx].pages[pi])
+    }
+    let revision = pool.chunks[slot_idx].remesh_rev + 1u32
+    pool.chunks[slot_idx] = ChunkPoolSlot(occupied: true, coord: coord, quad_count: total_quads,
+        quad4_count: if stage_quad4 {
         total_quads
     } else {
         0u32
-    }
+    }, page_count: int.truncate(pages_needed), pages: new_pages,
+        face_begin: pool.mesh_out.face_begin, face_count: pool.mesh_out.face_count,
+        face_aabb_min: pool.mesh_out.face_aabb_min, face_aabb_max: pool.mesh_out.face_aabb_max,
+        remesh_rev: revision)
+    pool_sync_chunk_l0(mut pool, w, coord, slot_idx)
+    pool.total_remeshes += 1u64
     true
 }
 
@@ -738,7 +695,8 @@ pub fn pool_mesh_chunk(
     mats: voxel.MaterialTable,
     emit_quad4: bool,
 ) -> bool {
-    let ok = pool_mesh_chunk_core(mut pool, w, coord, mats, emit_quad4)
+    let ok = pool_mesh_chunk_core(mut pool, w, coord, mats, emit_quad4,
+        list.capacity(pool.upload_words))
     if ok {
         pool_rebuild_dirty_roofs(mut pool)
     }
@@ -756,7 +714,8 @@ pub fn pool_mesh_all_world_chunks(
     let mut meshed: u32 = 0u32
     for i in 0u64 .. n {
         let coord = w.coords[i]
-        if pool_mesh_chunk_core(mut pool, w, coord, mats, emit_quad4) {
+        if pool_mesh_chunk_core(mut pool, w, coord, mats, emit_quad4,
+            list.capacity(pool.upload_words)) {
             meshed += 1u32
         }
     }
@@ -778,7 +737,8 @@ pub fn pool_drain_destruction_dirty(
         let Some(coord) = conquest_map.pop_dirty_chunk(mut d) else {
             break
         }
-        if pool_mesh_chunk_core(mut pool, w, coord, mats, emit_quad4) {
+        if pool_mesh_chunk_core(mut pool, w, coord, mats, emit_quad4,
+            list.capacity(pool.upload_words)) {
             remeshed += 1u32
         }
     }
@@ -788,26 +748,44 @@ pub fn pool_drain_destruction_dirty(
     remeshed
 }
 
-// Drains dirty chunk coordinates from `client_core.VoxelReplica` and remeshes them into the
-// 4 KiB page pool strictly under `bound bytes 0`.
-pub fn pool_drain_replica_dirty(
-    mut pool: ChunkPagePool,
-    mut replica: client_core.VoxelReplica,
-    emit_quad4: bool,
-) -> u32 {
-    let mut remeshed: u32 = 0u32
-    while true {
+// A refused replacement stays queued. Each entry is tried at most once in this pass.
+fn pool_prepare_replica_dirty(mut pool: ChunkPagePool, mut replica: client_core.VoxelReplica,
+    emit_quad4: bool, word_limit: u64, chunk_limit: u64) -> u32 {
+    let mut remeshed = 0u32
+    let empty = voxel.ChunkCoord(x: 0i32, y: 0i32, z: 0i32)
+    let mut deferred: Inline[voxel.ChunkCoord, 128] = [empty; 128]
+    let mut failed = 0u64
+    for _ in 0u64 .. chunk_limit {
         let Some(coord) = client_core.replica_pop_dirty_chunk(mut replica) else {
             break
         }
-        if pool_mesh_chunk_core(mut pool, replica.map.world, coord, replica.map.mats, emit_quad4) {
+        if pool_mesh_chunk_core(mut pool, replica.map.world, coord, replica.map.mats, emit_quad4,
+            word_limit) {
             remeshed += 1u32
+        } else {
+            deferred[failed] = coord
+            failed += 1u64
         }
+    }
+    for i in 0u64 .. failed {
+        let _ = conquest_map.mark_chunk_dirty(mut replica.dirty, deferred[failed - i - 1u64])
     }
     if remeshed > 0u32 {
         pool_rebuild_dirty_roofs(mut pool)
     }
     remeshed
+}
+
+pub fn pool_drain_replica_dirty(mut pool: ChunkPagePool, mut replica: client_core.VoxelReplica,
+    emit_quad4: bool) -> u32 {
+    pool_prepare_replica_dirty(mut pool, mut replica, emit_quad4, list.capacity(pool.upload_words),
+        int.widen(client_core.replica_dirty_count(replica)))
+}
+
+pub fn pool_schedule_replica_dirty(mut pool: ChunkPagePool,
+    mut replica: client_core.VoxelReplica) -> u32 {
+    // One replacement can exceed the remaining frame budget. Keep its old pages and retry next frame.
+    pool_prepare_replica_dirty(mut pool, mut replica, false, 65536u64, 1u64)
 }
 
 // ---------------------------------------------------------------------------------------------

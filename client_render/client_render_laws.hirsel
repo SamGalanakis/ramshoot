@@ -881,3 +881,68 @@ fn law_camera_offset_kicks_and_viewmodel_flag_is_explicit() -> Result[(), String
         float.gt(camera.pitch_rad, input.pitch_rad),
         "crouched eye and predicted recoil must change the world camera")
 }
+
+@test
+fn law_dirty_replacement_waits_for_complete_staging() -> Result[(), String] {
+    let mut replica = client_core.new_voxel_replica(LAW_SEED)
+    let mut pool = new_chunk_page_pool(DEFAULT_PAGE_CAPACITY, MAX_CHUNKS_TRACKED)
+    require(pool_mesh_all_world_chunks(mut pool, replica.map.world, replica.map.mats, false) ==
+        128u32, "initial resident mesh is incomplete")?
+    let coord = voxel.voxel_to_chunk(85i32, 12i32, 33i32)
+    let Some(slot) = voxel.world_chunk_slot(replica.map.world, coord) else {
+        return Error("carve fixture has no resident chunk")
+    }
+    let old = pool.chunks[slot]
+    let _ = pool_begin_frame(mut pool)
+    let first = voxel.make_sphere_carve_cmd(85i16, 12i16, 33i16, 3u8, 1u16)
+    require(client_core.replica_apply_carve(mut replica, first) > 0u32,
+        "first revision did not carve the wall")?
+    let processed = bound bytes 0 {
+        pool_prepare_replica_dirty(mut pool, mut replica, false, 0u64, 128u64)
+    }
+    let Ok(0u32) = processed else {
+        return Error("zero staging capacity must defer the replacement")
+    }
+    require(pool.chunks[slot].remesh_rev == old.remesh_rev && pool.chunks[slot].pages[0u64] ==
+        old.pages[0u64] && pool.retired_pages == 0u32 && list.len(pool.upload_spans) == 0u64 &&
+        client_core.replica_dirty_contains(replica, coord),
+        "refused replacement must preserve resident pages and the dirty chunk")?
+    let next = voxel.make_sphere_carve_cmd(85i16, 12i16, 33i16, 5u8, 2u16)
+    require(client_core.replica_apply_carve(mut replica, next) > 0u32,
+        "second revision did not enlarge the opening")?
+    let drained = bound bytes 0 {
+        pool_drain_replica_dirty(mut pool, mut replica, false)
+    }
+    let Ok(updated) = drained else {
+        return Error("remesh refused its allocation bound")
+    }
+    require(updated > 0u32 && client_core.replica_dirty_count(replica) == 0u8 &&
+        pool.chunks[slot].remesh_rev == old.remesh_rev + 1u32 && pool_check_conservation(pool),
+        "only the newest dirty mesh should replace the old pages")?
+    let mut offline = new_chunk_page_pool(DEFAULT_PAGE_CAPACITY, MAX_CHUNKS_TRACKED)
+    require(pool_mesh_chunk(mut offline, replica.map.world, coord, replica.map.mats, false),
+        "offline remesh of last confirmed revision failed")?
+    let current = pool.chunks[slot]
+    let reference = offline.chunks[slot]
+    require(current.quad_count == reference.quad_count && current.face_count ==
+        reference.face_count, "caught-up mesh differs from the offline remesh")?
+    for i in 0u64 .. (int.widen(current.page_count) : u64) {
+        let mut found = false
+        for index in 0u64 .. list.len(pool.upload_spans) {
+            let span = pool.upload_spans[index]
+            if span.page_id == current.pages[i] {
+                let expected = offline.upload_spans[i]
+                require(span.word_count == expected.word_count, "mesh page layout differs")?
+                for word in 0u64 .. span.word_count {
+                    require(pool.upload_words[span.src_word_offset + word] ==
+                        offline.upload_words[expected.src_word_offset + word],
+                        "caught-up upload differs from the offline mesh")?
+                }
+                found = true
+                break
+            }
+        }
+        require(found, "published page has no upload span")?
+    }
+    Ok(())
+}
