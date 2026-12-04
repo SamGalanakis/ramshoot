@@ -1,11 +1,10 @@
-// Lag-compensated hit resolution over `hirsel.ai/physics` `ballistics.PoseRing` (64 ticks):
+// Lag-compensated bullet flight over `hirsel.ai/physics` `ballistics.PoseRing` (64 ticks):
 // infantry capsules + vehicle hull OBBs are recorded every tick in a single caller-sized ring
-// (`POSE_CAPACITY` = 254 players + 8 vehicles), and shots are rewound by at most 180 ms (10 ticks
-// at 60 Hz) and traced against the map voxels (per-material penetration), players, and vehicles.
+// (`POSE_CAPACITY` = 254 players + 8 vehicles). A shot is rewound by at most 180 ms
+// (floor(0.180 × Hz) ticks), traced tick by tick to the present and then flown on later ticks
+// against the map voxels (per-material penetration and ricochet), players, and vehicles.
 // All positions inside the ring are in map meters.
 pub const MAX_REWIND_MS: u32 = 180u32
-
-pub const MAX_REWIND_TICKS: u32 = 10u32
 
 // 254 players + 8 vehicles in one caller-sized `PoseRing`.
 pub const POSE_CAPACITY: u32 = 262u32
@@ -33,6 +32,8 @@ pub type ShotOutcome {
     hit: ShotHit,
     hit_tick: u32,
     hit_point_m: math3d.Vec3,
+    normal: math3d.Vec3,
+    head: bool,
     damage: i32,
 }
 
@@ -135,16 +136,6 @@ pub fn record_combat_frame(mut cb: CombatBridge, bf: Battlefield,
     physics.ballistics.record_pose_frame(mut cb.ring, bf.tick, cb.frame)
 }
 
-fn weapon_muzzle_speed_mps(weapon_id: u8) -> f32 noalloc {
-    if weapon_id == game_rules.WPN_SNIPER_RIFLE {
-        900.0
-    } else if weapon_id == game_rules.WPN_SMG || weapon_id == game_rules.WPN_SIDEARM {
-        400.0
-    } else {
-        800.0
-    }
-}
-
 fn round_damage(f: f32) -> i32 {
     let r: Result[i32, FloatError] = float.to_int(float.round(f))
     match r {
@@ -154,9 +145,9 @@ fn round_damage(f: f32) -> i32 {
 }
 
 // Resolves one hitscan-ballistic shot fired by `shooter` at client-seen tick `rewind_tick`
-// (server authoritative tick = `bf.tick`). Rewinds are refused beyond `MAX_REWIND_TICKS`.
-// Infantry weapons, the Jeep gunner, the Tank coax/top MG (`WPN_LMG`) and Heli door guns all use
-// this path; player hits go through `game_rules.apply_damage`, hull hits through `damage_vehicle`.
+// (server authoritative tick = `bf.tick`) at match Hz with the weapon row's speed and drop.
+// Rewinds beyond floor(0.180 x Hz) ticks are refused. Player hits go through
+// `game_rules.apply_damage`, hull hits through `damage_vehicle`.
 pub fn resolve_shot(
     cb: CombatBridge,
     mut bf: Battlefield,
@@ -169,10 +160,11 @@ pub fn resolve_shot(
     rewind_tick: u32,
 ) -> ShotOutcome {
     let server_tick = bf.tick
-    let start = origin_m
-    let vel = physics.math.v3_scale(weapon_muzzle_speed_mps(weapon_id),
-        physics.math.v3_normalize(dir))
-    let gravity = bf.world.config.solver.gravity
+    let spec = game_rules.weapon_spec(weapon_id)
+    let vel = physics.math.v3_scale(spec.muzzle_velocity_mps, physics.math.v3_normalize(dir))
+    let gravity = physics.math.v3_scale(spec.gravity_scale, bf.world.config.solver.gravity)
+    let dt: f32 = 1.0f32 / float.from_int(m.tick_hz)
+    let max_rewind = max_rewind_ticks(m.tick_hz)
     let (seat_slot, _) = find_player_seat(bf, shooter)
     // Seated shooters have no infantry capsule in the ring, so ignoring either the occupied hull
     // (when seated) or `shooter` (when on foot) suffices in a single query.
@@ -184,11 +176,13 @@ pub fn resolve_shot(
     let best = physics.voxel_collide.with_static_world(grid, conquest_map.VOXEL_SIZE_M, fn(
         sw: physics.shape.StaticWorld) -> physics.ballistics.RewindQueryResult noalloc {
         physics.ballistics.rewind_ballistic_query(cb.ring, sw, bf.world.projectiles.materials,
-            server_tick, rewind_tick, MAX_REWIND_TICKS, start, vel, SHOT_DRAG_K, SHOT_ENERGY_J, 1u8,
-            ignore, gravity, TICK_DT)
+            server_tick, rewind_tick, max_rewind, origin_m, vel, SHOT_DRAG_K, SHOT_ENERGY_J, 1u8,
+            ignore, gravity, dt)
     })
+    let up = physics.math.VEC3_AXIS_Y
     if !best.accepted {
-        return ShotOutcome(hit: ShotRejected, hit_tick: 0u32, hit_point_m: origin_m, damage: 0i32)
+        return ShotOutcome(hit: ShotRejected, hit_tick: 0u32, hit_point_m: origin_m, normal: up,
+            head: false, damage: 0i32)
     }
     let hit_m = best.hit_point
     let dist_m = physics.math.v3_dist(origin_m, hit_m)
@@ -198,20 +192,21 @@ pub fn resolve_shot(
             let raw = round_damage(game_rules.weapon_damage_at(weapon_id, dist_m, HitTorso))
             let damage = damage_vehicle(mut bf, mut m, slot, shooter, weapon_id, raw)
             return ShotOutcome(hit: ShotVehicle(slot), hit_tick: best.hit_tick, hit_point_m: hit_m,
-                damage: damage)
+                normal: up, head: false, damage: damage)
         }
         let victim: u16 = int.truncate(best.entity_id)
         let dmg = game_rules.apply_damage(mut m, shooter, victim, weapon_id, dist_m, HitTorso)
         return ShotOutcome(hit: ShotPlayer(victim), hit_tick: best.hit_tick, hit_point_m: hit_m,
-            damage: dmg)
+            normal: up, head: false, damage: dmg)
     }
     if let Some(contact) = best.world_contact {
         if let HitVoxel(material_id, ..) = contact.target {
             return ShotOutcome(hit: ShotVoxel(material_id), hit_tick: best.hit_tick,
-                hit_point_m: contact.point, damage: 0i32)
+                hit_point_m: contact.point, normal: contact.normal, head: false, damage: 0i32)
         }
     }
-    ShotOutcome(hit: ShotMissed, hit_tick: best.hit_tick, hit_point_m: hit_m, damage: 0i32)
+    ShotOutcome(hit: ShotMissed, hit_tick: best.hit_tick, hit_point_m: hit_m, normal: up,
+        head: false, damage: 0i32)
 }
 
 // Direct-hit check of a tank HE segment (meters) against this tick's hull and infantry hitboxes.

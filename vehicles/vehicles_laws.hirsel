@@ -7,6 +7,10 @@ fn require(cond: bool, msg: String) -> Result[(), String] {
     }
 }
 
+const LAW_HZ: u32 = 60u32
+
+const LAW_DT: f32 = 1.0f32 / 60.0f32
+
 fn push_cm(mut s: String, v: f32) {
     let r: Result[i64, FloatError] = float.to_int(float.round(v * 100.0))
     let cm = match r {
@@ -82,6 +86,7 @@ fn law_jeep_drives_from_pad_across_rivet_field_bridge() -> Result[(), String] {
 fn drive_rivet_field_bridge(hz: u32) -> Result[(), String] {
     let dt = 1.0f32 / float.from_int(hz)
     let mut g = conquest_map.generate_riverfront_map(0x14002c001u64)
+    let mut d = conquest_map.new_destruction_state(g.world, g.mats)
     let mut bf = new_battlefield()
     let pad = g.layout.vehicle_pads[0]
     let jeep = spawn_vehicle_on_pad(mut bf, pad)
@@ -94,7 +99,7 @@ fn drive_rivet_field_bridge(hz: u32) -> Result[(), String] {
         "only the driver may drive")?
     // Settle on the suspension.
     for _ in 0u32 .. hz {
-        step_battlefield(mut bf, g.world, dt)
+        law_step(mut bf, g.world, mut d, dt)
     }
     let settled = vehicle_position_m(bf, jeep)
     require(float.gt(settled.y, 4.3) && float.lt(settled.y, 6.0),
@@ -133,7 +138,7 @@ fn drive_rivet_field_bridge(hz: u32) -> Result[(), String] {
             1.0
         }
         let _ = set_drive_input(mut bf, jeep, driver, drive(throttle, steer, 0.0))
-        step_battlefield(mut bf, g.world, dt)
+        law_step(mut bf, g.world, mut d, dt)
         let q = vehicle_position_m(bf, jeep)
         let up = vehicle_up(bf, jeep)
         require(float.gt(up.y, 0.5), fail_at("jeep must not roll over", q, bf.tick))?
@@ -175,7 +180,7 @@ fn law_tank_he_breach_collapses_skybridge_into_settled_cube_rubble() -> Result[(
     let mut g = conquest_map.generate_riverfront_map(0x14002c002u64)
     let mats = g.mats
     let mut d = conquest_map.new_destruction_state(g.world, mats)
-    let mut m = game_rules.new_conquest_match(0x14002c002u64, TICK_HZ, 0u32, 36000u32)
+    let mut m = game_rules.new_conquest_match(0x14002c002u64, LAW_HZ, 0u32, 36000u32)
     let mut bf = new_battlefield()
     let cb = new_combat_bridge()
     let tank = spawn_vehicle_on_pad(mut bf, g.layout.vehicle_pads[1])
@@ -185,7 +190,7 @@ fn law_tank_he_breach_collapses_skybridge_into_settled_cube_rubble() -> Result[(
     require(enter_seat(mut bf, tank, 4u16, 2u64) == Seated, "tank coax/top MG seat")?
     require(enter_seat(mut bf, tank, 6u16, 3u64) == InvalidSeat, "tank has exactly 3 seats")?
     for _ in 0u32 .. 60u32 {
-        step_battlefield(mut bf, g.world, TICK_DT)
+        law_step(mut bf, g.world, mut d, LAW_DT)
     }
     require(voxel.world_is_solid(g.world, 128i32, 16i32, 38i32),
         "skybridge span must be intact before the breach")?
@@ -203,7 +208,7 @@ fn law_tank_he_breach_collapses_skybridge_into_settled_cube_rubble() -> Result[(
     require(!fire_tank_cannon(mut bf, cb, mut m, tank, gunner, mut g.world, mut d, mats,
         first_tick).detonated, "cannon must be reloading")?
     for _ in 0u32 .. 40u32 {
-        step_battlefield(mut bf, g.world, TICK_DT)
+        law_step(mut bf, g.world, mut d, LAW_DT)
     }
     require(aim_turret_at(mut bf, tank, gunner, voxel_center_m(142i32, 16i32, 36i32)),
         "gunner must re-aim the turret")?
@@ -233,7 +238,7 @@ fn law_tank_he_breach_collapses_skybridge_into_settled_cube_rubble() -> Result[(
     // Step until every live cube is at rest (bounded: 15 s of simulated time).
     let mut settle_ticks: u32 = 0u32
     while settle_ticks < 900u32 && !rubble_at_rest(bf) {
-        step_battlefield(mut bf, g.world, TICK_DT)
+        law_step(mut bf, g.world, mut d, LAW_DT)
         settle_ticks += 1u32
     }
     let mut checked: u32 = 0u32
@@ -282,7 +287,8 @@ fn rubble_at_rest(bf: Battlefield) -> bool {
 @test
 fn law_heli_lift_off_climb_bank_seat_switch_and_destruction() -> Result[(), String] {
     let mut g = conquest_map.generate_riverfront_map(0x14002c003u64)
-    let mut m = game_rules.new_conquest_match(0x14002c003u64, TICK_HZ, 0u32, 36000u32)
+    let mut d = conquest_map.new_destruction_state(g.world, g.mats)
+    let mut m = game_rules.new_conquest_match(0x14002c003u64, LAW_HZ, 0u32, 36000u32)
     let mut bf = new_battlefield()
     let heli = spawn_vehicle_on_pad(mut bf, g.layout.vehicle_pads[2])
     let pilot: u16 = 0u16
@@ -292,7 +298,7 @@ fn law_heli_lift_off_climb_bank_seat_switch_and_destruction() -> Result[(), Stri
     require(enter_seat(mut bf, heli, rider, 3u64) == Seated, "passenger seat")?
     require(enter_seat(mut bf, heli, rider, 1u64) == AlreadySeated, "one seat per player")?
     for _ in 0u32 .. 30u32 {
-        step_battlefield(mut bf, g.world, TICK_DT)
+        law_step(mut bf, g.world, mut d, LAW_DT)
     }
     let ground = vehicle_position_m(bf, heli)
     // Lift off and climb on full collective.
@@ -300,7 +306,7 @@ fn law_heli_lift_off_climb_bank_seat_switch_and_destruction() -> Result[(), Stri
     climb.collective = 1.0
     for _ in 0u32 .. 180u32 {
         require(set_drive_input(mut bf, heli, pilot, climb), "pilot flies")?
-        step_battlefield(mut bf, g.world, TICK_DT)
+        law_step(mut bf, g.world, mut d, LAW_DT)
     }
     let high = vehicle_position_m(bf, heli)
     require(float.gt(high.y, ground.y + 8.0),
@@ -312,7 +318,7 @@ fn law_heli_lift_off_climb_bank_seat_switch_and_destruction() -> Result[(), Stri
     let mut min_up_y: f32 = 1.0
     for _ in 0u32 .. 60u32 {
         require(set_drive_input(mut bf, heli, pilot, bank), "pilot banks")?
-        step_battlefield(mut bf, g.world, TICK_DT)
+        law_step(mut bf, g.world, mut d, LAW_DT)
         min_up_y = float.min_f32(min_up_y, vehicle_up(bf, heli).y)
     }
     let banked = vehicle_position_m(bf, heli)
@@ -377,7 +383,7 @@ fn run_rewind_scenario(seed: u64) -> Result[RewindRun, String] {
     let mut g = conquest_map.generate_riverfront_map(seed)
     let mats = g.mats
     let mut d = conquest_map.new_destruction_state(g.world, mats)
-    let mut m = game_rules.new_conquest_match(seed, TICK_HZ, 0u32, 36000u32)
+    let mut m = game_rules.new_conquest_match(seed, LAW_HZ, 0u32, 36000u32)
     let mut bf = new_battlefield()
     let mut cb = new_combat_bridge()
     let jeep = spawn_vehicle_on_pad(mut bf, g.layout.vehicle_pads[0])
@@ -411,7 +417,7 @@ fn run_rewind_scenario(seed: u64) -> Result[RewindRun, String] {
             game_rules.set_player_position(mut m, int.widen(shooter), 40.0, 4.0, 4.5)
             game_rules.set_player_position(mut m, int.widen(mg), 30.0, 4.0, 14.0)
             let _ = set_drive_input(mut bf, jeep, 0u16, turret)
-            step_battlefield(mut bf, g.world, TICK_DT)
+            law_step(mut bf, g.world, mut d, LAW_DT)
             sync_occupant_positions(bf, mut m)
             record_combat_frame(mut cb, bf, m)
             if bf.tick == aim_tick {
@@ -446,9 +452,10 @@ fn run_rewind_scenario(seed: u64) -> Result[RewindRun, String] {
         let unrewound = resolve_shot(cb, mut bf, mut m, g.world, shooter,
             game_rules.WPN_ASSAULT_RIFLE, origin, dir, server_tick)
         let over_cap = resolve_shot(cb, mut bf, mut m, g.world, shooter,
-            game_rules.WPN_ASSAULT_RIFLE, origin, dir, server_tick - (MAX_REWIND_TICKS + 1u32))
+            game_rules.WPN_ASSAULT_RIFLE, origin, dir, server_tick - (max_rewind_ticks(LAW_HZ) +
+            1u32))
         let rewound = resolve_shot(cb, mut bf, mut m, g.world, shooter,
-            game_rules.WPN_ASSAULT_RIFLE, origin, dir, server_tick - MAX_REWIND_TICKS)
+            game_rules.WPN_ASSAULT_RIFLE, origin, dir, server_tick - max_rewind_ticks(LAW_HZ))
         // Coax/top MG gunner on foot near the tank sprays the tank's neighbour: the jeep hull.
         let jp = vehicle_position_m(bf, jeep)
         let mg_origin = v3(jp.x - 6.0, jp.y, jp.z)
@@ -522,7 +529,7 @@ fn law_lag_comp_rewind_hits_at_t_minus_10_bound_bytes_zero_deterministic() -> Re
     let _ = voxel.world_set_voxel(mut wall, 4i32, 4i32, 4i32, conquest_map.MAT_WOOD)
     let _ = voxel.world_set_voxel(mut wall, 5i32, 4i32, 4i32, conquest_map.MAT_STEEL)
     let mut bf = new_battlefield()
-    let mut m = game_rules.new_conquest_match(0x14002c004u64, TICK_HZ, 0u32, 36000u32)
+    let mut m = game_rules.new_conquest_match(0x14002c004u64, LAW_HZ, 0u32, 36000u32)
     let cb = new_combat_bridge()
     let shot = resolve_shot(cb, mut bf, mut m, wall, 0u16, game_rules.WPN_ASSAULT_RIFLE,
         v3(1.5, 2.25, 2.25), v3(1.0, 0.0, 0.0), 0u32)
@@ -543,7 +550,7 @@ fn law_collapse_pass_never_recycles_its_first_rubble_for_excess_debris() -> Resu
     let mut total = 0u32
     for i in 0u32 .. 17u32 {
         let x: f32 = float.from_int(i)
-        list.push(mut d.collapse_spawns, conquest_map.CollapseSpawn(
+        list.push(mut d.collapse_spawns, conquest_map.CollapseSpawn(occurrence_epoch: 0u32,
             cluster_occurrence: (int.widen(i) : u64) + 1u64, cluster_hash: i, pos_m: v3(2.0f32 + x *
             2.0f32, 4.0f32, 4.0f32), vel_mps: v3(0.0f32, -1.5f32, 0.0f32), approx_bricks: 4u16,
             material_id: conquest_map.MAT_CONCRETE))
@@ -573,12 +580,84 @@ fn law_collapse_spawn_rejects_a_voxel_that_clips_only_the_cube_edge() -> Result[
     let mats = conquest_map.conquest_material_table()
     let mut d = conquest_map.new_destruction_state(world, mats)
     let center = v3(3.0f32, 4.0f32, 3.0f32)
-    list.push(mut d.collapse_spawns, conquest_map.CollapseSpawn(cluster_occurrence: 1u64,
-        cluster_hash: 0u32, pos_m: center, vel_mps: v3(0.0f32, -1.5f32, 0.0f32),
-        approx_bricks: 1u16, material_id: conquest_map.MAT_CONCRETE))
+    list.push(mut d.collapse_spawns, conquest_map.CollapseSpawn(occurrence_epoch: 0u32,
+        cluster_occurrence: 1u64, cluster_hash: 0u32, pos_m: center,
+        vel_mps: v3(0.0f32, -1.5f32, 0.0f32), approx_bricks: 1u16,
+        material_id: conquest_map.MAT_CONCRETE))
     require(spawn_rubble_from_collapse(mut bf.rubble, mut bf.world, world, mut d) == 1u32,
         "collapse should admit the clear centred representative")?
     let actual = rubble_position_m(bf, 0u32)
     require(float.eq(actual.x, center.x) && float.eq(actual.z, center.z),
         "collapse used a cube offset whose edge clipped a solid voxel")
+}
+
+// A cube and a two-cube stack fall asleep on the cobalt skybridge deck. A carve under them must
+// wake them through the terrain-edit notification (Physics 1.1.0 caller contract) so they fall,
+// at 60 and 120 Hz. Without the notification Box3D leaves sleepers hovering over the hole.
+@test
+fn law_sleeping_rubble_falls_when_its_voxel_support_is_carved() -> Result[(), String] {
+    sleeping_rubble_falls_at(60u32)?
+    sleeping_rubble_falls_at(120u32)
+}
+
+fn sleeping_rubble_falls_at(hz: u32) -> Result[(), String] {
+    let mut g = conquest_map.generate_riverfront_map(0x14048a001u64)
+    let mut d = conquest_map.new_destruction_state(g.world, g.mats)
+    let mut bf = new_battlefield()
+    let dt: f32 = 1.0f32 / float.from_int(hz)
+    // Skybridge deck: voxel y = 16 (top 8.5 m), z = 36..40 with rails at z = 36 and 39.
+    require(voxel.world_is_solid(g.world, 126i32, 16i32, 38i32) && !voxel.world_is_solid(g.world,
+        126i32, 17i32, 38i32), "skybridge deck must be a single walkable layer")?
+    let x_single = 63.25f32
+    let x_stack = 64.75f32
+    let z = 19.25f32
+    let placed: Inline[math3d.Vec3, 3] = [v3(x_single, 8.75f32, z), v3(x_stack, 8.75f32, z), v3(
+        x_stack, 9.25f32, z)]
+    let mut idx: Inline[u32, 3] = [0u32; 3]
+    for i in 0u64 .. 3u64 {
+        idx[i] = spawn_rubble_cube(mut bf.rubble, mut bf.world, placed[i],
+            v3(0.0f32, 0.0f32, 0.0f32), conquest_map.MAT_CONCRETE)
+        physics.body.set_velocity(mut bf.world.bodies, bf.rubble.bodies[idx[i]],
+            v3(0.0f32, 0.0f32, 0.0f32), v3(0.0f32, 0.0f32, 0.0f32))
+    }
+    let mut asleep = false
+    let mut ticks = 0u32
+    while !asleep && ticks < 10u32 * hz {
+        law_step(mut bf, g.world, mut d, dt)
+        ticks += 1u32
+        asleep = true
+        for i in 0u64 .. 3u64 {
+            asleep = asleep && physics.body.is_sleeping(bf.world.bodies,
+                bf.rubble.bodies[idx[i]].index)
+        }
+    }
+    require(asleep, "cubes on the deck must fall asleep")?
+    let mut rest_y: Inline[f32, 3] = [0.0f32; 3]
+    for i in 0u64 .. 3u64 {
+        rest_y[i] = rubble_position_m(bf, idx[i]).y
+        require(float.gt(rest_y[i], 8.6f32),
+            fail_at("cube must rest on the deck", rubble_position_m(bf, idx[i]), bf.tick))?
+    }
+    // Remove the deck under both piles (x = 125..131) in one journaled edit.
+    let cmd = voxel.VoxelCarveCmd(op: voxel.CMD_SPHERE_CARVE, param: 3u8, flags: 0u16, x: 128i16,
+        y: 16i16, z: 38i16, seq: 0u16)
+    let out = conquest_map.apply_terrain_edit(mut g.world, mut d, g.mats, cmd)
+    require(out.carved && !voxel.world_is_solid(g.world, 126i32, 16i32, 38i32) &&
+        !voxel.world_is_solid(g.world, 129i32, 16i32, 38i32),
+        "carve must open the deck under both piles")?
+    for _ in 0u32 .. (3u32 * hz) / 2u32 {
+        law_step(mut bf, g.world, mut d, dt)
+    }
+    for i in 0u64 .. 3u64 {
+        let p = rubble_position_m(bf, idx[i])
+        require(float.lt(p.y, rest_y[i] - 2.0f32),
+            fail_at("sleeping cube must fall through the hole", p, bf.tick))?
+    }
+    Ok(())
+}
+
+// The server's tick order: terrain edits wake Box3D sleepers, then the battlefield steps.
+fn law_step(mut bf: Battlefield, grid: voxel.World, mut d: conquest_map.DestructionState, dt: f32) {
+    notify_terrain_edits(mut bf.world, mut d)
+    step_battlefield(mut bf, grid, dt)
 }

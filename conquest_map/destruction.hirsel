@@ -8,17 +8,40 @@ pub const DEFAULT_COLLAPSE_MAX_NODES: u64 = 32768u64
 
 const COLLAPSE_CLUSTER_BRICKS: u64 = 8u64
 
-const MAX_COLLAPSE_SPAWNS: u64 = (DEFAULT_COLLAPSE_MAX_NODES + COLLAPSE_CLUSTER_BRICKS - 1u64) /
-    COLLAPSE_CLUSTER_BRICKS
+fn collapse_spawn_capacity(max_nodes: u64) -> u64 noalloc {
+    (max_nodes + COLLAPSE_CLUSTER_BRICKS - 1u64) / COLLAPSE_CLUSTER_BRICKS
+}
 
-pub const DEFAULT_COLLAPSE_BUCKET_CAP: u64 = 4096u64
+// One maintenance pass can detach every node. Its partial clears use up to eight byte masks per
+// node, even when the pass was reached through a small work budget.
+fn collapse_carve_list(max_nodes: u64) -> List[voxel.VoxelCarveCmd] {
+    list.with_capacity(max_nodes * 8u64)
+}
+
+// A detached node occupies at most one 4×4×4 brick. The solver emits a command for every cleared
+// voxel, so a full detach can emit 64 commands per node.
+fn collapse_debris_list(max_nodes: u64) -> List[voxel.DebrisSpawnCmd] {
+    list.with_capacity(max_nodes * 64u64)
+}
+
+// A support node waits in at most one level bucket at a time, so a bucket as large as the node
+// pool never overflows. Only the node pool can run out; `step_destruction` then rebuilds.
+pub const DEFAULT_COLLAPSE_BUCKET_CAP: u64 = DEFAULT_COLLAPSE_MAX_NODES
+
+// Edits recorded for the rigid-body world between two physics steps. Overflow wakes the whole map.
+pub const MAX_PENDING_TERRAIN_EDITS: u64 = 256u64
+
+// A bullet contact counts toward removing a wall cell. Glass breaks on its first contact; every
+// other destructible material on the fourth. Grounded materials are protected.
+pub const CHIP_CONTACTS_TO_REMOVE: u8 = 4u8
 
 pub const DEFAULT_COLLAPSE_STEP_BUDGET: u64 = 200000u64
 
 // Descriptor for a detached structural collapse island, ready for lane 14002c (Box3D falling
 // debris rigid bodies) and client-side visual collapse spawns.
 pub type CollapseSpawn: cross {
-    // This identity is scoped to the DestructionState that owns the solver.
+    // This identity is scoped to the DestructionState and its solver epoch.
+    occurrence_epoch: u32,
     cluster_occurrence: u64,
     cluster_hash: u32,
     pos_m: math3d.Vec3,
@@ -27,7 +50,18 @@ pub type CollapseSpawn: cross {
     material_id: u8,
 }
 
-pub type ExplosionOutcome: cross {
+// Half-open cell bounds of one terrain edit, as `voxel.carve_box` and
+// `physics.notify_voxel_edit` take them.
+pub type CellBox: cross {
+    x0: i32,
+    y0: i32,
+    z0: i32,
+    x1: i32,
+    y1: i32,
+    z1: i32,
+}
+
+pub type TerrainEditOutcome: cross {
     deferred: bool,
     refused: bool,
     carved: bool,
@@ -41,6 +75,11 @@ pub type ExplosionOutcome: cross {
 // `step_destruction`, `pop_dirty_chunk`, `remesh_dirty_chunk`) run under `bound bytes 0`.
 pub type DestructionState: send {
     solver: voxel.CollapseSolver,
+    // The table the solver was built with; a rebuild reuses it.
+    solver_mats: voxel.MaterialTable,
+    solver_nodes: u64,
+    // Increments on every rebuild. A cluster's identity is (epoch, occurrence).
+    occurrence_epoch: u32,
     collapse_occurrence_exhausted: bool,
     last_collapse_occurrence: u64,
     collapse_rubble_spawned: u32,
@@ -51,8 +90,13 @@ pub type DestructionState: send {
     out_debris: List[voxel.DebrisSpawnCmd],
     air_scratch: voxel.AirFloodScratch,
     mesher_scratch: voxel.MesherScratch,
+    pending_edits: List[CellBox],
+    pending_edits_overflowed: bool,
+    // Two bits per map cell, four cells per byte: bullet contacts since the cell last changed.
+    chip_counts: List[u8],
     next_seq: u16,
-    total_explosions: u64,
+    // Every admitted direct edit (explosion, shell or chip), counted once.
+    total_edits: u64,
     total_carved_voxels: u64,
     total_collapsed_voxels: u64,
     total_collapse_clusters: u64,
@@ -63,36 +107,39 @@ fn zero_chunk_coord() -> voxel.ChunkCoord {
 }
 
 pub fn new_destruction_state(w: voxel.World, mats: voxel.MaterialTable) -> DestructionState {
-    let solver = voxel.collapse_solver_new(
-        w,
-        GROUND_ANCHOR_Y,
-        DEFAULT_COLLAPSE_MAX_DEPTH,
-        DEFAULT_COLLAPSE_MAX_NODES,
-        DEFAULT_COLLAPSE_BUCKET_CAP,
-        mats,
-    )
-    // One maintenance pass can detach every node. Its partial clears use up to eight
-    // byte masks per node, even when the pass was reached through a small work budget.
-    let out_carves: List[voxel.VoxelCarveCmd] = list.with_capacity(DEFAULT_COLLAPSE_MAX_NODES *
-        8u64)
-    // A detached node occupies at most one 4×4×4 brick. The solver emits a command
-    // for every cleared voxel, so a full detach can emit 64 commands per node.
-    let out_debris: List[voxel.DebrisSpawnCmd] = list.with_capacity(DEFAULT_COLLAPSE_MAX_NODES *
-        64u64)
+    new_destruction_state_with_nodes(w, mats, DEFAULT_COLLAPSE_MAX_NODES)
+}
+
+const CHIP_CELLS: u64 = 256u64 * 64u64 * 256u64
+
+// `max_nodes` sizes the support solver's node pool (and its buckets). The node pool doubles on
+// exhaustion, so a smaller pool only moves the cost to the first rebuild.
+pub fn new_destruction_state_with_nodes(w: voxel.World, mats: voxel.MaterialTable,
+    max_nodes: u64) -> DestructionState {
+    let solver = voxel.collapse_solver_new(w, GROUND_ANCHOR_Y, DEFAULT_COLLAPSE_MAX_DEPTH,
+        max_nodes, max_nodes, mats)
+    let mut chip_counts: List[u8] = list.with_capacity(CHIP_CELLS / 4u64)
+    list.fill(mut chip_counts, CHIP_CELLS / 4u64, 0u8)
     DestructionState(
         solver: solver,
+        solver_mats: clone(mats),
+        solver_nodes: max_nodes,
+        occurrence_epoch: 0u32,
         collapse_occurrence_exhausted: false,
         last_collapse_occurrence: 0u64,
         collapse_rubble_spawned: 0u32,
         dirty_chunks: [zero_chunk_coord(); 128],
         dirty_count: 0u8,
-        collapse_spawns: list.with_capacity(MAX_COLLAPSE_SPAWNS),
-        out_carves: take out_carves,
-        out_debris: take out_debris,
+        collapse_spawns: list.with_capacity(collapse_spawn_capacity(max_nodes)),
+        out_carves: collapse_carve_list(max_nodes),
+        out_debris: collapse_debris_list(max_nodes),
         air_scratch: voxel.air_flood_scratch_new(),
         mesher_scratch: voxel.mesher_scratch_new(),
+        pending_edits: list.with_capacity(MAX_PENDING_TERRAIN_EDITS),
+        pending_edits_overflowed: false,
+        chip_counts: take chip_counts,
         next_seq: 1u16,
-        total_explosions: 0u64,
+        total_edits: 0u64,
         total_carved_voxels: 0u64,
         total_collapsed_voxels: 0u64,
         total_collapse_clusters: 0u64,
@@ -153,7 +200,7 @@ pub fn pop_dirty_chunk(mut d: DestructionState) -> Option[voxel.ChunkCoord] {
     Some(d.dirty_chunks[idx])
 }
 
-fn clamp_i32(v: i32, lo: i32, hi: i32) -> i32 {
+fn clamp_i32(v: i32, lo: i32, hi: i32) -> i32 noalloc {
     if v < lo {
         lo
     } else if v > hi {
@@ -163,18 +210,10 @@ fn clamp_i32(v: i32, lo: i32, hi: i32) -> i32 {
     }
 }
 
-fn mark_box_chunks_dirty_and_refresh_air(
-    mut w: voxel.World,
-    mut d: DestructionState,
-    x0: i32,
-    y0: i32,
-    z0: i32,
-    x1: i32,
-    y1: i32,
-    z1: i32,
-) -> u8 {
-    let min_c = voxel.voxel_to_chunk(x0, y0, z0)
-    let max_c = voxel.voxel_to_chunk(x1, y1, z1)
+fn mark_box_chunks_dirty_and_refresh_air(mut w: voxel.World, mut d: DestructionState, b: CellBox) ->
+    u8 {
+    let min_c = voxel.voxel_to_chunk(b.x0, b.y0, b.z0)
+    let max_c = voxel.voxel_to_chunk(b.x1 - 1i32, b.y1 - 1i32, b.z1 - 1i32)
     let mut added: u8 = 0u8
     let mut cy = min_c.y
     while cy <= max_c.y {
@@ -198,16 +237,100 @@ fn mark_box_chunks_dirty_and_refresh_air(
     added
 }
 
+fn chip_index(x: i32, y: i32, z: i32) -> Option[u64] noalloc {
+    if x < 0i32 || y < 0i32 || z < 0i32 || x >= MAP_SIZE_X || y >= MAP_SIZE_Y || z >= MAP_SIZE_Z {
+        return None
+    }
+    let ux: u64 = int.narrow(x)
+    let uy: u64 = int.narrow(y)
+    let uz: u64 = int.narrow(z)
+    Some((uy * 256u64 + uz) * 256u64 + ux)
+}
+
+// Bullet contacts recorded against cell (x, y, z) since it last changed: 0..3.
+pub fn chip_count(d: DestructionState, x: i32, y: i32, z: i32) -> u8 noalloc {
+    let Some(i) = chip_index(x, y, z) else {
+        return 0u8
+    }
+    let shift: u8 = int.truncate((i & 3u64) * 2u64)
+    (d.chip_counts[i >> 2u64] >> shift) & 3u8
+}
+
+fn set_chip_count(mut d: DestructionState, i: u64, count: u8) noalloc {
+    let shift: u8 = int.truncate((i & 3u64) * 2u64)
+    let byte = i >> 2u64
+    d.chip_counts[byte] = (d.chip_counts[byte] & ~(3u8 << shift)) | ((count & 3u8) << shift)
+}
+
+// Every terrain change (direct edit or collapse clear) passes through here: removed cells lose
+// their chip counts, and the rigid-body world learns the bounds before its next step.
+fn terrain_changed(w: voxel.World, mut d: DestructionState, b: CellBox) noalloc {
+    if b.x0 >= b.x1 || b.y0 >= b.y1 || b.z0 >= b.z1 {
+        return
+    }
+    if !d.pending_edits_overflowed && !list.push_within(mut d.pending_edits, b) {
+        d.pending_edits_overflowed = true
+    }
+    let mut y = order.max(b.y0, 0i32)
+    while y < order.min(b.y1, MAP_SIZE_Y) {
+        let mut z = order.max(b.z0, 0i32)
+        while z < order.min(b.z1, MAP_SIZE_Z) {
+            let mut x = order.max(b.x0, 0i32)
+            while x < order.min(b.x1, MAP_SIZE_X) {
+                if let Some(i) = chip_index(x, y, z) {
+                    if d.chip_counts[i >> 2u64] != 0u8 && !voxel.world_is_solid(w, x, y, z) {
+                        set_chip_count(mut d, i, 0u8)
+                    }
+                }
+                x += 1i32
+            }
+            z += 1i32
+        }
+        y += 1i32
+    }
+}
+
+// The rigid-body world drains these before each step (`vehicles.notify_terrain_edits`).
+// `overflowed` means more edits arrived than the list holds: treat the whole map as edited.
+pub fn pending_terrain_edits(d: DestructionState) -> (List[CellBox], bool) {
+    (clone(d.pending_edits), d.pending_edits_overflowed)
+}
+
+pub fn pending_terrain_edit_count(d: DestructionState) -> u64 noalloc {
+    list.len(d.pending_edits)
+}
+
+pub fn pending_terrain_edit(d: DestructionState, i: u64) -> CellBox noalloc {
+    d.pending_edits[i]
+}
+
+pub fn pending_terrain_edits_overflowed(d: DestructionState) -> bool noalloc {
+    d.pending_edits_overflowed
+}
+
+pub fn clear_pending_terrain_edits(mut d: DestructionState) noalloc {
+    list.clear(mut d.pending_edits)
+    d.pending_edits_overflowed = false
+}
+
+fn no_edit_cmd() -> voxel.VoxelCarveCmd noalloc {
+    voxel.VoxelCarveCmd(op: 0u8, param: 0u8, flags: 0u16, x: 0i16, y: 0i16, z: 0i16, seq: 0u16)
+}
+
+fn no_edit(cmd: voxel.VoxelCarveCmd) -> TerrainEditOutcome noalloc {
+    TerrainEditOutcome(deferred: false, refused: false, carved: false, voxels_removed: 0u32,
+        dirty_chunks_added: 0u8, cmd: cmd)
+}
+
 // Applies an explosive weapon detonation (`WPN_RPG7`, `WPN_FRAG_GRENADE`, `WPN_C4_CHARGE`) at
-// world position `hit_pos_m`: carves voxels via 12-byte `VoxelCarveCmd`, refreshes A3 air_vis,
-// marks touched chunks dirty, and notifies the A2 support-forest collapse solver.
+// world position `hit_pos_m` through `apply_terrain_edit`.
 pub fn apply_weapon_explosion(
     mut w: voxel.World,
     mut d: DestructionState,
     mats: voxel.MaterialTable,
     weapon_id: u8,
     hit_pos_m: math3d.Vec3,
-) -> ExplosionOutcome {
+) -> TerrainEditOutcome {
     let vx_i32 = clamp_i32(meters_to_voxel_floor(hit_pos_m.x), 0i32, MAP_SIZE_X - 1i32)
     let vy_i32 = clamp_i32(meters_to_voxel_floor(hit_pos_m.y), 0i32, MAP_SIZE_Y - 1i32)
     let vz_i32 = clamp_i32(meters_to_voxel_floor(hit_pos_m.z), 0i32, MAP_SIZE_Z - 1i32)
@@ -219,67 +342,152 @@ pub fn apply_weapon_explosion(
         int.truncate(vz_i32),
         seq,
     ) else {
-        return ExplosionOutcome(
-            deferred: false,
-            refused: false,
-            carved: false,
-            voxels_removed: 0u32,
-            dirty_chunks_added: 0u8,
-            cmd: voxel.VoxelCarveCmd(op: 0u8, param: 0u8, flags: 0u16, x: 0i16, y: 0i16, z: 0i16,
-                seq: 0u16),
-        )
+        return no_edit(no_edit_cmd())
     }
     d.next_seq = int.wrapping_add(d.next_seq, 1u16)
-    apply_carve_explosion(mut w, mut d, mats, cmd)
+    apply_terrain_edit(mut w, mut d, mats, cmd)
 }
 
-// Applies an explicit 12-byte `VoxelCarveCmd` sphere detonation (any explosive source: infantry
-// weapons above, or vehicle cannons such as lane 14002c's Tank HE shell): carves voxels, refreshes
-// A3 air_vis, marks touched chunks dirty, and notifies the A2 support-forest collapse solver.
+// Half-open bounds a direct edit can touch: sphere carve (op 1), box carve (op 3) or one-cell set
+// (op 4), clamped to the map.
+fn direct_edit_bounds(cmd: voxel.VoxelCarveCmd) -> CellBox noalloc {
+    let x: i32 = int.widen(cmd.x)
+    let y: i32 = int.widen(cmd.y)
+    let z: i32 = int.widen(cmd.z)
+    let (lo, hi) = if cmd.op == voxel.CMD_SPHERE_CARVE {
+        let r: i32 = int.widen(cmd.param)
+        ((x - r, y - r, z - r), (x + r + 1i32, y + r + 1i32, z + r + 1i32))
+    } else if cmd.op == voxel.CMD_BOX_CARVE {
+        let dx: i32 = int.widen(cmd.param)
+        let dy: i32 = int.widen(cmd.flags & 0xFFu16)
+        let dz: i32 = int.widen((cmd.flags >> 8u16) & 0xFFu16)
+        ((x, y, z), (x + dx, y + dy, z + dz))
+    } else {
+        assert(cmd.op == voxel.CMD_VOXEL_SET)
+        ((x, y, z), (x + 1i32, y + 1i32, z + 1i32))
+    }
+    CellBox(x0: clamp_i32(lo.0, 0i32, MAP_SIZE_X), y0: clamp_i32(lo.1, 0i32, MAP_SIZE_Y),
+        z0: clamp_i32(lo.2, 0i32, MAP_SIZE_Z), x1: clamp_i32(hi.0, 0i32, MAP_SIZE_X),
+        y1: clamp_i32(hi.1, 0i32, MAP_SIZE_Y), z1: clamp_i32(hi.2, 0i32, MAP_SIZE_Z))
+}
+
+// The one admission path for direct terrain edits (explosions, shells and bullet chips): applies
+// the 12-byte command, refreshes A3 air_vis, marks touched chunks dirty, notifies the A2 support
+// solver, clears chip counts of removed cells and records the bounds for the rigid-body world.
 // A deferred outcome leaves terrain and the solver untouched. The caller retains the command
-// in admission order while the solver finalizes. Exhaustion refuses further edits.
-pub fn apply_carve_explosion(
+// in admission order while the solver finalizes. Occurrence exhaustion refuses further edits.
+pub fn apply_terrain_edit(
     mut w: voxel.World,
     mut d: DestructionState,
     mats: voxel.MaterialTable,
     cmd: voxel.VoxelCarveCmd,
-) -> ExplosionOutcome {
+) -> TerrainEditOutcome {
     let refused = d.collapse_occurrence_exhausted
     let deferred = !refused && voxel.collapse_edit_status(d.solver) == voxel.Finalizing
     if refused || deferred {
-        return ExplosionOutcome(deferred: deferred, refused: refused, carved: false,
+        return TerrainEditOutcome(deferred: deferred, refused: refused, carved: false,
             voxels_removed: 0u32, dirty_chunks_added: 0u8, cmd: cmd)
     }
-    let vx_i32: i32 = int.widen(cmd.x)
-    let vy_i32: i32 = int.widen(cmd.y)
-    let vz_i32: i32 = int.widen(cmd.z)
+    let b = direct_edit_bounds(cmd)
     let removed = voxel.apply_carve_cmd(mut w, cmd)
-    let r: i32 = int.widen(cmd.param)
-    let x0 = clamp_i32(vx_i32 - r, 0i32, MAP_SIZE_X - 1i32)
-    let y0 = clamp_i32(vy_i32 - r, 0i32, MAP_SIZE_Y - 1i32)
-    let z0 = clamp_i32(vz_i32 - r, 0i32, MAP_SIZE_Z - 1i32)
-    let x1 = clamp_i32(vx_i32 + r, 0i32, MAP_SIZE_X - 1i32)
-    let y1 = clamp_i32(vy_i32 + r, 0i32, MAP_SIZE_Y - 1i32)
-    let z1 = clamp_i32(vz_i32 + r, 0i32, MAP_SIZE_Z - 1i32)
-    let dirty_added = mark_box_chunks_dirty_and_refresh_air(mut w, mut d, x0, y0, z0, x1, y1, z1)
-    // Notify A2 support-forest solver over the carved AABB (exclusive upper bound).
-    voxel.collapse_notify_box_carved(mut d.solver, w, x0, y0, z0, x1 + 1i32, y1 + 1i32, z1 + 1i32,
-        mats)
-    d.total_explosions += 1u64
+    d.total_edits += 1u64
+    if removed == 0u32 || b.x0 >= b.x1 || b.y0 >= b.y1 || b.z0 >= b.z1 {
+        return no_edit(cmd)
+    }
+    let dirty_added = mark_box_chunks_dirty_and_refresh_air(mut w, mut d, b)
+    voxel.collapse_notify_box_carved(mut d.solver, w, b.x0, b.y0, b.z0, b.x1, b.y1, b.z1, mats)
+    terrain_changed(w, mut d, b)
     d.total_carved_voxels += int.widen(removed)
-    ExplosionOutcome(
+    TerrainEditOutcome(
         deferred: false,
         refused: false,
-        carved: removed > 0u32,
+        carved: true,
         voxels_removed: removed,
         dirty_chunks_added: dirty_added,
         cmd: cmd,
     )
 }
 
+pub type ChipOutcome: cross =
+// Air, outside the map, or protected (grounded) terrain.
+    ChipIgnored
+    // The contact was counted; the cell now holds this many contacts (1..3).
+    | ChipCounted(u8)
+    // The contact reached the removal count. The edit is the one-cell air set's admission.
+    | ChipRemoval(TerrainEditOutcome)
+
+// One accepted bullet's contact with cell (x, y, z). The caller counts each shot at most once per
+// cell. Counts are shared by every shooter. The removal is a `CMD_VOXEL_SET` to air through
+// `apply_terrain_edit`. While that edit is deferred or refused, the cell keeps the count one short
+// of removal, so the next contact asks again.
+pub fn chip_cell(mut w: voxel.World, mut d: DestructionState, mats: voxel.MaterialTable, x: i32,
+    y: i32, z: i32) -> ChipOutcome {
+    let Some(i) = chip_index(x, y, z) else {
+        return ChipIgnored
+    }
+    let material = voxel.world_material(w, x, y, z)
+    if material == voxel.MAT_AIR || mats.is_grounded[int.widen(material)] {
+        return ChipIgnored
+    }
+    let needed = if material == MAT_GLASS {
+        1u8
+    } else {
+        CHIP_CONTACTS_TO_REMOVE
+    }
+    let count = chip_count(d, x, y, z) + 1u8
+    if count < needed {
+        set_chip_count(mut d, i, count)
+        return ChipCounted(count)
+    }
+    set_chip_count(mut d, i, needed - 1u8)
+    let cmd = voxel.make_voxel_set_cmd(int.truncate(x), int.truncate(y), int.truncate(z),
+        voxel.MAT_AIR, d.next_seq)
+    d.next_seq = int.wrapping_add(d.next_seq, 1u16)
+    ChipRemoval(apply_terrain_edit(mut w, mut d, mats, cmd))
+}
+
+// Half-open bounds of a collapse brick clear (op 2 or op 5).
+fn brick_clear_bounds(cmd: voxel.VoxelCarveCmd) -> CellBox noalloc {
+    let idx: u64 = if cmd.op == voxel.CMD_BRICK_CLEAR {
+        int.widen((int.widen(cmd.param) : u16) | ((cmd.flags & 1u16) << 8u16))
+    } else {
+        int.widen(cmd.flags & 0x1FFu16)
+    }
+    let bx: i32 = int.truncate(idx & 7u64)
+    let by: i32 = int.truncate((idx >> 3u64) & 7u64)
+    let bz: i32 = int.truncate(idx >> 6u64)
+    let cx: i32 = int.widen(cmd.x)
+    let cy: i32 = int.widen(cmd.y)
+    let cz: i32 = int.widen(cmd.z)
+    let x0 = cx * 32i32 + bx * 4i32
+    let y0 = cy * 32i32 + by * 4i32
+    let z0 = cz * 32i32 + bz * 4i32
+    CellBox(x0: x0, y0: y0, z0: z0, x1: x0 + 4i32, y1: y0 + 4i32, z1: z0 + 4i32)
+}
+
+// Replaces an exhausted support solver with one over the current world and twice the node pool.
+// Voxel refuses an exhausted pass before it touches terrain, so the rebuild loses no work. The new
+// solver's clusters start a fresh occurrence namespace (`occurrence_epoch`).
+// Hirsel gap: the rebuild allocates outside `bound bytes 0`; the default pool never exhausts on
+// the shipped map, so only an unusual edit pattern pays for it.
+fn rebuild_exhausted_solver(w: voxel.World, mut d: DestructionState) {
+    let nodes = d.solver_nodes * 2u64
+    d.solver = voxel.collapse_solver_new(w, GROUND_ANCHOR_Y, DEFAULT_COLLAPSE_MAX_DEPTH, nodes,
+        nodes, d.solver_mats)
+    d.solver_nodes = nodes
+    d.occurrence_epoch += 1u32
+    d.last_collapse_occurrence = 0u64
+    d.collapse_occurrence_exhausted = false
+    d.collapse_rubble_spawned = 0u32
+    d.out_carves = collapse_carve_list(nodes)
+    d.out_debris = collapse_debris_list(nodes)
+    d.collapse_spawns = list.with_capacity(collapse_spawn_capacity(nodes))
+}
+
 // Advances the A2 structural support-forest collapse solver within `step_budget` work units.
 // Clears detached bricks (emitting op 2 whole-brick clears or op 5 masked partial-brick clears),
 // marks affected chunks dirty, refreshes A3 air_vis, and records `CollapseSpawn` descriptors.
+// An exhausted solver is rebuilt over the current world with a larger pool and stepped again.
 pub fn step_destruction(
     mut w: voxel.World,
     mut d: DestructionState,
@@ -291,14 +499,23 @@ pub fn step_destruction(
     if voxel.collapse_edit_status(d.solver) == voxel.EditsAllowed {
         d.collapse_rubble_spawned = 0u32
     }
-    let res = voxel.collapse_step(
-        mut d.solver,
-        mut w,
-        step_budget,
-        int.narrow(COLLAPSE_CLUSTER_BRICKS),
-        mut d.out_carves,
-        mut d.out_debris,
-    )
+    // One `collapse_step` call site: the browser build inlines it per site.
+    let mut rebuilds = 0u32
+    loop {
+        if rebuilds > 0u32 {
+            rebuild_exhausted_solver(w, mut d)
+        }
+        let res = voxel.collapse_step(mut d.solver, mut w, step_budget,
+            int.narrow(COLLAPSE_CLUSTER_BRICKS), mut d.out_carves, mut d.out_debris)
+        if !res.support_capacity_exhausted {
+            return finish_destruction_step(mut w, mut d, res)
+        }
+        rebuilds += 1u32
+    }
+}
+
+fn finish_destruction_step(mut w: voxel.World, mut d: DestructionState,
+    res: voxel.CollapseTickResult) -> voxel.CollapseTickResult {
     d.collapse_occurrence_exhausted = res.occurrence_exhausted
     let n_carves = list.len(d.out_carves)
     let mut previous_chunk: Option[voxel.ChunkCoord] = None
@@ -306,6 +523,7 @@ pub fn step_destruction(
         let ccmd = d.out_carves[i]
         // Both CMD_BRICK_CLEAR (op 2) and CMD_BRICK_MASK_CLEAR (op 5) address a chunk in (x, y, z).
         if ccmd.op == voxel.CMD_BRICK_CLEAR || ccmd.op == voxel.CMD_BRICK_MASK_CLEAR {
+            terrain_changed(w, mut d, brick_clear_bounds(ccmd))
             let cc = voxel.ChunkCoord(
                 x: int.widen(ccmd.x),
                 y: int.widen(ccmd.y),
@@ -330,6 +548,12 @@ pub fn step_destruction(
     res
 }
 
+// Callers step the support solver every tick once any direct edit was admitted (explosion, shell
+// or chip) until occurrences run out.
+pub fn collapse_active(d: DestructionState) -> bool noalloc {
+    d.total_edits > 0u64 && !d.collapse_occurrence_exhausted
+}
+
 fn drain_collapse_spawns(mut d: DestructionState) noalloc {
     for debris in d.out_debris {
         if debris.cluster_occurrence == d.last_collapse_occurrence {
@@ -338,6 +562,7 @@ fn drain_collapse_spawns(mut d: DestructionState) noalloc {
         d.last_collapse_occurrence = debris.cluster_occurrence
         let corner = voxel_to_meters(int.widen(debris.x), int.widen(debris.y), int.widen(debris.z))
         let spawn = CollapseSpawn(
+            occurrence_epoch: d.occurrence_epoch,
             cluster_occurrence: debris.cluster_occurrence,
             cluster_hash: debris.cluster_hash,
             pos_m: math3d.vec3.add(corner, math3d.vec3.splat(0.5f32 * VOXEL_SIZE_M)),

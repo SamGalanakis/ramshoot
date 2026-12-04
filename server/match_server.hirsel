@@ -1449,7 +1449,7 @@ fn handle_sealed_client_packet(mut srv: MatchServer, peer: Addr, now_ns: u64) wa
 }
 
 // One RTT sample per acknowledged snapshot. A peer that acknowledges late inflates its measured RTT
-// and widens its own rewind, but never past MAX_REWIND_TICKS.
+// and widens its own rewind, but never past `vehicles.max_rewind_ticks`.
 fn sample_snapshot_rtt(mut srv: MatchServer, slot: u64, ack: netcode.types.AckHeader, now_ns: u64) {
     let at = (int.widen(ack.ack) : u64) & 31u64
     let sent = srv.peer_rtt[slot].sent_ns[at]
@@ -1722,7 +1722,7 @@ fn spawn_rpg_impact_rubble(mut srv: MatchServer, hit_point: math3d.Vec3, directi
     srv.stats.rubble_cubes_spawned += 8u64
 }
 
-fn record_explosion(mut srv: MatchServer, outcome: conquest_map.ExplosionOutcome,
+fn record_explosion(mut srv: MatchServer, outcome: conquest_map.TerrainEditOutcome,
     impact: ImpactRubble) {
     if outcome.refused {
         srv.stats.carve_admission_refusals += 1u64
@@ -1765,9 +1765,9 @@ fn replay_deferred_explosions(mut srv: MatchServer) {
     }
     for i in 0u64 .. list.len(srv.deferred_explosions) {
         let pending = srv.deferred_explosions[i]
-        let outcome = conquest_map.apply_carve_explosion(mut srv.map.world, mut srv.destruction,
+        let outcome = conquest_map.apply_terrain_edit(mut srv.map.world, mut srv.destruction,
             srv.map.mats, pending.cmd)
-        // Unreachable under hirsel.ai/voxel 1.3.0 (b2fd7bd3): `deferred` means the solver phase is
+        // Unreachable under hirsel.ai/voxel 1.3.1 (8402e946): `deferred` means the solver phase is
         // >= PHASE_FILTER (`collapse_edit_status`, collapse.hirsel:56). The guard above returns in
         // that phase unless occurrences are exhausted, and then the carve is `refused`, not
         // deferred. Only `collapse_step` (collapse.hirsel:1183) raises the phase to FILTER, reached
@@ -2037,7 +2037,7 @@ fn duel_delay_ticks() -> f64 noalloc {
 
 // The client claims how far back it sees. Netcode bounds the claim by what the server measured:
 // half the RTT, the viewer's own interpolation delay and jitter slack. An unmeasured peer gets no
-// latency allowance. MAX_REWIND_TICKS still caps every rewind.
+// latency allowance. `vehicles.max_rewind_ticks` still caps every rewind.
 fn player_rewind_tick(srv: MatchServer, pid: u64) -> u32 {
     let tick = srv.battlefield.tick
     let rtt = srv.peer_rtt[pid].est
@@ -2058,7 +2058,7 @@ fn player_rewind_tick(srv: MatchServer, pid: u64) -> u32 {
         Ok(t) => order.min(t, tick),
         Error(_) => tick,
     }
-    let ticks = order.min(tick - earliest, vehicles.MAX_REWIND_TICKS)
+    let ticks = order.min(tick - earliest, vehicles.max_rewind_ticks(srv.tick_hz))
     if tick > ticks {
         tick - ticks
     } else {
@@ -2260,6 +2260,7 @@ fn merge_capsule(mut srv: MatchServer, pid: u64, next_ch: physics.character.Char
 fn finish_gameplay(mut srv: MatchServer, sim_now_ns: u64) -> HotTickReport {
     let tick = srv.server_tick
     // 2. Step Box3D vehicles + rubble + sync seated occupant positions + record 262-slot PoseRing.
+    vehicles.notify_terrain_edits(mut srv.battlefield.world, mut srv.destruction)
     vehicles.step_battlefield(mut srv.battlefield, srv.map.world, srv.rules.dt)
     vehicles.sync_occupant_positions(srv.battlefield, mut srv.rules)
     let occupied = any_vehicle_crew(srv.battlefield)
@@ -2444,7 +2445,7 @@ fn finish_gameplay(mut srv: MatchServer, sim_now_ns: u64) -> HotTickReport {
         }
     }
     // 5. Advance structural collapse, record voxel changes and spawn Box3D rubble.
-    if srv.destruction.total_explosions > 0u64 && !srv.destruction.collapse_occurrence_exhausted {
+    if conquest_map.collapse_active(srv.destruction) {
         let collapse = conquest_map.step_destruction(mut srv.map.world, mut srv.destruction,
             25000u64)
         if collapse.occurrence_exhausted {

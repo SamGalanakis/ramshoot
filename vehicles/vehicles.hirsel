@@ -6,8 +6,7 @@
 // directly over the map's own `voxel.World`.
 pub const GRAVITY_MPS2: f32 = 9.81
 
-pub const TICK_HZ: u32 = 60u32
-
+// The client vehicle rig's wheel-pose probe step. Match ticks step at 1 / tick_hz.
 pub const TICK_DT: f32 = 1.0 / 60.0
 
 pub const MAX_VEHICLES: u32 = 8u32
@@ -30,7 +29,7 @@ pub const TANK_HE_CARVE_RADIUS_VOXELS: u8 = 6u8
 
 pub const TANK_HE_MUZZLE_SPEED_MPS: f32 = 300.0
 
-pub const TANK_HE_MAX_FLIGHT_TICKS: u32 = 240u32
+pub const TANK_HE_MAX_FLIGHT_S: u32 = 4u32
 
 pub const TANK_HE_DIRECT_DAMAGE: i32 = 450i32
 
@@ -95,7 +94,7 @@ pub type TankShellResult {
     impact_m: math3d.Vec3,
     flight_ticks: u32,
     hit_entity: u32,
-    explosion: conquest_map.ExplosionOutcome,
+    explosion: conquest_map.TerrainEditOutcome,
 }
 
 fn v3(x: f32, y: f32, z: f32) -> math3d.Vec3 noalloc {
@@ -568,7 +567,7 @@ pub fn tank_muzzle_m(bf: Battlefield, slot: u32) -> (math3d.Vec3, math3d.Vec3) n
 // ballistic_step`). Each segment is tested against this tick's hull/infantry hitboxes and the map
 // voxels (`voxel_collide.raycast_voxels`), nearest first. A hull or infantry hit deals direct HE
 // damage; a voxel hit emits a 12-byte sphere `VoxelCarveCmd` through
-// `conquest_map.apply_carve_explosion` (carve, dirty chunks, A2 collapse notify).
+// `conquest_map.apply_terrain_edit` (carve, dirty chunks, A2 collapse notify).
 pub fn fire_tank_cannon(
     mut bf: Battlefield,
     cb: CombatBridge,
@@ -582,8 +581,8 @@ pub fn fire_tank_cannon(
 ) -> TankShellResult {
     let none_cmd = voxel.VoxelCarveCmd(op: 0u8, param: 0u8, flags: 0u16, x: 0i16, y: 0i16, z: 0i16,
         seq: 0u16)
-    let no_explosion = conquest_map.ExplosionOutcome(deferred: false, refused: false, carved: false,
-        voxels_removed: 0u32, dirty_chunks_added: 0u8, cmd: none_cmd)
+    let no_explosion = conquest_map.TerrainEditOutcome(deferred: false, refused: false,
+        carved: false, voxels_removed: 0u32, dirty_chunks_added: 0u8, cmd: none_cmd)
     let dud = TankShellResult(
         detonated: false,
         impact_m: math3d.vec3.zero(),
@@ -605,10 +604,11 @@ pub fn fire_tank_cannon(
     let mut vel = physics.math.v3_scale(TANK_HE_MUZZLE_SPEED_MPS, dir)
     let gravity = bf.world.config.solver.gravity
     let own_entity = VEHICLE_ENTITY_BASE + slot
+    let dt: f32 = 1.0f32 / float.from_int(m.tick_hz)
+    let max_ticks: u32 = TANK_HE_MAX_FLIGHT_S * m.tick_hz
     let mut t: u32 = 0u32
-    while t < TANK_HE_MAX_FLIGHT_TICKS {
-        let (np, nv) = physics.ballistics.integrate_ballistic_step(pos, vel, gravity, 0.0001,
-            TICK_DT)
+    while t < max_ticks {
+        let (np, nv) = physics.ballistics.integrate_ballistic_step(pos, vel, gravity, 0.0001, dt)
         let seg = physics.math.v3_sub(np, pos)
         let seg_len = physics.math.v3_len(seg)
         let hit = physics.voxel_collide.raycast_voxels(grid, conquest_map.VOXEL_SIZE_M,
@@ -637,7 +637,7 @@ pub fn fire_tank_cannon(
             let cmd = voxel.make_sphere_carve_cmd(int.truncate(hit.vx), int.truncate(hit.vy),
                 int.truncate(hit.vz), TANK_HE_CARVE_RADIUS_VOXELS, d.next_seq)
             d.next_seq = int.wrapping_add(d.next_seq, 1u16)
-            let ex = conquest_map.apply_carve_explosion(mut grid, mut d, mats, cmd)
+            let ex = conquest_map.apply_terrain_edit(mut grid, mut d, mats, cmd)
             return TankShellResult(detonated: true, impact_m, flight_ticks: t + 1u32,
                 hit_entity: NO_ENTITY, explosion: ex)
         }
@@ -707,8 +707,26 @@ pub fn damage_vehicle(
 }
 
 // ---------------------------------------------------------------- tick
+// Wakes Box3D sleepers over every terrain edit `conquest_map` recorded since the last solve
+// (Physics 1.1.0 caller contract: notify after each direct or collapse edit, before the next step,
+// with the same half-open cell bounds). The server calls it before each `step_battlefield`.
+pub fn notify_terrain_edits(mut world: physics.World,
+    mut d: conquest_map.DestructionState) noalloc {
+    if conquest_map.pending_terrain_edits_overflowed(d) {
+        physics.notify_voxel_edit(mut world, 0i32, 0i32, 0i32, conquest_map.MAP_SIZE_X,
+            conquest_map.MAP_SIZE_Y, conquest_map.MAP_SIZE_Z)
+    } else {
+        for i in 0u64 .. conquest_map.pending_terrain_edit_count(d) {
+            let b = conquest_map.pending_terrain_edit(d, i)
+            physics.notify_voxel_edit(mut world, b.x0, b.y0, b.z0, b.x1, b.y1, b.z1)
+        }
+    }
+    conquest_map.clear_pending_terrain_edits(mut d)
+}
+
 // One match tick: vehicle controllers and Box3D Soft Step against the map, then turret reload.
-pub fn step_battlefield(mut bf: Battlefield, grid: voxel.World, dt: f32) {
+// Allocation-free, so client prediction steps it in its frame loop.
+pub fn step_battlefield(mut bf: Battlefield, grid: voxel.World, dt: f32) noalloc {
     physics.step_world_with_voxels(mut bf.world, grid, bf.char_inputs, bf.veh_inputs, dt)
     let mut si: u32 = 0u32
     while si < bf.slot_count {

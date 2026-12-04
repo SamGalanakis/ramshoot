@@ -221,7 +221,7 @@ fn law_collapse_resumes_inside_a_cluster_before_an_intervening_edit() -> Result[
     let split = bound bytes 0 {
         // 272 filter entries, nine merge passes, eight hashes and three component clears.
         let first = step_destruction(mut world, mut d, 2731u64)
-        let deferred = apply_carve_explosion(mut world, mut d, mats, command)
+        let deferred = apply_terrain_edit(mut world, mut d, mats, command)
         (first, deferred)
     }
     let Ok((first, deferred)) = split else {
@@ -230,8 +230,8 @@ fn law_collapse_resumes_inside_a_cluster_before_an_intervening_edit() -> Result[
     require(first.suspended && !first.output_full && first.cleared_voxels == 3u32 &&
         first.debris_clusters == 1u32 && list.len(d.collapse_spawns) == 1u64,
         "first call must stop inside the first cluster after clearing three cells")?
-    require(deferred.deferred && deferred.cmd == command && !deferred.carved &&
-        d.total_explosions == 0u64 && voxel.world_is_solid(world, 0i32, 0i32, 0i32),
+    require(deferred.deferred && deferred.cmd == command && !deferred.carved && d.total_edits ==
+        0u64 && voxel.world_is_solid(world, 0i32, 0i32, 0i32),
         "intervening edit must return its original command without touching terrain")?
     require(same_collapse_spawn(d.collapse_spawns[0u64], reference.collapse_spawns[0u64]),
         "the first descriptor must represent the same cluster as uninterrupted collapse")?
@@ -261,7 +261,7 @@ fn law_collapse_resumes_inside_a_cluster_before_an_intervening_edit() -> Result[
             "resumed carve commands must keep uninterrupted solver order")?
         let _ = voxel.apply_carve_cmd(mut replica, d.out_carves[i])
     }
-    let applied = apply_carve_explosion(mut world, mut d, mats, deferred.cmd)
+    let applied = apply_terrain_edit(mut world, mut d, mats, deferred.cmd)
     require(!applied.deferred && applied.carved && applied.voxels_removed == 1u32 &&
         !voxel.world_is_solid(world, 0i32, 0i32, 0i32), "the retained edit must apply once")?
     let _ = voxel.apply_carve_cmd(mut replica, applied.cmd)
@@ -313,8 +313,75 @@ fn law_collapse_refuses_an_edit_after_occurrence_exhaustion() -> Result[(), Stri
     // receives that terminal status and has an edit aimed at the remaining anchor.
     d.collapse_occurrence_exhausted = true
     let edit = voxel.make_sphere_carve_cmd(0i16, 0i16, 0i16, 1u8, 41u16)
-    let out = apply_carve_explosion(mut world, mut d, mats, edit)
-    require(out.refused && !out.deferred && !out.carved && out.cmd == edit && d.total_explosions ==
+    let out = apply_terrain_edit(mut world, mut d, mats, edit)
+    require(out.refused && !out.deferred && !out.carved && out.cmd == edit && d.total_edits ==
         0u64 && d.dirty_count == 0u8 && voxel.world_is_solid(world, 0i32, 0i32, 0i32),
         "occurrence exhaustion must refuse the edit without changing the anchored cell")
+}
+
+// The Practice map (`client_app/main.hirsel` `MAP_SEED`).
+const PRACTICE_SEED: u64 = 0x52414d53484f4f54u64
+
+fn same_cells(a: voxel.World, b: voxel.World) -> bool {
+    if voxel.world_chunk_count(a) != voxel.world_chunk_count(b) {
+        return false
+    }
+    for i in 0u64 .. voxel.world_chunk_count(a) {
+        if a.chunks[i].occ_l0 != b.chunks[i].occ_l0 || a.chunks[i].materials !=
+            b.chunks[i].materials {
+            return false
+        }
+    }
+    true
+}
+
+// Cuts the support layer under the north wings (DIAG-PLAYTEST-1 trial: x 80..176, y 8,
+// z 28..60) and drains the support solver. Returns the drained world and a replica built only
+// from the admitted edit plus every emitted collapse command, in order.
+fn drain_practice_wing_cut(nodes: u64, budget: u64) -> Result[(voxel.World, voxel.World, u64),
+    String] {
+    let GeneratedMap(world: generated, mats: mats, ..) = generate_riverfront_map(PRACTICE_SEED)
+    let mut world = generated
+    let mut replica: voxel.World = clone(world)
+    let mut d = new_destruction_state_with_nodes(world, mats, nodes)
+    let cut = voxel.VoxelCarveCmd(op: voxel.CMD_BOX_CARVE, param: 96u8, flags: 1u16 | (32u16 <<
+        8u16), x: 80i16, y: 8i16, z: 28i16, seq: 1u16)
+    let edit = apply_terrain_edit(mut world, mut d, mats, cut)
+    require(edit.carved, "the wing cut must remove the support layer")?
+    let _ = voxel.apply_carve_cmd(mut replica, cut)
+    let mut steps: u64 = 0u64
+    let mut converged = false
+    while !converged && steps < 100000u64 {
+        let res = step_destruction(mut world, mut d, budget)
+        require(!res.support_capacity_exhausted, "an exhausted pass must be rebuilt, not returned")?
+        for i in 0u64 .. list.len(d.out_carves) {
+            let _ = voxel.apply_carve_cmd(mut replica, d.out_carves[i])
+        }
+        converged = res.converged
+        steps += 1u64
+    }
+    require(converged, "the support solver must converge")?
+    Ok((take world, take replica, d.solver_nodes))
+}
+
+// Voxel 1.3.1 refuses a pass whose support queue or node pool runs out (`support_capacity_exhausted`
+// is terminal). Before 1.3.1 a 4,096-entry bucket silently dropped grounded entries on this map and
+// cleared 21,383 supported cells. The drained Practice cells must not depend on the node pool or
+// the per-tick work budget, an undersized pool must rebuild to the same cells, and replaying the
+// edit and emitted commands must reproduce them.
+@test
+fn law_practice_collapse_is_invariant_across_capacity_and_budget() -> Result[(), String] {
+    let (reference, reference_replica, _) = drain_practice_wing_cut(DEFAULT_COLLAPSE_MAX_NODES,
+        DEFAULT_COLLAPSE_STEP_BUDGET)?
+    require(same_cells(reference, reference_replica), "replay must reproduce the drained cells")?
+    for (nodes, budget) in [(DEFAULT_COLLAPSE_MAX_NODES, 1000u64), (65536u64, 25000u64), (1024u64,
+        DEFAULT_COLLAPSE_STEP_BUDGET)] {
+        let (world, replica, final_nodes) = drain_practice_wing_cut(nodes, budget)?
+        require(same_cells(world, reference),
+            "drained cells must match across node pools and work budgets")?
+        require(same_cells(replica, world), "replay must reproduce the drained cells")?
+        require(nodes >= DEFAULT_COLLAPSE_MAX_NODES || final_nodes > nodes,
+            "the undersized pool must have been rebuilt")?
+    }
+    Ok(())
 }

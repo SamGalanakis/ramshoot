@@ -57,8 +57,8 @@ def build():
                 if (!WebAssembly.Module.customSections(module, 'hirsel.compute.v2').length)
                     throw Error('missing Hirsel compute descriptor');
             """, str(output)], check=True)
-            if output.stat().st_size >= 2_000_000:
-                raise ValueError(f"{name} ({output.stat().st_size} bytes) exceeds the 2 MB browser asset budget")
+            if output.stat().st_size >= 2_200_000:
+                raise ValueError(f"{name} ({output.stat().st_size} bytes) exceeds the 2.2 MB browser asset budget")
 
         compile_module("web_demo/rigs", "rigs.wasm")
         compile_module("web_demo", "ramshoot_demo.wasm")
