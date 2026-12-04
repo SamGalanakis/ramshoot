@@ -703,6 +703,54 @@ fn sight_native_pixels(frame: RigFrame, pose: AnimatedRigPose, anchor: RigSocket
     float.sqrt(x * x + y * y)
 }
 
+// Möller–Trumbore against every packed triangle of the held model, in view space after the
+// encoder's pose: does a ray from the eye along `dir` hit the weapon beyond the held near plane?
+fn sight_ray_blocked(catalog: RigCatalog, model: RigModel, frame: RigFrame, pose: AnimatedRigPose,
+    dir: math3d.Vec3) -> Result[bool, String] {
+    let vertex_data = rig_vertex_bytes(catalog)
+    let index_data = rig_index_bytes(catalog)
+    let first: u64 = int.widen(model.first_vertex)
+    let count: u64 = int.widen(model.vertex_count)
+    let mut eye: List[math3d.Vec3] = list.with_capacity(count)
+    for v in 0u64 .. count {
+        let vertex = law_rig_vertex(vertex_data, first + v)
+        let joint_id: u64 = int.widen(vertex.tag & 255u32)
+        let Some(rows) = unpack_pose_joint(rig_pose_bytes(frame), joint_id *
+            POSE_JOINT_BYTES) else {
+            return Error("held pose is missing a joint")
+        }
+        list.push(mut eye, law_pose_point(pose.root, law_pose_point(rows, vertex.pos)))
+    }
+    let begin: u64 = int.widen(model.first_index)
+    for tri in 0u64 .. (int.widen(model.index_count) : u64) / 3u64 {
+        let slot = begin + tri * 3u64
+        let a = eye[law_rig_index(index_data, slot) - first]
+        let e1 = math3d.vec3.sub(eye[law_rig_index(index_data, slot + 1u64) - first], a)
+        let e2 = math3d.vec3.sub(eye[law_rig_index(index_data, slot + 2u64) - first], a)
+        let h = math3d.vec3.cross(dir, e2)
+        let det = math3d.vec3.dot(e1, h)
+        if float.lt(float.abs(det), 0.0000000001f32) {
+            continue
+        }
+        let inv = 1.0f32 / det
+        let sv = math3d.vec3.scale(a, -1.0f32)
+        let u = math3d.vec3.dot(sv, h) * inv
+        if float.lt(u, 0.0f32) || float.gt(u, 1.0f32) {
+            continue
+        }
+        let q = math3d.vec3.cross(sv, e1)
+        let w = math3d.vec3.dot(dir, q) * inv
+        if float.lt(w, 0.0f32) || float.gt(u + w, 1.0f32) {
+            continue
+        }
+        let t = math3d.vec3.dot(e2, q) * inv
+        if float.gt(t * float.abs(dir.z), HELD_NEAR_PLANE_M) {
+            return Ok(true)
+        }
+    }
+    Ok(false)
+}
+
 @test
 fn law_all_seven_sights_hold_the_view_axis_during_motion() -> Result[(), String] {
     let catalog = law_rig_catalog()?
@@ -753,6 +801,25 @@ fn law_all_seven_sights_hold_the_view_axis_during_motion() -> Result[(), String]
                         sight_native_pixels(frame, held.pose, rear, proj, width, height), 1.0f32) &&
                         float.le(sight_native_pixels(frame, held.pose, front, proj, width, height),
                         1.0f32), "full ADS lost optical alignment")?
+                    // One native pixel subtends `pixel` in view-space slope at unit depth.
+                    let pixel = 2.0f32 / (simd.extract(proj.y, 1) * height)
+                    for k in 2u64 .. 7u64 {
+                        let up: f32 = float.from_int(k)
+                        for dx in [-2.0f32, 0.0f32, 2.0f32] {
+                            require(!sight_ray_blocked(catalog, model, frame, held.pose,
+                                math3d.vec3.new(dx * pixel, up * pixel, -1.0f32))?,
+                                "the sight picture is closed above the view axis")?
+                        }
+                    }
+                    let mut reference = false
+                    for k in 2u64 .. 9u64 {
+                        let down: f32 = float.from_int(k)
+                        if sight_ray_blocked(catalog, model, frame, held.pose,
+                            math3d.vec3.new(0.0f32, -down * pixel, -1.0f32))? {
+                            reference = true
+                        }
+                    }
+                    require(reference, "no front reference under the view axis")?
                 }
             }
             input.wall_obstruction = 0.88f32

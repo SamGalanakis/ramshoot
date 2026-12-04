@@ -970,6 +970,119 @@ fn law_vulkan_class_outlines_and_pack_digits(graphics: Foreign[gfx.Gfx], clk: Cl
     Ok(())
 }
 
+fn rgb_distance(a: Bytes, b: Bytes, at: u64) -> u64 {
+    let mut d = 0u64
+    for c in 0u64 .. 3u64 {
+        let x: u64 = int.widen(a[at + c])
+        let y: u64 = int.widen(b[at + c])
+        d += if x > y {
+            x - y
+        } else {
+            y - x
+        }
+    }
+    d
+}
+
+// Full-ADS sight picture, read back from the native framebuffer at 720p and 1080p: the column just
+// above the dated ray shows the world through the rear aperture (viewmodel on equals viewmodel off),
+// the front reference covers the ray from below, and the hip reticle leaves no ink at full ADS and
+// returns on exit.
+@test
+fn law_ads_sight_picture_is_open_with_a_front_reference(graphics: Foreign[gfx.Gfx], clk: Clock,
+    out: Stdout) -> Result[(), String] waits {
+    let map = conquest_map.generate_riverfront_map(MAP_SEED ^ 2u64)
+    let mut failures = string.with_capacity(256u64)
+    let sizes: Inline[(u32, u32), 2] = [(1280u32, 720u32), (1920u32, 1080u32)]
+    for (w, h) in sizes {
+        let mut pool = client_render.new_chunk_page_pool(client_render.DEFAULT_PAGE_CAPACITY,
+            client_render.MAX_CHUNKS_TRACKED)
+        seed_pages(mut pool, map)?
+        let mut gpu = gfx_result(new_gpu(graphics, w, h, true, true, pool))?
+        require(gpu.surface.backend_id == gfx.BACKEND_VULKAN,
+            "test requires native headless Vulkan")?
+        gfx_result(gpu_upload_pages(mut gpu, mut pool))?
+        let ww: u64 = int.widen(w)
+        let hh: u64 = int.widen(h)
+        let mut bare = client_audio.alloc_zero_bytes(ww * hh * 4u64)
+        let mut sight = client_audio.alloc_zero_bytes(ww * hh * 4u64)
+        let mut hud = client_hud.new_hud_renderer()
+        let none = client_hud.new_hud_renderer()
+        let cx = ww / 2u64
+        let cy = hh / 2u64
+        for (weapon_id, name) in ads_sight_weapons() {
+            capture_ads_sight(mut gpu, pool, map.layout, weapon_id, false, none.ctx.draw_list, clk,
+                mut bare)?
+            capture_ads_sight(mut gpu, pool, map.layout, weapon_id, true, none.ctx.draw_list, clk,
+                mut sight)?
+            let mut blocked = 0u64
+            for y in cy - 6u64 .. cy - 1u64 {
+                for x in cx - 2u64 .. cx + 3u64 {
+                    if rgb_distance(bare, sight, (ww * y + x) * 4u64) > 12u64 {
+                        blocked += 1u64
+                    }
+                }
+            }
+            let mut front = 0u64
+            for y in cy + 2u64 .. cy + 9u64 {
+                for x in cx - 1u64 .. cx + 2u64 {
+                    if rgb_distance(bare, sight, (ww * y + x) * 4u64) > 24u64 {
+                        front += 1u64
+                    }
+                }
+            }
+            // The hip reticle sits on the screen centre; at full ADS it draws nothing there.
+            let mut vm = capture_hud_view(map.layout, false, 1.0f32)
+            vm.weapon_id = weapon_id
+            client_hud.render_hud_frame(mut hud, vm, map.layout, float.from_int(ww),
+                float.from_int(hh))
+            capture_ads_sight(mut gpu, pool, map.layout, weapon_id, true, hud.ctx.draw_list, clk,
+                mut bare)?
+            let mut reticle = 0u64
+            for y in cy - 40u64 .. cy + 41u64 {
+                for x in cx - 40u64 .. cx + 41u64 {
+                    if rgb_distance(bare, sight, (ww * y + x) * 4u64) > 0u64 {
+                        reticle += 1u64
+                    }
+                }
+            }
+            if blocked > 0u64 || front == 0u64 || reticle > 0u64 {
+                string.push(mut failures, name)
+                string.push(mut failures, "@")
+                string.push_u64(mut failures, hh)
+                string.push(mut failures, " aperture-blocked=")
+                string.push_u64(mut failures, blocked)
+                string.push(mut failures, " front=")
+                string.push_u64(mut failures, front)
+                string.push(mut failures, " reticle=")
+                string.push_u64(mut failures, reticle)
+                string.push(mut failures, "\n")
+            }
+        }
+        // Leaving ADS brings the hip reticle back onto the same sight picture.
+        let rifle = game_rules.WPN_ASSAULT_RIFLE
+        capture_ads_sight(mut gpu, pool, map.layout, rifle, true, none.ctx.draw_list, clk,
+            mut sight)?
+        client_hud.render_hud_frame(mut hud, capture_hud_view(map.layout, false, 0.0f32),
+            map.layout, float.from_int(ww), float.from_int(hh))
+        capture_ads_sight(mut gpu, pool, map.layout, rifle, true, hud.ctx.draw_list, clk, mut bare)?
+        let mut ink = 0u64
+        for y in cy - 40u64 .. cy + 41u64 {
+            for x in cx - 40u64 .. cx + 41u64 {
+                if rgb_distance(bare, sight, (ww * y + x) * 4u64) > 24u64 {
+                    ink += 1u64
+                }
+            }
+        }
+        if ink < 20u64 {
+            string.push(mut failures, "hip reticle missing after ADS exit\n")
+        }
+    }
+    let _ = stdout.write(out, failures)
+    require(string.byte_len(failures) == 0u64,
+        "ADS sight picture is blocked or missing its front reference")
+}
+
 @test
 fn law_desktop_movement_projects_right_and_forward_at_cardinal_headings() -> Result[(), String] {
     let map = conquest_map.generate_riverfront_map(MAP_SEED)
