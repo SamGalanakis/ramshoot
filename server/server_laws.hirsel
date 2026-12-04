@@ -2407,3 +2407,154 @@ fn law_retried_and_reconnecting_joins_keep_their_one_seat(clk: Clock, network: N
     close_match_server(take srv)
     Ok(())
 }
+
+// The local half of the parity law: one datagram through `ingest_datagram`, and whatever it left
+// in the reserved slots, which must all be addressed to the sender.
+fn local_ingress_reply(mut srv: MatchServer, clk: Clock, peer: Addr, data: Bytes, now_ms: u64) ->
+    Result[Option[Bytes], String] waits {
+    let mut queue: List[LocalDatagram] = list.new()
+    let reply = ingest_datagram(mut srv, peer, data, host.mono_ns(clk), now_ms)
+    drain_ingress_reply(mut srv, reply, mut queue)
+    if list.len(queue) > 1u64 {
+        return Error("one control datagram left more than one reply")
+    }
+    let Some(LocalDatagram(to, data: take sent)) = list.pop(mut queue) else {
+        return Ok(None)
+    }
+    require(to == peer, "a local reply was addressed away from its sender")?
+    Ok(Some(take sent))
+}
+
+// The native half: the same datagram over loopback UDP, and the reply the client receives.
+fn native_ingress_reply(mut srv: MatchServer, clk: Clock, mut sock: UdpSocket, data: Bytes,
+    now_ms: u64) -> Result[Option[Bytes], String] waits {
+    let mut tx_meta: List[UdpTx] = list.with_capacity(1u64)
+    let mut rx_buf: Bytes = list.with_capacity(16u64 * 1536u64)
+    let mut rx_pkts: List[UdpPacket] = list.with_capacity(16u64)
+    let _ = send_one_udp(mut sock, srv.bound_addr, data, mut tx_meta)?
+    let _ = server_poll_udp(mut srv, clk, now_ms, 50000000u64, 4u64)
+    match recv_one_udp(mut sock, clk, 50000000u64, mut rx_buf, mut rx_pkts) {
+        Ok(take got) => Ok(Some(take got)),
+        Error(_) => Ok(None),
+    }
+}
+
+// Native UDP and the local ingest queue are one admission. Two single-unit servers built from one
+// config each receive the same bytes from the same client address, one by socket and one by
+// `ingest_datagram`. Both answer a challenge with a cookie for that address, admit the ticket into
+// the same seat with the same accept, then send that seat the same snapshot. A forged cookie, an
+// empty datagram and an oversized one get no reply and leave no seat on either.
+@test
+fn law_native_and_local_ingress_admit_alike(clk: Clock, network: Net, tasks: Tasks) -> Result[(),
+    String] waits {
+    let now_ms: u64 = 10000u64
+    let match_id: u64 = 14060u64
+    let seed: u64 = 0x14060a01u64
+    let Ok(take native_r) = new_match_server(network, clk, tasks,
+        default_test_server_cfg(match_id, seed, false)) else {
+        return Error("failed to bind the native MatchServer")
+    }
+    let mut native = take native_r
+    let Ok(take local_r) = new_match_server(network, clk, tasks,
+        default_test_server_cfg(match_id, seed, false)) else {
+        return Error("failed to bind the local MatchServer")
+    }
+    let mut local = take local_r
+    let Ok((take sock_r, client)) = host.udp_bind(network, Addr(ip: net.LOCALHOST_V4, port: 0u16),
+        TEST_CLIENT_UDP_OPTS) else {
+        return Error("client udp_bind failed")
+    }
+    let mut sock = take sock_r
+    let mut tx_buf: Bytes = list.with_capacity(SERVER_MAX_DATAGRAM_BYTES)
+    // Hostile input first: nothing answers and nothing is admitted.
+    let key = law_ticket_key()
+    let forged = fleet_control.sign_join_ticket(key, match_id, 1u64, "forged", now_ms,
+        fleet_control.DIRECTORY_TICKET_TTL_MS, law_grant_context(native.match_epoch, 1u8))
+    let _ = encode_connect_request(mut tx_buf, law_signed_request(key, ConnectRequest(
+        revision: MATCH_WIRE_REVISION,
+        client_nonce: 41u64,
+        cookie: 0xDEADBEEFCAFEBABEu64,
+        desired_team: game_rules.TEAM_A_U8,
+        desired_class: game_rules.CLASS_ASSAULT,
+        ticket: take forged,
+        proof: [0u8; 32],
+    )))?
+    require(option.is_none(native_ingress_reply(mut native, clk, mut sock, tx_buf, now_ms)?),
+        "native UDP answered a forged cookie")?
+    require(option.is_none(local_ingress_reply(mut local, clk, client, tx_buf, now_ms)?),
+        "the local queue answered a forged cookie")?
+    let empty: Bytes = list.new()
+    require(option.is_none(local_ingress_reply(mut local, clk, client, empty, now_ms)?),
+        "the local queue answered an empty datagram")?
+    let oversized: Bytes = [netcode.types.PKT_CHALLENGE_REQ; 2048]
+    require(option.is_none(local_ingress_reply(mut local, clk, client, oversized, now_ms)?),
+        "the local queue answered a datagram larger than a UDP slot")?
+    require(native.stats.cookies_rejected == 1u64 && local.stats.cookies_rejected == 1u64 &&
+        native.active_players == 0u16 && local.active_players == 0u16,
+        "hostile datagrams reached admission differently")?
+    // The challenge: the cookie is bucketed by receive time, so each must verify for the client.
+    list.clear(mut tx_buf)
+    let _ = netcode.wire.encode_challenge_request(mut tx_buf, 42u64)
+    let Some(take native_challenge) = native_ingress_reply(mut native, clk, mut sock, tx_buf,
+        now_ms)? else {
+        return Error("native UDP did not answer a challenge")
+    }
+    let Some(take local_challenge) = local_ingress_reply(mut local, clk, client, tx_buf,
+        now_ms)? else {
+        return Error("the local queue did not answer a challenge")
+    }
+    require(list.len(native_challenge) == list.len(local_challenge),
+        "the challenge replies differ in size")?
+    let Ok((native_echo, cookie)) = netcode.wire.decode_challenge_response(native_challenge) else {
+        return Error("native challenge reply did not decode")
+    }
+    let Ok((local_echo, local_cookie)) = netcode.wire.decode_challenge_response(
+        local_challenge) else {
+        return Error("local challenge reply did not decode")
+    }
+    let verify_ns = host.mono_ns(clk)
+    require(native_echo == 42u64 && local_echo == 42u64 && netcode.wire.verify_challenge_cookie(
+        local.cookie_k0, local.cookie_k1, verify_ns, client, cookie) &&
+        netcode.wire.verify_challenge_cookie(native.cookie_k0, native.cookie_k1, verify_ns, client,
+        local_cookie), "the challenge cookies are not one address's cookie")?
+    // The connect: one request, the same accept, the same seat.
+    let ticket = fleet_control.sign_join_ticket(key, match_id, 1u64, "parity", now_ms,
+        fleet_control.DIRECTORY_TICKET_TTL_MS, law_grant_context(native.match_epoch, 2u8))
+    let _ = encode_connect_request(mut tx_buf, law_signed_request(key, ConnectRequest(
+        revision: MATCH_WIRE_REVISION,
+        client_nonce: 42u64,
+        cookie: cookie,
+        desired_team: game_rules.TEAM_A_U8,
+        desired_class: game_rules.CLASS_ASSAULT,
+        ticket: take ticket,
+        proof: [0u8; 32],
+    )))?
+    let Some(take native_accept) = native_ingress_reply(mut native, clk, mut sock, tx_buf,
+        now_ms)? else {
+        return Error("native UDP did not answer the connect")
+    }
+    let Some(take local_accept) = local_ingress_reply(mut local, clk, client, tx_buf,
+        now_ms)? else {
+        return Error("the local queue did not answer the connect")
+    }
+    require(native_accept == local_accept, "native and local accepts differ")?
+    require(native.active_players == 1u16 && local.active_players == 1u16 &&
+        native.peers[0].peer_addr == client && local.peers[0].peer_addr == client,
+        "native and local admitted different seats")?
+    // One tick: the admitted seat's snapshot leaves by socket and by the egress queue alike.
+    let native_tick = server_step_and_send_tick(mut native, clk)
+    let mut rx_buf: Bytes = list.with_capacity(16u64 * 1536u64)
+    let mut rx_pkts: List[UdpPacket] = list.with_capacity(16u64)
+    let native_snapshot = recv_one_udp(mut sock, clk, 100000000u64, mut rx_buf, mut rx_pkts)?
+    let local_tick = server_step_tick(mut local, clk)
+    let mut queue: List[LocalDatagram] = list.new()
+    drain_tick_egress(mut local, local_tick, host.mono_ns(clk), mut queue)
+    require(native_tick.snapshots_built == 1u32 && local_tick.snapshots_built == 1u32 && list.len(
+        queue) == 1u64 && queue[0].to == client && list.len(queue[0].data) == list.len(
+        native_snapshot) && native.stats.snapshots_sent == local.stats.snapshots_sent,
+        "native and local ticks sent the seat different snapshots")?
+    let _ = take sock
+    close_match_server(take native)
+    close_match_server(take local)
+    Ok(())
+}

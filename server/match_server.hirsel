@@ -260,6 +260,7 @@ pub type MatchServer {
     empty_extra: Bytes,
     ctrl_tx_buf: Bytes,
     ctrl_tx_meta: List[UdpTx],
+    ingress_reply: IngressReply,
     last_event_total_pushed: u64,
     stats: ServerStats,
 }
@@ -550,6 +551,7 @@ pub fn new_match_server(
         empty_extra: list.with_capacity(0u64),
         ctrl_tx_buf: list.with_capacity(SERVER_MAX_DATAGRAM_BYTES),
         ctrl_tx_meta: list.with_capacity(1u64),
+        ingress_reply: NoReply,
         last_event_total_pushed: 0u64,
         stats: empty_server_stats(),
     ))
@@ -681,6 +683,22 @@ fn find_slot_by_conn_id(srv: MatchServer, conn_id: u16) -> Option[u64] noalloc {
         }
     }
     None
+}
+
+// What one ingested datagram leaves for its driver to send: the control slot addressed to `to`,
+// or the voice batch. A datagram yields at most one of them.
+pub type IngressReply: send = NoReply | ControlReply(to: Addr) | VoiceRelay
+
+// One egress datagram drained from the reserved slots instead of a socket.
+pub type LocalDatagram: send {
+    to: Addr,
+    data: Bytes,
+}
+
+fn stage_control_reply(mut srv: MatchServer, to: Addr) noalloc {
+    if list.len(srv.ctrl_tx_buf) != 0u64 {
+        srv.ingress_reply = ControlReply(to)
+    }
 }
 
 fn send_control_datagram(mut srv: MatchServer, to: Addr) -> bool waits {
@@ -909,7 +927,7 @@ fn place_admitted_player(mut srv: MatchServer, slot: u64, team_u8: u8, class_req
     srv.peer_deploy_seq[slot] = 0u8
 }
 
-fn handle_ping(mut srv: MatchServer, peer: Addr) waits {
+fn handle_ping(mut srv: MatchServer, peer: Addr) {
     let accepting = seat_open(srv)
     let encoded = bound bytes 0 {
         if let Some(ts) = decode_ping_request(srv.rx_pkt_scratch) {
@@ -920,11 +938,11 @@ fn handle_ping(mut srv: MatchServer, peer: Addr) waits {
         }
     }
     if let Ok(true) = encoded {
-        let _ = send_control_datagram(mut srv, peer)
+        stage_control_reply(mut srv, peer)
     }
 }
 
-fn handle_challenge_req(mut srv: MatchServer, peer: Addr, now_ns: u64) waits {
+fn handle_challenge_req(mut srv: MatchServer, peer: Addr, now_ns: u64) {
     let Ok(client_nonce) = netcode.wire.decode_challenge_request(srv.rx_pkt_scratch) else {
         return
     }
@@ -937,11 +955,11 @@ fn handle_challenge_req(mut srv: MatchServer, peer: Addr, now_ns: u64) waits {
     list.clear(mut srv.ctrl_tx_buf)
     if let Ok(_) = netcode.wire.encode_challenge_response(mut srv.ctrl_tx_buf, client_nonce,
         cookie) {
-        let _ = send_control_datagram(mut srv, peer)
+        stage_control_reply(mut srv, peer)
     }
 }
 
-fn send_connect_reject(mut srv: MatchServer, peer: Addr, client_nonce: u64, reason: u8) waits {
+fn send_connect_reject(mut srv: MatchServer, peer: Addr, client_nonce: u64, reason: u8) {
     let resp = ConnectResponse(
         match_epoch: 0u64,
         tick_hz: 0u32,
@@ -958,7 +976,7 @@ fn send_connect_reject(mut srv: MatchServer, peer: Addr, client_nonce: u64, reas
         class_id: game_rules.CLASS_ASSAULT,
     )
     if let Ok(_) = encode_connect_response(mut srv.ctrl_tx_buf, resp) {
-        let _ = send_control_datagram(mut srv, peer)
+        stage_control_reply(mut srv, peer)
     }
 }
 
@@ -1006,7 +1024,7 @@ fn handle_connect_req(mut srv: MatchServer, peer: Addr, now_ns: u64, now_ms: u64
                 srv.peer_last_udp_ns[slot] = now_ns
                 if let Ok(_) = encode_accept(mut srv.ctrl_tx_buf, admission.response, key,
                     req.ticket.mac) {
-                    let _ = send_control_datagram(mut srv, peer)
+                    stage_control_reply(mut srv, peer)
                 }
                 return
             }
@@ -1180,7 +1198,7 @@ fn handle_connect_req(mut srv: MatchServer, peer: Addr, now_ns: u64, now_ms: u64
     // refused connects are unauthenticated and must not keep an empty server awake.
     srv.last_human_udp_ns = now_ns
     if let Ok(_) = encode_accept(mut srv.ctrl_tx_buf, resp, key, req.ticket.mac) {
-        let _ = send_control_datagram(mut srv, peer)
+        stage_control_reply(mut srv, peer)
     }
 }
 
@@ -1290,7 +1308,7 @@ fn relay_voip_packet(mut srv: MatchServer, speaker_slot: u64, now_ns: u64) waits
         if let Error(_) = bounded {
             srv.stats.bound_zero_refusals += 1u64
         } else {
-            srv.stats.voip_packets_relayed += flush_batch(mut srv.sock, srv.batch)
+            srv.ingress_reply = VoiceRelay
         }
     } else {
         let voice = shared.new(take frame)
@@ -1628,6 +1646,89 @@ fn recv_match_udp(mut srv: MatchServer, clk: Clock, wait_ns: u64) -> u64 waits {
     }
 }
 
+// Copies one datagram into the ingest scratch. Empty and oversized datagrams are dropped.
+fn stage_datagram(mut scratch: Bytes, datagram: Bytes) -> bool noalloc {
+    let len = list.len(datagram)
+    if len == 0u64 || len > int.widen(SERVER_UDP_SLOT_BYTES) {
+        return false
+    }
+    list.clear(mut scratch)
+    assert(list.fill_within(mut scratch, len, 0u8))
+    list.copy_from_slice(mut scratch, 0u64, datagram)
+    true
+}
+
+fn ingest_staged(mut srv: MatchServer, peer: Addr, recv_ns: u64, now_ms: u64) ->
+    IngressReply waits {
+    srv.ingress_reply = NoReply
+    list.clear(mut srv.ctrl_tx_buf)
+    let pkt_type = srv.rx_pkt_scratch[0]
+    if pkt_type == PKT_PING_REQ {
+        handle_ping(mut srv, peer)
+    } else if pkt_type == netcode.types.PKT_CHALLENGE_REQ {
+        handle_challenge_req(mut srv, peer, recv_ns)
+    } else if pkt_type == netcode.types.PKT_CONNECT_REQ {
+        handle_connect_req(mut srv, peer, recv_ns, now_ms)
+    } else if pkt_type == netcode.types.PKT_INPUT || pkt_type == netcode.types.PKT_DISCONNECT ||
+        pkt_type == PKT_VOIP || pkt_type == PKT_LOADOUT_REQ {
+        handle_sealed_client_packet(mut srv, peer, recv_ns)
+    }
+    replace(mut srv.ingress_reply, NoReply)
+}
+
+// Admits one datagram from `peer`, received at `recv_ns`, with ticket time `now_ms`. It reads no
+// socket or clock. A reply waits in the control slot or the voice batch, as the result names,
+// until the driver sends it with `send_ingress_reply` or drains it with `drain_ingress_reply`.
+// A sharded match still relays voice through its shard Units' sockets.
+pub fn ingest_datagram(mut srv: MatchServer, peer: Addr, datagram: Bytes, recv_ns: u64,
+    now_ms: u64) -> IngressReply waits {
+    if !stage_datagram(mut srv.rx_pkt_scratch, datagram) {
+        return NoReply
+    }
+    ingest_staged(mut srv, peer, recv_ns, now_ms)
+}
+
+fn send_ingress_reply(mut srv: MatchServer, reply: IngressReply) waits {
+    match reply {
+        NoReply => {},
+        ControlReply(to) => {
+            let _ = send_control_datagram(mut srv, to)
+        },
+        VoiceRelay => {
+            srv.stats.voip_packets_relayed += flush_batch(mut srv.sock, srv.batch)
+        },
+    }
+}
+
+fn copy_bytes(from: Bytes) -> Bytes {
+    let mut out: Bytes = list.with_capacity(list.len(from))
+    assert(list.fill_within(mut out, list.len(from), 0u8))
+    list.copy_from_slice(mut out, 0u64, from)
+    take out
+}
+
+fn drain_batch(batch: DatagramBatch, mut queue: List[LocalDatagram]) -> u64 {
+    for i in 0u64 .. batch.packet_count {
+        let UdpTx(to, at, len, ..) = batch.packets[i]
+        list.push(mut queue, LocalDatagram(to: to, data: copy_bytes(list.slice(batch.data, at, at +
+            len))))
+    }
+    batch.packet_count
+}
+
+// Moves an ingest reply into a local queue, as `send_ingress_reply` would send it.
+pub fn drain_ingress_reply(mut srv: MatchServer, reply: IngressReply, mut queue: List[
+    LocalDatagram]) {
+    match reply {
+        NoReply => {},
+        ControlReply(to) => list.push(mut queue,
+            LocalDatagram(to: to, data: copy_bytes(srv.ctrl_tx_buf))),
+        VoiceRelay => {
+            srv.stats.voip_packets_relayed += drain_batch(srv.batch, mut queue)
+        },
+    }
+}
+
 // Optionally waits for the first UDP batch, then drains queued handshake, input, and VoIP packets.
 // The poller turn's receive budget can leave queued packets for a later poll.
 pub fn server_poll_udp(
@@ -1652,25 +1753,11 @@ pub fn server_poll_udp(
         let recv_ns = host.mono_ns(clk)
         for i in 0u64 .. got {
             let UdpPacket(peer: p_peer, at: p_at, len: p_len, ..) = srv.rx_pkts[i]
-            if p_len == 0u64 || p_len > int.widen(SERVER_UDP_SLOT_BYTES) {
+            if !stage_datagram(mut srv.rx_pkt_scratch, list.slice(srv.rx_buf, p_at, p_at + p_len)) {
                 continue
             }
-            list.clear(mut srv.rx_pkt_scratch)
-            assert(list.fill_within(mut srv.rx_pkt_scratch, p_len, 0u8))
-            list.copy_from_slice(mut srv.rx_pkt_scratch, 0u64, list.slice(srv.rx_buf, p_at, p_at +
-                p_len))
-            let pkt_type = srv.rx_pkt_scratch[0]
-            if pkt_type == PKT_PING_REQ {
-                handle_ping(mut srv, p_peer)
-            } else if pkt_type == netcode.types.PKT_CHALLENGE_REQ {
-                handle_challenge_req(mut srv, p_peer, recv_ns)
-            } else if pkt_type == netcode.types.PKT_CONNECT_REQ {
-                handle_connect_req(mut srv, p_peer, recv_ns, now_ms)
-            } else if pkt_type == netcode.types.PKT_INPUT || pkt_type ==
-                netcode.types.PKT_DISCONNECT || pkt_type == PKT_VOIP || pkt_type ==
-                PKT_LOADOUT_REQ {
-                handle_sealed_client_packet(mut srv, p_peer, recv_ns)
-            }
+            let reply = ingest_staged(mut srv, p_peer, recv_ns, now_ms)
+            send_ingress_reply(mut srv, reply)
             total_pkts += 1u64
         }
     }
@@ -3334,11 +3421,25 @@ fn inner_sharded_tick(mut srv: MatchServer, clk: Clock, sim_now_ns: u64, start_n
 // Simulation and packet building run under zero-byte bounds. Unit handoffs and socket I/O run
 // between those phases. The caller sets the tick cadence with host.sleep_until.
 pub fn server_step_and_send_tick(mut srv: MatchServer, clk: Clock) -> HotTickReport waits {
+    let mut report = server_step_tick(mut srv, clk)
+    if single_unit_egress(srv, report) {
+        let flush_start = host.mono_ns(clk)
+        let sent = flush_batch(mut srv.sock, srv.batch)
+        let sent_ns = host.mono_ns(clk)
+        accept_tick_sends(mut srv, sent, sent_ns)
+        report.udp_ns = sent_ns - flush_start
+    }
+    report
+}
+
+// One tick that leaves a single-unit match's snapshots in the batch, for
+// `server_step_and_send_tick` to send or `drain_tick_egress` to queue. A sharded match sends from
+// its Units inside the tick.
+pub fn server_step_tick(mut srv: MatchServer, clk: Clock) -> HotTickReport waits {
     let start = host.mono_ns(clk)
     let tick_u64: u64 = int.widen(srv.server_tick)
     let sim_now_ns = order.max(start, srv.match_start_ns + (tick_u64 + 1u64) * srv.tick_dt_ns)
-    let parallel = list.len(srv.shards) != 0u64
-    let mut report = if parallel {
+    let report = if list.len(srv.shards) != 0u64 {
         inner_sharded_tick(mut srv, clk, sim_now_ns, start)
     } else {
         let bounded = bound bytes 0 {
@@ -3353,21 +3454,31 @@ pub fn server_step_and_send_tick(mut srv: MatchServer, clk: Clock) -> HotTickRep
         srv.stats.bound_zero_refusals += 1u64
         return report
     }
-    if !parallel {
-        let flush_start = host.mono_ns(clk)
-        let sent = flush_batch(mut srv.sock, srv.batch)
-        let sent_ns = host.mono_ns(clk)
-        let Some(take owned) = replace(mut srv.encoder, None) else {
-            fail("single-unit match server lost its encoder")
-        }
-        let mut encoder = take owned
-        accept_snapshot_sends(mut encoder, srv.batch.snapshot_sends, sent, sent_ns)
-        srv.encoder = Some(take encoder)
-        srv.stats.snapshots_sent += sent
-        report.udp_ns = sent_ns - flush_start
-    }
     srv.stats.max_datagram_sent = order.max(srv.stats.max_datagram_sent, report.max_datagram_bytes)
     report
+}
+
+// Moves a single-unit tick's snapshots into a local queue, sent at `sent_ns`.
+pub fn drain_tick_egress(mut srv: MatchServer, report: HotTickReport, sent_ns: u64, mut queue: List[
+    LocalDatagram]) {
+    if single_unit_egress(srv, report) {
+        let sent = drain_batch(srv.batch, mut queue)
+        accept_tick_sends(mut srv, sent, sent_ns)
+    }
+}
+
+fn single_unit_egress(srv: MatchServer, report: HotTickReport) -> bool noalloc {
+    report.bound_zero_ok && list.len(srv.shards) == 0u64
+}
+
+fn accept_tick_sends(mut srv: MatchServer, sent: u64, sent_ns: u64) {
+    let Some(take owned) = replace(mut srv.encoder, None) else {
+        fail("single-unit match server lost its encoder")
+    }
+    let mut encoder = take owned
+    accept_snapshot_sends(mut encoder, srv.batch.snapshot_sends, sent, sent_ns)
+    srv.encoder = Some(take encoder)
+    srv.stats.snapshots_sent += sent
 }
 
 pub fn close_match_server(take srv: MatchServer) waits {
