@@ -2770,3 +2770,88 @@ fn exercise_map_integrity(mut srv: MatchServer, clk: Clock) -> Result[(), String
     require(srv.rules.conquest.tickets_a + srv.rules.conquest.tickets_b == tickets - 1i32,
         "falling below the map must drain exactly one ticket")
 }
+
+// A downed soldier is a body, not a gun. The server refuses fire, reload, aim and movement, and
+// only Interact held for `GIVE_UP_HOLD_S` gives up, well before bleed-out; a release restarts the
+// hold.
+@test
+fn law_downed_soldier_can_only_give_up(clk: Clock, network: Net, tasks: Tasks) -> Result[(),
+    String] waits {
+    for hz in [60u32, 120u32] {
+        let match_id: u64 = 1406800u64 + (int.widen(hz) : u64)
+        let mut cfg = default_test_server_cfg(match_id, 0x14068001u64, false)
+        cfg.tick_hz = hz
+        let mut srv = result.unwrap(new_match_server(network, clk, tasks, take cfg))
+        let checked = exercise_downed_give_up(mut srv)
+        close_match_server(take srv)
+        checked?
+    }
+    Ok(())
+}
+
+fn law_downed_step(mut srv: MatchServer, slot: u64, buttons: u16) -> Result[(), String] {
+    let mut cmd = netcode.types.empty_input_cmd(0u32)
+    cmd.buttons = buttons
+    cmd.move_y = 127i8
+    let (bundle, aim) = bot_input_packet(srv, slot, cmd, 0u32)
+    require(deliver_input(mut srv, slot, bundle, aim), "the downed command was refused at ingest")?
+    law_sim_tick(mut srv)
+    Ok(())
+}
+
+fn exercise_downed_give_up(mut srv: MatchServer) -> Result[(), String] {
+    let slot: u64 = 0u64
+    place_admitted_player(mut srv, slot, game_rules.TEAM_A_U8, game_rules.CLASS_ASSAULT, None)
+    srv.peers[slot].active = true
+    let start = math3d.vec3.new(26.0f32, 6.0f32, 51.0f32)
+    srv.peer_chars[slot] = default_player_capsule(start, 0.0f32)
+    game_rules.set_player_position(mut srv.rules, slot, start.x, start.y, start.z)
+    srv.peer_last_px[slot] = start.x
+    srv.peer_last_py[slot] = start.y
+    srv.peer_last_pz[slot] = start.z
+    // Settle on the ground first; a capsule is not stepped while downed.
+    for _ in 0u32 .. 2u32 * srv.tick_hz {
+        law_downed_step(mut srv, slot, 0u16)?
+    }
+    let downed_for = game_rules.seconds_to_ticks(game_rules.DOWNED_DURATION_S, srv.tick_hz)
+    srv.rules.combatants.life_state[slot] = game_rules.LIFE_DOWNED
+    srv.rules.combatants.hp[slot] = 0i32
+    srv.rules.combatants.downed_ticks[slot] = downed_for
+    srv.rules.weapons.primary_mag[slot] = 3u16
+    let mag = srv.rules.weapons.primary_mag[slot]
+    let reserve = srv.rules.weapons.primary_reserve[slot]
+    let shots = srv.rules.total_shots_fired
+    let deaths = srv.rules.combatants.deaths[slot]
+    let tickets = srv.rules.conquest.tickets_a
+    let px = float.to_bits32(srv.rules.combatants.px[slot])
+    let pz = float.to_bits32(srv.rules.combatants.pz[slot])
+    let gun = netcode.types.BTN_FIRE | BTN_FIRE_PRESS | netcode.types.BTN_RELOAD |
+        netcode.types.BTN_ADS
+    let give_up = gun | netcode.types.BTN_USE_SEAT
+    let hold: u32 = int.widen(game_rules.seconds_to_ticks(game_rules.GIVE_UP_HOLD_S, srv.tick_hz))
+    require(hold > 1u32 && 2u32 * hold < (int.widen(downed_for) : u32),
+        "the give-up hold must be a hold and end well before bleed-out")?
+    // One tick short of the hold, then a release, then one tick short again: still downed.
+    for step in 0u32 .. 2u32 * hold - 1u32 {
+        let buttons = if step == hold - 1u32 {
+            gun
+        } else {
+            give_up
+        }
+        law_downed_step(mut srv, slot, buttons)?
+        require(srv.rules.combatants.life_state[slot] == game_rules.LIFE_DOWNED,
+            "a downed soldier gave up before holding Interact for the whole hold")?
+        require(srv.rules.weapons.primary_mag[slot] == mag &&
+            srv.rules.weapons.primary_reserve[slot] == reserve &&
+            srv.rules.weapons.reload_ticks_remaining[slot] == 0u16 && srv.rules.total_shots_fired ==
+            shots && !float.gt(srv.rules.weapons.ads_blend[slot], 0.0f32),
+            "a downed soldier fired, reloaded or aimed down sights")?
+        require(float.to_bits32(srv.rules.combatants.px[slot]) == px && float.to_bits32(
+            srv.rules.combatants.pz[slot]) == pz, "a downed soldier moved")?
+    }
+    law_downed_step(mut srv, slot, give_up)?
+    require(srv.rules.combatants.life_state[slot] == game_rules.LIFE_DEAD &&
+        srv.rules.combatants.deaths[slot] == deaths + 1u32 && srv.rules.conquest.tickets_a ==
+        tickets - 1i32, "a full Interact hold did not give up into a counted death")?
+    Ok(())
+}

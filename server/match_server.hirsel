@@ -228,6 +228,8 @@ pub type MatchServer {
     peer_prev_buttons: Inline[u16, 254],
     peer_cur_buttons: Inline[u16, 254],
     peer_prev_seat_slot: Inline[u8, 254],
+    // Consecutive ticks a downed player has held Interact; `GIVE_UP_HOLD_S` of them gives up.
+    peer_give_up_ticks: Inline[u16, 254],
     peer_veh_id: Inline[u16, 254],
     peer_seat_idx: Inline[u8, 254],
     peer_fired_this_tick: Inline[bool, 254],
@@ -521,6 +523,7 @@ pub fn new_match_server(
         peer_prev_buttons: [0u16; 254],
         peer_cur_buttons: [0u16; 254],
         peer_prev_seat_slot: [0u8; 254],
+        peer_give_up_ticks: [0u16; 254],
         peer_veh_id: [0u16; 254],
         peer_seat_idx: [0u8; 254],
         peer_fired_this_tick: [false; 254],
@@ -974,6 +977,7 @@ fn place_admitted_player(mut srv: MatchServer, slot: u64, team_u8: u8, class_req
     srv.peer_prev_buttons[slot] = 0u16
     srv.peer_cur_buttons[slot] = 0u16
     srv.peer_prev_seat_slot[slot] = game_rules.SLOT_PRIMARY
+    srv.peer_give_up_ticks[slot] = 0u16
     srv.peer_veh_id[slot] = 0u16
     srv.peer_seat_idx[slot] = 0u8
     srv.peer_fired_this_tick[slot] = false
@@ -2573,7 +2577,25 @@ fn prepare_movement(mut srv: MatchServer) {
             srv.peer_vel_z[pid] = 0.0f32
             srv.rules.combatants.move_speed_mps[pid] = 0.0f32
             game_rules.set_weapon_cmd(mut srv.rules, pid, game_rules.idle_weapon_cmd())
+            step_give_up(mut srv, pid, cmd.buttons)
         }
+    }
+}
+
+// A downed player who holds Interact for `GIVE_UP_HOLD_S` bleeds out at once; releasing restarts
+// the hold.
+fn step_give_up(mut srv: MatchServer, pid: u64, buttons: u16) {
+    if srv.rules.combatants.life_state[pid] != game_rules.LIFE_DOWNED || buttons &
+        netcode.types.BTN_USE_SEAT == 0u16 {
+        srv.peer_give_up_ticks[pid] = 0u16
+        return
+    }
+    let held = srv.peer_give_up_ticks[pid] + 1u16
+    if held >= game_rules.seconds_to_ticks(game_rules.GIVE_UP_HOLD_S, srv.tick_hz) {
+        srv.peer_give_up_ticks[pid] = 0u16
+        let _ = game_rules.give_up(mut srv.rules, pid)
+    } else {
+        srv.peer_give_up_ticks[pid] = held
     }
 }
 
