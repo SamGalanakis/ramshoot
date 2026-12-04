@@ -1,0 +1,454 @@
+// Swiss-industrial UI kit shared by the HUD and every menu (design system: lane 14045
+// `DESIGN-SYSTEM.md`). One grotesk (Inter 4.1, OFL, `fonts/Inter-OFL.txt`) in Medium and Bold,
+// drawn from a single-channel SDF atlas (`type_atlas.hirsel`, built by `build_type_atlas.py`)
+// with tabular figures, baked pair kerning and tracking applied by our own glyph loop, plus the
+// colour roles, team palettes, UI unit and spacing every surface lays out with.
+//
+// Everything after `new_typeface` is allocation-free, so HUD frames stay inside `bound bytes 0`.
+// ---------------------------------------------------------------------------------------------
+// Typeface
+// ---------------------------------------------------------------------------------------------
+pub type Typeface {
+    medium: ui_im.font.SdfFontMetrics,
+    bold: ui_im.font.SdfFontMetrics,
+    medium_kern: Bytes,
+    bold_kern: Bytes,
+}
+
+pub type TextStyle: codec {
+    size: f32,
+    bold: bool,
+    // Extra space between glyphs, in em.
+    tracking: f32
+}
+
+const KERN_RECORD: u64 = 8u64
+
+// The atlas is bound in ui_im's texture-1 slot: `client_render/frame_encoder.hirsel:1134` maps only
+// `TEXTURE_BITMAP_FONT` to the UI font texture, so SDF glyphs carry that id with
+// `PIPELINE_SDF_TEXT` (`gpu_bridge` samples it linearly).
+pub fn new_typeface() -> Typeface {
+    let medium = match ui_im.font.decode_sdf_metrics(medium_metrics_bytes(),
+        ui_im.TEXTURE_BITMAP_FONT) {
+        Ok(m) => m,
+        Error(_) => fail("invalid embedded Inter Medium metrics"),
+    }
+    let bold = match ui_im.font.decode_sdf_metrics(bold_metrics_bytes(),
+        ui_im.TEXTURE_BITMAP_FONT) {
+        Ok(m) => m,
+        Error(_) => fail("invalid embedded Inter Bold metrics"),
+    }
+    Typeface(medium: take medium, bold: take bold, medium_kern: medium_kerning_bytes(),
+        bold_kern: bold_kerning_bytes())
+}
+
+// Pair kerning in em from a table of `(left << 16 | right): u32, delta: f32` records sorted by key.
+fn kern_em(table: Bytes, left: u32, right: u32) -> f32 noalloc {
+    let key = (left << 16) | (right & 0xffffu32)
+    let mut lo: u64 = 0u64
+    let mut hi: u64 = list.len(table) / KERN_RECORD
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        let k: u32 = list.word_le(table, mid * KERN_RECORD)
+        if k == key {
+            return ui_im.draw.read_f32_le(table, mid * KERN_RECORD + 4u64)
+        }
+        if k < key {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    0.0f32
+}
+
+fn glyph_advance_em(m: ui_im.font.SdfFontMetrics, cp: u32) -> f32 noalloc {
+    match ui_im.font.lookup_sdf_glyph(m, cp) {
+        Some(g) => g.advance,
+        None => 0.5f32,
+    }
+}
+
+// Advance width of `text` in pixels: glyph advances + pair kerning + tracking between glyphs.
+pub fn text_width(face: Typeface, st: TextStyle, text: Bytes) -> f32 noalloc {
+    if st.bold {
+        width_in(face.bold, face.bold_kern, st, text)
+    } else {
+        width_in(face.medium, face.medium_kern, st, text)
+    }
+}
+
+fn width_in(m: ui_im.font.SdfFontMetrics, kt: Bytes, st: TextStyle, text: Bytes) -> f32 noalloc {
+    let n = list.len(text)
+    let mut at: u64 = 0u64
+    let mut em: f32 = 0.0f32
+    let mut prev: u32 = 0u32
+    let mut glyphs: u64 = 0u64
+    while at < n {
+        let (cp, next) = ui_im.font.decode_utf8_at(text, at)
+        at = next
+        if glyphs > 0u64 {
+            em = em + kern_em(kt, prev, cp) + st.tracking
+        }
+        em = em + glyph_advance_em(m, cp)
+        prev = cp
+        glyphs += 1u64
+    }
+    em * st.size
+}
+
+pub fn str_width(face: Typeface, st: TextStyle, s: String) -> f32 noalloc {
+    text_width(face, st, string.as_bytes(s))
+}
+
+// Draws one line of `text` with its baseline on the pixel row nearest `baseline`, starting at `x`
+// shifted left by `align` (0 left, 0.5 centre, 1 right) times its width. Returns the width.
+pub fn draw_text(
+    mut ctx: ui_im.UiContext,
+    face: Typeface,
+    st: TextStyle,
+    text: Bytes,
+    x: f32,
+    baseline: f32,
+    align: f32,
+    color: ui_im.Color,
+) -> f32 {
+    let w = text_width(face, st, text)
+    if st.bold {
+        glyphs_in(mut ctx, face.bold, face.bold_kern, st, text, x - w * align, baseline, color)
+    } else {
+        glyphs_in(mut ctx, face.medium, face.medium_kern, st, text, x - w * align, baseline, color)
+    }
+    w
+}
+
+fn glyphs_in(
+    mut ctx: ui_im.UiContext,
+    m: ui_im.font.SdfFontMetrics,
+    kt: Bytes,
+    st: TextStyle,
+    text: Bytes,
+    x: f32,
+    baseline: f32,
+    color: ui_im.Color,
+) {
+    let px_range = ui_im.font.sdf_screen_px_range(m, st.size)
+    let flags = ui_im.draw.make_vertex_flags(ui_im.PIPELINE_SDF_TEXT, px_range)
+    let base = px(baseline)
+    let mut pen = px(x)
+    let n = list.len(text)
+    let mut at: u64 = 0u64
+    let mut prev: u32 = 0u32
+    let mut glyphs: u64 = 0u64
+    while at < n {
+        let (cp, next) = ui_im.font.decode_utf8_at(text, at)
+        at = next
+        if glyphs > 0u64 {
+            pen = pen + (kern_em(kt, prev, cp) + st.tracking) * st.size
+        }
+        match ui_im.font.lookup_sdf_glyph(m, cp) {
+            Some(g) => {
+                let gw = g.width * st.size
+                let gh = g.height * st.size
+                if float.gt(gw, 0.0f32) && float.gt(gh, 0.0f32) {
+                    ui_im.draw.push_quad(mut ctx, ui_im.rect(pen + g.bearing_x * st.size, base -
+                        g.bearing_y * st.size, gw, gh), g.u0, g.v0, g.u1, g.v1, color, m.texture_id,
+                        ui_im.PIPELINE_SDF_TEXT, flags)
+                }
+                pen = pen + g.advance * st.size
+            },
+            None => {
+                pen = pen + 0.5f32 * st.size
+            },
+        }
+        prev = cp
+        glyphs += 1u64
+    }
+}
+
+pub fn draw_str(
+    mut ctx: ui_im.UiContext,
+    face: Typeface,
+    st: TextStyle,
+    s: String,
+    x: f32,
+    baseline: f32,
+    align: f32,
+    color: ui_im.Color,
+) -> f32 {
+    draw_text(mut ctx, face, st, string.as_bytes(s), x, baseline, align, color)
+}
+
+// Formats `v` into the scratch line and draws it (digits are tabular, so columns line up).
+pub fn draw_u64(
+    mut ctx: ui_im.UiContext,
+    mut t: Bytes,
+    face: Typeface,
+    st: TextStyle,
+    v: u64,
+    x: f32,
+    baseline: f32,
+    align: f32,
+    color: ui_im.Color,
+) -> f32 {
+    list.clear(mut t)
+    ui_im.draw.fmt_u64_into(mut t, v)
+    draw_text(mut ctx, face, st, t, x, baseline, align, color)
+}
+
+pub const ALIGN_LEFT: f32 = 0.0f32
+
+pub const ALIGN_CENTER: f32 = 0.5f32
+
+pub const ALIGN_RIGHT: f32 = 1.0f32
+
+pub fn cap_height(st: TextStyle) -> f32 noalloc {
+    st.size * if st.bold {
+        BOLD_CAP_HEIGHT_EM
+    } else {
+        MEDIUM_CAP_HEIGHT_EM
+    }
+}
+
+// Baseline that optically centres cap-height text in a band `[y, y + h)`.
+pub fn baseline_in(y: f32, h: f32, st: TextStyle) -> f32 noalloc {
+    px(y + (h + cap_height(st)) * 0.5f32)
+}
+
+// --- Type scale (px at u = 1, 1080p at 100 %) ------------------------------------------------
+pub fn ts_caption(u: f32) -> TextStyle noalloc {
+    TextStyle(size: 12.0f32 * u, bold: true, tracking: 0.06f32)
+}
+
+pub fn ts_small(u: f32) -> TextStyle noalloc {
+    TextStyle(size: 13.0f32 * u, bold: false, tracking: 0.0f32)
+}
+
+pub fn ts_body(u: f32) -> TextStyle noalloc {
+    TextStyle(size: 15.0f32 * u, bold: false, tracking: 0.0f32)
+}
+
+pub fn ts_body_bold(u: f32) -> TextStyle noalloc {
+    TextStyle(size: 15.0f32 * u, bold: true, tracking: 0.0f32)
+}
+
+pub fn ts_title(u: f32) -> TextStyle noalloc {
+    TextStyle(size: 18.0f32 * u, bold: true, tracking: 0.0f32)
+}
+
+pub fn ts_heading(u: f32) -> TextStyle noalloc {
+    TextStyle(size: 24.0f32 * u, bold: true, tracking: -0.005f32)
+}
+
+pub fn ts_figure(u: f32) -> TextStyle noalloc {
+    TextStyle(size: 28.0f32 * u, bold: true, tracking: -0.01f32)
+}
+
+pub fn ts_display(u: f32) -> TextStyle noalloc {
+    TextStyle(size: 40.0f32 * u, bold: true, tracking: -0.01f32)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Units and spacing
+// ---------------------------------------------------------------------------------------------
+// UI unit: 1080p = 1 (never below 0.9 so small windows stay legible), times the player's UI scale,
+// then capped so the 960 x 600 reference layout always fits the viewport. A 200 % scale at 720p
+// therefore resolves to 120 %.
+pub fn ui_unit(vw: f32, vh: f32, scale: f32) -> f32 noalloc {
+    let base = std.float.max_f32(vh / 1080.0f32, 0.9f32) * scale
+    std.float.min_f32(base, std.float.min_f32(vh / 600.0f32, vw / 960.0f32))
+}
+
+pub fn px(v: f32) -> f32 noalloc {
+    float.floor(v + 0.5f32)
+}
+
+// Spacing token in whole pixels: `sp(u, 8.0)` is s2.
+pub fn sp(u: f32, v: f32) -> f32 noalloc {
+    std.float.max_f32(1.0f32, px(v * u))
+}
+
+// Hairline rule width in physical pixels.
+pub fn rule_px(u: f32) -> f32 noalloc {
+    std.float.max_f32(1.0f32, px(u))
+}
+
+// ---------------------------------------------------------------------------------------------
+// Colour roles (WCAG 2.x ratios in DESIGN-SYSTEM.md, re-measured from the readback)
+// ---------------------------------------------------------------------------------------------
+pub fn col_paper() -> ui_im.Color noalloc {
+    ui_im.color_rgba(230u8, 221u8, 208u8, 255u8)
+}
+
+pub fn col_ink() -> ui_im.Color noalloc {
+    ui_im.color_rgba(28u8, 31u8, 36u8, 255u8)
+}
+
+// Secondary text on paper (4.81:1).
+pub fn col_ink_muted() -> ui_im.Color noalloc {
+    ui_im.color_rgba(96u8, 94u8, 90u8, 255u8)
+}
+
+// Secondary text on ink (6.07:1).
+pub fn col_paper_muted() -> ui_im.Color noalloc {
+    ui_im.color_rgba(161u8, 156u8, 150u8, 255u8)
+}
+
+// Graphic only (bars, tab underline, rules): 3.74:1 against paper, never text-bearing.
+pub fn col_signal_red() -> ui_im.Color noalloc {
+    ui_im.color_rgba(200u8, 62u8, 43u8, 255u8)
+}
+
+// Destructive fill and conflict text (5.13:1 with paper either way round).
+pub fn col_red_deep() -> ui_im.Color noalloc {
+    ui_im.color_rgba(168u8, 44u8, 28u8, 255u8)
+}
+
+pub fn col_red_deep_hover() -> ui_im.Color noalloc {
+    ui_im.color_rgba(150u8, 36u8, 22u8, 255u8)
+}
+
+// Focus ring and accent; 5.08:1 as text on paper.
+pub fn col_swiss_blue() -> ui_im.Color noalloc {
+    ui_im.color_rgba(44u8, 90u8, 160u8, 255u8)
+}
+
+pub fn col_ochre() -> ui_im.Color noalloc {
+    ui_im.color_rgba(227u8, 168u8, 43u8, 255u8)
+}
+
+// Medic / revive / squad accent, graphic on ink plates.
+pub fn col_enamel_green() -> ui_im.Color noalloc {
+    ui_im.color_rgba(47u8, 111u8, 94u8, 255u8)
+}
+
+// Readable green text on ink (6.4:1).
+pub fn col_green_tint() -> ui_im.Color noalloc {
+    ui_im.color_rgba(110u8, 196u8, 168u8, 255u8)
+}
+
+pub fn col_ink_hover() -> ui_im.Color noalloc {
+    ui_im.color_rgba(52u8, 56u8, 62u8, 255u8)
+}
+
+pub fn col_scrim() -> ui_im.Color noalloc {
+    ui_im.color_with_alpha(col_ink(), 150u8)
+}
+
+// HUD plate over the 3D scene.
+pub fn col_plate() -> ui_im.Color noalloc {
+    ui_im.color_with_alpha(col_ink(), 244u8)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Team palettes: `base` graphic fill, `plate` + `on` text-bearing fill, `tint` team text on ink.
+// ---------------------------------------------------------------------------------------------
+pub type TeamPalette: cross = StandardTeams | ColourSafeTeams
+
+pub fn team_base(p: TeamPalette, team: u8) -> ui_im.Color noalloc {
+    if team == game_rules.TEAM_A_U8 {
+        col_swiss_blue()
+    } else if team == game_rules.TEAM_B_U8 {
+        match p {
+            StandardTeams => col_signal_red(),
+            ColourSafeTeams => col_ochre(),
+        }
+    } else {
+        col_paper_muted()
+    }
+}
+
+pub fn team_plate(p: TeamPalette, team: u8) -> ui_im.Color noalloc {
+    if team == game_rules.TEAM_A_U8 {
+        ui_im.color_rgba(36u8, 76u8, 140u8, 255u8)
+    } else if team == game_rules.TEAM_B_U8 {
+        match p {
+            StandardTeams => col_red_deep(),
+            ColourSafeTeams => col_ochre(),
+        }
+    } else {
+        col_ink()
+    }
+}
+
+// Text colour on `team_plate`.
+pub fn team_on(p: TeamPalette, team: u8) -> ui_im.Color noalloc {
+    if team == game_rules.TEAM_B_U8 {
+        match p {
+            StandardTeams => col_paper(),
+            ColourSafeTeams => col_ink(),
+        }
+    } else {
+        col_paper()
+    }
+}
+
+// Team-coloured text on ink plates.
+pub fn team_tint(p: TeamPalette, team: u8) -> ui_im.Color noalloc {
+    if team == game_rules.TEAM_A_U8 {
+        ui_im.color_rgba(128u8, 164u8, 226u8, 255u8)
+    } else if team == game_rules.TEAM_B_U8 {
+        match p {
+            StandardTeams => ui_im.color_rgba(240u8, 120u8, 98u8, 255u8),
+            ColourSafeTeams => ui_im.color_rgba(236u8, 186u8, 80u8, 255u8),
+        }
+    } else {
+        col_paper()
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Primitives
+// ---------------------------------------------------------------------------------------------
+pub fn draw_hline(mut ctx: ui_im.UiContext, x: f32, y: f32, w: f32, thickness: f32,
+    c: ui_im.Color) {
+    ui_im.draw.rect_filled(mut ctx, ui_im.rect(px(x), px(y), px(w), thickness), c)
+}
+
+pub fn draw_vline(mut ctx: ui_im.UiContext, x: f32, y: f32, h: f32, thickness: f32,
+    c: ui_im.Color) {
+    ui_im.draw.rect_filled(mut ctx, ui_im.rect(px(x), px(y), thickness, px(h)), c)
+}
+
+// Inside stroke of width `t` (square corners, no overlap at the joins).
+pub fn draw_frame(mut ctx: ui_im.UiContext, r: ui_im.Rect, t: f32, c: ui_im.Color) {
+    ui_im.draw.rect_filled(mut ctx, ui_im.rect(r.x, r.y, r.w, t), c)
+    ui_im.draw.rect_filled(mut ctx, ui_im.rect(r.x, r.y + r.h - t, r.w, t), c)
+    ui_im.draw.rect_filled(mut ctx, ui_im.rect(r.x, r.y + t, t, r.h - t * 2.0f32), c)
+    ui_im.draw.rect_filled(mut ctx, ui_im.rect(r.x + r.w - t, r.y + t, t, r.h - t * 2.0f32), c)
+}
+
+pub fn snap_rect(r: ui_im.Rect) -> ui_im.Rect noalloc {
+    let x = px(r.x)
+    let y = px(r.y)
+    ui_im.rect(x, y, px(r.x + r.w) - x, px(r.y + r.h) - y)
+}
+
+// Content-sized panel in one immediate-mode pass: `open_fill` emits the background quad one pixel
+// tall before the content, and `close_fill` moves its bottom edge to where the content ended.
+// Hirsel gap: ui_im has no draw channels or deferred backgrounds (`/tmp/ref-ui_im/draw.hirsel:102`
+// only appends), so the quad's two bottom vertices are rewritten in place.
+pub const NO_FILL: u32 = 4294967295u32
+
+pub fn open_fill(mut ctx: ui_im.UiContext, x: f32, y: f32, w: f32, c: ui_im.Color) -> u32 {
+    let first = ctx.draw_list.vertex_count
+    ui_im.draw.rect_filled(mut ctx, ui_im.rect(px(x), px(y), px(w), 1.0f32), c)
+    if ctx.draw_list.vertex_count == first + 4u32 {
+        first
+    } else {
+        NO_FILL
+    }
+}
+
+pub fn close_fill(mut ctx: ui_im.UiContext, first: u32, bottom: f32) {
+    if first == NO_FILL {
+        return
+    }
+    let clip = ctx.viewport
+    let b = std.float.min_f32(px(bottom), clip.y + clip.h)
+    // `push_quad` emits (x0, y0), (x1, y0), (x1, y1), (x0, y1): vertices 2 and 3 are the bottom.
+    for k in 2u32 .. 4u32 {
+        let at = (int.widen(first + k) : u64) * ui_im.VERTEX_STRIDE + 4u64
+        list.set_word_le(mut ctx.draw_list.vertices, at, float.to_bits32(b))
+    }
+}

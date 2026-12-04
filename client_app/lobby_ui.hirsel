@@ -84,6 +84,8 @@ pub type LobbyOverlayModel {
 
 type ServerSort: key = SortPlayers | SortTickRate | SortPing
 
+pub type SettingsTab: key + cross = ControlsTab | VideoTab | AudioTab
+
 /// Menu state that survives between frames. Controls are numbered in draw order each frame; `focus`
 /// and `armed` hold those numbers, with 0 meaning none.
 pub type LobbyOverlay {
@@ -112,19 +114,11 @@ pub type LobbyOverlay {
     clipped: u64,
     probe: String,
     probe_hit: Option[ui_im.Rect],
-}
-
-/// Integer glyph grid for one frame. Content flows down from `top` and stops at `floor`, above
-/// the notice lines.
-type PosterLayout: cross {
-    left: f32,
-    width: f32,
-    panel: f32,
-    top: f32,
-    floor: f32,
-    scale: f32,
-    cell: f32,
-    gap: f32,
+    face: client_hud.Typeface,
+    ui_scale: f32,
+    u: f32,
+    settings_tab: SettingsTab,
+    palette: client_hud.TeamPalette,
 }
 
 pub fn empty_lobby_model() -> LobbyOverlayModel {
@@ -143,8 +137,8 @@ pub fn initial_deploy_choice() -> DeployChoice noalloc {
 }
 
 pub fn new_lobby_overlay() -> LobbyOverlay {
-    let mut ctx = ui_im.new_context(9600u64, 14400u64, 1024u64, 8u64, 8u64)
-    ctx.theme = client_hud.industrial_theme()
+    let mut ctx = ui_im.new_context(16384u64, 24576u64, 1024u64, 8u64, 8u64)
+    ctx.theme = client_hud.kit_theme()
     ctx.input.text_input = list.with_capacity(24u64)
     LobbyOverlay(ctx: take ctx, text: list.with_capacity(128u64),
         quick_choice: initial_deploy_choice(), code: InviteInput(letters: [0u8; 6], count: 0u64),
@@ -152,7 +146,9 @@ pub fn new_lobby_overlay() -> LobbyOverlay {
         dragging_volume: None, settings_open: false, dragging_setting: None, screen_key: 0u8,
         next_id: 0u64, control_count: 0u64, focus: 0u64, keyboard: false, armed: 0u64,
         list_first: 0u64, list_last: 0u64, list_more_above: false, list_more_below: false,
-        confirm_leave: false, clipped: 0u64, probe: "", probe_hit: None)
+        confirm_leave: false, clipped: 0u64, probe: "", probe_hit: None,
+        face: client_hud.new_typeface(), ui_scale: 1.0f32, u: 1.0f32, settings_tab: ControlsTab,
+        palette: client_hud.StandardTeams)
 }
 
 pub fn empty_lobby_keys() -> LobbyTabKeys noalloc {
@@ -240,95 +236,119 @@ pub fn invite_input_text(code: InviteInput) -> String {
     }
 }
 
-fn poster_ink() -> ui_im.Color noalloc {
-    ui_im.color_rgba(26u8, 29u8, 33u8, 255u8)
+// ---------------------------------------------------------------------------------------------
+// Swiss-industrial menus (lane 14045 design system in `client_hud/ui_kit.hirsel`): a paper lobby
+// sheet over the map, centred paper modals over the dimmed live game, Inter SDF text, square
+// corners and hairline rules. Every size is a multiple of the UI unit `ui.u`.
+// ---------------------------------------------------------------------------------------------
+/// A column cursor: rows are taken top to bottom from `y`, `w` wide.
+type Flow: cross {
+    x: f32,
+    y: f32,
+    w: f32,
 }
 
-fn poster_cream() -> ui_im.Color noalloc {
-    ui_im.color_rgba(244u8, 240u8, 232u8, 255u8)
+type Look: cross = Primary | Secondary | Destructive
+
+/// One settings row: the label column, the control area and, for sliders, the track and the
+/// numeric field.
+type RowCells: cross {
+    name: ui_im.Rect,
+    control: ui_im.Rect,
+    track: ui_im.Rect,
+    field: ui_im.Rect,
 }
 
-fn poster_red() -> ui_im.Color noalloc {
-    ui_im.color_rgba(200u8, 62u8, 43u8, 255u8)
+// Line boxes per type token, in units.
+const LINE_CAPTION: f32 = 16.0f32
+
+const LINE_SMALL: f32 = 20.0f32
+
+const LINE_BODY: f32 = 24.0f32
+
+const LINE_TITLE: f32 = 26.0f32
+
+const LINE_HEADING: f32 = 32.0f32
+
+const LINE_DISPLAY: f32 = 48.0f32
+
+const BUTTON_H: f32 = 44.0f32
+
+const CONTROL_H: f32 = 32.0f32
+
+const SETTING_ROW_H: f32 = 48.0f32
+
+const MODAL_W: f32 = 360.0f32
+
+fn us(u: f32, v: f32) -> f32 noalloc {
+    client_hud.sp(u, v)
 }
 
-fn poster_blue() -> ui_im.Color noalloc {
-    ui_im.color_rgba(44u8, 90u8, 160u8, 255u8)
-}
-
-fn poster_green() -> ui_im.Color noalloc {
-    ui_im.color_rgba(47u8, 111u8, 94u8, 255u8)
-}
-
-fn poster_ochre() -> ui_im.Color noalloc {
-    ui_im.color_rgba(227u8, 168u8, 43u8, 255u8)
-}
-
-fn poster_rule() -> ui_im.Color noalloc {
-    ui_im.color_rgba(212u8, 205u8, 192u8, 255u8)
-}
-
-fn poster_muted() -> ui_im.Color noalloc {
-    ui_im.color_rgba(118u8, 113u8, 104u8, 255u8)
-}
-
-/// Bitmap glyphs are drawn at whole multiples of their 8-pixel cell so atlas texels map to exact
-/// pixel blocks, never smaller than 16 pixels.
-fn poster_glyph_scale(height: f32) -> f32 noalloc {
-    if float.ge(height, 1400.0f32) {
-        4.0f32
-    } else if float.ge(height, 1000.0f32) {
-        3.0f32
-    } else {
-        2.0f32
-    }
-}
-
-fn poster_layout(w: f32, h: f32) -> PosterLayout noalloc {
-    let scale = poster_glyph_scale(h)
-    let cell = 8.0f32 * scale
-    let panel = std.float.min_f32(26.0f32 * cell, float.floor(w))
-    let gap = if float.lt(h, 480.0f32) {
-        2.0f32 * scale
-    } else {
-        4.0f32 * scale
-    }
-    PosterLayout(left: cell, width: panel - 2.0f32 * cell, panel: panel, top: 0.0f32,
-        floor: float.floor(h) - 3.0f32 * (cell + gap) - gap, scale: scale, cell: cell, gap: gap)
-}
-
-fn poster_control_h(p: PosterLayout) -> f32 noalloc {
-    2.0f32 * p.cell
-}
-
-fn poster_primary_h(p: PosterLayout) -> f32 noalloc {
-    2.5f32 * p.cell
-}
-
-fn poster_row(mut p: PosterLayout, h: f32) -> ui_im.Rect noalloc {
-    let r = ui_im.rect(p.left, p.top, p.width, h)
-    p.top = p.top + h + p.gap
+fn flow_row(mut f: Flow, h: f32) -> ui_im.Rect noalloc {
+    let r = ui_im.rect(f.x, f.y, f.w, h)
+    f.y = f.y + h
     r
 }
 
-fn poster_space(mut p: PosterLayout, h: f32) noalloc {
-    p.top = p.top + h
+fn flow_gap(mut f: Flow, h: f32) noalloc {
+    f.y = f.y + h
 }
 
-/// Splits a row into a left part `cells` glyph cells wide and the remainder.
-fn poster_split_right(p: PosterLayout, r: ui_im.Rect, cells: f32) -> (ui_im.Rect,
-    ui_im.Rect) noalloc {
-    let right = cells * p.cell
-    (ui_im.rect(r.x, r.y, r.w - right - p.gap, r.h), ui_im.rect(r.x + r.w - right, r.y, right, r.h))
+/// Splits `r` into a left part and a right part `right` wide, `gap` apart.
+fn menu_split_right(r: ui_im.Rect, right: f32, gap: f32) -> (ui_im.Rect, ui_im.Rect) noalloc {
+    (ui_im.rect(r.x, r.y, r.w - right - gap, r.h), ui_im.rect(r.x + r.w - right, r.y, right, r.h))
 }
 
-fn poster_column(p: PosterLayout, r: ui_im.Rect, i: u64, n: u64) -> ui_im.Rect noalloc {
-    let gaps = ui_im.f32_of(n - 1u64) * p.gap
-    let w = float.floor((r.w - gaps) / ui_im.f32_of(n))
-    ui_im.rect(r.x + ui_im.f32_of(i) * (w + p.gap), r.y, w, r.h)
+/// Column `i` of `n` equal columns `gap` apart.
+fn menu_column(r: ui_im.Rect, i: u64, n: u64, gap: f32) -> ui_im.Rect noalloc {
+    let w = float.floor((r.w - ui_im.f32_of(n - 1u64) * gap) / ui_im.f32_of(n))
+    let x = r.x + ui_im.f32_of(i) * (w + gap)
+    let last_w = if i + 1u64 == n {
+        r.x + r.w - x
+    } else {
+        w
+    }
+    ui_im.rect(x, r.y, last_w, r.h)
 }
 
-fn poster_append(mut out: Bytes, value: String) {
+/// Cell `i` of an `n`-cell segmented control whose cells share their `t`-wide borders.
+fn menu_cell(r: ui_im.Rect, i: u64, n: u64, t: f32) -> ui_im.Rect noalloc {
+    let nf = ui_im.f32_of(n)
+    let cw = float.floor((r.w + (nf - 1.0f32) * t) / nf)
+    let x = r.x + ui_im.f32_of(i) * (cw - t)
+    let last_w = if i + 1u64 == n {
+        r.x + r.w - x
+    } else {
+        cw
+    }
+    ui_im.rect(x, r.y, last_w, r.h)
+}
+
+/// A band `h` tall, vertically centred in `r`.
+fn menu_band(r: ui_im.Rect, h: f32) -> ui_im.Rect noalloc {
+    ui_im.rect(r.x, client_hud.px(r.y + (r.h - h) * 0.5f32), r.w, h)
+}
+
+fn menu_inset_x(r: ui_im.Rect, d: f32) -> ui_im.Rect noalloc {
+    ui_im.rect(r.x + d, r.y, std.float.max_f32(r.w - 2.0f32 * d, 0.0f32), r.h)
+}
+
+fn menu_hair() -> ui_im.Color noalloc {
+    ui_im.color_with_alpha(client_hud.col_ink(), 72u8)
+}
+
+fn menu_hline(mut ui: LobbyOverlay, x: f32, y: f32, w: f32) {
+    client_hud.draw_hline(mut ui.ctx, x, y, w, client_hud.rule_px(ui.u), menu_hair())
+}
+
+fn menu_scrim(mut ui: LobbyOverlay, w: f32, h: f32) {
+    ui_im.draw.rect_filled(mut ui.ctx, ui_im.rect(0.0f32, 0.0f32, w, h), client_hud.col_scrim())
+}
+
+// ---------------------------------------------------------------------------------------------
+// Text
+// ---------------------------------------------------------------------------------------------
+fn menu_append(mut out: Bytes, value: String) {
     for ch in string.as_bytes(value) {
         if !list.push_within(mut out, ch) {
             break
@@ -336,7 +356,7 @@ fn poster_append(mut out: Bytes, value: String) {
     }
 }
 
-fn poster_number(mut out: Bytes, value: u64) {
+fn menu_number(mut out: Bytes, value: u64) {
     let mut digits: Inline[u8, 20] = [0u8; 20]
     let mut left = value
     let mut start = 20u64
@@ -353,75 +373,223 @@ fn poster_number(mut out: Bytes, value: u64) {
     }
 }
 
-/// Draws `ui.text` in `bounds`. Fixed labels must fit: a clipped one is counted in `ui.clipped`.
-/// Player-supplied text is elided with "..".
-fn poster_text(mut ui: LobbyOverlay, bounds: ui_im.Rect, scale: f32, color: ui_im.Color,
-    elide: bool, center: bool) {
-    let cell = 8.0f32 * scale
-    if float.lt(bounds.h, cell) {
-        ui.clipped += 1u64
-        return
+fn menu_decimal(mut out: Bytes, value: f32, decimals: u64) {
+    let mut unit = 1u64
+    for _ in 0u64 .. decimals {
+        unit *= 10u64
     }
-    let fit = match (float.to_int(float.floor(bounds.w / cell)) : Result[u64, FloatError]) {
+    let scaled = match (float.to_int(float.round(value * ui_im.f32_of(unit))) : Result[u64,
+        FloatError]) {
         Ok(n) => n,
         Error(_) => 0u64,
     }
-    if list.len(ui.text) > fit {
-        if elide && fit >= 3u64 {
-            list.truncate(mut ui.text, fit - 2u64)
-            poster_append(mut ui.text, "..")
-        } else {
-            ui.clipped += 1u64
-            list.truncate(mut ui.text, fit)
-        }
-    }
-    let count = list.len(ui.text)
-    if count == 0u64 {
+    menu_number(mut out, scaled / unit)
+    if decimals == 0u64 {
         return
     }
-    let x = if center {
-        float.floor(bounds.x + (bounds.w - ui_im.f32_of(count) * cell) * 0.5f32)
-    } else {
-        float.floor(bounds.x)
+    let _ = list.push_within(mut out, b'.')
+    let mut place = unit / 10u64
+    while place > 0u64 {
+        let _ = list.push_within(mut out, b'0' + (int.narrow(scaled / place % 10u64) : u8))
+        place /= 10u64
     }
-    let y = float.floor(bounds.y + (bounds.h - cell) * 0.5f32)
-    ui_im.font.draw_bitmap_bytes(mut ui.ctx, ui.text, x, y, scale, color)
 }
 
-fn poster_label(mut ui: LobbyOverlay, bounds: ui_im.Rect, text: String, scale: f32,
-    color: ui_im.Color) {
+/// Fits `ui.text` into `w`. Player-supplied text is elided with an ellipsis; a fixed label that
+/// does not fit is counted in `ui.clipped`.
+fn menu_fit(mut ui: LobbyOverlay, st: client_hud.TextStyle, w: f32, elide: bool) {
+    if !float.gt(client_hud.text_width(ui.face, st, ui.text), w + 0.5f32) {
+        return
+    }
+    if !elide {
+        ui.clipped += 1u64
+        return
+    }
+    let dots = client_hud.str_width(ui.face, st, "…")
+    while list.len(ui.text) > 0u64 && float.gt(client_hud.text_width(ui.face, st, ui.text) + dots,
+        w + 0.5f32) {
+        list.truncate(mut ui.text, list.len(ui.text) - 1u64)
+        while list.len(ui.text) > 0u64 && (ui.text[list.len(ui.text) - 1u64] & 0xC0u8) == 0x80u8 {
+            list.truncate(mut ui.text, list.len(ui.text) - 1u64)
+        }
+    }
+    menu_append(mut ui.text, "…")
+}
+
+/// Draws `ui.text` optically centred in `bounds`, aligned by `align` (0 left, 0.5 centre, 1 right).
+fn menu_text(mut ui: LobbyOverlay, st: client_hud.TextStyle, bounds: ui_im.Rect, align: f32,
+    color: ui_im.Color, elide: bool) {
+    if float.gt(client_hud.cap_height(st), bounds.h + 0.5f32) {
+        ui.clipped += 1u64
+        return
+    }
+    menu_fit(mut ui, st, bounds.w, elide)
+    if list.len(ui.text) == 0u64 {
+        return
+    }
+    let _ = client_hud.draw_text(mut ui.ctx, ui.face, st, ui.text, bounds.x + bounds.w * align,
+        client_hud.baseline_in(bounds.y, bounds.h, st), align, color)
+}
+
+fn menu_label(mut ui: LobbyOverlay, st: client_hud.TextStyle, bounds: ui_im.Rect, text: String,
+    align: f32, color: ui_im.Color) {
     list.clear(mut ui.text)
-    poster_append(mut ui.text, text)
-    poster_text(mut ui, bounds, scale, color, false, false)
+    menu_append(mut ui.text, text)
+    menu_text(mut ui, st, bounds, align, color, false)
 }
 
-fn poster_name(mut ui: LobbyOverlay, bounds: ui_im.Rect, text: String, scale: f32,
-    color: ui_im.Color) {
+fn menu_name(mut ui: LobbyOverlay, st: client_hud.TextStyle, bounds: ui_im.Rect, text: String,
+    align: f32, color: ui_im.Color) {
     list.clear(mut ui.text)
-    poster_append(mut ui.text, text)
-    poster_text(mut ui, bounds, scale, color, true, false)
+    menu_append(mut ui.text, text)
+    menu_text(mut ui, st, bounds, align, color, true)
 }
 
+fn menu_caption(mut ui: LobbyOverlay, mut f: Flow, text: String) {
+    let u = ui.u
+    menu_label(mut ui, client_hud.ts_caption(u), flow_row(mut f, us(u, LINE_CAPTION)), text,
+        client_hud.ALIGN_LEFT, client_hud.col_ink_muted())
+}
+
+/// End (exclusive) of the line of `chars` that starts at `start` and fits `w`, broken at a space.
+/// A single word wider than `w` is returned whole; `menu_text` elides it.
+fn menu_wrap(mut ui: LobbyOverlay, st: client_hud.TextStyle, chars: Bytes, start: u64, w: f32) ->
+    u64 {
+    let n = list.len(chars)
+    let mut best = start
+    let mut at = start
+    while at < n {
+        let mut k = at
+        while k < n && chars[k] == b' ' {
+            k += 1u64
+        }
+        while k < n && chars[k] != b' ' {
+            k += 1u64
+        }
+        list.clear(mut ui.text)
+        for i in start .. k {
+            let _ = list.push_within(mut ui.text, chars[i])
+        }
+        if float.gt(client_hud.text_width(ui.face, st, ui.text), w) {
+            if best == start {
+                best = k
+            }
+            break
+        }
+        best = k
+        at = k
+    }
+    best
+}
+
+fn menu_skip_spaces(chars: Bytes, at: u64) -> u64 noalloc {
+    let mut i = at
+    while i < list.len(chars) && chars[i] == b' ' {
+        i += 1u64
+    }
+    i
+}
+
+/// Lines (at most two) `notice` takes at width `w`.
+fn menu_notice_lines(mut ui: LobbyOverlay, notice: String, w: f32) -> u64 {
+    let chars = string.as_bytes(notice)
+    if list.len(chars) == 0u64 {
+        return 0u64
+    }
+    let st = client_hud.ts_small(ui.u)
+    let first = menu_wrap(mut ui, st, chars, 0u64, w)
+    if menu_skip_spaces(chars, first) < list.len(chars) {
+        2u64
+    } else {
+        1u64
+    }
+}
+
+/// Draws `notice` in up to two lines from the top of `f`, after a red-deep marker square.
+fn menu_notice(mut ui: LobbyOverlay, mut f: Flow, notice: String) {
+    let chars = string.as_bytes(notice)
+    if list.len(chars) == 0u64 {
+        return
+    }
+    let u = ui.u
+    let st = client_hud.ts_small(u)
+    let mark = us(u, 8.0f32)
+    let indent = us(u, 16.0f32)
+    let line_h = us(u, LINE_SMALL)
+    ui_im.draw.rect_filled(mut ui.ctx, ui_im.rect(f.x, client_hud.px(f.y + (line_h - mark) *
+        0.5f32), mark, mark), client_hud.col_red_deep())
+    let w = f.w - indent
+    let mut start = 0u64
+    for _ in 0u64 .. 2u64 {
+        if start >= list.len(chars) {
+            break
+        }
+        let end = menu_wrap(mut ui, st, chars, start, w)
+        list.clear(mut ui.text)
+        for i in start .. end {
+            let _ = list.push_within(mut ui.text, chars[i])
+        }
+        let row = flow_row(mut f, line_h)
+        menu_text(mut ui, st, ui_im.rect(row.x + indent, row.y, w, row.h), client_hud.ALIGN_LEFT,
+            client_hud.col_ink(), true)
+        start = menu_skip_spaces(chars, end)
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Controls
+// ---------------------------------------------------------------------------------------------
 /// Records where a visible label was drawn, so laws click what a player would click.
-fn poster_probe(mut ui: LobbyOverlay, label: String, bounds: ui_im.Rect) {
+fn menu_probe(mut ui: LobbyOverlay, label: String, bounds: ui_im.Rect) {
     if option.is_none(ui.probe_hit) && ui.probe != "" && label == ui.probe {
         ui.probe_hit = Some(bounds)
     }
 }
 
-fn poster_next_control(mut ui: LobbyOverlay) -> u64 {
+/// A control in a labelled row is probed as "<row> <label>", e.g. "Invert Y On".
+fn menu_probe_in(mut ui: LobbyOverlay, row: String, label: String, bounds: ui_im.Rect) {
+    if row == "" {
+        menu_probe(mut ui, label, bounds)
+        return
+    }
+    if option.is_some(ui.probe_hit) {
+        return
+    }
+    let p = string.as_bytes(ui.probe)
+    let a = string.as_bytes(row)
+    let b = string.as_bytes(label)
+    if list.len(p) != list.len(a) + 1u64 + list.len(b) {
+        return
+    }
+    for i in 0u64 .. list.len(a) {
+        if p[i] != a[i] {
+            return
+        }
+    }
+    if p[list.len(a)] != b' ' {
+        return
+    }
+    for i in 0u64 .. list.len(b) {
+        if p[list.len(a) + 1u64 + i] != b[i] {
+            return
+        }
+    }
+    ui.probe_hit = Some(bounds)
+}
+
+fn menu_next_control(mut ui: LobbyOverlay) -> u64 {
     ui.next_id += 1u64
     ui.next_id
 }
 
-fn poster_enter(ui: LobbyOverlay) -> bool {
+fn menu_enter(ui: LobbyOverlay) -> bool {
     ui.ctx.input.key_enter && !(ui.keyboard && ui.focus != 0u64)
 }
 
 /// Press arms a control and the matching release over it activates, so a press dragged off
 /// cancels. A press and release in one poll still activate; a release that came before the poll's
 /// press finishes the earlier click.
-fn poster_activate(mut ui: LobbyOverlay, id: u64, bounds: ui_im.Rect, enabled: bool) -> bool {
+fn menu_activate(mut ui: LobbyOverlay, id: u64, bounds: ui_im.Rect, enabled: bool) -> bool {
     let inside = ui_im.rect_contains(bounds, ui.ctx.input.pointer)
     let pressed = ui.ctx.input.pointer_pressed
     let released = ui.ctx.input.pointer_released
@@ -445,165 +613,620 @@ fn poster_activate(mut ui: LobbyOverlay, id: u64, bounds: ui_im.Rect, enabled: b
     enabled && hit
 }
 
-fn poster_focus_ring(mut ui: LobbyOverlay, p: PosterLayout, id: u64, bounds: ui_im.Rect) {
-    if ui.keyboard && ui.focus == id {
-        ui_im.draw.rect_stroke(mut ui.ctx, bounds, p.scale, poster_ink())
+/// Keyboard focus: a 2-rule Swiss blue ring, 2 rules outside the control, kept on screen.
+fn menu_focus_ring(mut ui: LobbyOverlay, id: u64, r: ui_im.Rect) {
+    if !(ui.keyboard && ui.focus == id) {
+        return
     }
+    let t = 2.0f32 * client_hud.rule_px(ui.u)
+    let ring = ui_im.rect_intersect(
+        ui_im.rect(r.x - 2.0f32 * t, r.y - 2.0f32 * t, r.w + 4.0f32 * t, r.h + 4.0f32 * t),
+        ui.ctx.viewport)
+    client_hud.draw_frame(mut ui.ctx, ring, t, client_hud.col_swiss_blue())
 }
 
-fn poster_button(mut ui: LobbyOverlay, p: PosterLayout, bounds: ui_im.Rect, label: String,
-    bg: ui_im.Color, text_color: ui_im.Color, enabled: bool) -> bool {
-    let id = poster_next_control(mut ui)
-    poster_probe(mut ui, label, bounds)
-    let hit = poster_activate(mut ui, id, bounds, enabled)
-    ui_im.draw.rect_filled(mut ui.ctx, bounds, if enabled {
-        bg
+fn menu_hovered(ui: LobbyOverlay, r: ui_im.Rect) -> bool {
+    ui_im.rect_contains(r, ui.ctx.input.pointer)
+}
+
+/// Primary (ink), secondary (ink rule) or destructive (red-deep) button with a centred label. A
+/// disabled button is an ink-muted outline.
+fn menu_button(mut ui: LobbyOverlay, bounds: ui_im.Rect, label: String, look: Look,
+    enabled: bool) -> bool {
+    let id = menu_next_control(mut ui)
+    let r = client_hud.snap_rect(bounds)
+    menu_probe(mut ui, label, r)
+    let hit = menu_activate(mut ui, id, r, enabled)
+    let u = ui.u
+    let t = client_hud.rule_px(u)
+    let hover = enabled && menu_hovered(ui, r)
+    let pressed = hover && ui.armed == id && ui.ctx.input.pointer_down
+    let fg = if !enabled {
+        client_hud.col_ink_muted()
     } else {
-        poster_rule()
-    })
-    if enabled && ui_im.rect_contains(bounds, ui.ctx.input.pointer) {
-        let bar = if ui.armed == id && ui.ctx.input.pointer_down {
-            2.0f32 * p.scale
-        } else {
-            p.scale
+        match look {
+            Secondary => client_hud.col_ink(),
+            _ => client_hud.col_paper(),
         }
-        ui_im.draw.rect_filled(mut ui.ctx,
-            ui_im.rect(bounds.x, bounds.y + bounds.h - bar, bounds.w, bar), poster_ochre())
     }
-    list.clear(mut ui.text)
-    poster_append(mut ui.text, label)
-    poster_text(mut ui, bounds, p.scale, if enabled {
-        text_color
+    if !enabled {
+        client_hud.draw_frame(mut ui.ctx, r, t, client_hud.col_ink_muted())
     } else {
-        poster_muted()
-    }, false, true)
-    poster_focus_ring(mut ui, p, id, bounds)
+        match look {
+            Primary => ui_im.draw.rect_filled(mut ui.ctx, r, if hover && !pressed {
+                client_hud.col_ink_hover()
+            } else {
+                client_hud.col_ink()
+            }),
+            Destructive => ui_im.draw.rect_filled(mut ui.ctx, r, if hover {
+                client_hud.col_red_deep_hover()
+            } else {
+                client_hud.col_red_deep()
+            }),
+            Secondary => {
+                if hover {
+                    ui_im.draw.rect_filled(mut ui.ctx, r, ui_im.color_with_alpha(
+                        client_hud.col_ink(), if pressed {
+                        40u8
+                    } else {
+                        20u8
+                    }))
+                }
+                client_hud.draw_frame(mut ui.ctx, r, t, client_hud.col_ink())
+            },
+        }
+    }
+    menu_label(mut ui, client_hud.ts_body_bold(u), menu_inset_x(r, us(u, 12.0f32)), label,
+        client_hud.ALIGN_CENTER, fg)
+    menu_focus_ring(mut ui, id, r)
     hit
 }
 
-fn poster_toggle(selected: bool) -> ui_im.Color noalloc {
+/// One cell of a segmented control: selected is ink with paper text.
+fn menu_choice(mut ui: LobbyOverlay, bounds: ui_im.Rect, label: String, row: String, selected: bool,
+    enabled: bool) -> bool {
+    let id = menu_next_control(mut ui)
+    let r = client_hud.snap_rect(bounds)
+    menu_probe_in(mut ui, row, label, r)
+    let hit = menu_activate(mut ui, id, r, enabled)
+    let u = ui.u
+    let t = client_hud.rule_px(u)
     if selected {
-        poster_ochre()
+        ui_im.draw.rect_filled(mut ui.ctx, r, client_hud.col_ink())
+    } else if enabled && menu_hovered(ui, r) {
+        ui_im.draw.rect_filled(mut ui.ctx, r, ui_im.color_with_alpha(client_hud.col_ink(), 20u8))
+    }
+    client_hud.draw_frame(mut ui.ctx, r, t, if enabled {
+        client_hud.col_ink()
     } else {
-        poster_rule()
+        client_hud.col_ink_muted()
+    })
+    let fg = if selected {
+        client_hud.col_paper()
+    } else if enabled {
+        client_hud.col_ink()
+    } else {
+        client_hud.col_ink_muted()
+    }
+    menu_label(mut ui, client_hud.ts_body(u), menu_inset_x(r, us(u, 8.0f32)), label,
+        client_hud.ALIGN_CENTER, fg)
+    menu_focus_ring(mut ui, id, r)
+    hit
+}
+
+/// A tab in a tab bar starting at `f.x`; advances `f.x` past it. Active: ink with a signal-red
+/// underline; inactive: ink-muted.
+fn menu_tab(mut ui: LobbyOverlay, mut f: Flow, h: f32, label: String, active: bool) -> bool {
+    let u = ui.u
+    let st = client_hud.ts_body_bold(u)
+    let pad = us(u, 12.0f32)
+    let tw = client_hud.px(client_hud.str_width(ui.face, st, label))
+    let r = ui_im.rect(f.x, f.y, tw + 2.0f32 * pad, h)
+    f.x = f.x + r.w + us(u, 4.0f32)
+    let id = menu_next_control(mut ui)
+    menu_probe(mut ui, label, r)
+    let hit = menu_activate(mut ui, id, r, true)
+    let fg = if active || menu_hovered(ui, r) {
+        client_hud.col_ink()
+    } else {
+        client_hud.col_ink_muted()
+    }
+    menu_label(mut ui, st, ui_im.rect(r.x + pad, r.y, tw + 1.0f32, r.h), label,
+        client_hud.ALIGN_LEFT, fg)
+    if active {
+        let t = 2.0f32 * client_hud.rule_px(u)
+        ui_im.draw.rect_filled(mut ui.ctx, ui_im.rect(r.x + pad, r.y + r.h - t, tw, t),
+            client_hud.col_signal_red())
+    }
+    menu_focus_ring(mut ui, id, r)
+    hit
+}
+
+/// A flat map chip with a caption label.
+fn menu_chip(mut ui: LobbyOverlay, bounds: ui_im.Rect, label: String, bg: ui_im.Color,
+    fg: ui_im.Color, edge: ui_im.Color, enabled: bool) -> bool {
+    let id = menu_next_control(mut ui)
+    let r = client_hud.snap_rect(bounds)
+    menu_probe(mut ui, label, r)
+    let hit = menu_activate(mut ui, id, r, enabled)
+    let u = ui.u
+    let t = client_hud.rule_px(u)
+    ui_im.draw.rect_filled(mut ui.ctx, r, bg)
+    client_hud.draw_frame(mut ui.ctx, r, if enabled && menu_hovered(ui, r) {
+        2.0f32 * t
+    } else {
+        t
+    }, edge)
+    menu_label(mut ui, client_hud.ts_caption(u), r, label, client_hud.ALIGN_CENTER, fg)
+    menu_focus_ring(mut ui, id, r)
+    hit
+}
+
+/// Slider track: a 2-rule line in ink at low alpha, the filled run in ink and a 6 x 20 unit thumb.
+fn menu_track(mut ui: LobbyOverlay, track: ui_im.Rect, fraction: f32) {
+    let u = ui.u
+    let t = 2.0f32 * client_hud.rule_px(u)
+    let f = std.float.clamp_f32(fraction, 0.0f32, 1.0f32)
+    let mid = client_hud.px(track.y + track.h * 0.5f32)
+    ui_im.draw.rect_filled(mut ui.ctx, ui_im.rect(track.x, mid - t * 0.5f32, track.w, t),
+        ui_im.color_with_alpha(client_hud.col_ink(), 60u8))
+    let run = client_hud.px(track.w * f)
+    if float.gt(run, 0.0f32) {
+        ui_im.draw.rect_filled(mut ui.ctx, ui_im.rect(track.x, mid - t * 0.5f32, run, t),
+            client_hud.col_ink())
+    }
+    let tw = us(u, 6.0f32)
+    let th = std.float.min_f32(us(u, 20.0f32), track.h)
+    let tx = std.float.clamp_f32(client_hud.px(track.x + run - tw * 0.5f32), track.x, track.x +
+        track.w - tw)
+    ui_im.draw.rect_filled(mut ui.ctx, ui_im.rect(tx, client_hud.px(mid - th * 0.5f32), tw, th),
+        client_hud.col_ink())
+}
+
+/// Numeric field: 1-rule frame, `ui.text` right-aligned in tabular body figures.
+fn menu_field(mut ui: LobbyOverlay, r: ui_im.Rect) {
+    let u = ui.u
+    client_hud.draw_frame(mut ui.ctx, client_hud.snap_rect(r), client_hud.rule_px(u),
+        client_hud.col_ink())
+    menu_text(mut ui, client_hud.ts_body(u), menu_inset_x(r, us(u, 8.0f32)), client_hud.ALIGN_RIGHT,
+        client_hud.col_ink(), false)
+}
+
+fn menu_row_cells(u: f32, r: ui_im.Rect) -> RowCells noalloc {
+    let name_w = client_hud.px(r.w * 0.36f32)
+    let control = ui_im.rect(r.x + name_w, r.y, r.w - name_w, r.h)
+    let ch = us(u, CONTROL_H)
+    let field_w = us(u, 72.0f32)
+    let field = menu_band(ui_im.rect(control.x + control.w - field_w, r.y, field_w, r.h), ch)
+    let gap = us(u, 16.0f32)
+    let track = menu_band(ui_im.rect(control.x, r.y, control.w - field_w - gap, r.h), ch)
+    RowCells(name: ui_im.rect(r.x, r.y, name_w - gap, r.h), control: control, track: track,
+        field: field)
+}
+
+/// Starts a settings row: draws its label and the hairline under it.
+fn menu_setting_row(mut ui: LobbyOverlay, mut f: Flow, label: String) -> RowCells {
+    let u = ui.u
+    let row = flow_row(mut f, us(u, SETTING_ROW_H))
+    let cells = menu_row_cells(u, row)
+    menu_label(mut ui, client_hud.ts_body(u), cells.name, label, client_hud.ALIGN_LEFT,
+        client_hud.col_ink())
+    menu_hline(mut ui, row.x, row.y + row.h - client_hud.rule_px(u), row.w)
+    cells
+}
+
+/// Mixer level slider: previews and emits while dragged.
+fn menu_volume_row(mut ui: LobbyOverlay, mut f: Flow, i: u64, label: String, value: u8) -> u8 {
+    let cells = menu_setting_row(mut ui, mut f, label)
+    let track = cells.track
+    menu_probe(mut ui, label, track)
+    if ui.ctx.input.pointer_pressed && ui_im.rect_contains(track, ui.ctx.input.pointer) {
+        ui.dragging_volume = Some(i)
+    }
+    let selected = if ui.dragging_volume == Some(i) && (ui.ctx.input.pointer_down ||
+        ui.ctx.input.pointer_pressed) {
+        let fraction = std.float.clamp_f32((ui.ctx.input.pointer.x - track.x) / track.w, 0.0f32,
+            1.0f32)
+        match (float.to_int(float.round(fraction * 100.0f32)) : Result[u8, FloatError]) {
+            Ok(level) => level,
+            Error(_) => value,
+        }
+    } else {
+        value
+    }
+    menu_track(mut ui, track, bridge_percent(selected))
+    list.clear(mut ui.text)
+    menu_number(mut ui.text, int.widen(selected))
+    menu_append(mut ui.text, "%")
+    menu_field(mut ui, cells.field)
+    selected
+}
+
+/// One desktop setting slider: its valid range, its steps per unit and the decimals shown.
+type MenuSetting: cross {
+    low: f32,
+    high: f32,
+    per_unit: f32,
+    decimals: u64,
+}
+
+fn menu_setting(i: u64) -> MenuSetting noalloc {
+    match i {
+        0u64 => MenuSetting(low: 0.01f32, high: 1.0f32, per_unit: 1000.0f32, decimals: 3u64),
+        1u64 => MenuSetting(low: 0.25f32, high: 2.0f32, per_unit: 20.0f32, decimals: 2u64),
+        _ => MenuSetting(low: 60.0f32, high: 110.0f32, per_unit: 1.0f32, decimals: 0u64),
     }
 }
 
-fn poster_class_name(class: u8) -> String noalloc {
-    match class {
-        1u8 => "MEDIC",
-        2u8 => "ENGINEER",
-        3u8 => "RECON",
-        _ => "ASSAULT",
-    }
+/// Maps a track position to a stepped value inside the setting's range. Dividing a whole step
+/// count by whole steps per unit lands exactly on the range's bounds.
+fn menu_setting_value(s: MenuSetting, fraction: f32) -> f32 noalloc {
+    let raw = s.low + std.float.clamp_f32(fraction, 0.0f32, 1.0f32) * (s.high - s.low)
+    std.float.clamp_f32(float.round(raw * s.per_unit) / s.per_unit, s.low, s.high)
 }
 
-fn poster_weapon_name(weapon: u8) -> String noalloc {
-    match weapon {
-        1u8 => "SMG-9",
-        2u8 => "LMG-K",
-        3u8 => "BOLT",
-        4u8 => "DMR-14",
-        _ => "AR-7",
+/// A drag previews its value and emits it once, on release. A press and release in one poll is a
+/// click at that position.
+fn menu_setting_slider(mut ui: LobbyOverlay, mut f: Flow, i: u64, label: String, value: f32) ->
+    Option[f32] {
+    let s = menu_setting(i)
+    let cells = menu_setting_row(mut ui, mut f, label)
+    let track = cells.track
+    menu_probe(mut ui, label, track)
+    let pointer = ui.ctx.input.pointer
+    if ui.ctx.input.pointer_pressed && ui_im.rect_contains(track, pointer) {
+        ui.dragging_setting = Some(i)
     }
-}
-
-fn poster_loadout(mut ui: LobbyOverlay, mut p: PosterLayout, mut choice: DeployChoice) {
-    let ch = poster_control_h(p)
-    for line in 0u8 .. 2u8 {
-        let row = poster_row(mut p, ch)
-        for col in 0u8 .. 2u8 {
-            let i = line * 2u8 + col
-            if i >= game_rules.CLASS_COUNT {
-                continue
-            }
-            let selected = i == choice.class_id
-            if poster_button(mut ui, p, poster_column(p, row, int.widen(col), 2u64),
-                poster_class_name(i), poster_toggle(selected), poster_ink(), true) && !selected {
-                choice.class_id = i
-                choice.weapon_id = game_rules.class_spec(i).primary_weapon
-            }
+    let dragging = ui.dragging_setting == Some(i)
+    let at = menu_setting_value(s, (pointer.x - track.x) / track.w)
+    let shown = if dragging {
+        at
+    } else {
+        value
+    }
+    menu_track(mut ui, track, (shown - s.low) / (s.high - s.low))
+    list.clear(mut ui.text)
+    menu_decimal(mut ui.text, shown, s.decimals)
+    menu_field(mut ui, cells.field)
+    if dragging && ui.ctx.input.pointer_released && !ui.ctx.input.pointer_down {
+        ui.dragging_setting = None
+        if !float.eq(at, value) {
+            return Some(at)
         }
     }
-    let row = poster_row(mut p, ch)
-    let primary = game_rules.class_spec(choice.class_id).primary_weapon
-    if poster_button(mut ui, p, poster_column(p, row, 0u64, 2u64), poster_weapon_name(primary),
-        poster_toggle(choice.weapon_id == primary), poster_ink(), true) {
-        choice.weapon_id = primary
-    }
-    let second = poster_column(p, row, 1u64, 2u64)
-    if choice.class_id == game_rules.CLASS_RECON && poster_button(mut ui, p, second, "DMR-14",
-        poster_toggle(choice.weapon_id == game_rules.WPN_DMR), poster_ink(), true) {
-        choice.weapon_id = game_rules.WPN_DMR
-    }
-    if choice.class_id == game_rules.CLASS_ENGINEER {
-        poster_label(mut ui,
-            ui_im.rect(second.x + p.cell * 0.5f32, second.y, second.w - p.cell, second.h),
-            "3 = RPG-7", p.scale, poster_ink())
-    }
+    None
 }
 
-fn poster_title(mut ui: LobbyOverlay, mut p: PosterLayout, title: String) {
-    let h = 3.0f32 * p.cell
-    ui_im.draw.rect_filled(mut ui.ctx, ui_im.rect(0.0f32, 0.0f32, p.panel, h), poster_ink())
-    poster_label(mut ui, ui_im.rect(p.left, 0.0f32, p.width, h), title, 2.0f32 * p.scale,
-        poster_cream())
-    p.top = h + p.gap
-}
-
-fn poster_tabs(mut ui: LobbyOverlay, mut p: PosterLayout, tab: LobbyTab, keys: LobbyTabKeys) ->
-    LobbyAction {
-    poster_title(mut ui, mut p, "RAMSHOOT")
-    let tabs: Inline[LobbyTab, 3] = [QuickPlay, Servers, Squad]
-    let labels: Inline[String, 3] = ["PLAY", "SERVERS", "SQUAD"]
-    let shortcut: Inline[bool, 3] = [keys.tab_quick, keys.tab_servers, keys.tab_squad]
-    let row = poster_row(mut p, poster_control_h(p))
-    let mut picked: LobbyAction = LobbyIdle
-    for i in 0u64 .. 3u64 {
-        let clicked = poster_button(mut ui, p, poster_column(p, row, i, 3u64), labels[i],
-            poster_toggle(tab == tabs[i]), poster_ink(), true)
-        if clicked || (shortcut[i] && !ui.editing_code) {
-            picked = OpenTab(tabs[i])
-        }
-    }
-    poster_space(mut p, p.gap)
-    picked
-}
-
-fn poster_quick_play(mut ui: LobbyOverlay, mut p: PosterLayout, model: LobbyOverlayModel) ->
-    LobbyAction {
-    let heading = poster_row(mut p, p.cell)
-    if list.len(model.servers) > 0u64 && model.servers[0u64].map_name != "" {
-        poster_name(mut ui, heading, model.servers[0u64].map_name, p.scale, poster_ink())
+/// Off | On segmented toggle; returns the new value when the other cell is chosen.
+fn menu_toggle_row(mut ui: LobbyOverlay, mut f: Flow, label: String, value: bool) -> Option[bool] {
+    let cells = menu_setting_row(mut ui, mut f, label)
+    let u = ui.u
+    let t = client_hud.rule_px(u)
+    let seg_w = us(u, 144.0f32)
+    let seg = menu_band(ui_im.rect(cells.control.x + cells.control.w - seg_w, cells.control.y,
+        seg_w, cells.control.h), us(u, CONTROL_H))
+    let off = menu_choice(mut ui, menu_cell(seg, 0u64, 2u64, t), "Off", label, !value, true)
+    let on = menu_choice(mut ui, menu_cell(seg, 1u64, 2u64, t), "On", label, value, true)
+    if off && value {
+        Some(false)
+    } else if on && !value {
+        Some(true)
     } else {
-        poster_label(mut ui, heading, "SWISS WORKS", p.scale, poster_ink())
+        None
     }
-    let enabled = list.len(model.servers) == 0u64 || poster_server_open(model.servers[0u64])
-    let live = poster_button(mut ui, p, poster_row(mut p, poster_primary_h(p)), "JOIN LIVE MATCH",
-        poster_red(), poster_cream(), enabled)
-    let practice = poster_button(mut ui, p, poster_row(mut p, poster_primary_h(p)),
-        "PRACTICE VS BOTS", poster_blue(), poster_cream(), true)
-    poster_space(mut p, p.gap)
-    poster_label(mut ui, poster_row(mut p, p.cell), "WASD MOVE  E INTERACT", p.scale, poster_ink())
-    poster_label(mut ui, poster_row(mut p, p.cell), "C CROUCH  ESC MENU", p.scale, poster_ink())
-    if poster_button(mut ui, p, poster_row(mut p, poster_control_h(p)), "SETTINGS", poster_rule(),
-        poster_ink(), true) {
-        return poster_open_settings(mut ui)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Sheets and modals
+// ---------------------------------------------------------------------------------------------
+/// A centred paper modal `MODAL_W` units wide (narrower on small viewports) whose background grows
+/// to its content. `content_h` (units, padding excluded) centres it vertically.
+fn menu_modal(mut ui: LobbyOverlay, vw: f32, vh: f32, content_h: f32) -> (Flow, u32) {
+    let u = ui.u
+    let pad = us(u, 24.0f32)
+    let w = std.float.min_f32(us(u, MODAL_W), vw - 2.0f32 * us(u, 16.0f32))
+    let h = us(u, content_h) + 2.0f32 * pad
+    let x = client_hud.px((vw - w) * 0.5f32)
+    let y = std.float.max_f32(client_hud.px((vh - h) * 0.5f32), 0.0f32)
+    let fill = client_hud.open_fill(mut ui.ctx, x, y, w, client_hud.col_paper())
+    ui_im.draw.rect_filled(mut ui.ctx, ui_im.rect(x, y, w, us(u, 4.0f32)),
+        client_hud.col_signal_red())
+    (Flow(x: x + pad, y: y + pad, w: w - 2.0f32 * pad), fill)
+}
+
+fn menu_close_sheet(mut ui: LobbyOverlay, f: Flow, fill: u32, vh: f32) {
+    let bottom = f.y + us(ui.u, 24.0f32)
+    if float.gt(bottom, vh + 0.5f32) {
+        ui.clipped += 1u64
     }
-    if live || (enabled && poster_enter(ui)) {
-        JoinLiveMatch
-    } else if practice {
-        PlayPractice
+    client_hud.close_fill(mut ui.ctx, fill, bottom)
+}
+
+/// Caption, heading and an optional muted line: the head every modal opens with.
+fn menu_modal_head(mut ui: LobbyOverlay, mut f: Flow, caption: String, heading: String,
+    line: String) {
+    let u = ui.u
+    menu_caption(mut ui, mut f, caption)
+    flow_gap(mut f, us(u, 4.0f32))
+    menu_label(mut ui, client_hud.ts_heading(u), flow_row(mut f, us(u, LINE_HEADING)), heading,
+        client_hud.ALIGN_LEFT, client_hud.col_ink())
+    if line != "" {
+        menu_label(mut ui, client_hud.ts_small(u), flow_row(mut f, us(u, LINE_SMALL)), line,
+            client_hud.ALIGN_LEFT, client_hud.col_ink_muted())
+    }
+}
+
+const MODAL_HEAD_H: f32 = 72.0f32
+
+/// Leaving a match drops the player's place in it, so it always takes a second, explicit choice.
+fn menu_confirm_leave(mut ui: LobbyOverlay, vw: f32, vh: f32) -> LobbyAction {
+    menu_scrim(mut ui, vw, vh)
+    let (f0, fill) = menu_modal(mut ui, vw, vh, MODAL_HEAD_H + 24.0f32 + BUTTON_H)
+    let mut f = f0
+    let u = ui.u
+    menu_modal_head(mut ui, mut f, "LEAVE MATCH", "Leave this match?", "You go back to the lobby.")
+    flow_gap(mut f, us(u, 24.0f32))
+    let row = flow_row(mut f, us(u, BUTTON_H))
+    let gap = us(u, 8.0f32)
+    let stay = menu_button(mut ui, menu_column(row, 0u64, 2u64, gap), "Stay", Secondary, true)
+    let leave = menu_button(mut ui, menu_column(row, 1u64, 2u64, gap), "Leave", Destructive, true)
+    menu_close_sheet(mut ui, f, fill, vh)
+    if leave {
+        ui.confirm_leave = false
+        return DisconnectMatch
+    }
+    if stay || ui.ctx.input.key_escape {
+        ui.confirm_leave = false
+        ui.focus = 0u64
+    }
+    LobbyIdle
+}
+
+fn menu_open_settings(mut ui: LobbyOverlay) -> LobbyAction {
+    ui.settings_open = true
+    ui.settings_tab = ControlsTab
+    ui.dragging_setting = None
+    ui.dragging_volume = None
+    ui.focus = 0u64
+    LobbyIdle
+}
+
+fn menu_pause(mut ui: LobbyOverlay, model: LobbyOverlayModel, vw: f32, vh: f32) -> LobbyAction {
+    if ui.confirm_leave {
+        return menu_confirm_leave(mut ui, vw, vh)
+    }
+    menu_scrim(mut ui, vw, vh)
+    let has_notice = model.notice != ""
+    let has_audio = model.audio_notice != "" || model.audio_underruns > 0u64
+    let mut content = MODAL_HEAD_H + 24.0f32 + 3.0f32 * BUTTON_H + 2.0f32 * 8.0f32 + 33.0f32 +
+        BUTTON_H
+    if has_notice {
+        content = content + 8.0f32 + LINE_SMALL
+    }
+    if has_audio {
+        content = content + 12.0f32 + LINE_SMALL
+    }
+    let (f0, fill) = menu_modal(mut ui, vw, vh, content)
+    let mut f = f0
+    let u = ui.u
+    menu_modal_head(mut ui, mut f, "LIVE MATCH", "Paused", "The match keeps running.")
+    if has_notice {
+        flow_gap(mut f, us(u, 8.0f32))
+        menu_name(mut ui, client_hud.ts_small(u), flow_row(mut f, us(u, LINE_SMALL)), model.notice,
+            client_hud.ALIGN_LEFT, client_hud.col_red_deep())
+    }
+    flow_gap(mut f, us(u, 24.0f32))
+    let gap = us(u, 8.0f32)
+    let resume = menu_button(mut ui, flow_row(mut f, us(u, BUTTON_H)), "Resume", Primary, true)
+    flow_gap(mut f, gap)
+    let redeploy = menu_button(mut ui, flow_row(mut f, us(u, BUTTON_H)), "Redeploy", Secondary,
+        true)
+    flow_gap(mut f, gap)
+    let settings = menu_button(mut ui, flow_row(mut f, us(u, BUTTON_H)), "Settings", Secondary,
+        true)
+    flow_gap(mut f, us(u, 16.0f32))
+    menu_hline(mut ui, f.x, f.y, f.w)
+    flow_gap(mut f, us(u, 17.0f32))
+    let leave = menu_button(mut ui, flow_row(mut f, us(u, BUTTON_H)), "Leave match", Destructive,
+        true)
+    if has_audio {
+        flow_gap(mut f, us(u, 12.0f32))
+        menu_audio_line(mut ui, flow_row(mut f, us(u, LINE_SMALL)), model)
+    }
+    menu_close_sheet(mut ui, f, fill, vh)
+    if resume || ui.ctx.input.key_escape || menu_enter(ui) {
+        return ResumeMatch
+    }
+    if redeploy {
+        return RedeployMatch
+    }
+    if settings {
+        return menu_open_settings(mut ui)
+    }
+    if leave {
+        ui.confirm_leave = true
+        ui.focus = 0u64
+    }
+    LobbyIdle
+}
+
+fn menu_audio_line(mut ui: LobbyOverlay, r: ui_im.Rect, model: LobbyOverlayModel) {
+    let st = client_hud.ts_small(ui.u)
+    if model.audio_notice != "" {
+        menu_name(mut ui, st, r, model.audio_notice, client_hud.ALIGN_LEFT,
+            client_hud.col_ink_muted())
+    } else if model.audio_underruns > 0u64 {
+        list.clear(mut ui.text)
+        menu_append(mut ui.text, "Audio underrun frames ")
+        menu_number(mut ui.text, model.audio_underruns)
+        menu_text(mut ui, st, r, client_hud.ALIGN_LEFT, client_hud.col_ink_muted(), true)
+    }
+}
+
+fn menu_waking(mut ui: LobbyOverlay, elapsed_ms: u64, status: WakeStatus, model: LobbyOverlayModel,
+    vw: f32, vh: f32) -> LobbyAction {
+    menu_scrim(mut ui, vw, vh)
+    let has_notice = model.notice != ""
+    let mut content = MODAL_HEAD_H - LINE_SMALL + 16.0f32 + 4.0f32 + 8.0f32 + LINE_SMALL + 24.0f32 +
+        BUTTON_H
+    if has_notice {
+        content = content + LINE_SMALL
+    }
+    let (f0, fill) = menu_modal(mut ui, vw, vh, content)
+    let mut f = f0
+    let u = ui.u
+    let title = match status {
+        StartingServer => "Waking server",
+        MintingJoinTicket => "Getting join ticket",
+        ConnectingUdp => "Connecting",
+    }
+    menu_modal_head(mut ui, mut f, "JOINING", title, "")
+    flow_gap(mut f, us(u, 16.0f32))
+    let progress = ui_im.f32_of(order.min(elapsed_ms, 15000u64)) / 15000.0f32
+    ui_im.draw.progress_bar(mut ui.ctx, client_hud.snap_rect(flow_row(mut f, us(u, 4.0f32))),
+        progress, ui_im.color_with_alpha(client_hud.col_ink(), 40u8), client_hud.col_signal_red())
+    flow_gap(mut f, us(u, 8.0f32))
+    list.clear(mut ui.text)
+    menu_decimal(mut ui.text, ui_im.f32_of(elapsed_ms) / 1000.0f32, 1u64)
+    menu_append(mut ui.text, " s")
+    menu_text(mut ui, client_hud.ts_small(u), flow_row(mut f, us(u, LINE_SMALL)),
+        client_hud.ALIGN_LEFT, client_hud.col_ink_muted(), false)
+    if has_notice {
+        menu_name(mut ui, client_hud.ts_small(u), flow_row(mut f, us(u, LINE_SMALL)), model.notice,
+            client_hud.ALIGN_LEFT, client_hud.col_red_deep())
+    }
+    flow_gap(mut f, us(u, 24.0f32))
+    let cancel = menu_button(mut ui, flow_row(mut f, us(u, BUTTON_H)), "Cancel", Secondary, true)
+    menu_close_sheet(mut ui, f, fill, vh)
+    if cancel || ui.ctx.input.key_escape {
+        CancelWake
     } else {
         LobbyIdle
     }
 }
 
-fn poster_server_open(row: LobbyServer) -> bool noalloc {
+// ---------------------------------------------------------------------------------------------
+// Settings
+// ---------------------------------------------------------------------------------------------
+fn menu_settings_tab_name(tab: SettingsTab) -> String noalloc {
+    match tab {
+        ControlsTab => "Controls",
+        VideoTab => "Video",
+        AudioTab => "Audio",
+    }
+}
+
+/// Tabbed settings modal. Each slider release or toggle is one edit that applies at once; Save
+/// stores them. Escape or Done closes it without leaving the screen underneath.
+fn menu_settings(mut ui: LobbyOverlay, model: LobbyOverlayModel, volumes: MixerVolumes, vw: f32,
+    vh: f32) -> LobbyAction {
+    menu_scrim(mut ui, vw, vh)
+    let u = ui.u
+    let pad = us(u, 24.0f32)
+    let margin = us(u, 16.0f32)
+    let w = std.float.min_f32(us(u, 760.0f32), vw - 2.0f32 * margin)
+    let h = std.float.min_f32(us(u, 600.0f32), vh - 2.0f32 * margin)
+    let x = client_hud.px((vw - w) * 0.5f32)
+    let y = client_hud.px((vh - h) * 0.5f32)
+    ui_im.draw.rect_filled(mut ui.ctx, ui_im.rect(x, y, w, h), client_hud.col_paper())
+    ui_im.draw.rect_filled(mut ui.ctx, ui_im.rect(x, y, w, us(u, 4.0f32)),
+        client_hud.col_signal_red())
+    if !ui.ctx.input.pointer_down && !ui.ctx.input.pointer_released {
+        ui.dragging_setting = None
+    }
+    if !ui.ctx.input.pointer_down && !ui.ctx.input.pointer_pressed {
+        ui.dragging_volume = None
+    }
+    let mut f = Flow(x: x + pad, y: y + pad, w: w - 2.0f32 * pad)
+    let (title, done_box) = menu_split_right(flow_row(mut f, us(u, 40.0f32)), us(u, 104.0f32),
+        0.0f32)
+    menu_label(mut ui, client_hud.ts_heading(u), title, "Settings", client_hud.ALIGN_LEFT,
+        client_hud.col_ink())
+    let done = menu_button(mut ui, done_box, "Done", Secondary, true)
+    flow_gap(mut f, us(u, 12.0f32))
+    let tab_h = us(u, 40.0f32)
+    menu_hline(mut ui, f.x, f.y + tab_h - client_hud.rule_px(u), f.w)
+    let mut tabs = Flow(x: f.x, y: f.y, w: 0.0f32)
+    let all: Inline[SettingsTab, 3] = [ControlsTab, VideoTab, AudioTab]
+    for tab in all {
+        if menu_tab(mut ui, mut tabs, tab_h, menu_settings_tab_name(tab), ui.settings_tab == tab) {
+            ui.settings_tab = tab
+            ui.dragging_setting = None
+            ui.dragging_volume = None
+        }
+    }
+    flow_gap(mut f, tab_h + us(u, 8.0f32))
+    let footer_h = us(u, BUTTON_H)
+    let footer_y = y + h - pad - footer_h
+    let current = model.desktop_settings
+    let mut edit: Option[DesktopSettingsEdit] = None
+    let mut levels = volumes
+    match ui.settings_tab {
+        ControlsTab => {
+            if let Some(v) = menu_setting_slider(mut ui, mut f, 0u64, "Sensitivity",
+                current.sensitivity_deg_per_count) {
+                edit = Some(SetSensitivity(v))
+            }
+            if let Some(v) = menu_setting_slider(mut ui, mut f, 1u64, "ADS ratio",
+                current.ads_ratio) {
+                edit = Some(SetAdsRatio(v))
+            }
+            if let Some(v) = menu_toggle_row(mut ui, mut f, "Invert Y", current.invert_y) {
+                edit = Some(SetInvertY(v))
+            }
+        },
+        VideoTab => {
+            if let Some(v) = menu_setting_slider(mut ui, mut f, 2u64, "Field of view",
+                current.hip_fov_y_deg) {
+                edit = Some(SetHipFov(v))
+            }
+        },
+        AudioTab => {
+            levels.master = menu_volume_row(mut ui, mut f, 0u64, "Master", volumes.master)
+            levels.sfx = menu_volume_row(mut ui, mut f, 1u64, "Effects", volumes.sfx)
+            levels.music = menu_volume_row(mut ui, mut f, 2u64, "Music", volumes.music)
+            levels.voice = menu_volume_row(mut ui, mut f, 3u64, "Voice", volumes.voice)
+        },
+    }
+    if float.gt(f.y, footer_y - us(u, 8.0f32) + 0.5f32) {
+        ui.clipped += 1u64
+    }
+    menu_hline(mut ui, f.x, footer_y - us(u, 12.0f32), f.w)
+    let (notice_box, save_box) = menu_split_right(ui_im.rect(f.x, footer_y, f.w, footer_h),
+        us(u, 104.0f32), us(u, 16.0f32))
+    if model.desktop_settings_notice != "" {
+        menu_name(mut ui, client_hud.ts_small(u), notice_box, model.desktop_settings_notice,
+            client_hud.ALIGN_LEFT, client_hud.col_ink_muted())
+    }
+    let save = menu_button(mut ui, save_box, "Save", Primary, true)
+    if done || ui.ctx.input.key_escape {
+        ui.settings_open = false
+        ui.dragging_setting = None
+        ui.dragging_volume = None
+        ui.focus = 0u64
+        return LobbyIdle
+    }
+    if let Some(e) = edit {
+        return EditDesktopSettings(e)
+    }
+    if levels.master != volumes.master || levels.sfx != volumes.sfx || levels.music !=
+        volumes.music || levels.voice != volumes.voice {
+        return SetMixerVolumes(levels)
+    }
+    if save {
+        return SaveDesktopSettings
+    }
+    LobbyIdle
+}
+
+// ---------------------------------------------------------------------------------------------
+// Lobby sheet
+// ---------------------------------------------------------------------------------------------
+fn menu_server_open(row: LobbyServer) -> bool noalloc {
     row.sleeping || row.accepting
 }
 
-fn poster_rank(row: LobbyServer, by: ServerSort) -> u64 noalloc {
+fn menu_rank(row: LobbyServer, by: ServerSort) -> u64 noalloc {
     match by {
         SortPlayers => row.players,
         SortTickRate => row.tick_hz,
@@ -614,14 +1237,13 @@ fn poster_rank(row: LobbyServer, by: ServerSort) -> u64 noalloc {
     }
 }
 
-fn poster_server_order(rows: List[LobbyServer], by: ServerSort, descending: bool) -> Inline[u64,
-    64] {
+fn menu_server_order(rows: List[LobbyServer], by: ServerSort, descending: bool) -> Inline[u64, 64] {
     let mut indices: Inline[u64, 64] = [0u64; 64]
     for i in 0u64 .. order.min(64u64, list.len(rows)) {
-        let rank = poster_rank(rows[i], by)
+        let rank = menu_rank(rows[i], by)
         let mut at = i
         while at > 0u64 {
-            let previous = poster_rank(rows[indices[at - 1u64]], by)
+            let previous = menu_rank(rows[indices[at - 1u64]], by)
             let unknown = int.U64_MAX
             if (by == SortPing && rank == unknown) || (descending && previous >= rank && !(by ==
                 SortPing && previous == unknown)) || (!descending && previous <= rank) {
@@ -635,47 +1257,128 @@ fn poster_server_order(rows: List[LobbyServer], by: ServerSort, descending: bool
     indices
 }
 
-fn poster_server_row_h(p: PosterLayout) -> f32 noalloc {
-    p.cell + p.gap + poster_control_h(p) + 2.0f32 * p.gap
-}
-
-fn poster_server_row(mut ui: LobbyOverlay, mut p: PosterLayout, row: LobbyServer) -> LobbyAction {
-    let enabled = poster_server_open(row)
-    let label = if row.sleeping {
-        "WAKE"
-    } else if enabled {
-        "JOIN"
-    } else {
-        "CLOSED"
-    }
-    poster_name(mut ui, poster_row(mut p, p.cell), row.name, p.scale, poster_ink())
-    let (info, button) = poster_split_right(p, poster_row(mut p, poster_control_h(p)), 6.0f32)
+/// "0 H / 64 B · FRA · 7 ms" into `ui.text`.
+fn menu_server_info(mut ui: LobbyOverlay, row: LobbyServer) {
     list.clear(mut ui.text)
     if let (Some(humans), Some(bots)) = (row.humans, row.bots) {
-        poster_number(mut ui.text, humans)
-        poster_append(mut ui.text, "H/")
-        poster_number(mut ui.text, bots)
-        poster_append(mut ui.text, "B")
+        menu_number(mut ui.text, humans)
+        menu_append(mut ui.text, " H / ")
+        menu_number(mut ui.text, bots)
+        menu_append(mut ui.text, " B")
     } else {
-        poster_number(mut ui.text, row.players)
-        poster_append(mut ui.text, "P")
+        menu_number(mut ui.text, row.players)
+        menu_append(mut ui.text, " players")
     }
-    poster_append(mut ui.text, " ")
-    poster_append(mut ui.text, row.zone)
+    if row.zone != "" {
+        menu_append(mut ui.text, " · ")
+        menu_append(mut ui.text, row.zone)
+    }
     if let Some(rtt) = row.rtt_ms {
-        poster_append(mut ui.text, " ")
-        poster_number(mut ui.text, rtt)
-        poster_append(mut ui.text, "MS")
+        menu_append(mut ui.text, " · ")
+        menu_number(mut ui.text, rtt)
+        menu_append(mut ui.text, " ms")
     }
-    poster_text(mut ui, info, p.scale, poster_ink(), true, false)
+}
+
+/// A keycap and its action, from `f.x`; advances `f.x`.
+fn menu_key_hint(mut ui: LobbyOverlay, mut f: Flow, h: f32, key: String, action: String) {
+    let u = ui.u
+    let cap = client_hud.ts_caption(u)
+    let kw = std.float.max_f32(
+        client_hud.px(client_hud.str_width(ui.face, cap, key)) + 2.0f32 * us(u, 8.0f32), h)
+    let r = ui_im.rect(f.x, f.y, kw, h)
+    client_hud.draw_frame(mut ui.ctx, client_hud.snap_rect(r), client_hud.rule_px(u),
+        client_hud.col_ink())
+    menu_label(mut ui, cap, r, key, client_hud.ALIGN_CENTER, client_hud.col_ink())
+    let st = client_hud.ts_small(u)
+    let aw = client_hud.px(client_hud.str_width(ui.face, st, action)) + 1.0f32
+    menu_label(mut ui, st, ui_im.rect(f.x + kw + us(u, 8.0f32), f.y, aw, h), action,
+        client_hud.ALIGN_LEFT, client_hud.col_ink())
+    f.x = f.x + kw + us(u, 8.0f32) + aw + us(u, 24.0f32)
+}
+
+fn menu_play(mut ui: LobbyOverlay, mut f: Flow, model: LobbyOverlayModel, floor: f32) ->
+    LobbyAction {
+    let u = ui.u
+    menu_caption(mut ui, mut f, "LIVE MATCH")
+    let title = flow_row(mut f, us(u, LINE_TITLE))
+    if list.len(model.servers) > 0u64 && model.servers[0u64].map_name != "" {
+        menu_name(mut ui, client_hud.ts_title(u), title, model.servers[0u64].map_name,
+            client_hud.ALIGN_LEFT, client_hud.col_ink())
+    } else {
+        menu_label(mut ui, client_hud.ts_title(u), title, "Swiss Works", client_hud.ALIGN_LEFT,
+            client_hud.col_ink())
+    }
+    if list.len(model.servers) > 0u64 {
+        menu_server_info(mut ui, model.servers[0u64])
+        menu_text(mut ui, client_hud.ts_small(u), flow_row(mut f, us(u, LINE_SMALL)),
+            client_hud.ALIGN_LEFT, client_hud.col_ink_muted(), true)
+    }
+    flow_gap(mut f, us(u, 16.0f32))
+    let enabled = list.len(model.servers) == 0u64 || menu_server_open(model.servers[0u64])
+    let live = menu_button(mut ui, flow_row(mut f, us(u, 48.0f32)), "Join live match", Primary,
+        enabled)
+    flow_gap(mut f, us(u, 8.0f32))
+    let practice = menu_button(mut ui, flow_row(mut f, us(u, 48.0f32)), "Practice vs bots",
+        Secondary, true)
+    // The key reference is a convenience; a short viewport keeps the actions and drops it.
+    if float.gt(f.y + us(u, 24.0f32 + 120.0f32 + 40.0f32), floor + 0.5f32) {
+        flow_gap(mut f, us(u, 16.0f32))
+    } else {
+        flow_gap(mut f, us(u, 24.0f32))
+        menu_hline(mut ui, f.x, f.y, f.w)
+        flow_gap(mut f, us(u, 16.0f32))
+        menu_caption(mut ui, mut f, "KEYS")
+        flow_gap(mut f, us(u, 8.0f32))
+        let hint_h = us(u, 24.0f32)
+        let mut line = Flow(x: f.x, y: f.y, w: 0.0f32)
+        menu_key_hint(mut ui, mut line, hint_h, "WASD", "Move")
+        menu_key_hint(mut ui, mut line, hint_h, "E", "Interact")
+        flow_gap(mut f, hint_h + us(u, 8.0f32))
+        line = Flow(x: f.x, y: f.y, w: 0.0f32)
+        menu_key_hint(mut ui, mut line, hint_h, "C", "Crouch")
+        menu_key_hint(mut ui, mut line, hint_h, "ESC", "Menu")
+        flow_gap(mut f, hint_h + us(u, 24.0f32))
+    }
+    if menu_button(mut ui, flow_row(mut f, us(u, 40.0f32)), "Settings", Secondary, true) {
+        return menu_open_settings(mut ui)
+    }
+    if live || (enabled && menu_enter(ui)) {
+        JoinLiveMatch
+    } else if practice {
+        PlayPractice
+    } else {
+        LobbyIdle
+    }
+}
+
+fn menu_server_row(mut ui: LobbyOverlay, mut f: Flow, row: LobbyServer) -> LobbyAction {
+    let u = ui.u
+    let enabled = menu_server_open(row)
+    let label = if row.sleeping {
+        "Wake"
+    } else if enabled {
+        "Join"
+    } else {
+        "Closed"
+    }
+    let r = flow_row(mut f, us(u, 60.0f32))
+    let (info, button) = menu_split_right(r, us(u, 88.0f32), us(u, 16.0f32))
+    let lines = menu_band(info, us(u, LINE_BODY + LINE_SMALL))
+    menu_name(mut ui, client_hud.ts_body_bold(u),
+        ui_im.rect(lines.x, lines.y, lines.w, us(u, LINE_BODY)), row.name, client_hud.ALIGN_LEFT,
+        client_hud.col_ink())
+    menu_server_info(mut ui, row)
+    menu_text(mut ui, client_hud.ts_small(u),
+        ui_im.rect(lines.x, lines.y + us(u, LINE_BODY), lines.w, us(u, LINE_SMALL)),
+        client_hud.ALIGN_LEFT, client_hud.col_ink_muted(), true)
     let id = ui.next_id + 1u64
     if ui.list_first == 0u64 {
         ui.list_first = id
     }
     ui.list_last = id
-    let joined = poster_button(mut ui, p, button, label, poster_red(), poster_cream(), enabled)
-    ui_im.draw.rect_filled(mut ui.ctx, ui_im.rect(p.left, p.top - p.gap, p.width, 1.0f32),
-        poster_rule())
+    let joined = menu_button(mut ui, menu_band(button, us(u, 36.0f32)), label, Primary, enabled)
+    menu_hline(mut ui, r.x, r.y + r.h - client_hud.rule_px(u), r.w)
     if joined {
         JoinListedMatch(row.match_id)
     } else {
@@ -683,34 +1386,43 @@ fn poster_server_row(mut ui: LobbyOverlay, mut p: PosterLayout, row: LobbyServer
     }
 }
 
-fn poster_servers(mut ui: LobbyOverlay, mut p: PosterLayout, model: LobbyOverlayModel) ->
+fn menu_servers(mut ui: LobbyOverlay, mut f: Flow, model: LobbyOverlayModel, floor: f32) ->
     LobbyAction {
-    let (legend, refresh_box) = poster_split_right(p, poster_row(mut p, poster_control_h(p)),
-        8.0f32)
-    poster_label(mut ui, legend, "H HUMAN B BOT", p.scale, poster_ink())
-    if poster_button(mut ui, p, refresh_box, "REFRESH", poster_blue(), poster_cream(), true) ||
-        poster_enter(ui) {
-        return RefreshServerList
-    }
+    let u = ui.u
+    let t = client_hud.rule_px(u)
+    let (sort_box, refresh_box) = menu_split_right(flow_row(mut f, us(u, 36.0f32)), us(u, 104.0f32),
+        us(u, 16.0f32))
     let sorts: Inline[ServerSort, 3] = [SortPlayers, SortTickRate, SortPing]
-    let labels: Inline[String, 3] = ["PLAYERS", "TICK", "PING"]
-    let sort_row = poster_row(mut p, poster_control_h(p))
+    let labels: Inline[String, 3] = ["Players", "Tick", "Ping"]
+    let falling: Inline[String, 3] = ["Players ↓", "Tick ↓", "Ping ↓"]
     for i in 0u64 .. 3u64 {
         let active = ui.sort_by == sorts[i]
-        if poster_button(mut ui, p, poster_column(p, sort_row, i, 3u64), labels[i],
-            poster_toggle(active), poster_ink(), true) {
+        let shown = if active && ui.descending {
+            falling[i]
+        } else {
+            labels[i]
+        }
+        if menu_choice(mut ui, menu_cell(sort_box, i, 3u64, t), shown, "Sort", active, true) {
             ui.descending = active && !ui.descending
             ui.sort_by = sorts[i]
             ui.first_row = 0u64
         }
     }
+    if menu_button(mut ui, refresh_box, "Refresh", Secondary, true) || menu_enter(ui) {
+        return RefreshServerList
+    }
+    flow_gap(mut f, us(u, 8.0f32))
+    menu_label(mut ui, client_hud.ts_small(u), flow_row(mut f, us(u, LINE_SMALL)),
+        "H human · B bot · round trip in ms", client_hud.ALIGN_LEFT, client_hud.col_ink_muted())
+    flow_gap(mut f, us(u, 4.0f32))
+    menu_hline(mut ui, f.x, f.y, f.w)
     let n = order.min(list.len(model.servers), 64u64)
     if n == 0u64 {
-        poster_label(mut ui, poster_row(mut p, poster_control_h(p)), "NO SERVERS LISTED", p.scale,
-            poster_ink())
+        menu_label(mut ui, client_hud.ts_body(u), flow_row(mut f, us(u, 60.0f32)),
+            "No servers listed", client_hud.ALIGN_LEFT, client_hud.col_ink_muted())
         return LobbyIdle
     }
-    let room = std.float.max_f32(p.floor - p.top, 0.0f32) / poster_server_row_h(p)
+    let room = std.float.max_f32(floor - f.y, 0.0f32) / us(u, 60.0f32)
     let visible = order.max(1u64, match (float.to_int(float.floor(room)) : Result[u64,
         FloatError]) {
         Ok(rows) => rows,
@@ -725,17 +1437,24 @@ fn poster_servers(mut ui: LobbyOverlay, mut p: PosterLayout, model: LobbyOverlay
     ui.first_row = order.min(ui.first_row, last)
     ui.list_more_above = ui.first_row > 0u64
     ui.list_more_below = ui.first_row < last
-    let indices = poster_server_order(model.servers, ui.sort_by, ui.descending)
+    let indices = menu_server_order(model.servers, ui.sort_by, ui.descending)
     for i in ui.first_row .. order.min(ui.first_row + visible, n) {
-        let action = poster_server_row(mut ui, mut p, model.servers[indices[i]])
+        let action = menu_server_row(mut ui, mut f, model.servers[indices[i]])
         if let JoinListedMatch(_) = action {
             return action
         }
     }
+    if ui.list_more_below {
+        list.clear(mut ui.text)
+        menu_number(mut ui.text, last - ui.first_row)
+        menu_append(mut ui.text, " more below")
+        menu_text(mut ui, client_hud.ts_small(u), flow_row(mut f, us(u, LINE_SMALL)),
+            client_hud.ALIGN_LEFT, client_hud.col_ink_muted(), false)
+    }
     LobbyIdle
 }
 
-fn poster_update_invite(mut code: InviteInput, input: ui_im.InputState) {
+fn menu_update_invite(mut code: InviteInput, input: ui_im.InputState) {
     if input.key_backspace && code.count > 0u64 {
         code.count -= 1u64
     }
@@ -758,81 +1477,101 @@ fn poster_update_invite(mut code: InviteInput, input: ui_im.InputState) {
     }
 }
 
-fn poster_squad_roster(mut ui: LobbyOverlay, mut p: PosterLayout, squad: LobbySquad, lines: u64) {
-    for i in 0u64 .. order.min(lines, list.len(squad.members)) {
-        let member = view squad.members[i]
-        let (name, state) = poster_split_right(p, poster_row(mut p, p.cell), 5.0f32)
-        list.clear(mut ui.text)
-        if member.player_id == squad.leader_id {
-            poster_append(mut ui.text, "*")
-        }
-        poster_append(mut ui.text, member.player_id)
-        poster_text(mut ui, name, p.scale, poster_ink(), true, false)
-        poster_label(mut ui, state, if member.ready {
-            "READY"
-        } else {
-            "WAIT"
-        }, p.scale, poster_ink())
-    }
-}
-
-fn poster_squad_code(mut ui: LobbyOverlay, p: PosterLayout, bounds: ui_im.Rect, text: String) {
-    ui_im.draw.rect_filled(mut ui.ctx, bounds, poster_ochre())
-    poster_label(mut ui,
-        ui_im.rect(bounds.x + p.cell * 0.5f32, bounds.y, bounds.w - p.cell, bounds.h), text,
-        2.0f32 * p.scale, poster_ink())
-}
-
-fn poster_squad(mut ui: LobbyOverlay, mut p: PosterLayout, model: LobbyOverlayModel) ->
+fn menu_squad(mut ui: LobbyOverlay, mut f: Flow, model: LobbyOverlayModel, floor: f32) ->
     LobbyAction {
+    let u = ui.u
+    let gap = us(u, 8.0f32)
     if let Some(squad) = model.squad {
         ui.editing_code = false
-        poster_label(mut ui, poster_row(mut p, p.cell), "INVITE CODE", p.scale, poster_ink())
-        poster_squad_code(mut ui, p, poster_row(mut p, poster_primary_h(p)), squad.invite_code)
-        let actions = poster_row(mut p, poster_control_h(p))
-        if poster_button(mut ui, p, poster_column(p, actions, 0u64, 2u64), "COPY CODE",
-            poster_blue(), poster_cream(), true) {
+        menu_caption(mut ui, mut f, "INVITE CODE")
+        flow_gap(mut f, us(u, 4.0f32))
+        let plate = client_hud.snap_rect(flow_row(mut f, us(u, 56.0f32)))
+        ui_im.draw.rect_filled(mut ui.ctx, plate, client_hud.col_ochre())
+        menu_name(mut ui, client_hud.ts_figure(u), menu_inset_x(plate, us(u, 16.0f32)),
+            squad.invite_code, client_hud.ALIGN_LEFT, client_hud.col_ink())
+        flow_gap(mut f, gap)
+        let actions = flow_row(mut f, us(u, 40.0f32))
+        if menu_button(mut ui, menu_column(actions, 0u64, 2u64, gap), "Copy code", Secondary,
+            true) {
             return CopySquadCode
         }
-        if poster_button(mut ui, p, poster_column(p, actions, 1u64, 2u64), "LEAVE SQUAD",
-            poster_rule(), poster_ink(), true) {
+        if menu_button(mut ui, menu_column(actions, 1u64, 2u64, gap), "Leave squad", Secondary,
+            true) {
             return LeaveCurrentSquad
         }
-        let launch_h = poster_primary_h(p)
-        let room = std.float.max_f32(p.floor - p.top - launch_h - p.gap, 0.0f32) / (p.cell + p.gap)
+        flow_gap(mut f, us(u, 24.0f32))
+        menu_caption(mut ui, mut f, "MEMBERS")
+        flow_gap(mut f, us(u, 4.0f32))
+        menu_hline(mut ui, f.x, f.y, f.w)
+        let row_h = us(u, 36.0f32)
+        let launch_h = us(u, 48.0f32)
+        let room = std.float.max_f32(floor - f.y - launch_h - us(u, 24.0f32), 0.0f32) / row_h
         let lines = match (float.to_int(float.floor(room)) : Result[u64, FloatError]) {
             Ok(n) => order.min(n, 8u64),
             Error(_) => 0u64,
         }
-        poster_squad_roster(mut ui, mut p, squad, lines)
+        for i in 0u64 .. order.min(lines, list.len(squad.members)) {
+            let member = view squad.members[i]
+            let r = flow_row(mut f, row_h)
+            let (name, state) = menu_split_right(r, us(u, 96.0f32), gap)
+            let lead_w = us(u, 48.0f32)
+            if member.player_id == squad.leader_id {
+                menu_label(mut ui, client_hud.ts_caption(u),
+                    ui_im.rect(name.x, name.y, lead_w, name.h), "LEAD", client_hud.ALIGN_LEFT,
+                    client_hud.col_red_deep())
+            }
+            menu_name(mut ui, client_hud.ts_body(u), ui_im.rect(name.x + lead_w, name.y, name.w -
+                lead_w, name.h), member.player_id, client_hud.ALIGN_LEFT, client_hud.col_ink())
+            if member.ready {
+                let dot = us(u, 8.0f32)
+                let label_w = client_hud.px(
+                    client_hud.str_width(ui.face, client_hud.ts_body(u), "Ready"))
+                ui_im.draw.rect_filled(mut ui.ctx, ui_im.rect(state.x + state.w - label_w - dot -
+                    gap, client_hud.px(state.y + (state.h - dot) * 0.5f32), dot, dot),
+                    client_hud.col_enamel_green())
+                menu_label(mut ui, client_hud.ts_body(u), state, "Ready", client_hud.ALIGN_RIGHT,
+                    client_hud.col_ink())
+            } else {
+                menu_label(mut ui, client_hud.ts_body(u), state, "Waiting", client_hud.ALIGN_RIGHT,
+                    client_hud.col_ink_muted())
+            }
+            menu_hline(mut ui, r.x, r.y + r.h - client_hud.rule_px(u), r.w)
+        }
+        flow_gap(mut f, us(u, 24.0f32))
         let leader = model.player_id == squad.leader_id
-        if poster_button(mut ui, p, poster_row(mut p, launch_h), if leader {
-            "LAUNCH SQUAD"
+        if menu_button(mut ui, flow_row(mut f, launch_h), if leader {
+            "Launch squad"
         } else {
-            "WAITING FOR LEADER"
-        }, poster_red(), poster_cream(), leader) || (leader && poster_enter(ui)) {
+            "Waiting for leader"
+        }, Primary, leader) || (leader && menu_enter(ui)) {
             return LaunchCurrentSquad
         }
         return LobbyIdle
     }
-    if poster_button(mut ui, p, poster_row(mut p, poster_primary_h(p)), "CREATE SQUAD",
-        poster_blue(), poster_cream(), true) {
+    if menu_button(mut ui, flow_row(mut f, us(u, 48.0f32)), "Create squad", Primary, true) {
         return RequestSquad
     }
-    poster_space(mut p, p.gap)
-    poster_label(mut ui, poster_row(mut p, p.cell), "JOIN BY CODE", p.scale, poster_ink())
-    let (field, join_box) = poster_split_right(p, poster_row(mut p, poster_primary_h(p)), 6.0f32)
-    let field_id = poster_next_control(mut ui)
-    poster_probe(mut ui, "CODE FIELD", field)
-    let _ = poster_activate(mut ui, field_id, field, true)
+    flow_gap(mut f, us(u, 24.0f32))
+    menu_caption(mut ui, mut f, "JOIN BY CODE")
+    flow_gap(mut f, us(u, 4.0f32))
+    let (field, join_box) = menu_split_right(flow_row(mut f, us(u, 48.0f32)), us(u, 104.0f32), gap)
+    let field_id = menu_next_control(mut ui)
+    let box = client_hud.snap_rect(field)
+    menu_probe(mut ui, "CODE FIELD", box)
+    let _ = menu_activate(mut ui, field_id, box, true)
     if ui.ctx.input.key_escape && ui.focus == field_id {
         ui.focus = 0u64
     }
     ui.editing_code = ui.focus == field_id
     if ui.editing_code {
-        poster_update_invite(mut ui.code, ui.ctx.input)
+        menu_update_invite(mut ui.code, ui.ctx.input)
     }
-    ui_im.draw.rect_filled(mut ui.ctx, field, poster_toggle(ui.editing_code))
+    let t = client_hud.rule_px(u)
+    if ui.editing_code {
+        client_hud.draw_frame(mut ui.ctx, box, 2.0f32 * t, client_hud.col_swiss_blue())
+    } else {
+        client_hud.draw_frame(mut ui.ctx, box, t, client_hud.col_ink())
+    }
     list.clear(mut ui.text)
     for i in 0u64 .. 6u64 {
         if i == 3u64 {
@@ -845,49 +1584,103 @@ fn poster_squad(mut ui: LobbyOverlay, mut p: PosterLayout, model: LobbyOverlayMo
         }
         let _ = list.push_within(mut ui.text, ch)
     }
-    poster_text(mut ui, ui_im.rect(field.x + p.cell * 0.5f32, field.y, field.w - p.cell, field.h),
-        2.0f32 * p.scale, poster_ink(), false, false)
-    poster_focus_ring(mut ui, p, field_id, field)
+    let code_color = if ui.code.count == 0u64 {
+        client_hud.col_ink_muted()
+    } else {
+        client_hud.col_ink()
+    }
+    menu_text(mut ui, client_hud.ts_title(u), menu_inset_x(box, us(u, 16.0f32)),
+        client_hud.ALIGN_LEFT, code_color, false)
+    menu_focus_ring(mut ui, field_id, box)
     let complete = ui.code.count == 6u64
-    if poster_button(mut ui, p, join_box, "JOIN", poster_red(), poster_cream(), complete) ||
-        (ui.editing_code && ui.ctx.input.key_enter && complete) {
+    if menu_button(mut ui, join_box, "Join", Primary, complete) || (ui.editing_code &&
+        ui.ctx.input.key_enter && complete) {
         return JoinByCode(ui.code)
     }
-    if poster_enter(ui) && !ui.editing_code {
+    if menu_enter(ui) && !ui.editing_code {
         return RequestSquad
     }
     LobbyIdle
 }
 
-fn poster_waking(mut ui: LobbyOverlay, mut p: PosterLayout, elapsed_ms: u64, status: WakeStatus) ->
-    LobbyAction {
-    poster_title(mut ui, mut p, "RAMSHOOT")
-    poster_space(mut p, p.cell)
-    let title = match status {
-        StartingServer => "WAKING SERVER",
-        MintingJoinTicket => "GETTING JOIN TICKET",
-        ConnectingUdp => "CONNECTING",
+/// The lobby sheet: wordmark, Play / Servers / Squad tabs, the tab's content and the notices,
+/// on paper at the left inset, as tall as its content.
+fn menu_lobby(mut ui: LobbyOverlay, tab: LobbyTab, model: LobbyOverlayModel, keys: LobbyTabKeys,
+    vw: f32, vh: f32) -> LobbyAction {
+    let u = ui.u
+    let pad = us(u, 24.0f32)
+    let w = std.float.min_f32(us(u, 440.0f32), vw - 2.0f32 * us(u, 16.0f32))
+    let x = std.float.min_f32(us(u, 48.0f32), client_hud.px((vw - w) * 0.5f32))
+    let top = std.float.min_f32(us(u, 48.0f32), x)
+    let fill = client_hud.open_fill(mut ui.ctx, x, top, w, client_hud.col_paper())
+    ui_im.draw.rect_filled(mut ui.ctx, ui_im.rect(x, top, w, us(u, 4.0f32)),
+        client_hud.col_signal_red())
+    let mut f = Flow(x: x + pad, y: top + pad, w: w - 2.0f32 * pad)
+    menu_label(mut ui, client_hud.ts_display(u), flow_row(mut f, us(u, LINE_DISPLAY)), "Ramshoot",
+        client_hud.ALIGN_LEFT, client_hud.col_ink())
+    if model.player_id != "" {
+        list.clear(mut ui.text)
+        menu_append(mut ui.text, "Playing as ")
+        menu_append(mut ui.text, model.player_id)
+        menu_text(mut ui, client_hud.ts_small(u), flow_row(mut f, us(u, LINE_SMALL)),
+            client_hud.ALIGN_LEFT, client_hud.col_ink_muted(), true)
     }
-    poster_label(mut ui, poster_row(mut p, p.cell), title, p.scale, poster_ink())
-    let progress = ui_im.f32_of(order.min(elapsed_ms, 15000u64)) / 15000.0f32
-    ui_im.draw.progress_bar(mut ui.ctx, poster_row(mut p, p.cell * 0.5f32), progress, poster_rule(),
-        poster_red())
-    poster_space(mut p, p.gap)
-    let (cancel, _) = poster_split_right(p, poster_row(mut p, poster_primary_h(p)), 12.0f32)
-    if poster_button(mut ui, p, cancel, "CANCEL", poster_ink(), poster_cream(), true) ||
-        ui.ctx.input.key_escape {
-        CancelWake
+    flow_gap(mut f, us(u, 16.0f32))
+    let tab_h = us(u, 40.0f32)
+    menu_hline(mut ui, f.x, f.y + tab_h - client_hud.rule_px(u), f.w)
+    let tabs: Inline[LobbyTab, 3] = [QuickPlay, Servers, Squad]
+    let labels: Inline[String, 3] = ["Play", "Servers", "Squad"]
+    let shortcut: Inline[bool, 3] = [keys.tab_quick, keys.tab_servers, keys.tab_squad]
+    let mut strip = Flow(x: f.x, y: f.y, w: 0.0f32)
+    let mut picked: LobbyAction = LobbyIdle
+    for i in 0u64 .. 3u64 {
+        let clicked = menu_tab(mut ui, mut strip, tab_h, labels[i], tab == tabs[i])
+        if clicked || (shortcut[i] && !ui.editing_code) {
+            picked = OpenTab(tabs[i])
+        }
+    }
+    flow_gap(mut f, tab_h + us(u, 24.0f32))
+    let notice_lines = menu_notice_lines(mut ui, model.notice, f.w - us(u, 16.0f32))
+    let has_audio = model.audio_notice != "" || model.audio_underruns > 0u64
+    let mut footer = 0.0f32
+    if notice_lines > 0u64 || has_audio {
+        footer = us(u, 33.0f32) + ui_im.f32_of(notice_lines) * us(u, LINE_SMALL)
+        if has_audio {
+            footer = footer + us(u, LINE_SMALL)
+        }
+    }
+    let floor = vh - top - pad - footer
+    let body = match tab {
+        QuickPlay => menu_play(mut ui, mut f, model, floor),
+        Servers => menu_servers(mut ui, mut f, model, floor),
+        Squad => menu_squad(mut ui, mut f, model, floor),
+    }
+    if float.gt(footer, 0.0f32) {
+        flow_gap(mut f, us(u, 16.0f32))
+        menu_hline(mut ui, f.x, f.y, f.w)
+        flow_gap(mut f, us(u, 17.0f32))
+        menu_notice(mut ui, mut f, model.notice)
+        if has_audio {
+            menu_audio_line(mut ui, flow_row(mut f, us(u, LINE_SMALL)), model)
+        }
+    }
+    menu_close_sheet(mut ui, f, fill, vh)
+    if let OpenTab(_) = picked {
+        picked
     } else {
-        LobbyIdle
+        body
     }
 }
 
+// ---------------------------------------------------------------------------------------------
+// Deploy
+// ---------------------------------------------------------------------------------------------
 fn choose_spawn(mut choice: DeployChoice, kind: u8, target: u16) {
     choice.spawn_kind = kind
     choice.spawn_target = target
 }
 
-fn poster_spawn_valid(choice: DeployChoice, model: LobbyOverlayModel) -> bool {
+fn menu_spawn_valid(choice: DeployChoice, model: LobbyOverlayModel) -> bool {
     if choice.spawn_kind == server.SPAWN_HQ {
         return true
     }
@@ -906,76 +1699,126 @@ fn poster_spawn_valid(choice: DeployChoice, model: LobbyOverlayModel) -> bool {
     false
 }
 
-/// A chip of `cells` glyphs centred on a map fraction and kept inside the map.
-fn poster_map_chip(p: PosterLayout, map: ui_im.Rect, fx: f32, fy: f32, cells: f32) ->
-    ui_im.Rect noalloc {
-    let w = std.float.min_f32((cells + 1.0f32) * p.cell, map.w)
-    let h = std.float.min_f32(p.cell + 2.0f32 * p.scale, map.h)
-    let x = std.float.clamp_f32(map.x + map.w * fx - w * 0.5f32, map.x, map.x + map.w - w)
-    let y = std.float.clamp_f32(map.y + map.h * fy - h * 0.5f32, map.y, map.y + map.h - h)
-    ui_im.rect(float.floor(x), float.floor(y), w, h)
+fn menu_class_name(class: u8) -> String noalloc {
+    match class {
+        1u8 => "Medic",
+        2u8 => "Engineer",
+        3u8 => "Recon",
+        _ => "Assault",
+    }
+}
+
+fn menu_weapon_name(weapon: u8) -> String noalloc {
+    match weapon {
+        1u8 => "SMG-9",
+        2u8 => "LMG-K",
+        3u8 => "BOLT",
+        4u8 => "DMR-14",
+        _ => "AR-7",
+    }
+}
+
+/// A chip `w` x `h` centred on a map fraction and kept inside the map.
+fn menu_map_chip(map: ui_im.Rect, fx: f32, fy: f32, w: f32, h: f32) -> ui_im.Rect noalloc {
+    let cw = std.float.min_f32(w, map.w)
+    let ch = std.float.min_f32(h, map.h)
+    let x = std.float.clamp_f32(map.x + map.w * std.float.clamp_f32(fx, 0.0f32, 1.0f32) - cw *
+        0.5f32, map.x, map.x + map.w - cw)
+    let y = std.float.clamp_f32(map.y + map.h * std.float.clamp_f32(fy, 0.0f32, 1.0f32) - ch *
+        0.5f32, map.y, map.y + map.h - ch)
+    ui_im.rect(float.floor(x), float.floor(y), cw, ch)
 }
 
 /// Why a flag cannot be chosen as a spawn, or "" when it can.
-fn poster_flag_refusal(model: LobbyOverlayModel, i: u64) -> String noalloc {
+fn menu_flag_refusal(model: LobbyOverlayModel, i: u64) -> String noalloc {
     if model.team == game_rules.TEAM_NONE_U8 {
-        "NO TEAM YET"
+        "No team yet"
     } else if model.flags_contested[i] {
-        "CONTESTED"
+        "Contested"
     } else if model.flag_owners[i] == model.team {
         ""
     } else if model.flag_owners[i] == game_rules.TEAM_NONE_U8 {
-        "UNCAPTURED"
+        "Not captured"
     } else {
-        "ENEMY HELD"
+        "Enemy held"
     }
 }
 
 /// Draws the map from the world transform flags and squad spawns share, and returns the reason a
 /// hovered flag is unavailable ("" otherwise).
-fn poster_deploy_map(mut ui: LobbyOverlay, p: PosterLayout, map: ui_im.Rect,
-    mut choice: DeployChoice, model: LobbyOverlayModel) -> String {
-    ui_im.draw.rect_filled(mut ui.ctx, map, poster_rule())
+fn menu_deploy_map(mut ui: LobbyOverlay, map: ui_im.Rect, mut choice: DeployChoice,
+    model: LobbyOverlayModel) -> String {
+    let u = ui.u
+    let t = client_hud.rule_px(u)
+    ui_im.draw.rect_filled(mut ui.ctx, map, ui_im.color_with_alpha(client_hud.col_ink(), 18u8))
+    for i in 1u64 .. 4u64 {
+        let k = ui_im.f32_of(i) * 0.25f32
+        client_hud.draw_vline(mut ui.ctx, map.x + map.w * k, map.y, map.h, t,
+            ui_im.color_with_alpha(client_hud.col_ink(), 28u8))
+        client_hud.draw_hline(mut ui.ctx, map.x, map.y + map.h * k, map.w, t,
+            ui_im.color_with_alpha(client_hud.col_ink(), 28u8))
+    }
     let river_z0: f32 = float.from_int(conquest_map.RIVER_Z_MIN)
     let river_z1: f32 = float.from_int(conquest_map.RIVER_Z_MAX)
     let river_n = lobby_map_point(0.0f32, river_z0 * conquest_map.VOXEL_SIZE_M)
     let river_s = lobby_map_point(0.0f32, river_z1 * conquest_map.VOXEL_SIZE_M)
     let river_y = float.floor(map.y + map.h * river_n.z_fraction)
     ui_im.draw.rect_filled(mut ui.ctx, ui_im.rect(map.x, river_y, map.w, float.floor(map.y + map.h *
-        river_s.z_fraction) - river_y), poster_blue())
+        river_s.z_fraction) - river_y), ui_im.color_with_alpha(client_hud.col_swiss_blue(), 150u8))
+    client_hud.draw_frame(mut ui.ctx, map, t, client_hud.col_ink())
     let names: Inline[String, 5] = ["A3", "B-2", "R-17", "EAST", "S-6"]
+    let cap = client_hud.ts_caption(u)
+    let chip_h = us(u, 24.0f32)
     let mut refusal = ""
     for i in 0u64 .. 5u64 {
         let id: u16 = int.narrow(i)
         let selected = choice.spawn_kind == server.SPAWN_FLAG && choice.spawn_target == id
-        let why = poster_flag_refusal(model, i)
+        let why = menu_flag_refusal(model, i)
         let enabled = why == ""
         let at = model.flag_points[i]
-        let chip = poster_map_chip(p, map, std.float.clamp_f32(at.x_fraction, 0.0f32, 1.0f32),
-            std.float.clamp_f32(at.z_fraction, 0.0f32, 1.0f32),
-            ui_im.f32_of(string.byte_len(names[i])))
+        let chip_w = client_hud.px(client_hud.str_width(ui.face, cap, names[i])) + 2.0f32 * us(u,
+            8.0f32)
+        let chip = menu_map_chip(map, at.x_fraction, at.z_fraction, chip_w, chip_h)
         if !enabled && ui_im.rect_contains(chip, ui.ctx.input.pointer) {
             refusal = why
         }
-        if poster_button(mut ui, p, chip, names[i], if selected {
-            poster_ochre()
+        let owner = model.flag_owners[i]
+        let (bg, fg, edge) = if selected {
+            (client_hud.col_ochre(), client_hud.col_ink(), client_hud.col_ink())
+        } else if enabled {
+            (client_hud.team_plate(ui.palette, owner), client_hud.team_on(ui.palette, owner),
+                client_hud.col_ink())
         } else {
-            poster_cream()
-        }, poster_ink(), enabled) {
+            (client_hud.col_paper(), client_hud.col_ink_muted(), client_hud.col_ink_muted())
+        }
+        if menu_chip(mut ui, chip, names[i], bg, fg, edge, enabled) {
             choose_spawn(mut choice, server.SPAWN_FLAG, id)
+        }
+        let bar = 2.0f32 * t
+        if model.flags_contested[i] {
+            ui_im.draw.rect_filled(mut ui.ctx, ui_im.rect(chip.x,
+                std.float.min_f32(chip.y + chip.h, map.y + map.h - bar), chip.w, bar),
+                client_hud.col_signal_red())
+        } else if !enabled && owner != game_rules.TEAM_NONE_U8 {
+            ui_im.draw.rect_filled(mut ui.ctx,
+                ui_im.rect(chip.x + t, chip.y + chip.h - t - bar, chip.w - 2.0f32 * t, bar),
+                client_hud.team_base(ui.palette, owner))
         }
     }
     for marker in model.squad_spawns {
         if let Some(spawn) = marker {
-            let chip = poster_map_chip(p, map, std.float.clamp_f32(spawn.x_fraction, 0.0f32,
-                1.0f32), std.float.clamp_f32(spawn.z_fraction, 0.0f32, 1.0f32), 1.0f32)
+            let chip = menu_map_chip(map, spawn.x_fraction, spawn.z_fraction, chip_h, chip_h)
             let selected = choice.spawn_kind == server.SPAWN_SQUADMATE && choice.spawn_target ==
                 spawn.entity_id
-            if poster_button(mut ui, p, chip, "+", if selected {
-                poster_ochre()
+            if menu_chip(mut ui, chip, "+", if selected {
+                client_hud.col_ochre()
             } else {
-                poster_green()
-            }, poster_cream(), true) {
+                client_hud.col_ink()
+            }, if selected {
+                client_hud.col_ink()
+            } else {
+                client_hud.col_paper()
+            }, client_hud.col_enamel_green(), true) {
                 choose_spawn(mut choice, server.SPAWN_SQUADMATE, spawn.entity_id)
             }
         }
@@ -983,44 +1826,149 @@ fn poster_deploy_map(mut ui: LobbyOverlay, p: PosterLayout, map: ui_im.Rect,
     refusal
 }
 
-fn poster_deploy(mut ui: LobbyOverlay, mut p: PosterLayout, mut choice: DeployChoice,
-    model: LobbyOverlayModel, keys: LobbyTabKeys) -> LobbyAction {
-    poster_title(mut ui, mut p, "DEPLOY")
-    if ui.confirm_leave {
-        return poster_confirm_leave(mut ui, mut p)
+// Right-column height in units: class caption + 2 rows, primary caption + row, status, buttons.
+const DEPLOY_RIGHT_H: f32 = 16.0f32 + 4.0f32 + 79.0f32 + 24.0f32 + 16.0f32 + 4.0f32 + 40.0f32 +
+    24.0f32 + 48.0f32
+
+fn menu_loadout(mut ui: LobbyOverlay, mut f: Flow, mut choice: DeployChoice) {
+    let u = ui.u
+    let t = client_hud.rule_px(u)
+    menu_caption(mut ui, mut f, "CLASS")
+    flow_gap(mut f, us(u, 4.0f32))
+    let ch = us(u, 40.0f32)
+    for line in 0u8 .. 2u8 {
+        let row = flow_row(mut f, ch)
+        f.y = f.y - t
+        for col in 0u8 .. 2u8 {
+            let i = line * 2u8 + col
+            if i >= game_rules.CLASS_COUNT {
+                continue
+            }
+            let selected = i == choice.class_id
+            if menu_choice(mut ui, menu_cell(row, int.widen(col), 2u64, t), menu_class_name(i), "",
+                selected, true) && !selected {
+                choice.class_id = i
+                choice.weapon_id = game_rules.class_spec(i).primary_weapon
+            }
+        }
     }
-    let ch = poster_control_h(p)
-    let below = 4.0f32 * (ch + p.gap) + poster_primary_h(p)
-    let map_h = std.float.clamp_f32(float.floor(p.floor - p.top - below - p.gap), 2.0f32 * p.cell,
-        12.0f32 * p.cell)
-    let refusal = poster_deploy_map(mut ui, p, poster_row(mut p, map_h), mut choice, model)
-    let (hq, wait) = poster_split_right(p, poster_row(mut p, ch), 11.0f32)
-    if poster_button(mut ui, p, hq, "SPAWN HQ", poster_toggle(choice.spawn_kind == server.SPAWN_HQ),
-        poster_ink(), true) || !poster_spawn_valid(choice, model) {
+    flow_gap(mut f, t + us(u, 24.0f32) - us(u, 1.0f32))
+    menu_caption(mut ui, mut f, "PRIMARY")
+    flow_gap(mut f, us(u, 4.0f32))
+    let row = flow_row(mut f, ch)
+    let primary = game_rules.class_spec(choice.class_id).primary_weapon
+    let recon = choice.class_id == game_rules.CLASS_RECON
+    let first = if recon {
+        menu_cell(row, 0u64, 2u64, t)
+    } else {
+        menu_column(row, 0u64, 2u64, us(u, 16.0f32))
+    }
+    if menu_choice(mut ui, first, menu_weapon_name(primary), "", choice.weapon_id == primary,
+        true) {
+        choice.weapon_id = primary
+    }
+    if recon && menu_choice(mut ui, menu_cell(row, 1u64, 2u64, t), "DMR-14", "", choice.weapon_id ==
+        game_rules.WPN_DMR, true) {
+        choice.weapon_id = game_rules.WPN_DMR
+    }
+    if choice.class_id == game_rules.CLASS_ENGINEER {
+        menu_label(mut ui, client_hud.ts_small(u), menu_column(row, 1u64, 2u64, us(u, 16.0f32)),
+            "Key 3: RPG-7", client_hud.ALIGN_LEFT, client_hud.col_ink_muted())
+    }
+}
+
+fn menu_deploy(mut ui: LobbyOverlay, mut choice: DeployChoice, model: LobbyOverlayModel,
+    keys: LobbyTabKeys, vw: f32, vh: f32) -> LobbyAction {
+    if ui.confirm_leave {
+        return menu_confirm_leave(mut ui, vw, vh)
+    }
+    menu_scrim(mut ui, vw, vh)
+    let u = ui.u
+    let pad = us(u, 24.0f32)
+    let gutter = us(u, 24.0f32)
+    let margin = us(u, 16.0f32)
+    let w = std.float.min_f32(us(u, 920.0f32), vw - 2.0f32 * margin)
+    let banner_h = if model.notice != "" {
+        us(u, 48.0f32)
+    } else {
+        0.0f32
+    }
+    let head_h = us(u, 40.0f32) + us(u, 16.0f32)
+    let inner_w = w - 2.0f32 * pad
+    let left_w = float.floor((inner_w - gutter) * 0.55f32)
+    let right_w = inner_w - gutter - left_w
+    let right_h = us(u, DEPLOY_RIGHT_H)
+    let map_extra = us(u, 16.0f32 + 4.0f32 + 8.0f32 + 40.0f32)
+    let max_body = vh - 2.0f32 * margin - banner_h - 2.0f32 * pad - head_h
+    let side = float.floor(
+        std.float.max_f32(std.float.min_f32(left_w, max_body - map_extra), us(u, 96.0f32)))
+    let body_h = std.float.max_f32(right_h, side + map_extra)
+    let h = banner_h + 2.0f32 * pad + head_h + body_h
+    let x = client_hud.px((vw - w) * 0.5f32)
+    let y = std.float.max_f32(client_hud.px((vh - h) * 0.5f32), 0.0f32)
+    ui_im.draw.rect_filled(mut ui.ctx, ui_im.rect(x, y, w, h), client_hud.col_paper())
+    if float.gt(banner_h, 0.0f32) {
+        let band = ui_im.rect(x, y, w, banner_h)
+        ui_im.draw.rect_filled(mut ui.ctx, band, client_hud.col_ink())
+        ui_im.draw.rect_filled(mut ui.ctx, ui_im.rect(x, y, us(u, 8.0f32), banner_h),
+            client_hud.col_signal_red())
+        menu_name(mut ui, client_hud.ts_title(u), menu_inset_x(band, pad), model.notice,
+            client_hud.ALIGN_LEFT, client_hud.col_paper())
+    } else {
+        ui_im.draw.rect_filled(mut ui.ctx, ui_im.rect(x, y, w, us(u, 4.0f32)),
+            client_hud.col_signal_red())
+    }
+    let mut f = Flow(x: x + pad, y: y + banner_h + pad, w: inner_w)
+    let head = flow_row(mut f, us(u, 40.0f32))
+    flow_gap(mut f, us(u, 16.0f32))
+    menu_label(mut ui, client_hud.ts_heading(u), head, if choice.redeploy {
+        "Redeploy"
+    } else {
+        "Deploy"
+    }, client_hud.ALIGN_LEFT, client_hud.col_ink())
+    let body_y = f.y
+    let mut left = Flow(x: f.x, y: body_y, w: left_w)
+    menu_caption(mut ui, mut left, "SPAWN POINT")
+    flow_gap(mut left, us(u, 4.0f32))
+    let map = client_hud.snap_rect(ui_im.rect(left.x, left.y, side, side))
+    flow_gap(mut left, side + us(u, 8.0f32))
+    let refusal = menu_deploy_map(mut ui, map, mut choice, model)
+    let hq = ui_im.rect(left.x, left.y, side, us(u, 40.0f32))
+    if menu_choice(mut ui, hq, "Spawn at HQ", "", choice.spawn_kind == server.SPAWN_HQ, true) ||
+        !menu_spawn_valid(choice, model) {
         choose_spawn(mut choice, server.SPAWN_HQ, 0u16)
     }
+    let mut right = Flow(x: f.x + left_w + gutter, y: body_y, w: right_w)
+    menu_loadout(mut ui, mut right, mut choice)
+    right.y = body_y + body_h - us(u, 48.0f32 + 24.0f32)
+    let status = flow_row(mut right, us(u, 24.0f32))
     if model.deploy_wait > 0u64 {
         list.clear(mut ui.text)
-        poster_append(mut ui.text, "RESPAWN ")
-        poster_number(mut ui.text, model.deploy_wait)
-        poster_append(mut ui.text, "S")
-        poster_text(mut ui, wait, p.scale, poster_ink(), false, true)
+        menu_append(mut ui.text, "Respawn in ")
+        menu_number(mut ui.text, model.deploy_wait)
+        menu_append(mut ui.text, " s")
+        menu_text(mut ui, client_hud.ts_body_bold(u), status, client_hud.ALIGN_LEFT,
+            client_hud.col_ink(), false)
     } else if refusal != "" {
-        poster_label(mut ui, wait, refusal, p.scale, poster_ink())
+        menu_label(mut ui, client_hud.ts_body(u), status, refusal, client_hud.ALIGN_LEFT,
+            client_hud.col_red_deep())
     }
-    poster_loadout(mut ui, mut p, mut choice)
     let ready = !model.deploying && model.deploy_wait == 0u64
     let label = if model.deploying {
-        "DEPLOYING"
+        "Deploying…"
     } else if choice.redeploy {
-        "REDEPLOY"
+        "Redeploy"
     } else {
-        "DEPLOY"
+        "Deploy"
     }
-    let (deploy_box, leave_box) = poster_split_right(p, poster_row(mut p, poster_primary_h(p)),
-        7.0f32)
-    let clicked = poster_button(mut ui, p, deploy_box, label, poster_red(), poster_cream(), ready)
-    if ready && (clicked || keys.space || poster_enter(ui)) {
+    let (deploy_box, leave_box) = menu_split_right(flow_row(mut right, us(u, 48.0f32)),
+        us(u, 136.0f32), us(u, 8.0f32))
+    let clicked = menu_button(mut ui, deploy_box, label, Primary, ready)
+    let leave = menu_button(mut ui, leave_box, "Leave match", Secondary, true)
+    if float.gt(y + h, vh + 0.5f32) {
+        ui.clipped += 1u64
+    }
+    if ready && (clicked || keys.space || menu_enter(ui)) {
         return SubmitLoadout(server.LoadoutRequest(class_id: choice.class_id,
             primary_weapon_id: choice.weapon_id, spawn_kind: choice.spawn_kind,
             spawn_target_id: choice.spawn_target, flags: if choice.redeploy {
@@ -1029,290 +1977,17 @@ fn poster_deploy(mut ui: LobbyOverlay, mut p: PosterLayout, mut choice: DeployCh
             0u8
         }))
     }
-    if poster_button(mut ui, p, leave_box, "LEAVE", poster_rule(), poster_ink(), true) ||
-        ui.ctx.input.key_escape {
+    if leave || ui.ctx.input.key_escape {
         ui.confirm_leave = true
         ui.focus = 0u64
     }
     LobbyIdle
 }
 
-/// Leaving a match drops the player's place in it, so it always takes a second, explicit choice.
-fn poster_confirm_leave(mut ui: LobbyOverlay, mut p: PosterLayout) -> LobbyAction {
-    poster_space(mut p, p.cell)
-    poster_label(mut ui, poster_row(mut p, p.cell), "LEAVE THIS MATCH?", p.scale, poster_ink())
-    poster_label(mut ui, poster_row(mut p, p.cell), "BACK TO THE LOBBY", p.scale, poster_ink())
-    poster_space(mut p, p.gap)
-    let row = poster_row(mut p, poster_primary_h(p))
-    let stay = poster_button(mut ui, p, poster_column(p, row, 0u64, 2u64), "STAY", poster_rule(),
-        poster_ink(), true)
-    let leave = poster_button(mut ui, p, poster_column(p, row, 1u64, 2u64), "LEAVE", poster_red(),
-        poster_cream(), true)
-    if leave {
-        ui.confirm_leave = false
-        return DisconnectMatch
-    }
-    if stay || ui.ctx.input.key_escape {
-        ui.confirm_leave = false
-        ui.focus = 0u64
-    }
-    LobbyIdle
-}
-
-fn poster_slider(mut ui: LobbyOverlay, mut p: PosterLayout, i: u64, label: String, value: u8) ->
-    u8 {
-    let row = poster_row(mut p, p.cell + 2.0f32 * p.gap)
-    let (rest, number) = poster_split_right(p, row, 4.0f32)
-    let name = ui_im.rect(rest.x, rest.y, 6.0f32 * p.cell, rest.h)
-    let track = ui_im.rect(rest.x + name.w + p.gap, rest.y, rest.w - name.w - p.gap, rest.h)
-    poster_label(mut ui, name, label, p.scale, poster_ink())
-    poster_probe(mut ui, label, track)
-    if ui.ctx.input.pointer_pressed && ui_im.rect_contains(track, ui.ctx.input.pointer) {
-        ui.dragging_volume = Some(i)
-    }
-    let selected = if ui.dragging_volume == Some(i) && (ui.ctx.input.pointer_down ||
-        ui.ctx.input.pointer_pressed) {
-        let fraction = std.float.clamp_f32((ui.ctx.input.pointer.x - track.x) / track.w, 0.0f32,
-            1.0f32)
-        match (float.to_int(float.round(fraction * 100.0f32)) : Result[u8, FloatError]) {
-            Ok(level) => level,
-            Error(_) => value,
-        }
-    } else {
-        value
-    }
-    let bar = float.floor(p.cell * 0.5f32)
-    ui_im.draw.progress_bar(mut ui.ctx, ui_im.rect(track.x, float.floor(track.y + (track.h - bar) *
-        0.5f32), track.w, bar), bridge_percent(selected), poster_rule(), poster_blue())
-    list.clear(mut ui.text)
-    poster_number(mut ui.text, int.widen(selected))
-    poster_append(mut ui.text, "%")
-    poster_text(mut ui, number, p.scale, poster_ink(), false, false)
-    selected
-}
-
-/// One desktop setting slider: its valid range, its steps per unit and the decimals shown.
-type PosterSetting: cross {
-    low: f32,
-    high: f32,
-    per_unit: f32,
-    decimals: u64,
-}
-
-fn poster_setting(i: u64) -> PosterSetting noalloc {
-    match i {
-        0u64 => PosterSetting(low: 0.01f32, high: 1.0f32, per_unit: 1000.0f32, decimals: 3u64),
-        1u64 => PosterSetting(low: 0.25f32, high: 2.0f32, per_unit: 20.0f32, decimals: 2u64),
-        _ => PosterSetting(low: 60.0f32, high: 110.0f32, per_unit: 1.0f32, decimals: 0u64),
-    }
-}
-
-/// Maps a track position to a stepped value inside the setting's range. Dividing a whole step
-/// count by whole steps per unit lands exactly on the range's bounds.
-fn poster_setting_value(s: PosterSetting, fraction: f32) -> f32 noalloc {
-    let raw = s.low + std.float.clamp_f32(fraction, 0.0f32, 1.0f32) * (s.high - s.low)
-    std.float.clamp_f32(float.round(raw * s.per_unit) / s.per_unit, s.low, s.high)
-}
-
-fn poster_decimal(mut out: Bytes, value: f32, decimals: u64) {
-    let mut unit = 1u64
-    for _ in 0u64 .. decimals {
-        unit *= 10u64
-    }
-    let scaled = match (float.to_int(float.round(value * ui_im.f32_of(unit))) : Result[u64,
-        FloatError]) {
-        Ok(n) => n,
-        Error(_) => 0u64,
-    }
-    poster_number(mut out, scaled / unit)
-    if decimals == 0u64 {
-        return
-    }
-    let _ = list.push_within(mut out, b'.')
-    let mut place = unit / 10u64
-    while place > 0u64 {
-        let _ = list.push_within(mut out, b'0' + (int.narrow(scaled / place % 10u64) : u8))
-        place /= 10u64
-    }
-}
-
-/// A drag previews its value and emits it once, on release. A press and release in one poll is a
-/// click at that position.
-fn poster_setting_slider(mut ui: LobbyOverlay, mut p: PosterLayout, i: u64, label: String,
-    value: f32) -> Option[f32] {
-    let s = poster_setting(i)
-    let row = poster_row(mut p, p.cell + 2.0f32 * p.gap)
-    let (rest, number) = poster_split_right(p, row, 5.0f32)
-    let name = ui_im.rect(rest.x, rest.y, 6.0f32 * p.cell, rest.h)
-    let track = ui_im.rect(rest.x + name.w + p.gap, rest.y, rest.w - name.w - p.gap, rest.h)
-    poster_label(mut ui, name, label, p.scale, poster_ink())
-    poster_probe(mut ui, label, track)
-    let pointer = ui.ctx.input.pointer
-    if ui.ctx.input.pointer_pressed && ui_im.rect_contains(track, pointer) {
-        ui.dragging_setting = Some(i)
-    }
-    let dragging = ui.dragging_setting == Some(i)
-    let at = poster_setting_value(s, (pointer.x - track.x) / track.w)
-    let shown = if dragging {
-        at
-    } else {
-        value
-    }
-    let bar = float.floor(p.cell * 0.5f32)
-    ui_im.draw.progress_bar(mut ui.ctx, ui_im.rect(track.x, float.floor(track.y + (track.h - bar) *
-        0.5f32), track.w, bar), (shown - s.low) / (s.high - s.low), poster_rule(), poster_blue())
-    list.clear(mut ui.text)
-    poster_decimal(mut ui.text, shown, s.decimals)
-    poster_text(mut ui, number, p.scale, poster_ink(), false, false)
-    if dragging && ui.ctx.input.pointer_released && !ui.ctx.input.pointer_down {
-        ui.dragging_setting = None
-        if !float.eq(at, value) {
-            return Some(at)
-        }
-    }
-    None
-}
-
-/// Mouse and view settings. Each slider release or toggle is one edit; only SAVE stores them.
-/// Escape closes the page without leaving the screen underneath.
-fn poster_settings(mut ui: LobbyOverlay, mut p: PosterLayout, model: LobbyOverlayModel) ->
-    LobbyAction {
-    poster_title(mut ui, mut p, "SETTINGS")
-    if !ui.ctx.input.pointer_down && !ui.ctx.input.pointer_released {
-        ui.dragging_setting = None
-    }
-    let current = model.desktop_settings
-    let mut edit: Option[DesktopSettingsEdit] = None
-    if let Some(v) = poster_setting_slider(mut ui, mut p, 0u64, "SENS",
-        current.sensitivity_deg_per_count) {
-        edit = Some(SetSensitivity(v))
-    }
-    if let Some(v) = poster_setting_slider(mut ui, mut p, 1u64, "ADS", current.ads_ratio) {
-        edit = Some(SetAdsRatio(v))
-    }
-    if let Some(v) = poster_setting_slider(mut ui, mut p, 2u64, "FOV", current.hip_fov_y_deg) {
-        edit = Some(SetHipFov(v))
-    }
-    let invert = poster_button(mut ui, p, poster_row(mut p, poster_control_h(p)),
-        if current.invert_y {
-        "INVERT Y ON"
-    } else {
-        "INVERT Y OFF"
-    }, poster_toggle(current.invert_y), poster_ink(), true)
-    if invert {
-        edit = Some(SetInvertY(!current.invert_y))
-    }
-    poster_space(mut p, p.gap)
-    let row = poster_row(mut p, poster_primary_h(p))
-    let save = poster_button(mut ui, p, poster_column(p, row, 0u64, 2u64), "SAVE", poster_red(),
-        poster_cream(), true)
-    let back = poster_button(mut ui, p, poster_column(p, row, 1u64, 2u64), "BACK", poster_rule(),
-        poster_ink(), true)
-    if model.desktop_settings_notice != "" {
-        poster_name(mut ui, poster_row(mut p, p.cell), model.desktop_settings_notice, p.scale,
-            poster_ink())
-    }
-    if float.gt(p.top - p.gap, p.floor) {
-        ui.clipped += 1u64
-    }
-    if back || ui.ctx.input.key_escape {
-        ui.settings_open = false
-        ui.dragging_setting = None
-        ui.focus = 0u64
-        return LobbyIdle
-    }
-    if let Some(e) = edit {
-        return EditDesktopSettings(e)
-    }
-    if save {
-        return SaveDesktopSettings
-    }
-    LobbyIdle
-}
-
-fn poster_open_settings(mut ui: LobbyOverlay) -> LobbyAction {
-    ui.settings_open = true
-    ui.dragging_setting = None
-    ui.focus = 0u64
-    LobbyIdle
-}
-
-fn poster_pause(mut ui: LobbyOverlay, mut p: PosterLayout, volumes: MixerVolumes) -> LobbyAction {
-    poster_title(mut ui, mut p, "LIVE MATCH")
-    if ui.confirm_leave {
-        return poster_confirm_leave(mut ui, mut p)
-    }
-    poster_label(mut ui, poster_row(mut p, p.cell), "THE MATCH KEEPS RUNNING", p.scale,
-        poster_ink())
-    if !ui.ctx.input.pointer_down {
-        ui.dragging_volume = None
-    }
-    let master = poster_slider(mut ui, mut p, 0u64, "MASTER", volumes.master)
-    let sfx = poster_slider(mut ui, mut p, 1u64, "SFX", volumes.sfx)
-    let music = poster_slider(mut ui, mut p, 2u64, "MUSIC", volumes.music)
-    let voice = poster_slider(mut ui, mut p, 3u64, "VOICE", volumes.voice)
-    poster_space(mut p, p.gap)
-    let row = poster_row(mut p, poster_primary_h(p))
-    if poster_button(mut ui, p, poster_column(p, row, 0u64, 2u64), "RESUME", poster_red(),
-        poster_cream(), true) || ui.ctx.input.key_escape || poster_enter(ui) {
-        return ResumeMatch
-    }
-    if poster_button(mut ui, p, poster_column(p, row, 1u64, 2u64), "REDEPLOY", poster_blue(),
-        poster_cream(), true) {
-        return RedeployMatch
-    }
-    let lower = poster_row(mut p, poster_control_h(p))
-    if poster_button(mut ui, p, poster_column(p, lower, 0u64, 2u64), "SETTINGS", poster_rule(),
-        poster_ink(), true) {
-        return poster_open_settings(mut ui)
-    }
-    if poster_button(mut ui, p, poster_column(p, lower, 1u64, 2u64), "LEAVE MATCH", poster_rule(),
-        poster_ink(), true) {
-        ui.confirm_leave = true
-        ui.focus = 0u64
-        return LobbyIdle
-    }
-    if master != volumes.master || sfx != volumes.sfx || music != volumes.music || voice !=
-        volumes.voice {
-        return SetMixerVolumes(MixerVolumes(master: master, sfx: sfx, music: music, voice: voice))
-    }
-    LobbyIdle
-}
-
-fn poster_notice(mut ui: LobbyOverlay, p: PosterLayout, notice: String) {
-    let chars = string.as_bytes(notice)
-    let Ok(limit) = (float.to_int(float.floor(p.width / p.cell)) : Result[u64, FloatError]) else {
-        return
-    }
-    let mut start = 0u64
-    for line in 0u64 .. 2u64 {
-        if start >= list.len(chars) || limit == 0u64 {
-            break
-        }
-        let mut end = order.min(start + limit, list.len(chars))
-        if end < list.len(chars) {
-            let mut split = end
-            while split > start && chars[split] != b' ' {
-                split -= 1u64
-            }
-            if split > start {
-                end = split
-            }
-        }
-        list.clear(mut ui.text)
-        for i in start .. end {
-            let _ = list.push_within(mut ui.text, chars[i])
-        }
-        poster_text(mut ui, ui_im.rect(p.left, p.floor + p.gap + ui_im.f32_of(line) * (p.cell +
-            p.gap), p.width, p.cell), p.scale, poster_ink(), true, false)
-        start = end
-        if start < list.len(chars) && chars[start] == b' ' {
-            start += 1u64
-        }
-    }
-}
-
-fn poster_screen_key(screen: LobbyScreen) -> u8 noalloc {
+// ---------------------------------------------------------------------------------------------
+// Frame
+// ---------------------------------------------------------------------------------------------
+fn menu_screen_key(screen: LobbyScreen) -> u8 noalloc {
     match screen {
         Lobby(QuickPlay) => 1u8,
         Lobby(Servers) => 2u8,
@@ -1326,8 +2001,8 @@ fn poster_screen_key(screen: LobbyScreen) -> u8 noalloc {
 
 /// Starts a frame's control numbering. A new screen drops focus, an armed press and any open
 /// confirmation; switching between lobby tabs keeps the focused tab.
-fn poster_begin(mut ui: LobbyOverlay, screen: LobbyScreen) {
-    let key = poster_screen_key(screen)
+fn menu_begin(mut ui: LobbyOverlay, screen: LobbyScreen) {
+    let key = menu_screen_key(screen)
     if key != ui.screen_key {
         if !(key <= 3u8 && ui.screen_key != 0u8 && ui.screen_key <= 3u8) {
             ui.focus = 0u64
@@ -1374,7 +2049,7 @@ fn poster_begin(mut ui: LobbyOverlay, screen: LobbyScreen) {
     ui.probe_hit = None
 }
 
-fn poster_end(mut ui: LobbyOverlay) {
+fn menu_end(mut ui: LobbyOverlay) {
     ui.control_count = ui.next_id
     if ui.focus > ui.control_count {
         ui.focus = 0u64
@@ -1384,65 +2059,32 @@ fn poster_end(mut ui: LobbyOverlay) {
     }
 }
 
-fn poster_screen(mut ui: LobbyOverlay, mut p: PosterLayout, mut screen: LobbyScreen,
-    model: LobbyOverlayModel, keys: LobbyTabKeys) -> LobbyAction {
-    match screen {
-        Lobby(tab) => {
-            let picked = poster_tabs(mut ui, mut p, tab, keys)
-            let body = match tab {
-                QuickPlay => poster_quick_play(mut ui, mut p, model),
-                Servers => poster_servers(mut ui, mut p, model),
-                Squad => poster_squad(mut ui, mut p, model),
-            }
-            if let OpenTab(_) = picked {
-                picked
-            } else {
-                body
-            }
-        },
-        Waking(elapsed, status) => poster_waking(mut ui, mut p, elapsed, status),
-        DeploySelect(mut choice) => poster_deploy(mut ui, mut p, mut choice, model, keys),
-        Playing => if ui.ctx.input.key_escape {
-            PauseMatch
-        } else {
-            LobbyIdle
-        },
-        Pause(volumes) => poster_pause(mut ui, mut p, volumes),
-    }
-}
-
-fn poster_frame(mut ui: LobbyOverlay, mut screen: LobbyScreen, model: LobbyOverlayModel,
+fn menu_frame(mut ui: LobbyOverlay, mut screen: LobbyScreen, model: LobbyOverlayModel,
     input: ui_im.InputState, keys: LobbyTabKeys, width: f32, height: f32) -> LobbyAction {
     ui_im.begin_frame(mut ui.ctx, width, height, input)
-    poster_begin(mut ui, screen)
-    let mut p = poster_layout(width, height)
-    if !lobby_pointer_locked(screen) {
-        ui_im.draw.rect_filled(mut ui.ctx, ui_im.rect(0.0f32, 0.0f32, p.panel, height),
-            poster_cream())
-    }
+    menu_begin(mut ui, screen)
+    ui.u = client_hud.ui_unit(width, height, ui.ui_scale)
     let settings_host = match screen {
         Lobby(_) => true,
         Pause(_) => true,
         _ => false,
     }
     let action = if ui.settings_open && settings_host {
-        poster_settings(mut ui, mut p, model)
+        menu_settings(mut ui, model, model.volumes, width, height)
     } else {
-        poster_screen(mut ui, mut p, mut screen, model, keys)
-    }
-    if !lobby_pointer_locked(screen) {
-        poster_notice(mut ui, p, model.notice)
-        let audio = ui_im.rect(p.left, p.floor + p.gap + 2.0f32 * (p.cell + p.gap), p.width, p.cell)
-        if model.audio_notice != "" {
-            poster_name(mut ui, audio, model.audio_notice, p.scale, poster_ink())
-        } else if model.audio_underruns > 0u64 {
-            list.clear(mut ui.text)
-            poster_append(mut ui.text, "UNDERRUN FRAMES ")
-            poster_number(mut ui.text, model.audio_underruns)
-            poster_text(mut ui, audio, p.scale, poster_ink(), true, false)
+        match screen {
+            Lobby(tab) => menu_lobby(mut ui, tab, model, keys, width, height),
+            Waking(elapsed, status) => menu_waking(mut ui, elapsed, status, model, width, height),
+            DeploySelect(mut choice) => menu_deploy(mut ui, mut choice, model, keys, width, height),
+            Playing => if ui.ctx.input.key_escape {
+                PauseMatch
+            } else {
+                LobbyIdle
+            },
+            Pause(_) => menu_pause(mut ui, model, width, height),
         }
     }
-    poster_end(mut ui)
+    menu_end(mut ui)
     ui_im.end_frame(mut ui.ctx)
     action
 }
@@ -1451,7 +2093,7 @@ fn poster_frame(mut ui: LobbyOverlay, mut screen: LobbyScreen, model: LobbyOverl
 pub fn render_overlay(mut ui: LobbyOverlay, mut screen: LobbyScreen, model: LobbyOverlayModel,
     input: ui_im.InputState, keys: LobbyTabKeys, width: f32, height: f32) -> LobbyAction {
     match (bound bytes 0 {
-        poster_frame(mut ui, mut screen, model, input, keys, width, height)
+        menu_frame(mut ui, mut screen, model, input, keys, width, height)
     }) {
         Ok(action) => action,
         Error(_) => LobbyIdle,

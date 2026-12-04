@@ -1,23 +1,12 @@
-// Top-left tactical minimap: north-up vector silhouette of `SWISS WORKS` (`A3`) and the
-// `RIVET FIELD` canal crossing, rendered via `ui_im.hud.minimap_frame` (`texture: None`,
-// preallocated vector `List[MinimapShape]` + `List[MinimapMarker]` for `bound bytes 0`).
-pub fn minimap_rect(vw: f32, vh: f32) -> ui_im.Rect noalloc {
-    let u = ui_unit(vh)
-    let _ = vw
-    // Wide enough for the map name at body type size.
-    let s = std.float.max_f32(snap(248.0f32 * u), 8.0f32 * text_scale(vh) * 11.0f32 + 12.0f32)
-    ui_im.rect(snap(24.0f32 * u), snap(24.0f32 * u), s, s + minimap_title_height(vh))
-}
-
-fn minimap_title_height(vh: f32) -> f32 noalloc {
-    std.float.max_f32(8.0f32 * text_scale(vh) + 6.0f32, snap(24.0f32 * ui_unit(vh)))
-}
-
-// Map well inside the frame (below the title band; matches `ui_im.hud.minimap_frame`'s 2 px inset).
-pub fn minimap_well(vw: f32, vh: f32) -> ui_im.Rect noalloc {
-    let f = minimap_rect(vw, vh)
-    let band = minimap_title_height(vh)
-    ui_im.layout.inset_rect(ui_im.rect(f.x, f.y + band, f.w, f.h - band), 2.0f32)
+// Top-left tactical minimap: north-up vector silhouette of `SWISS WORKS` and the `RIVET FIELD`
+// canal crossing on a paper ground, rendered via `ui_im.hud.minimap_frame` (`texture: None`,
+// preallocated vector `List[MinimapShape]` + `List[MinimapMarker]` for `bound bytes 0`). The block
+// rect comes from `hud_layout`, which keeps it whole inside the viewport at every size and scale.
+// Map well inside the block: below the title band, inside `minimap_frame`'s 2 px inset.
+pub fn minimap_well(l: HudLayout) -> ui_im.Rect noalloc {
+    let f = l.minimap
+    ui_im.layout.inset_rect(ui_im.rect(f.x, f.y + l.minimap_band, f.w, f.h - l.minimap_band),
+        2.0f32)
 }
 
 fn map_extent_x_m() -> f32 noalloc {
@@ -41,82 +30,45 @@ fn vox_m(v: i32) -> f32 noalloc {
     f * conquest_map.VOXEL_SIZE_M
 }
 
+// Map grid cell 0..7 of a world coordinate along an axis of `extent` metres.
+fn grid_cell(v: f32, extent: f32) -> u8 noalloc {
+    let c = round_u64(float.floor(clamp01(v / extent) * 7.999f32))
+    int.truncate(if c > 7u64 {
+        7u64
+    } else {
+        c
+    })
+}
+
 fn draw_minimap(
     mut ctx: ui_im.UiContext,
     mut t: Bytes,
     mut shapes: List[ui_im.hud.MinimapShape],
     mut markers: List[ui_im.hud.MinimapMarker],
+    face: Typeface,
+    pal: TeamPalette,
+    l: HudLayout,
     vm: client_core.HudViewModel,
     map: conquest_map.ConquestMapLayout,
-    vw: f32,
-    vh: f32,
 ) {
-    let u = ui_unit(vh)
-    let frame = minimap_rect(vw, vh)
-    let band = minimap_title_height(vh)
-    let map_box = ui_im.rect(frame.x, frame.y + band, frame.w, frame.h - band)
-    let well = minimap_well(vw, vh)
-    // Title band above the minimap frame.
-    ui_im.draw.rect_filled(mut ctx, ui_im.rect(frame.x, frame.y, frame.w, band), col_ink())
-    let ts = text_scale(vh)
-    let title_w = label(mut ctx, mut t, "SWISS WORKS", frame.x + 4.0f32, frame.y + (band - 8.0f32 *
-        ts) * 0.5f32, ts, col_concrete())
-    // The sector chip only where it fits beside the map name.
-    let a3_w = 8.0f32 * ts * 2.0f32 + 6.0f32
-    if float.le(4.0f32 + title_w + 4.0f32 + a3_w + 2.0f32, frame.w) {
-        let a3 = ui_im.rect(frame.x + frame.w - a3_w - 2.0f32, frame.y + 2.0f32, a3_w, band -
-            4.0f32)
-        ui_im.draw.rect_filled(mut ctx, a3, col_ochre())
-        label_c(mut ctx, mut t, "A3", a3.x + a3.w * 0.5f32, a3.y + (a3.h - 8.0f32 * ts) * 0.5f32,
-            ts, col_ink())
+    let u = l.u
+    let frame = l.minimap
+    if float.le(frame.w, 0.0f32) {
+        return
     }
-    // Build vector terrain shapes into preallocated scratch (`bound bytes 0`).
+    let band = l.minimap_band
+    let map_box = ui_im.rect(frame.x, frame.y + band, frame.w, frame.h - band)
+    let well = minimap_well(l)
     let ext_x = map_extent_x_m()
     let ext_z = map_extent_z_m()
-    let river_z0 = vox_m(conquest_map.RIVER_Z_MIN)
-    let river_z1 = vox_m(conquest_map.RIVER_Z_MAX)
-    list.clear(mut shapes)
-    // Sunlit concrete ground + team HQ faction bands.
-    let _ = list.push_within(mut shapes, MinimapRect(min: math3d.Vec2(x: 0.0f32, y: 0.0f32),
-        max: math3d.Vec2(x: ext_x, y: ext_z), color: col_concrete()))
-    let _ = list.push_within(mut shapes, MinimapRect(min: math3d.Vec2(x: 0.0f32, y: 0.0f32),
-        max: math3d.Vec2(x: ext_x, y: 2.0f32), color: col_cobalt()))
-    let _ = list.push_within(mut shapes, MinimapRect(min: math3d.Vec2(x: 0.0f32, y: ext_z - 2.0f32),
-        max: math3d.Vec2(x: ext_x, y: ext_z), color: col_red()))
-    // Canal band (RIVET FIELD), cobalt water.
-    let _ = list.push_within(mut shapes, MinimapRect(min: math3d.Vec2(x: 0.0f32, y: river_z0),
-        max: math3d.Vec2(x: ext_x, y: river_z1), color: ui_im.color_with_alpha(col_cobalt(),
-        200u8)))
-    // Signal-red RIVET FIELD truss bridge and terracotta footbridge spanning the canal.
-    let rb0 = vox_m(map.road_bridge_x0)
-    let rb1 = vox_m(map.road_bridge_x1)
-    let rb_max = if float.gt(rb1 - rb0, 2.0f32) {
-        rb1
-    } else {
-        rb0 + 2.0f32
-    }
-    let _ = list.push_within(mut shapes, MinimapRect(min: math3d.Vec2(x: rb0, y: river_z0 - 1.5f32),
-        max: math3d.Vec2(x: rb_max, y: river_z1 + 1.5f32), color: col_red()))
-    let fb0 = vox_m(map.footbridge_x0)
-    let fb1 = vox_m(map.footbridge_x1)
-    let fb_max = if float.gt(fb1 - fb0, 1.5f32) {
-        fb1
-    } else {
-        fb0 + 1.5f32
-    }
-    let _ = list.push_within(mut shapes, MinimapRect(min: math3d.Vec2(x: fb0, y: river_z0 -
-        0.75f32), max: math3d.Vec2(x: fb_max, y: river_z1 + 0.75f32), color: col_terracotta()))
-    // Watchtower block (ink).
-    let wt_x = vox_m(map.watchtower_x0)
-    let wt_z = vox_m(map.watchtower_z0)
-    let _ = list.push_within(mut shapes, MinimapRect(min: math3d.Vec2(x: wt_x, y: wt_z),
-        max: math3d.Vec2(x: wt_x + 3.5f32, y: wt_z + 3.5f32), color: col_ink()))
-    // Build markers into preallocated scratch (`bound bytes 0`).
-    list.clear(mut markers)
-    let ms = snap(5.0f32 * u) + 1.0f32
+    // Own position and heading (map centre until the first snapshot names us).
+    let ms = px(5.0f32 * u) + 1.0f32
     let mut self_x: f32 = ext_x * 0.5f32
     let mut self_z: f32 = ext_z * 0.5f32
     let mut self_yaw: u16 = 0u16
+    let mut have_self = false
+    list.clear(mut markers)
+    let other = client_core.other_team(vm.local_team)
     let mc: u64 = int.widen(vm.minimap_count)
     for i in 0u64 .. client_core.MINIMAP_MAX_MARKERS {
         if i >= mc {
@@ -127,19 +79,75 @@ fn draw_minimap(
             self_x = m.x
             self_z = m.z
             self_yaw = m.yaw_q16
+            have_self = true
         } else if m.kind == client_core.MINIMAP_ENTITY {
             let col = if m.team == game_rules.TEAM_NONE_U8 {
                 col_ink()
             } else if m.team == vm.local_team {
-                col_cobalt()
+                team_base(pal, vm.local_team)
             } else {
-                col_red()
+                team_base(pal, other)
             }
             let _ = list.push_within(mut markers,
                 ui_im.hud.MinimapMarker(pos: math3d.Vec2(x: m.x, y: m.z), color: col, size: ms))
         }
     }
-    // Contacts: squadmates (green), spotted enemies (red with ink keyline), vehicles (terracotta).
+    // Title band: map name left, live grid reference right.
+    let title = ui_im.rect(frame.x, frame.y, frame.w, band)
+    ui_im.draw.rect_filled(mut ctx, title, col_ink())
+    let cap = ts_caption(u)
+    let pad = sp(u, 8.0f32)
+    let name_w = draw_str(mut ctx, face, cap, "SWISS WORKS", title.x + pad,
+        baseline_in(title.y, band, cap), ALIGN_LEFT, col_paper())
+    if have_self {
+        list.clear(mut t)
+        list.push(mut t, b'A' + grid_cell(self_x, ext_x))
+        list.push(mut t, b'1' + grid_cell(self_z, ext_z))
+        if float.le(pad * 3.0f32 + name_w + text_width(face, cap, t), title.w) {
+            let _ = draw_text(mut ctx, face, cap, t, title.x + title.w - pad,
+                baseline_in(title.y, band, cap), ALIGN_RIGHT, col_paper_muted())
+        }
+    }
+    // Vector terrain into preallocated scratch (`bound bytes 0`).
+    let river_z0 = vox_m(conquest_map.RIVER_Z_MIN)
+    let river_z1 = vox_m(conquest_map.RIVER_Z_MAX)
+    list.clear(mut shapes)
+    let _ = list.push_within(mut shapes, MinimapRect(min: math3d.Vec2(x: 0.0f32, y: 0.0f32),
+        max: math3d.Vec2(x: ext_x, y: ext_z), color: col_paper()))
+    // Team HQ bands: Team A deploys from the north edge, Team B from the south.
+    let _ = list.push_within(mut shapes, MinimapRect(min: math3d.Vec2(x: 0.0f32, y: 0.0f32),
+        max: math3d.Vec2(x: ext_x, y: 2.0f32), color: team_base(pal, game_rules.TEAM_A_U8)))
+    let _ = list.push_within(mut shapes, MinimapRect(min: math3d.Vec2(x: 0.0f32, y: ext_z - 2.0f32),
+        max: math3d.Vec2(x: ext_x, y: ext_z), color: team_base(pal, game_rules.TEAM_B_U8)))
+    // Canal band (RIVET FIELD).
+    let _ = list.push_within(mut shapes, MinimapRect(min: math3d.Vec2(x: 0.0f32, y: river_z0),
+        max: math3d.Vec2(x: ext_x, y: river_z1),
+        color: ui_im.color_with_alpha(col_swiss_blue(), 110u8)))
+    // Truss bridge, footbridge and watchtower: ink structures.
+    let rb0 = vox_m(map.road_bridge_x0)
+    let rb1 = vox_m(map.road_bridge_x1)
+    let rb_max = if float.gt(rb1 - rb0, 2.0f32) {
+        rb1
+    } else {
+        rb0 + 2.0f32
+    }
+    let _ = list.push_within(mut shapes, MinimapRect(min: math3d.Vec2(x: rb0, y: river_z0 - 1.5f32),
+        max: math3d.Vec2(x: rb_max, y: river_z1 + 1.5f32), color: col_ink()))
+    let fb0 = vox_m(map.footbridge_x0)
+    let fb1 = vox_m(map.footbridge_x1)
+    let fb_max = if float.gt(fb1 - fb0, 1.5f32) {
+        fb1
+    } else {
+        fb0 + 1.5f32
+    }
+    let _ = list.push_within(mut shapes, MinimapRect(min: math3d.Vec2(x: fb0, y: river_z0 -
+        0.75f32), max: math3d.Vec2(x: fb_max, y: river_z1 + 0.75f32), color: col_ink_muted()))
+    let wt_x = vox_m(map.watchtower_x0)
+    let wt_z = vox_m(map.watchtower_z0)
+    let _ = list.push_within(mut shapes, MinimapRect(min: math3d.Vec2(x: wt_x, y: wt_z),
+        max: math3d.Vec2(x: wt_x + 3.5f32, y: wt_z + 3.5f32), color: col_ink()))
+    // Contacts: squadmates green, spotted enemies in the enemy colour with an ink keyline,
+    // vehicles paper with an ink keyline.
     let cc: u64 = int.widen(vm.contact_count)
     for i in 0u64 .. client_core.MAP_CONTACTS {
         if i >= cc {
@@ -149,15 +157,17 @@ fn draw_minimap(
         let pos = math3d.Vec2(x: ct.x, y: ct.z)
         if ct.kind == client_core.CONTACT_VEHICLE {
             let _ = list.push_within(mut markers,
-                ui_im.hud.MinimapMarker(pos: pos, color: col_terracotta(), size: ms * 1.8f32))
+                ui_im.hud.MinimapMarker(pos: pos, color: col_ink(), size: ms * 1.8f32 + 2.0f32))
+            let _ = list.push_within(mut markers,
+                ui_im.hud.MinimapMarker(pos: pos, color: col_paper(), size: ms * 1.8f32))
         } else if ct.kind == client_core.CONTACT_ENEMY {
             let _ = list.push_within(mut markers,
                 ui_im.hud.MinimapMarker(pos: pos, color: col_ink(), size: ms * 1.2f32 + 2.0f32))
             let _ = list.push_within(mut markers,
-                ui_im.hud.MinimapMarker(pos: pos, color: col_red(), size: ms * 1.2f32))
+                ui_im.hud.MinimapMarker(pos: pos, color: team_base(pal, other), size: ms * 1.2f32))
         } else {
             let _ = list.push_within(mut markers,
-                ui_im.hud.MinimapMarker(pos: pos, color: col_green(), size: ms * 1.2f32))
+                ui_im.hud.MinimapMarker(pos: pos, color: col_enamel_green(), size: ms * 1.2f32))
         }
     }
     let yq: f32 = float.from_int(self_yaw)
@@ -173,24 +183,24 @@ fn draw_minimap(
         math3d.Vec2(x: ext_x, y: ext_z),
         markers,
     )
-    // Lettered flag badges clipped inside the minimap well.
+    // Lettered flag chips clipped inside the well.
     let _ = ui_im.layout.push_clip(mut ctx, well)
-    let fs = std.float.max_f32(snap(14.0f32 * u) + 4.0f32, 8.0f32 * ts + 4.0f32)
+    let fs = px(16.0f32 * u) + 2.0f32
     for i in 0u64 .. client_core.HUD_FLAG_COUNT {
         let f = vm.flags[i]
         let p = minimap_point(well, f.pos_x, f.pos_z)
-        let fr = ui_im.rect(snap(p.x - fs * 0.5f32), snap(p.y - fs * 0.5f32), fs, fs)
-        ui_im.draw.rect_filled(mut ctx, ui_im.layout.inset_rect(fr, -1.0f32), col_ink())
-        ui_im.draw.rect_filled(mut ctx, fr, team_color(f.owner_team))
-        list.clear(mut t)
-        list.push(mut t, flag_letter(f.id))
-        draw_t(mut ctx, t, fr.x + (fs - 8.0f32 * ts) * 0.5f32, fr.y + (fs - 8.0f32 * ts) * 0.5f32,
-            ts, if f.owner_team == game_rules.TEAM_NONE_U8 {
-            col_ink()
+        let fr = ui_im.rect(px(p.x - fs * 0.5f32), px(p.y - fs * 0.5f32), fs, fs)
+        letter_into(mut t, flag_letter(f.id))
+        if f.owner_team == game_rules.TEAM_NONE_U8 {
+            ui_im.draw.rect_filled(mut ctx, fr, col_paper())
+            draw_frame(mut ctx, fr, rule_px(u), col_ink())
+            let _ = draw_text(mut ctx, face, cap, t, fr.x + fs * 0.5f32, baseline_in(fr.y, fs, cap),
+                ALIGN_CENTER, col_ink())
         } else {
-            col_concrete()
-        })
+            ui_im.draw.rect_filled(mut ctx, fr, team_plate(pal, f.owner_team))
+            let _ = draw_text(mut ctx, face, cap, t, fr.x + fs * 0.5f32, baseline_in(fr.y, fs, cap),
+                ALIGN_CENTER, team_on(pal, f.owner_team))
+        }
     }
     ui_im.layout.pop_clip(mut ctx)
-    ui_im.draw.rect_stroke(mut ctx, frame, 2.0f32, col_concrete())
 }

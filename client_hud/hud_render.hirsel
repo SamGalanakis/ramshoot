@@ -1,87 +1,41 @@
-// Ramshoot Industrial Works `POSTER` HUD (lane 14003b).
+// Ramshoot match HUD in the Swiss-industrial design system (`ui_kit.hirsel`, lane 14045).
 // Pure Hirsel over `hirsel.ai/ui_im`: consumes `client_core.HudViewModel` +
-// `conquest_map.ConquestMapLayout` + viewport size and emits one packed `ui_im` draw list
-// (24 B vertices, u32 indices, 32 B scissored commands) for the 14004b Vulkan / Metal UI pass.
-// After `new_hud_renderer` every frame (HUD + minimap + killfeed + open 254p scoreboard) runs
-// inside `bound bytes 0`: all text goes through one preallocated `Bytes` scratch line.
+// `conquest_map.ConquestMapLayout` + viewport size and emits one packed `ui_im` draw list for the
+// Vulkan / Metal UI pass. After `new_hud_renderer` every frame (HUD + minimap + killfeed + open
+// 254p scoreboard) runs inside `bound bytes 0`: numbers go through one preallocated scratch line.
 //
-// Flat Swiss poster grammar: ink (`#1C1F24`) slabs on the scene, warm concrete (`#E6DDD0`) type,
-// Cobalt = Team A / friendly, Signal Red = Team B / danger, Enamel Green = medic / revive / squad,
-// Safety Ochre = capture / headshot / hazard, Terracotta = explosives / secondary. No gradients.
-// ---------------------------------------------------------------------------------------------
-// Palette (packed RGBA8, R in the low byte, as `ui_im.color_rgba`)
-// ---------------------------------------------------------------------------------------------
-pub fn col_concrete() -> ui_im.Color noalloc {
-    ui_im.color_rgba(230u8, 221u8, 208u8, 255u8)
-}
-
-pub fn col_ink() -> ui_im.Color noalloc {
-    ui_im.color_rgba(28u8, 31u8, 36u8, 255u8)
-}
-
-pub fn col_red() -> ui_im.Color noalloc {
-    ui_im.color_rgba(200u8, 62u8, 43u8, 255u8)
-}
-
-pub fn col_cobalt() -> ui_im.Color noalloc {
-    ui_im.color_rgba(44u8, 90u8, 160u8, 255u8)
-}
-
-pub fn col_green() -> ui_im.Color noalloc {
-    ui_im.color_rgba(47u8, 111u8, 94u8, 255u8)
-}
-
-pub fn col_ochre() -> ui_im.Color noalloc {
-    ui_im.color_rgba(227u8, 168u8, 43u8, 255u8)
-}
-
-pub fn col_terracotta() -> ui_im.Color noalloc {
-    ui_im.color_rgba(201u8, 91u8, 60u8, 255u8)
-}
-
-// Semi-opaque ink slab (same RGB, poster backing plate over the 3D scene).
-pub fn col_slab() -> ui_im.Color noalloc {
-    ui_im.color_with_alpha(col_ink(), 224u8)
-}
-
-pub fn team_color(team: u8) -> ui_im.Color noalloc {
-    if team == game_rules.TEAM_A_U8 {
-        col_cobalt()
-    } else if team == game_rules.TEAM_B_U8 {
-        col_red()
-    } else {
-        col_concrete()
-    }
-}
-
-pub fn class_color(class_id: u8) -> ui_im.Color noalloc {
-    if class_id == game_rules.CLASS_MEDIC {
-        col_green()
-    } else if class_id == game_rules.CLASS_ENGINEER {
-        col_ochre()
-    } else if class_id == game_rules.CLASS_RECON {
-        col_cobalt()
-    } else {
-        col_terracotta()
-    }
-}
-
-// `ui_im.Theme` mapped onto the palette so ui_im's own builders (crosshair) stay on-palette.
-pub fn industrial_theme() -> ui_im.Theme noalloc {
-    ui_im.Theme(bg: col_slab(), panel_bg: col_slab(), panel_border: col_concrete(),
-        widget_bg: col_ink(), widget_hover: col_cobalt(), widget_active: col_cobalt(),
-        accent: col_ochre(), text_primary: col_concrete(),
-        text_muted: ui_im.color_with_alpha(col_concrete(), 160u8), danger: col_red(),
-        success: col_green(), padding: 8.0f32, spacing: 6.0f32, border_width: 2.0f32)
-}
-
+// Ink plates over the scene, paper type, team colour only where it carries meaning, Inter SDF text
+// with tabular figures. Every panel is sized from measured text (`hud_layout`), and the laws read
+// the same `HudLayout` the frame was drawn from.
 // ---------------------------------------------------------------------------------------------
 // Renderer
 // ---------------------------------------------------------------------------------------------
-// Worst-case frame (open 254p scoreboard at 1080p): ~14k quads. Reserved once, never grown.
+// Worst-case frame (open 254p scoreboard at 1440p): ~16k quads. Reserved once, never grown.
 pub const HUD_QUAD_CAP: u64 = 24576u64
 
 pub const HUD_CMD_CAP: u64 = 1024u64
+
+pub type HudLayout: codec {
+    u: f32,
+    margin: f32,
+    // Whole minimap block, title band included.
+    minimap: ui_im.Rect,
+    minimap_band: f32,
+    strip: ui_im.Rect,
+    strip_side_w: f32,
+    chips: ui_im.Rect,
+    chip: f32,
+    chip_gap: f32,
+    compass: ui_im.Rect,
+    contested: ui_im.Rect,
+    killfeed: ui_im.Rect,
+    killfeed_row_h: f32,
+    status: ui_im.Rect,
+    weapon: ui_im.Rect,
+    vehicle: ui_im.Rect,
+    net: ui_im.Rect,
+    scoreboard: ui_im.Rect,
+}
 
 pub type HudRenderer {
     ctx: ui_im.UiContext,
@@ -91,12 +45,33 @@ pub type HudRenderer {
     input: ui_im.InputState,
     frames: u64,
     show_telemetry: bool,
+    face: Typeface,
+    // Player UI scale (1.0 = 100 %) and team palette, from the settings screen.
+    ui_scale: f32,
+    palette: TeamPalette,
+    // Geometry of the last frame.
+    layout: HudLayout,
+}
+
+// `ui_im.Theme` on the kit palette, so ui_im's own builders (minimap frame) stay on-palette.
+pub fn kit_theme() -> ui_im.Theme noalloc {
+    ui_im.Theme(bg: col_plate(), panel_bg: col_plate(), panel_border: col_ink(),
+        widget_bg: col_ink(), widget_hover: col_ink_hover(), widget_active: col_ink(),
+        accent: col_ink(), text_primary: col_ink(), text_muted: col_paper_muted(),
+        danger: col_red_deep(), success: col_enamel_green(), padding: 8.0f32, spacing: 8.0f32,
+        border_width: 1.0f32)
 }
 
 pub fn new_hud_renderer() -> HudRenderer {
     let mut ctx = ui_im.new_context(HUD_QUAD_CAP * 4u64, HUD_QUAD_CAP * 6u64, HUD_CMD_CAP, 16u64,
         16u64)
-    ctx.theme = industrial_theme()
+    ctx.theme = kit_theme()
+    let face = new_typeface()
+    let none = ui_im.rect(0.0f32, 0.0f32, 0.0f32, 0.0f32)
+    let layout = HudLayout(u: 1.0f32, margin: 0.0f32, minimap: none, minimap_band: 0.0f32,
+        strip: none, strip_side_w: 0.0f32, chips: none, chip: 0.0f32, chip_gap: 0.0f32,
+        compass: none, contested: none, killfeed: none, killfeed_row_h: 0.0f32, status: none,
+        weapon: none, vehicle: none, net: none, scoreboard: none)
     HudRenderer(
         ctx: take ctx,
         text: list.with_capacity(128u64),
@@ -105,36 +80,11 @@ pub fn new_hud_renderer() -> HudRenderer {
         input: ui_im.empty_input(),
         frames: 0u64,
         show_telemetry: true,
+        face: take face,
+        ui_scale: 1.0f32,
+        palette: StandardTeams,
+        layout: layout,
     )
-}
-
-// Keep geometry large enough for an 8 px bitmap cell at compact window sizes.
-pub fn ui_unit(vh: f32) -> f32 noalloc {
-    std.float.max_f32(0.5f32, vh / 1080.0f32)
-}
-
-// Integer bitmap-font scale (8x8 cells stay pixel-exact): 16 px type from 600 px tall, 8 px only
-// in compact windows below that.
-pub fn text_scale(vh: f32) -> f32 noalloc {
-    if float.ge(vh, 600.0f32) {
-        2.0f32
-    } else {
-        1.0f32
-    }
-}
-
-// Display scale for the ticket counts and match clock: double the body type only at >= 1000 px,
-// where the strip has room for it beside the team labels.
-fn headline_scale(vh: f32) -> f32 noalloc {
-    if float.ge(vh, 1000.0f32) {
-        text_scale(vh) * 2.0f32
-    } else {
-        text_scale(vh)
-    }
-}
-
-fn snap(v: f32) -> f32 noalloc {
-    float.floor(v + 0.5f32)
 }
 
 fn clamp01(v: f32) -> f32 noalloc {
@@ -147,59 +97,15 @@ fn clamp01(v: f32) -> f32 noalloc {
     }
 }
 
-// --- Text over the shared scratch line --------------------------------------------------------
-fn text_width(t: Bytes, sc: f32) -> f32 noalloc {
-    let n: f32 = float.from_int(list.len(t))
-    n * 8.0f32 * sc
-}
-
-fn set_lit(mut t: Bytes, s: String) {
-    list.clear(mut t)
-    list.append(mut t, string.as_bytes(s))
-}
-
-fn draw_t(mut ctx: ui_im.UiContext, t: Bytes, x: f32, y: f32, sc: f32, c: ui_im.Color) {
-    ui_im.font.draw_bitmap_bytes(mut ctx, t, snap(x), snap(y), sc, c)
-}
-
-// Draws literal `s` left-aligned at (x, y); returns its pixel width.
-fn label(mut ctx: ui_im.UiContext, mut t: Bytes, s: String, x: f32, y: f32, sc: f32,
-    c: ui_im.Color) -> f32 {
-    set_lit(mut t, s)
-    draw_t(mut ctx, t, x, y, sc, c)
-    text_width(t, sc)
-}
-
-// Draws literal `s` right-aligned to `right`.
-fn label_r(mut ctx: ui_im.UiContext, mut t: Bytes, s: String, right: f32, y: f32, sc: f32,
-    c: ui_im.Color) {
-    set_lit(mut t, s)
-    let w = text_width(t, sc)
-    draw_t(mut ctx, t, right - w, y, sc, c)
-}
-
-// Draws literal `s` centered on `cx`.
-fn label_c(mut ctx: ui_im.UiContext, mut t: Bytes, s: String, cx: f32, y: f32, sc: f32,
-    c: ui_im.Color) {
-    set_lit(mut t, s)
-    let w = text_width(t, sc)
-    draw_t(mut ctx, t, cx - w * 0.5f32, y, sc, c)
-}
-
-fn number(mut ctx: ui_im.UiContext, mut t: Bytes, v: u64, x: f32, y: f32, sc: f32,
-    c: ui_im.Color) -> f32 {
-    list.clear(mut t)
-    ui_im.draw.fmt_u64_into(mut t, v)
-    draw_t(mut ctx, t, x, y, sc, c)
-    text_width(t, sc)
-}
-
-fn number_r(mut ctx: ui_im.UiContext, mut t: Bytes, v: u64, right: f32, y: f32, sc: f32,
-    c: ui_im.Color) {
-    list.clear(mut t)
-    ui_im.draw.fmt_u64_into(mut t, v)
-    let w = text_width(t, sc)
-    draw_t(mut ctx, t, right - w, y, sc, c)
+fn round_u64(v: f32) -> u64 noalloc {
+    if !float.gt(v, 0.0f32) {
+        return 0u64
+    }
+    let r: Result[u64, FloatError] = float.to_int(float.round(v))
+    match r {
+        Ok(n) => n,
+        Error(_) => 0u64
+    }
 }
 
 // "P" + player id (the wire carries ids, not names).
@@ -213,7 +119,987 @@ fn flag_letter(id: u8) -> u8 noalloc {
     b'A' + (id % 26u8)
 }
 
-pub fn weapon_name(weapon_id: u8) -> String {
+fn letter_into(mut t: Bytes, c: u8) {
+    list.clear(mut t)
+    list.push(mut t, c)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Layout (one source of truth for drawing and for the laws)
+// ---------------------------------------------------------------------------------------------
+pub fn hud_unit(r: HudRenderer, vw: f32, vh: f32) -> f32 noalloc {
+    ui_unit(vw, vh, r.ui_scale)
+}
+
+fn roster_team_count(vm: client_core.HudViewModel, team: u8) -> u64 noalloc {
+    let total: u64 = int.widen(vm.roster_count)
+    let mut n = 0u64
+    for i in 0u64 .. client_core.ROSTER_MAX {
+        if i >= total {
+            break
+        }
+        if vm.roster[i].team == team {
+            n += 1u64
+        }
+    }
+    n
+}
+
+fn occupied_squad_count(vm: client_core.HudViewModel) -> u64 noalloc {
+    let mut occupied = 0u64
+    for i in 0u64 .. client_core.SQUAD_SLOTS {
+        if vm.squad[i].valid {
+            occupied += 1u64
+        }
+    }
+    occupied
+}
+
+fn bar_h(u: f32) -> f32 noalloc {
+    std.float.max_f32(2.0f32, px(4.0f32 * u))
+}
+
+fn squad_card_w(face: Typeface, u: f32) -> f32 noalloc {
+    px(str_width(face, ts_small(u), "P000") + sp(u, 8.0f32) * 2.0f32 + sp(u, 4.0f32))
+}
+
+fn squad_card_h(u: f32) -> f32 noalloc {
+    px(30.0f32 * u)
+}
+
+fn status_row_h(u: f32) -> f32 noalloc {
+    px(32.0f32 * u)
+}
+
+fn class_chip_w(face: Typeface, u: f32, class_id: u8) -> f32 noalloc {
+    px(str_width(face, ts_caption(u), class_name(class_id)) + sp(u, 8.0f32) * 2.0f32)
+}
+
+fn weapon_chip_h(u: f32) -> f32 noalloc {
+    px(24.0f32 * u)
+}
+
+fn frag_chip_w(face: Typeface, u: f32) -> f32 noalloc {
+    px(str_width(face, ts_caption(u), "FRAG") + sp(u, 8.0f32) * 3.0f32 + str_width(face,
+        ts_caption(u), "00"))
+}
+
+fn fire_chip_w(face: Typeface, u: f32) -> f32 noalloc {
+    px(str_width(face, ts_caption(u), "BURST") + sp(u, 8.0f32) * 2.0f32)
+}
+
+fn ammo_width(face: Typeface, u: f32) -> f32 noalloc {
+    str_width(face, ts_display(u), "000") + sp(u, 8.0f32) + str_width(face, ts_title(u), "/ 000")
+}
+
+pub fn hud_layout(face: Typeface, vm: client_core.HudViewModel, u: f32, vw: f32, vh: f32) ->
+    HudLayout noalloc {
+    let m = sp(u, 24.0f32)
+    let pad = sp(u, 12.0f32)
+    // Minimap: square well under a title band, always whole inside the viewport.
+    let band = px(24.0f32 * u)
+    let side_fit = std.float.min_f32(vw - m * 2.0f32, vh - m * 2.0f32 - band)
+    let side = px(std.float.max_f32(0.0f32, std.float.min_f32(
+        std.float.min_f32(220.0f32 * u, 0.3f32 * std.float.min_f32(vw, vh)), side_fit)))
+    let minimap = ui_im.rect(m, m, side, side + band)
+    // Conquest strip: [caption tickets | timer | tickets caption], sized from the type.
+    let cap_w = std.float.max_f32(str_width(face, ts_caption(u), "TEAM A"),
+        str_width(face, ts_caption(u), "TEAM B"))
+    let fig_w = str_width(face, ts_figure(u), "0000")
+    let side_w = px(pad * 3.0f32 + cap_w + fig_w)
+    let timer_w = px(pad * 2.0f32 + str_width(face, ts_figure(u), "00:00"))
+    let strip_w = side_w * 2.0f32 + timer_w
+    let strip = ui_im.rect(px((vw - strip_w) * 0.5f32), m, strip_w, px(48.0f32 * u))
+    // Flag chips, then the capture bar row, then the compass.
+    let chip = px(28.0f32 * u)
+    let chip_gap = sp(u, 8.0f32)
+    let chips_w = chip * 5.0f32 + chip_gap * 4.0f32
+    let chips = ui_im.rect(px((vw - chips_w) * 0.5f32), strip.y + strip.h + chip_gap, chips_w,
+        chip + sp(u, 4.0f32) + bar_h(u))
+    let compass = ui_im.rect(strip.x, chips.y + chips.h + chip_gap, strip_w, px(44.0f32 * u))
+    let contested_w = px(str_width(face, ts_caption(u), "CONTESTED") + sp(u, 8.0f32) * 2.0f32)
+    let contested = ui_im.rect(px((vw - contested_w) * 0.5f32),
+        compass.y + compass.h + sp(u, 4.0f32), contested_w, px(22.0f32 * u))
+    // Killfeed: right column; drops below the centre cluster when the window is too narrow.
+    let feed_w = px(std.float.min_f32(300.0f32 * u, vw * 0.3f32))
+    let row_h = px(26.0f32 * u)
+    let rows: f32 = float.from_int(client_core.KILLFEED_ROWS)
+    let feed_h = rows * row_h + (rows - 1.0f32) * sp(u, 4.0f32)
+    let feed_x = vw - m - feed_w
+    let feed_y = if float.lt(feed_x, strip.x + strip.w + m) {
+        contested.y + contested.h + chip_gap
+    } else {
+        m
+    }
+    let killfeed = ui_im.rect(feed_x, feed_y, feed_w, feed_h)
+    // Status (bottom-left): class chip + HP figure + bars, then the occupied squad cards.
+    let occupied = occupied_squad_count(vm)
+    let cols = if occupied < 4u64 {
+        occupied
+    } else {
+        4u64
+    }
+    let cols_f: f32 = float.from_int(cols)
+    let rows_sq: f32 = float.from_int((occupied + 3u64) / 4u64)
+    let card_w = squad_card_w(face, u)
+    let grid_w = if cols == 0u64 {
+        0.0f32
+    } else {
+        cols_f * card_w + (cols_f - 1.0f32) * sp(u, 8.0f32)
+    }
+    let vitals_w = class_chip_w(face, u, vm.class_id) + pad + str_width(face, ts_caption(u), "HP") +
+        sp(u, 8.0f32) + str_width(face, ts_figure(u), "000")
+    let status_inner = px(std.float.max_f32(std.float.max_f32(vitals_w, grid_w), 200.0f32 * u))
+    let squad_h = if occupied == 0u64 {
+        0.0f32
+    } else {
+        pad + rows_sq * squad_card_h(u) + (rows_sq - 1.0f32) * sp(u, 8.0f32)
+    }
+    let status_h = pad * 2.0f32 + status_row_h(u) + sp(u, 8.0f32) + bar_h(u) + sp(u, 4.0f32) +
+        std.float.max_f32(1.0f32, px(2.0f32 * u)) + squad_h
+    let status = ui_im.rect(m, vh - m - status_h, status_inner + pad * 2.0f32, status_h)
+    // Weapon (bottom-right): name, ammo, fire mode and grenade chips, reload bar.
+    let name_w = str_width(face, ts_caption(u), weapon_name(vm.weapon_id)) + sp(u, 16.0f32) +
+        str_width(face, ts_caption(u), "RELOADING")
+    let chips_row_w = fire_chip_w(face, u) + sp(u, 8.0f32) + frag_chip_w(face, u)
+    let weapon_inner = px(std.float.max_f32(std.float.max_f32(name_w, ammo_width(face, u)),
+        std.float.max_f32(chips_row_w, 180.0f32 * u)))
+    let weapon_h = pad * 2.0f32 + px(16.0f32 * u) + sp(u, 4.0f32) + px(40.0f32 * u) + sp(u,
+        8.0f32) + weapon_chip_h(u) + sp(u, 8.0f32) + bar_h(u)
+    let weapon_w = weapon_inner + pad * 2.0f32
+    let weapon = ui_im.rect(vw - m - weapon_w, vh - m - weapon_h, weapon_w, weapon_h)
+    let vehicle_h = if vm.vehicle.embarked {
+        pad * 2.0f32 + px(20.0f32 * u) + sp(u, 4.0f32) + bar_h(u) + sp(u, 8.0f32) + px(12.0f32 * u)
+    } else {
+        0.0f32
+    }
+    let vehicle = ui_im.rect(weapon.x, weapon.y - sp(u, 8.0f32) - vehicle_h, weapon_w, vehicle_h)
+    // Net telemetry: bottom centre, sized from its widest readout.
+    let net_w = px(str_width(face, ts_small(u),
+        "RTT 000 ms   Jitter 00.0   Loss 00.0%   Slew +0.0%   P3 00") + pad * 2.0f32 + sp(u,
+        8.0f32))
+    let net_h = px(24.0f32 * u)
+    let net = ui_im.rect(px((vw - net_w) * 0.5f32), vh - m - net_h, net_w, net_h)
+    // Scoreboard: centred table under the strip.
+    let sb_w = px(std.float.min_f32(1120.0f32 * u, vw - m * 2.0f32))
+    let sb_y = strip.y + strip.h + sp(u, 16.0f32)
+    // Tall enough for the larger team, never past the bottom margin (rows beyond it are cut and
+    // the local row is pinned at the foot).
+    let rows_a: f32 = float.from_int(roster_team_count(vm, game_rules.TEAM_A_U8))
+    let rows_b: f32 = float.from_int(roster_team_count(vm, game_rules.TEAM_B_U8))
+    let team_rows = std.float.max_f32(std.float.max_f32(rows_a, rows_b), 1.0f32)
+    let sb_pad = sp(u, 16.0f32)
+    let sb_need = px(44.0f32 * u) + sb_pad + px(36.0f32 * u) + px(28.0f32 * u) + rule_px(u) +
+        team_rows * scoreboard_row_h(u) + sb_pad
+    let scoreboard = ui_im.rect(px((vw - sb_w) * 0.5f32), sb_y, sb_w,
+        std.float.min_f32(sb_need, vh - m - sb_y))
+    HudLayout(u: u, margin: m, minimap: minimap, minimap_band: band, strip: strip,
+        strip_side_w: side_w, chips: chips, chip: chip, chip_gap: chip_gap, compass: compass,
+        contested: contested, killfeed: killfeed, killfeed_row_h: row_h, status: status,
+        weapon: weapon, vehicle: vehicle, net: net, scoreboard: scoreboard)
+}
+
+pub fn flag_chip_rect(l: HudLayout, i: u64) -> ui_im.Rect noalloc {
+    let fi: f32 = float.from_int(i)
+    ui_im.rect(l.chips.x + fi * (l.chip + l.chip_gap), l.chips.y, l.chip, l.chip)
+}
+
+pub const COMPASS_HALF_SPAN_RAD: f32 = 1.5707964f32
+
+// Signed bearing of world point (x, z) relative to the view yaw, wrapped to [-pi, pi). Yaw 0 faces
+// +X (east) and grows toward +Z (south), i.e. to the right (`game_rules.aim_sample`, x east /
+// z south as on the minimap), so a positive result lies right of the view direction.
+pub fn relative_bearing_rad(from_x: f32, from_z: f32, yaw_rad: f32, x: f32, z: f32) -> f32 noalloc {
+    let world = std.float.atan2_f32(z - from_z, x - from_x)
+    let d = world - yaw_rad
+    d - math3d.TAU * float.floor((d + math3d.PI) / math3d.TAU)
+}
+
+pub fn reticle_center(vw: f32, vh: f32) -> math3d.Vec2 noalloc {
+    math3d.Vec2(x: px(vw * 0.5f32), y: px(vh * 0.5f32))
+}
+
+// Screen-space crosshair spread: the `game_rules` effective cone projected through the current
+// FOV (`fov_deg` already blends hip -> ADS), so ADS tightens both the cone and the projection.
+pub fn reticle_spread_px(vm: client_core.HudViewModel, vh: f32) -> f32 {
+    let spread_deg = game_rules.weapon_effective_spread_deg(vm.weapon_id, vm.ads_blend,
+        vm.move_speed_mps, vm.stance)
+    let half_fov = vm.fov_deg * 0.5f32 * math3d.PI / 180.0f32
+    let spread = spread_deg * 0.5f32 * math3d.PI / 180.0f32
+    let t = std.float.tan_f32(half_fov)
+    if float.le(t, 0.0001f32) {
+        return 0.0f32
+    }
+    std.float.tan_f32(spread) / t * vh * 0.5f32
+}
+
+// ---------------------------------------------------------------------------------------------
+// Frame
+// ---------------------------------------------------------------------------------------------
+pub fn render_hud_frame(mut r: HudRenderer, vm: client_core.HudViewModel,
+    map: conquest_map.ConquestMapLayout, vw: f32, vh: f32) {
+    r.frames += 1u64
+    let u = ui_unit(vw, vh, r.ui_scale)
+    r.layout = hud_layout(r.face, vm, u, vw, vh)
+    let l = r.layout
+    let pal = r.palette
+    ui_im.begin_frame(mut r.ctx, vw, vh, r.input)
+    draw_minimap(mut r.ctx, mut r.text, mut r.minimap_shapes, mut r.minimap_markers, r.face, pal, l,
+        vm, map)
+    draw_conquest_strip(mut r.ctx, mut r.text, r.face, pal, l, vm)
+    draw_compass(mut r.ctx, mut r.text, r.face, pal, l, vm)
+    draw_killfeed(mut r.ctx, mut r.text, r.face, pal, l, vm)
+    draw_reticle(mut r.ctx, r.face, l, vm, vw, vh)
+    draw_status_panel(mut r.ctx, mut r.text, r.face, l, vm)
+    draw_weapon_panel(mut r.ctx, mut r.text, r.face, l, vm)
+    if r.show_telemetry {
+        draw_net_strip(mut r.ctx, mut r.text, r.face, l, vm)
+    }
+    if vm.scoreboard_open {
+        draw_scoreboard(mut r.ctx, mut r.text, r.face, pal, l, vm, vw, vh)
+    }
+    ui_im.end_frame(mut r.ctx)
+}
+
+// Flag chip: owned = team plate with its `on` letter; neutral = paper outline on a plate.
+fn draw_flag_chip(
+    mut ctx: ui_im.UiContext,
+    mut t: Bytes,
+    face: Typeface,
+    pal: TeamPalette,
+    cr: ui_im.Rect,
+    id: u8,
+    owner: u8,
+    contested: bool,
+    st: TextStyle,
+    u: f32,
+) {
+    let neutral = owner == game_rules.TEAM_NONE_U8
+    if neutral {
+        ui_im.draw.rect_filled(mut ctx, cr, col_plate())
+        draw_frame(mut ctx, cr, rule_px(u), col_paper())
+    } else {
+        ui_im.draw.rect_filled(mut ctx, cr, team_plate(pal, owner))
+    }
+    letter_into(mut t, flag_letter(id))
+    let _ = draw_text(mut ctx, face, st, t, cr.x + cr.w * 0.5f32, baseline_in(cr.y, cr.h, st),
+        ALIGN_CENTER, if neutral {
+        col_paper()
+    } else {
+        team_on(pal, owner)
+    })
+    if contested {
+        let ul = std.float.max_f32(2.0f32, px(2.0f32 * u))
+        ui_im.draw.rect_filled(mut ctx, ui_im.rect(cr.x, cr.y + cr.h + ul, cr.w, ul),
+            col_signal_red())
+    }
+}
+
+// --- Top conquest strip -----------------------------------------------------------------------
+fn draw_conquest_strip(
+    mut ctx: ui_im.UiContext,
+    mut t: Bytes,
+    face: Typeface,
+    pal: TeamPalette,
+    l: HudLayout,
+    vm: client_core.HudViewModel,
+) {
+    let u = l.u
+    let s = l.strip
+    let pad = sp(u, 12.0f32)
+    let bh = bar_h(u)
+    let max_t: f32 = float.from_int(game_rules.DEFAULT_TICKETS)
+    let ta: f32 = float.from_int(nonneg_u64(vm.tickets_a))
+    let tb: f32 = float.from_int(nonneg_u64(vm.tickets_b))
+    let cap = ts_caption(u)
+    let fig = ts_figure(u)
+    let text_band = s.h - bh
+    // Team A: caption left, tickets against the timer; bar drains toward the timer.
+    let a = ui_im.rect(s.x, s.y, l.strip_side_w, s.h)
+    ui_im.draw.rect_filled(mut ctx, a, col_plate())
+    let _ = draw_str(mut ctx, face, cap, "TEAM A", a.x + pad, baseline_in(a.y, text_band, cap),
+        ALIGN_LEFT, team_tint(pal, game_rules.TEAM_A_U8))
+    let _ = draw_u64(mut ctx, mut t, face, fig, nonneg_u64(vm.tickets_a), a.x + a.w - pad,
+        baseline_in(a.y, text_band, fig), ALIGN_RIGHT, col_paper())
+    let a_track = ui_im.rect(a.x, a.y + a.h - bh, a.w, bh)
+    ui_im.draw.rect_filled(mut ctx, a_track,
+        ui_im.color_with_alpha(team_base(pal, game_rules.TEAM_A_U8), 70u8))
+    let fa = px(a_track.w * clamp01(ta / max_t))
+    ui_im.draw.rect_filled(mut ctx, ui_im.rect(a_track.x + a_track.w - fa, a_track.y, fa, bh),
+        team_base(pal, game_rules.TEAM_A_U8))
+    // Timer: paper plate, ink mm:ss.
+    let c = ui_im.rect(a.x + a.w, s.y, s.w - l.strip_side_w * 2.0f32, s.h)
+    ui_im.draw.rect_filled(mut ctx, c, col_paper())
+    let secs_f = if float.gt(vm.match_clock_s, 0.0f32) {
+        vm.match_clock_s
+    } else {
+        0.0f32
+    }
+    let secs = round_u64(float.floor(secs_f))
+    let mm = (secs / 60u64) % 100u64
+    let ss = secs % 60u64
+    list.clear(mut t)
+    list.push(mut t, b'0' + int.truncate(mm / 10u64))
+    list.push(mut t, b'0' + int.truncate(mm % 10u64))
+    list.push(mut t, b':')
+    list.push(mut t, b'0' + int.truncate(ss / 10u64))
+    list.push(mut t, b'0' + int.truncate(ss % 10u64))
+    let _ = draw_text(mut ctx, face, fig, t, c.x + c.w * 0.5f32, baseline_in(c.y, c.h, fig),
+        ALIGN_CENTER, col_ink())
+    // Team B mirrored.
+    let b = ui_im.rect(c.x + c.w, s.y, l.strip_side_w, s.h)
+    ui_im.draw.rect_filled(mut ctx, b, col_plate())
+    let _ = draw_u64(mut ctx, mut t, face, fig, nonneg_u64(vm.tickets_b), b.x + pad,
+        baseline_in(b.y, text_band, fig), ALIGN_LEFT, col_paper())
+    let _ = draw_str(mut ctx, face, cap, "TEAM B", b.x + b.w - pad, baseline_in(b.y, text_band,
+        cap), ALIGN_RIGHT, team_tint(pal, game_rules.TEAM_B_U8))
+    let b_track = ui_im.rect(b.x, b.y + b.h - bh, b.w, bh)
+    ui_im.draw.rect_filled(mut ctx, b_track,
+        ui_im.color_with_alpha(team_base(pal, game_rules.TEAM_B_U8), 70u8))
+    ui_im.draw.rect_filled(mut ctx, ui_im.rect(b_track.x, b_track.y, px(b_track.w * clamp01(tb /
+        max_t)), bh), team_base(pal, game_rules.TEAM_B_U8))
+    // Five flag chips; the one being captured gets its progress bar beneath.
+    let letter = ts_body_bold(u)
+    for i in 0u64 .. client_core.HUD_FLAG_COUNT {
+        let f = vm.flags[i]
+        let cr = flag_chip_rect(l, i)
+        let capturing = vm.capture_flag == f.id
+        draw_flag_chip(mut ctx, mut t, face, pal, cr, f.id, f.owner_team, f.contested ||
+            (capturing && vm.contested), letter, u)
+        if capturing {
+            let bar = ui_im.rect(cr.x, cr.y + cr.h + sp(u, 4.0f32), cr.w, bh)
+            let fill = if vm.contested {
+                col_signal_red()
+            } else {
+                team_base(pal, vm.capture_team)
+            }
+            ui_im.draw.progress_bar(mut ctx, bar, clamp01(vm.capture_progress), col_plate(), fill)
+            if vm.contested {
+                let p = l.contested
+                ui_im.draw.rect_filled(mut ctx, p, col_red_deep())
+                let _ = draw_str(mut ctx, face, ts_caption(u), "CONTESTED", p.x + p.w * 0.5f32,
+                    baseline_in(p.y, p.h, ts_caption(u)), ALIGN_CENTER, col_paper())
+            }
+        }
+    }
+}
+
+// --- Heading compass with objective bearings -------------------------------------------------
+fn draw_compass(
+    mut ctx: ui_im.UiContext,
+    mut t: Bytes,
+    face: Typeface,
+    pal: TeamPalette,
+    l: HudLayout,
+    vm: client_core.HudViewModel,
+) {
+    // Without the local soldier's own marker there is no position or heading to measure from.
+    let mut found = false
+    let mut self_x = 0.0f32
+    let mut self_z = 0.0f32
+    let mut self_yaw = 0u16
+    for i in 0u64 .. client_core.MINIMAP_MAX_MARKERS {
+        if i >= int.widen(vm.minimap_count) {
+            break
+        }
+        if vm.minimap[i].kind == client_core.MINIMAP_SELF {
+            found = true
+            self_x = vm.minimap[i].x
+            self_z = vm.minimap[i].z
+            self_yaw = vm.minimap[i].yaw_q16
+            break
+        }
+    }
+    if !found {
+        return
+    }
+    let u = l.u
+    let r = l.compass
+    let yq: f32 = float.from_int(self_yaw)
+    let yaw = yq / 65536.0f32 * math3d.TAU
+    let cx = r.x + r.w * 0.5f32
+    let px_per_rad = r.w * 0.5f32 / COMPASS_HALF_SPAN_RAD
+    ui_im.draw.rect_filled(mut ctx, r, col_plate())
+    let cap = ts_caption(u)
+    let band = px(20.0f32 * u)
+    let hair = rule_px(u)
+    // Ticks every 15 degrees hanging from the top edge, longer every 45; letters at the cardinals.
+    for k in 0u64 .. 24u64 {
+        if k % 6u64 == 0u64 {
+            continue
+        }
+        let kf: f32 = float.from_int(k)
+        let world = kf * math3d.TAU / 24.0f32
+        let rel = relative_bearing_rad(0.0f32, 0.0f32, yaw, std.float.cos_f32(world),
+            std.float.sin_f32(world))
+        if float.gt(float.abs(rel), COMPASS_HALF_SPAN_RAD) {
+            continue
+        }
+        let tick_h = if k % 3u64 == 0u64 {
+            px(9.0f32 * u)
+        } else {
+            px(5.0f32 * u)
+        }
+        ui_im.draw.rect_filled(mut ctx, ui_im.rect(px(cx + rel * px_per_rad), r.y, hair, tick_h),
+            col_paper_muted())
+    }
+    let letters: Inline[u8, 4] = [b'E', b'S', b'W', b'N']
+    let lw = cap.size
+    for k in 0u64 .. 4u64 {
+        let kf: f32 = float.from_int(k)
+        let world = kf * math3d.PI * 0.5f32
+        let rel = relative_bearing_rad(0.0f32, 0.0f32, yaw, std.float.cos_f32(world),
+            std.float.sin_f32(world))
+        let x = cx + rel * px_per_rad
+        if float.lt(x - lw * 0.5f32, r.x) || float.gt(x + lw * 0.5f32, r.x + r.w) {
+            continue
+        }
+        letter_into(mut t, letters[k])
+        let _ = draw_text(mut ctx, face, cap, t, x, baseline_in(r.y, band, cap), ALIGN_CENTER,
+            if letters[k] == b'N' {
+            col_paper()
+        } else {
+            col_paper_muted()
+        })
+    }
+    // Objective chips in owner colours on the lower row, in bearing order; chips at nearly the
+    // same bearing are spread apart so every letter stays readable.
+    let gap = sp(u, 4.0f32)
+    let chip = px(18.0f32 * u)
+    let chip_y = r.y + band + px((r.h - band - chip) * 0.5f32) - gap * 0.5f32
+    let mut xs: Inline[f32, 5] = [0.0f32; 5]
+    let mut order: Inline[u64, 5] = [0u64; 5]
+    for i in 0u64 .. client_core.HUD_FLAG_COUNT {
+        let f = vm.flags[i]
+        let rel = relative_bearing_rad(self_x, self_z, yaw, f.pos_x, f.pos_z)
+        xs[i] = cx + rel * px_per_rad - chip * 0.5f32
+        let mut j = i
+        while j > 0u64 && float.gt(xs[order[j - 1u64]], xs[i]) {
+            order[j] = order[j - 1u64]
+            j -= 1u64
+        }
+        order[j] = i
+    }
+    // Spread left to right, then pack back from the right edge, so a cluster near the edge keeps
+    // every in-span chip.
+    let mut placed: Inline[f32, 5] = [0.0f32; 5]
+    let mut shown: Inline[bool, 5] = [false; 5]
+    let mut prev_right = r.x - gap
+    for k in 0u64 .. client_core.HUD_FLAG_COUNT {
+        let want = xs[order[k]]
+        shown[k] = float.ge(want, r.x) && float.le(want + chip, r.x + r.w)
+        if shown[k] {
+            placed[k] = std.float.max_f32(want, prev_right + gap)
+            prev_right = placed[k] + chip
+        }
+    }
+    let mut next_left = r.x + r.w + gap
+    for step in 0u64 .. client_core.HUD_FLAG_COUNT {
+        let k = client_core.HUD_FLAG_COUNT - 1u64 - step
+        if shown[k] {
+            placed[k] = std.float.min_f32(placed[k], next_left - gap - chip)
+            next_left = placed[k]
+        }
+    }
+    for k in 0u64 .. client_core.HUD_FLAG_COUNT {
+        if !shown[k] || float.lt(placed[k], r.x) {
+            continue
+        }
+        let f = vm.flags[order[k]]
+        draw_flag_chip(mut ctx, mut t, face, pal, ui_im.rect(px(placed[k]), chip_y, chip, chip),
+            f.id, f.owner_team, f.contested, cap, u)
+    }
+    // View-direction notch.
+    let notch = std.float.max_f32(2.0f32, px(2.0f32 * u))
+    ui_im.draw.rect_filled(mut ctx, ui_im.rect(px(cx - notch * 0.5f32), r.y, notch, px(12.0f32 *
+        u)), col_signal_red())
+}
+
+// --- Center reticle ---------------------------------------------------------------------------
+// Paper strokes with an ink keyline; alpha follows `1 - ads_blend`, so the reticle is gone at full
+// ADS (SPEC-DESKTOP-FEEL: no crosshair while aiming down sights).
+fn draw_reticle(mut ctx: ui_im.UiContext, face: Typeface, l: HudLayout,
+    vm: client_core.HudViewModel, vw: f32, vh: f32) {
+    let u = l.u
+    let c = reticle_center(vw, vh)
+    let spread = reticle_spread_px(vm, vh)
+    let vis = 1.0f32 - clamp01(vm.ads_blend)
+    let thick = std.float.max_f32(2.0f32, px(2.0f32 * u))
+    if vm.life_state == game_rules.LIFE_ALIVE && float.gt(vis, 0.004f32) {
+        ui_im.hud.crosshair(mut ctx, c, ui_im.hud.CrosshairConfig(gap: px(4.0f32 * u),
+            length: px(9.0f32 * u), thickness: thick, spread_px: px(spread), dot_size: 0.0f32,
+            outline_px: 1.0f32, color: ui_im.color_scale_alpha(col_paper(), vis),
+            outline_color: ui_im.color_scale_alpha(col_ink(), vis)))
+    }
+    // Hit marker: paper X on a hit, signal red on a kill, ochre on a headshot.
+    let hm = vm.hit_marker
+    if hm.active && hm.ttl_ticks > 0u16 {
+        let ttl: f32 = float.from_int(hm.ttl_ticks)
+        let total: f32 = float.from_int(client_core.HIT_MARKER_TTL_TICKS)
+        let fade = clamp01(ttl * 2.0f32 / total)
+        let base = if hm.headshot {
+            col_ochre()
+        } else if hm.kill {
+            col_signal_red()
+        } else {
+            col_paper()
+        }
+        let hc = ui_im.color_scale_alpha(base, fade)
+        let r0 = px(8.0f32 * u) + 2.0f32
+        let r1 = px((if hm.kill {
+            22.0f32
+        } else {
+            17.0f32
+        }) * u) + 4.0f32
+        let ht = if hm.kill {
+            thick + 1.0f32
+        } else {
+            thick
+        }
+        let dirs: Inline[f32, 8] = [1.0f32, 1.0f32, -1.0f32, 1.0f32, 1.0f32, -1.0f32, -1.0f32,
+            -1.0f32]
+        for k in 0u64 .. 4u64 {
+            let dx = dirs[k * 2u64] * 0.7071068f32
+            let dy = dirs[k * 2u64 + 1u64] * 0.7071068f32
+            let start = math3d.Vec2(x: c.x + dx * r0, y: c.y + dy * r0)
+            let end = math3d.Vec2(x: c.x + dx * r1, y: c.y + dy * r1)
+            ui_im.draw.line_segment(mut ctx, start, end, ht + 2.0f32,
+                ui_im.color_scale_alpha(col_ink(), fade))
+            ui_im.draw.line_segment(mut ctx, start, end, ht, hc)
+        }
+        if hm.kill || hm.headshot {
+            let st = ts_caption(u)
+            let word = if hm.headshot {
+                "HEADSHOT"
+            } else {
+                "KILL"
+            }
+            let w = str_width(face, st, word)
+            let pr = ui_im.rect(px(c.x - w * 0.5f32) - sp(u, 8.0f32), px(c.y + r1 + sp(u, 12.0f32)),
+                px(w) + sp(u, 8.0f32) * 2.0f32, px(22.0f32 * u))
+            ui_im.draw.rect_filled(mut ctx, pr, ui_im.color_scale_alpha(col_plate(), fade))
+            let _ = draw_str(mut ctx, face, st, word, c.x, baseline_in(pr.y, pr.h, st),
+                ALIGN_CENTER, hc)
+        }
+    }
+    // Directional damage ticks around the reticle ring.
+    let ring0 = px(84.0f32 * u)
+    let ring1 = px(112.0f32 * u)
+    for i in 0u64 .. client_core.DAMAGE_TICKS {
+        let d = vm.damage[i]
+        if !d.active || float.le(d.intensity, 0.0f32) {
+            continue
+        }
+        let sx = std.float.sin_f32(d.bearing_rad)
+        let sy = -std.float.cos_f32(d.bearing_rad)
+        ui_im.draw.line_segment(mut ctx, math3d.Vec2(x: c.x + sx * ring0, y: c.y + sy * ring0),
+            math3d.Vec2(x: c.x + sx * ring1, y: c.y + sy * ring1), px(6.0f32 * u) + 1.0f32,
+            ui_im.color_scale_alpha(col_signal_red(), clamp01(d.intensity)))
+    }
+    // Downed / revive / bleeding banner below the reticle, sized to its words.
+    if vm.life_state == game_rules.LIFE_DOWNED {
+        let b = draw_banner(mut ctx, face, u, c, "Downed", "Await medic", col_red_deep(),
+            col_paper())
+        if float.gt(vm.revive_progress, 0.0f32) {
+            ui_im.draw.progress_bar(mut ctx, ui_im.rect(b.x, b.y + b.h, b.w, bar_h(u)),
+                vm.revive_progress, col_plate(), col_enamel_green())
+        }
+    } else if vm.revive_prompt {
+        let b = draw_banner(mut ctx, face, u, c, "Revive", "Hold E", col_plate(), col_paper())
+        ui_im.draw.rect_filled(mut ctx, ui_im.rect(b.x, b.y, std.float.max_f32(2.0f32, px(3.0f32 *
+            u)), b.h), col_enamel_green())
+        if float.gt(vm.revive_progress, 0.0f32) {
+            ui_im.draw.progress_bar(mut ctx, ui_im.rect(b.x, b.y + b.h, b.w, bar_h(u)),
+                vm.revive_progress, col_plate(), col_enamel_green())
+        }
+    } else if vm.bleeding {
+        let _ = draw_banner(mut ctx, face, u, c, "Bleeding", "Bandage 4", col_ochre(), col_ink())
+    }
+}
+
+fn draw_banner(
+    mut ctx: ui_im.UiContext,
+    face: Typeface,
+    u: f32,
+    c: math3d.Vec2,
+    word: String,
+    hint: String,
+    fill: ui_im.Color,
+    fg: ui_im.Color,
+) -> ui_im.Rect {
+    let pad = sp(u, 12.0f32)
+    let title = ts_body_bold(u)
+    let small = ts_small(u)
+    let w = px(
+        pad * 2.0f32 + str_width(face, title, word) + sp(u, 24.0f32) + str_width(face, small, hint))
+    let h = px(36.0f32 * u)
+    let b = ui_im.rect(px(c.x - w * 0.5f32), px(c.y + 150.0f32 * u), w, h)
+    ui_im.draw.rect_filled(mut ctx, b, fill)
+    let _ = draw_str(mut ctx, face, title, word, b.x + pad, baseline_in(b.y, h, title), ALIGN_LEFT,
+        fg)
+    let _ = draw_str(mut ctx, face, small, hint, b.x + b.w - pad, baseline_in(b.y, h, small),
+        ALIGN_RIGHT, fg)
+    b
+}
+
+// --- Bottom-left status & comms ---------------------------------------------------------------
+fn draw_status_panel(mut ctx: ui_im.UiContext, mut t: Bytes, face: Typeface, l: HudLayout,
+    vm: client_core.HudViewModel) {
+    let u = l.u
+    let p = l.status
+    let pad = sp(u, 12.0f32)
+    ui_im.draw.rect_filled(mut ctx, p, col_plate())
+    let row = ui_im.rect(p.x + pad, p.y + pad, p.w - pad * 2.0f32, status_row_h(u))
+    // Class chip: paper fill, ink caps.
+    let cap = ts_caption(u)
+    let chip_h = px(24.0f32 * u)
+    let chip = ui_im.rect(row.x, row.y + px((row.h - chip_h) * 0.5f32),
+        class_chip_w(face, u, vm.class_id), chip_h)
+    ui_im.draw.rect_filled(mut ctx, chip, col_paper())
+    let _ = draw_str(mut ctx, face, cap, class_name(vm.class_id), chip.x + chip.w * 0.5f32,
+        baseline_in(chip.y, chip.h, cap), ALIGN_CENTER, col_ink())
+    // Health: figure right-aligned, "HP" caption before it.
+    let hp: u64 = int.widen(vm.health)
+    let low = hp <= 30u64
+    let fig = ts_figure(u)
+    let hp_w = draw_u64(mut ctx, mut t, face, fig, hp, row.x + row.w, baseline_in(row.y, row.h,
+        fig), ALIGN_RIGHT, if low {
+        team_tint(StandardTeams, game_rules.TEAM_B_U8)
+    } else {
+        col_paper()
+    })
+    let _ = draw_str(mut ctx, face, cap, "HP",
+        row.x + row.w - str_width(face, fig, "000") - sp(u, 8.0f32), baseline_in(row.y, row.h, fig),
+        ALIGN_RIGHT, col_paper_muted())
+    let _ = hp_w
+    let hbar = ui_im.rect(row.x, row.y + row.h + sp(u, 8.0f32), row.w, bar_h(u))
+    let hp_f: f32 = float.from_int(vm.health)
+    ui_im.draw.progress_bar(mut ctx, hbar, clamp01(hp_f / 100.0f32),
+        ui_im.color_with_alpha(col_paper(), 40u8), if low {
+        col_signal_red()
+    } else {
+        col_paper()
+    })
+    let abar = ui_im.rect(row.x, hbar.y + hbar.h + sp(u, 4.0f32), row.w,
+        std.float.max_f32(1.0f32, px(2.0f32 * u)))
+    let ar_f: f32 = float.from_int(vm.armor)
+    ui_im.draw.progress_bar(mut ctx, abar, clamp01(ar_f / 100.0f32),
+        ui_im.color_with_alpha(col_paper(), 40u8), col_paper_muted())
+    // Squad cards: only occupied positions, four to a row.
+    let card_w = squad_card_w(face, u)
+    let card_h = squad_card_h(u)
+    let sy = abar.y + abar.h + pad
+    let small = ts_small(u)
+    let accent_w = std.float.max_f32(2.0f32, px(3.0f32 * u))
+    let mut slot = 0u64
+    for i in 0u64 .. client_core.SQUAD_SLOTS {
+        let s = vm.squad[i]
+        if !s.valid {
+            continue
+        }
+        let col: f32 = float.from_int(slot % 4u64)
+        let rw: f32 = float.from_int(slot / 4u64)
+        let sr = ui_im.rect(row.x + col * (card_w + sp(u, 8.0f32)),
+            sy + rw * (card_h + sp(u, 8.0f32)), card_w, card_h)
+        slot += 1u64
+        let alive = s.life_state == game_rules.LIFE_ALIVE
+        let downed = s.life_state == game_rules.LIFE_DOWNED
+        let accent = if downed {
+            col_signal_red()
+        } else if alive {
+            col_enamel_green()
+        } else {
+            col_paper_muted()
+        }
+        ui_im.draw.rect_filled(mut ctx, sr, ui_im.color_with_alpha(col_paper(), 18u8))
+        ui_im.draw.rect_filled(mut ctx, ui_im.rect(sr.x, sr.y, accent_w, sr.h), accent)
+        player_tag(mut t, s.player_id)
+        let _ = draw_text(mut ctx, face, small, t, sr.x + accent_w + sp(u, 8.0f32),
+            baseline_in(sr.y, sr.h - sp(u, 4.0f32), small), ALIGN_LEFT, if alive || downed {
+            col_paper()
+        } else {
+            col_paper_muted()
+        })
+        let hf: f32 = float.from_int(s.health)
+        let hb = std.float.max_f32(1.0f32, px(2.0f32 * u))
+        ui_im.draw.progress_bar(mut ctx, ui_im.rect(sr.x + accent_w, sr.y + sr.h - hb, sr.w -
+            accent_w, hb), clamp01(hf / 100.0f32), ui_im.color_with_alpha(col_paper(), 30u8),
+            accent)
+    }
+    // VoIP talkers stacked above the panel.
+    let th = px(24.0f32 * u)
+    let mut stack: f32 = 0.0f32
+    for i in 0u64 .. client_core.VOIP_TALKER_SLOTS {
+        let tk = vm.talkers[i]
+        if !tk.active {
+            continue
+        }
+        player_tag(mut t, tk.player_id)
+        let tag_w = text_width(face, small, t)
+        let kind = if tk.squad {
+            "SQUAD"
+        } else {
+            "NEAR"
+        }
+        let gx = sp(u, 8.0f32)
+        let bars = px(3.0f32 * u) + 1.0f32
+        let tw = px(gx * 2.0f32 + bars * 2.0f32 + sp(u, 4.0f32) + sp(u, 8.0f32) + tag_w + sp(u,
+            12.0f32) + str_width(face, cap, kind))
+        let tr = ui_im.rect(p.x, p.y - sp(u, 8.0f32) - (stack + 1.0f32) * th - stack * sp(u,
+            4.0f32), tw, th)
+        ui_im.draw.rect_filled(mut ctx, tr, col_plate())
+        let fg = if tk.squad {
+            col_green_tint()
+        } else {
+            col_paper_muted()
+        }
+        // Speaker glyph: two stacked bars.
+        let x0 = tr.x + gx
+        ui_im.draw.rect_filled(mut ctx, ui_im.rect(x0, tr.y + px(th * 0.35f32), bars, px(th *
+            0.3f32)), fg)
+        ui_im.draw.rect_filled(mut ctx, ui_im.rect(x0 + bars + sp(u, 4.0f32), tr.y + px(th *
+            0.2f32), bars, px(th * 0.6f32)), fg)
+        let tx = x0 + bars * 2.0f32 + sp(u, 4.0f32) + sp(u, 8.0f32)
+        let _ = draw_text(mut ctx, face, small, t, tx, baseline_in(tr.y, tr.h, small), ALIGN_LEFT,
+            col_paper())
+        let _ = draw_str(mut ctx, face, cap, kind, tr.x + tr.w - gx, baseline_in(tr.y, tr.h, cap),
+            ALIGN_RIGHT, fg)
+        stack += 1.0f32
+    }
+}
+
+// --- Bottom-right weapon & vehicle ------------------------------------------------------------
+fn draw_weapon_panel(mut ctx: ui_im.UiContext, mut t: Bytes, face: Typeface, l: HudLayout,
+    vm: client_core.HudViewModel) {
+    let u = l.u
+    let p = l.weapon
+    let pad = sp(u, 12.0f32)
+    ui_im.draw.rect_filled(mut ctx, p, col_plate())
+    let x0 = p.x + pad
+    let x1 = p.x + p.w - pad
+    let cap = ts_caption(u)
+    // Name row.
+    let name_h = px(16.0f32 * u)
+    let name_base = baseline_in(p.y + pad, name_h, cap)
+    let _ = draw_str(mut ctx, face, cap, weapon_name(vm.weapon_id), x0, name_base, ALIGN_LEFT,
+        col_paper_muted())
+    if vm.reloading {
+        let _ = draw_str(mut ctx, face, cap, "RELOADING", x1, name_base, ALIGN_RIGHT, col_ochre())
+    }
+    // Ammo: display mag, title reserve.
+    let ammo_y = p.y + pad + name_h + sp(u, 4.0f32)
+    let ammo_h = px(40.0f32 * u)
+    let disp = ts_display(u)
+    let base = baseline_in(ammo_y, ammo_h, disp)
+    let mag: u64 = int.widen(vm.mag)
+    let mw = draw_u64(mut ctx, mut t, face, disp, mag, x0, base, ALIGN_LEFT, if mag == 0u64 {
+        team_tint(StandardTeams, game_rules.TEAM_B_U8)
+    } else {
+        col_paper()
+    })
+    list.clear(mut t)
+    list.append(mut t, string.as_bytes("/ "))
+    ui_im.draw.fmt_u64_into(mut t, int.widen(vm.reserve))
+    let _ = draw_text(mut ctx, face, ts_title(u), t, x0 + mw + sp(u, 8.0f32), base, ALIGN_LEFT,
+        col_paper_muted())
+    // Chips: fire mode (outline) and grenades (paper fill).
+    let chip_y = ammo_y + ammo_h + sp(u, 8.0f32)
+    let ch = weapon_chip_h(u)
+    let fm = ui_im.rect(x0, chip_y, fire_chip_w(face, u), ch)
+    draw_frame(mut ctx, fm, rule_px(u), col_paper_muted())
+    let _ = draw_str(mut ctx, face, cap, fire_mode_name(vm.fire_mode), fm.x + fm.w * 0.5f32,
+        baseline_in(fm.y, ch, cap), ALIGN_CENTER, col_paper())
+    let gd = ui_im.rect(fm.x + fm.w + sp(u, 8.0f32), chip_y, frag_chip_w(face, u), ch)
+    ui_im.draw.rect_filled(mut ctx, gd, col_paper())
+    let _ = draw_str(mut ctx, face, cap, "FRAG", gd.x + sp(u, 8.0f32), baseline_in(gd.y, ch, cap),
+        ALIGN_LEFT, col_ink())
+    let _ = draw_u64(mut ctx, mut t, face, cap, int.widen(vm.gadget_count),
+        gd.x + gd.w - sp(u, 8.0f32), baseline_in(gd.y, ch, cap), ALIGN_RIGHT, col_ink())
+    // Reload progress across the foot.
+    let rb = ui_im.rect(x0, chip_y + ch + sp(u, 8.0f32), x1 - x0, bar_h(u))
+    if vm.reloading {
+        ui_im.draw.progress_bar(mut ctx, rb, clamp01(vm.reload_progress),
+            ui_im.color_with_alpha(col_paper(), 40u8), col_ochre())
+    } else {
+        ui_im.draw.rect_filled(mut ctx, rb, ui_im.color_with_alpha(col_paper(), 40u8))
+    }
+    // Vehicle block above the weapon panel when embarked.
+    if vm.vehicle.embarked {
+        let vr = l.vehicle
+        ui_im.draw.rect_filled(mut ctx, vr, col_plate())
+        let vx0 = vr.x + pad
+        let vx1 = vr.x + vr.w - pad
+        let row_h = px(20.0f32 * u)
+        let _ = draw_str(mut ctx, face, ts_body_bold(u), vehicle_name(vm.vehicle.kind), vx0,
+            baseline_in(vr.y + pad, row_h, ts_body_bold(u)), ALIGN_LEFT, col_paper())
+        let hw = draw_u64(mut ctx, mut t, face, ts_body(u), int.widen(vm.vehicle.hull_hp), vx1,
+            baseline_in(vr.y + pad, row_h, ts_body(u)), ALIGN_RIGHT, col_paper())
+        let _ = draw_str(mut ctx, face, cap, "HULL", vx1 - hw - sp(u, 8.0f32), baseline_in(vr.y +
+            pad, row_h, ts_body(u)), ALIGN_RIGHT, col_paper_muted())
+        let hp: f32 = float.from_int(vm.vehicle.hull_hp)
+        let hm: f32 = float.from_int(if vm.vehicle.hull_max == 0u16 {
+            1u16
+        } else {
+            vm.vehicle.hull_max
+        })
+        let frac = clamp01(hp / hm)
+        let hb = ui_im.rect(vx0, vr.y + pad + row_h + sp(u, 4.0f32), vx1 - vx0, bar_h(u))
+        ui_im.draw.progress_bar(mut ctx, hb, frac, ui_im.color_with_alpha(col_paper(), 40u8),
+            if float.lt(frac, 0.3f32) {
+            col_signal_red()
+        } else {
+            col_paper()
+        })
+        // Seat pips: own seat filled paper, others outlined.
+        let pip = px(12.0f32 * u)
+        let seats: u64 = int.widen(if vm.vehicle.seats > 8u8 {
+            8u8
+        } else {
+            vm.vehicle.seats
+        })
+        for s in 0u64 .. seats {
+            let sf: f32 = float.from_int(s)
+            let pr = ui_im.rect(vx0 + sf * (pip + sp(u, 4.0f32)), hb.y + hb.h + sp(u, 8.0f32), pip,
+                pip)
+            if s == int.widen(vm.vehicle.seat) {
+                ui_im.draw.rect_filled(mut ctx, pr, col_paper())
+            } else {
+                draw_frame(mut ctx, pr, rule_px(u), col_paper_muted())
+            }
+        }
+    }
+}
+
+// --- Top-right killfeed -----------------------------------------------------------------------
+fn draw_killfeed(
+    mut ctx: ui_im.UiContext,
+    mut t: Bytes,
+    face: Typeface,
+    pal: TeamPalette,
+    l: HudLayout,
+    vm: client_core.HudViewModel,
+) {
+    let u = l.u
+    let box = l.killfeed
+    let row_h = l.killfeed_row_h
+    let step = row_h + sp(u, 4.0f32)
+    let pad = sp(u, 8.0f32)
+    let small = ts_small(u)
+    let cap = ts_caption(u)
+    let _ = ui_im.layout.push_clip(mut ctx, box)
+    let n: u64 = int.widen(vm.killfeed_count)
+    for i in 0u64 .. client_core.KILLFEED_ROWS {
+        if i >= n {
+            break
+        }
+        let kr = vm.killfeed[i]
+        if !kr.valid {
+            continue
+        }
+        let revive = kr.kind == server.CH0_EV_REVIVE
+        let tag = if revive {
+            "REV"
+        } else {
+            weapon_tag(kr.weapon_id)
+        }
+        // Measure the row right to left so it hugs the right margin.
+        player_tag(mut t, kr.target_id)
+        let target_w = text_width(face, small, t)
+        let tag_w = str_width(face, cap, tag)
+        player_tag(mut t, kr.actor_id)
+        let actor_w = text_width(face, small, t)
+        let w = px(pad * 4.0f32 + actor_w + tag_w + target_w)
+        let fi: f32 = float.from_int(i)
+        let rr = ui_im.rect(box.x + box.w - w, box.y + fi * step, w, row_h)
+        let mine = kr.actor_id == vm.local_id || kr.target_id == vm.local_id
+        ui_im.draw.rect_filled(mut ctx, rr, col_plate())
+        if mine {
+            draw_frame(mut ctx, rr, rule_px(u), col_paper())
+        }
+        let actor_c = team_tint(pal, kr.team)
+        let target_c = if revive {
+            actor_c
+        } else {
+            team_tint(pal, client_core.other_team(kr.team))
+        }
+        let base = baseline_in(rr.y, rr.h, small)
+        let mut pen = rr.x + pad
+        pen += draw_text(mut ctx, face, small, t, pen, base, ALIGN_LEFT, actor_c) + pad
+        let tag_c = if kr.headshot {
+            col_ochre()
+        } else if revive {
+            col_green_tint()
+        } else if kr.kind == server.CH0_EV_DOWNED {
+            col_paper()
+        } else {
+            col_paper_muted()
+        }
+        pen += draw_str(mut ctx, face, cap, tag, pen, baseline_in(rr.y, rr.h, cap), ALIGN_LEFT,
+            tag_c) + pad
+        player_tag(mut t, kr.target_id)
+        let _ = draw_text(mut ctx, face, small, t, pen, base, ALIGN_LEFT, target_c)
+    }
+    ui_im.layout.pop_clip(mut ctx)
+}
+
+// --- Net telemetry strip ----------------------------------------------------------------------
+fn draw_net_strip(mut ctx: ui_im.UiContext, mut t: Bytes, face: Typeface, l: HudLayout,
+    vm: client_core.HudViewModel) {
+    let u = l.u
+    let s = l.net
+    let pad = sp(u, 12.0f32)
+    ui_im.draw.rect_filled(mut ctx, s, col_plate())
+    let st = ts_small(u)
+    let base = baseline_in(s.y, s.h, st)
+    let net = vm.net
+    let rtt_c = if !net.synced {
+        col_paper_muted()
+    } else if float.lt(net.rtt_ms, 60.0f32) {
+        col_green_tint()
+    } else if float.lt(net.rtt_ms, 120.0f32) {
+        col_ochre()
+    } else {
+        team_tint(StandardTeams, game_rules.TEAM_B_U8)
+    }
+    ui_im.draw.rect_filled(mut ctx,
+        ui_im.rect(s.x, s.y, std.float.max_f32(2.0f32, px(3.0f32 * u)), s.h), rtt_c)
+    let gap = sp(u, 4.0f32)
+    let sep = sp(u, 16.0f32)
+    let mut pen = s.x + pad + sp(u, 4.0f32)
+    pen += draw_str(mut ctx, face, st, "RTT", pen, base, ALIGN_LEFT, col_paper_muted()) + gap
+    pen += draw_u64(mut ctx, mut t, face, st, round_u64(net.rtt_ms), pen, base, ALIGN_LEFT, rtt_c)
+    pen += draw_str(mut ctx, face, st, " ms", pen, base, ALIGN_LEFT, col_paper_muted()) + sep
+    pen += draw_str(mut ctx, face, st, "Jitter", pen, base, ALIGN_LEFT, col_paper_muted()) + gap
+    list.clear(mut t)
+    ui_im.draw.fmt_f32_1_into(mut t, net.jitter_ms)
+    pen += draw_text(mut ctx, face, st, t, pen, base, ALIGN_LEFT, col_paper()) + sep
+    pen += draw_str(mut ctx, face, st, "Loss", pen, base, ALIGN_LEFT, col_paper_muted()) + gap
+    list.clear(mut t)
+    ui_im.draw.fmt_f32_1_into(mut t, net.loss_pct)
+    list.push(mut t, b'%')
+    pen += draw_text(mut ctx, face, st, t, pen, base, ALIGN_LEFT, if float.gt(net.loss_pct,
+        2.0f32) {
+        team_tint(StandardTeams, game_rules.TEAM_B_U8)
+    } else {
+        col_paper()
+    }) + sep
+    pen += draw_str(mut ctx, face, st, "Slew", pen, base, ALIGN_LEFT, col_paper_muted()) + gap
+    list.clear(mut t)
+    if !float.lt(net.clock_slew_pct, 0.0f32) {
+        list.push(mut t, b'+')
+    }
+    ui_im.draw.fmt_f32_1_into(mut t, net.clock_slew_pct)
+    list.push(mut t, b'%')
+    pen += draw_text(mut ctx, face, st, t, pen, base, ALIGN_LEFT, col_paper()) + sep
+    pen += draw_str(mut ctx, face, st, "P3", pen, base, ALIGN_LEFT, col_paper_muted()) + gap
+    let _ = draw_u64(mut ctx, mut t, face, st, int.widen(net.duel_count), pen, base, ALIGN_LEFT,
+        col_paper())
+}
+
+// ---------------------------------------------------------------------------------------------
+// Names
+// ---------------------------------------------------------------------------------------------
+pub fn weapon_name(weapon_id: u8) -> String noalloc {
     if weapon_id == game_rules.WPN_ASSAULT_RIFLE {
         "AR-7 RIFLE"
     } else if weapon_id == game_rules.WPN_SMG {
@@ -237,7 +1123,7 @@ pub fn weapon_name(weapon_id: u8) -> String {
     }
 }
 
-pub fn weapon_tag(weapon_id: u8) -> String {
+pub fn weapon_tag(weapon_id: u8) -> String noalloc {
     if weapon_id == game_rules.WPN_ASSAULT_RIFLE {
         "AR"
     } else if weapon_id == game_rules.WPN_SMG {
@@ -261,7 +1147,7 @@ pub fn weapon_tag(weapon_id: u8) -> String {
     }
 }
 
-pub fn class_name(class_id: u8) -> String {
+pub fn class_name(class_id: u8) -> String noalloc {
     if class_id == game_rules.CLASS_MEDIC {
         "MEDIC"
     } else if class_id == game_rules.CLASS_ENGINEER {
@@ -273,7 +1159,7 @@ pub fn class_name(class_id: u8) -> String {
     }
 }
 
-pub fn class_short(class_id: u8) -> String {
+pub fn class_short(class_id: u8) -> String noalloc {
     if class_id == game_rules.CLASS_MEDIC {
         "MED"
     } else if class_id == game_rules.CLASS_ENGINEER {
@@ -285,7 +1171,7 @@ pub fn class_short(class_id: u8) -> String {
     }
 }
 
-fn fire_mode_name(mode: u8) -> String {
+fn fire_mode_name(mode: u8) -> String noalloc {
     if mode == client_core.FIRE_BURST {
         "BURST"
     } else if mode == client_core.FIRE_SEMI {
@@ -297,7 +1183,7 @@ fn fire_mode_name(mode: u8) -> String {
     }
 }
 
-fn vehicle_name(kind: u8) -> String {
+fn vehicle_name(kind: u8) -> String noalloc {
     if kind == 1u8 {
         "TANK"
     } else if kind == 2u8 {
@@ -305,876 +1191,6 @@ fn vehicle_name(kind: u8) -> String {
     } else {
         "JEEP"
     }
-}
-
-// ---------------------------------------------------------------------------------------------
-// Element rectangles (public so laws locate elements in the emitted geometry)
-// ---------------------------------------------------------------------------------------------
-pub fn conquest_strip_rect(vw: f32, vh: f32) -> ui_im.Rect noalloc {
-    let u = ui_unit(vh)
-    let w = snap(std.float.min_f32(720.0f32 * u, vw - 16.0f32))
-    let h = std.float.max_f32(snap(56.0f32 * u), 8.0f32 * headline_scale(vh) + snap(12.0f32 * u) +
-        snap(6.0f32 * u) * 3.0f32)
-    ui_im.rect(snap((vw - w) * 0.5f32), snap(16.0f32 * u), w, h)
-}
-
-pub fn flag_badge_rect(i: u64, vw: f32, vh: f32) -> ui_im.Rect noalloc {
-    let u = ui_unit(vh)
-    let strip = conquest_strip_rect(vw, vh)
-    let s = std.float.max_f32(snap(36.0f32 * u), 8.0f32 * text_scale(vh) + 8.0f32)
-    let gap = snap(8.0f32 * u)
-    let total = s * 5.0f32 + gap * 4.0f32
-    let fi: f32 = float.from_int(i)
-    ui_im.rect(snap(vw * 0.5f32 - total * 0.5f32) + fi * (s + gap), strip.y + strip.h + gap, s, s)
-}
-
-// Heading strip under the flag badges and the capture bar / CONTESTED line beneath them. It spans
-// +-90 degrees of relative bearing: cardinal letters on the upper row, flag chips on the lower row.
-pub fn compass_rect(vw: f32, vh: f32) -> ui_im.Rect noalloc {
-    let u = ui_unit(vh)
-    let ts = text_scale(vh)
-    let strip = conquest_strip_rect(vw, vh)
-    let badge = flag_badge_rect(0u64, vw, vh)
-    let top = badge.y + badge.h + snap(4.0f32 * u) * 2.0f32 + snap(6.0f32 * u) + 8.0f32 * ts + snap(
-        4.0f32 * u)
-    let w = snap(strip.w * 0.75f32)
-    let h = 8.0f32 * ts * 2.0f32 + 4.0f32 + snap(4.0f32 * u) * 3.0f32 + 2.0f32
-    ui_im.rect(snap((vw - w) * 0.5f32), top, w, h)
-}
-
-pub const COMPASS_HALF_SPAN_RAD: f32 = 1.5707964f32
-
-// Signed bearing of world point (x, z) relative to the view yaw, wrapped to [-pi, pi). Yaw 0 faces
-// +X (east) and grows toward +Z (south), i.e. to the right (`game_rules.aim_sample`, x east /
-// z south as on the minimap), so a positive result lies right of the view direction.
-pub fn relative_bearing_rad(from_x: f32, from_z: f32, yaw_rad: f32, x: f32, z: f32) -> f32 noalloc {
-    let world = std.float.atan2_f32(z - from_z, x - from_x)
-    let d = world - yaw_rad
-    d - math3d.TAU * float.floor((d + math3d.PI) / math3d.TAU)
-}
-
-pub fn reticle_center(vw: f32, vh: f32) -> math3d.Vec2 noalloc {
-    math3d.Vec2(x: snap(vw * 0.5f32), y: snap(vh * 0.5f32))
-}
-
-// Screen-space crosshair spread: the `game_rules` effective cone projected through the current
-// FOV (`fov_deg` already blends hip -> ADS), so ADS tightens both the cone and the projection.
-pub fn reticle_spread_px(vm: client_core.HudViewModel, vh: f32) -> f32 {
-    let spread_deg = game_rules.weapon_effective_spread_deg(vm.weapon_id, vm.ads_blend,
-        vm.move_speed_mps, vm.stance)
-    let half_fov = vm.fov_deg * 0.5f32 * math3d.PI / 180.0f32
-    let spread = spread_deg * 0.5f32 * math3d.PI / 180.0f32
-    let t = std.float.tan_f32(half_fov)
-    if float.le(t, 0.0001f32) {
-        return 0.0f32
-    }
-    std.float.tan_f32(spread) / t * vh * 0.5f32
-}
-
-// ---------------------------------------------------------------------------------------------
-// Frame
-// ---------------------------------------------------------------------------------------------
-pub fn render_hud_frame(mut r: HudRenderer, vm: client_core.HudViewModel,
-    map: conquest_map.ConquestMapLayout, vw: f32, vh: f32) {
-    r.frames += 1u64
-    ui_im.begin_frame(mut r.ctx, vw, vh, r.input)
-    draw_minimap(mut r.ctx, mut r.text, mut r.minimap_shapes, mut r.minimap_markers, vm, map, vw,
-        vh)
-    draw_conquest_strip(mut r.ctx, mut r.text, vm, vw, vh)
-    draw_compass(mut r.ctx, mut r.text, vm, vw, vh)
-    draw_killfeed(mut r.ctx, mut r.text, vm, vw, vh)
-    draw_reticle(mut r.ctx, mut r.text, vm, vw, vh)
-    draw_status_panel(mut r.ctx, mut r.text, vm, vw, vh)
-    draw_weapon_panel(mut r.ctx, mut r.text, vm, vw, vh)
-    if r.show_telemetry {
-        draw_net_strip(mut r.ctx, mut r.text, vm, vw, vh)
-    }
-    if vm.scoreboard_open {
-        draw_scoreboard(mut r.ctx, mut r.text, vm, vw, vh)
-    }
-    ui_im.end_frame(mut r.ctx)
-}
-
-// --- Top conquest strip -----------------------------------------------------------------------
-fn draw_conquest_strip(mut ctx: ui_im.UiContext, mut t: Bytes, vm: client_core.HudViewModel,
-    vw: f32, vh: f32) {
-    let u = ui_unit(vh)
-    let ts = text_scale(vh)
-    let strip = conquest_strip_rect(vw, vh)
-    let csc = headline_scale(vh)
-    let clock_w = std.float.max_f32(snap(132.0f32 * u), 48.0f32 * csc)
-    let side_w = (strip.w - clock_w) * 0.5f32
-    let pad = snap(6.0f32 * u)
-    let max_t: f32 = float.from_int(game_rules.DEFAULT_TICKETS)
-    let ta: f32 = float.from_int(if vm.tickets_a > 0i32 {
-        vm.tickets_a
-    } else {
-        0i32
-    })
-    let tb: f32 = float.from_int(if vm.tickets_b > 0i32 {
-        vm.tickets_b
-    } else {
-        0i32
-    })
-    // Team A: cobalt block, bar drains toward the clock.
-    let a_r = ui_im.rect(strip.x, strip.y, side_w, strip.h)
-    ui_im.draw.rect_filled(mut ctx, a_r, col_slab())
-    let bar_h = snap(12.0f32 * u)
-    let a_bar = ui_im.rect(a_r.x + pad, a_r.y + a_r.h - bar_h - pad, a_r.w - pad * 2.0f32, bar_h)
-    ui_im.draw.rect_filled(mut ctx, a_bar, ui_im.color_with_alpha(col_cobalt(), 80u8))
-    let fa = a_bar.w * clamp01(ta / max_t)
-    ui_im.draw.rect_filled(mut ctx, ui_im.rect(a_bar.x + a_bar.w - fa, a_bar.y, fa, a_bar.h),
-        col_cobalt())
-    let _ = label(mut ctx, mut t, "TEAM A", a_r.x + pad, a_r.y + pad, ts, col_cobalt())
-    let ticket_scale = csc
-    let ta_u = nonneg_u64(vm.tickets_a)
-    number_r(mut ctx, mut t, ta_u, a_r.x + a_r.w - pad, a_r.y + pad, ticket_scale, col_concrete())
-    // Team B: signal red block mirrored.
-    let b_r = ui_im.rect(strip.x + side_w + clock_w, strip.y, side_w, strip.h)
-    ui_im.draw.rect_filled(mut ctx, b_r, col_slab())
-    let b_bar = ui_im.rect(b_r.x + pad, b_r.y + b_r.h - bar_h - pad, b_r.w - pad * 2.0f32, bar_h)
-    ui_im.draw.rect_filled(mut ctx, b_bar, ui_im.color_with_alpha(col_red(), 80u8))
-    ui_im.draw.rect_filled(mut ctx,
-        ui_im.rect(b_bar.x, b_bar.y, b_bar.w * clamp01(tb / max_t), b_bar.h), col_red())
-    label_r(mut ctx, mut t, "TEAM B", b_r.x + b_r.w - pad, b_r.y + pad, ts, col_red())
-    let tb_u = nonneg_u64(vm.tickets_b)
-    let _ = number(mut ctx, mut t, tb_u, b_r.x + pad, b_r.y + pad, ticket_scale, col_concrete())
-    // Clock: solid concrete plate, ink mm:ss.
-    let c_r = ui_im.rect(strip.x + side_w, strip.y, clock_w, strip.h)
-    ui_im.draw.rect_filled(mut ctx, c_r, col_concrete())
-    let secs_f = if float.gt(vm.match_clock_s, 0.0f32) {
-        vm.match_clock_s
-    } else {
-        0.0f32
-    }
-    let secs = round_u64(float.floor(secs_f))
-    let mm = (secs / 60u64) % 100u64
-    let ss = secs % 60u64
-    list.clear(mut t)
-    list.push(mut t, b'0' + int.truncate(mm / 10u64))
-    list.push(mut t, b'0' + int.truncate(mm % 10u64))
-    list.push(mut t, b':')
-    list.push(mut t, b'0' + int.truncate(ss / 10u64))
-    list.push(mut t, b'0' + int.truncate(ss % 10u64))
-    let cw = text_width(t, csc)
-    draw_t(mut ctx, t, c_r.x + (c_r.w - cw) * 0.5f32, c_r.y + (c_r.h - 8.0f32 * csc) * 0.5f32, csc,
-        col_ink())
-    // Five capture badges.
-    for i in 0u64 .. client_core.HUD_FLAG_COUNT {
-        let f = vm.flags[i]
-        let br = flag_badge_rect(i, vw, vh)
-        let fill = team_color(f.owner_team)
-        ui_im.draw.rect_filled(mut ctx, br, fill)
-        let ink = if f.owner_team == game_rules.TEAM_NONE_U8 {
-            col_ink()
-        } else {
-            col_concrete()
-        }
-        list.clear(mut t)
-        list.push(mut t, flag_letter(f.id))
-        let lsc = ts
-        draw_t(mut ctx, t, br.x + (br.w - 8.0f32 * lsc) * 0.5f32, br.y + (br.h - 8.0f32 * lsc) *
-            0.5f32, lsc, ink)
-        if vm.capture_flag == f.id {
-            let bar = ui_im.rect(br.x, br.y + br.h + snap(4.0f32 * u), br.w, snap(6.0f32 * u))
-            let cap_col = if vm.contested {
-                col_ochre()
-            } else {
-                team_color(vm.capture_team)
-            }
-            ui_im.draw.progress_bar(mut ctx, bar, clamp01(vm.capture_progress), col_ink(), cap_col)
-            if vm.contested {
-                ui_im.draw.rect_stroke(mut ctx, ui_im.layout.inset_rect(br, -snap(3.0f32 * u)),
-                    snap(3.0f32 * u), col_ochre())
-                label_c(mut ctx, mut t, "CONTESTED", br.x + br.w * 0.5f32,
-                    bar.y + bar.h + snap(4.0f32 * u), ts, col_ochre())
-            }
-        }
-    }
-}
-
-// --- Heading compass with objective bearings -------------------------------------------------
-fn draw_compass(mut ctx: ui_im.UiContext, mut t: Bytes, vm: client_core.HudViewModel, vw: f32,
-    vh: f32) {
-    // Without the local soldier's own marker there is no position or heading to measure from.
-    let mut found = false
-    let mut self_x = 0.0f32
-    let mut self_z = 0.0f32
-    let mut self_yaw = 0u16
-    for i in 0u64 .. client_core.MINIMAP_MAX_MARKERS {
-        if i >= int.widen(vm.minimap_count) {
-            break
-        }
-        if vm.minimap[i].kind == client_core.MINIMAP_SELF {
-            found = true
-            self_x = vm.minimap[i].x
-            self_z = vm.minimap[i].z
-            self_yaw = vm.minimap[i].yaw_q16
-            break
-        }
-    }
-    if !found {
-        return
-    }
-    let u = ui_unit(vh)
-    let ts = text_scale(vh)
-    let glyph = 8.0f32 * ts
-    let r = compass_rect(vw, vh)
-    let pad = snap(4.0f32 * u)
-    let yq: f32 = float.from_int(self_yaw)
-    let yaw = yq / 65536.0f32 * math3d.TAU
-    let cx = r.x + r.w * 0.5f32
-    let px_per_rad = r.w * 0.5f32 / COMPASS_HALF_SPAN_RAD
-    ui_im.draw.rect_filled(mut ctx, r, col_slab())
-    // Ticks every 15 degrees along the foot, taller at the cardinals.
-    let foot = r.y + r.h - 1.0f32
-    for k in 0u64 .. 24u64 {
-        let kf: f32 = float.from_int(k)
-        let world = kf * math3d.TAU / 24.0f32
-        let rel = relative_bearing_rad(0.0f32, 0.0f32, yaw, std.float.cos_f32(world),
-            std.float.sin_f32(world))
-        if float.gt(float.abs(rel), COMPASS_HALF_SPAN_RAD) {
-            continue
-        }
-        let tick_h = if k % 6u64 == 0u64 {
-            pad * 2.0f32
-        } else {
-            pad
-        }
-        ui_im.draw.rect_filled(mut ctx,
-            ui_im.rect(snap(cx + rel * px_per_rad), foot - tick_h, 1.0f32, tick_h),
-            ui_im.color_with_alpha(col_concrete(), 150u8))
-    }
-    // Cardinal letters (east = +X, south = +Z) on the upper row, kept whole inside the strip.
-    let letters: Inline[u8, 4] = [b'E', b'S', b'W', b'N']
-    for k in 0u64 .. 4u64 {
-        let kf: f32 = float.from_int(k)
-        let world = kf * math3d.PI * 0.5f32
-        let rel = relative_bearing_rad(0.0f32, 0.0f32, yaw, std.float.cos_f32(world),
-            std.float.sin_f32(world))
-        let x = snap(cx + rel * px_per_rad - glyph * 0.5f32)
-        if float.lt(x, r.x) || float.gt(x + glyph, r.x + r.w) {
-            continue
-        }
-        list.clear(mut t)
-        list.push(mut t, letters[k])
-        draw_t(mut ctx, t, x, r.y + pad, ts, if letters[k] == b'N' {
-            col_ochre()
-        } else {
-            col_concrete()
-        })
-    }
-    // Objective chips in owner colors on the lower row, in bearing order; chips at nearly the same
-    // bearing are spread apart so every letter stays readable.
-    let chip = glyph + 4.0f32
-    let chip_y = r.y + pad + glyph + 2.0f32
-    let mut xs: Inline[f32, 5] = [0.0f32; 5]
-    let mut order: Inline[u64, 5] = [0u64; 5]
-    for i in 0u64 .. client_core.HUD_FLAG_COUNT {
-        let f = vm.flags[i]
-        let rel = relative_bearing_rad(self_x, self_z, yaw, f.pos_x, f.pos_z)
-        xs[i] = cx + rel * px_per_rad - chip * 0.5f32
-        let mut j = i
-        while j > 0u64 && float.gt(xs[order[j - 1u64]], xs[i]) {
-            order[j] = order[j - 1u64]
-            j -= 1u64
-        }
-        order[j] = i
-    }
-    // Spread left to right, then pack back from the right edge, so a cluster near the edge keeps
-    // every in-span chip.
-    let mut placed: Inline[f32, 5] = [0.0f32; 5]
-    let mut shown: Inline[bool, 5] = [false; 5]
-    let mut prev_right = r.x - pad
-    for k in 0u64 .. client_core.HUD_FLAG_COUNT {
-        let want = xs[order[k]]
-        shown[k] = float.ge(want, r.x) && float.le(want + chip, r.x + r.w)
-        if shown[k] {
-            placed[k] = std.float.max_f32(want, prev_right + pad)
-            prev_right = placed[k] + chip
-        }
-    }
-    let mut next_left = r.x + r.w + pad
-    for step in 0u64 .. client_core.HUD_FLAG_COUNT {
-        let k = client_core.HUD_FLAG_COUNT - 1u64 - step
-        if shown[k] {
-            placed[k] = std.float.min_f32(placed[k], next_left - pad - chip)
-            next_left = placed[k]
-        }
-    }
-    for k in 0u64 .. client_core.HUD_FLAG_COUNT {
-        if !shown[k] || float.lt(placed[k], r.x) {
-            continue
-        }
-        let f = vm.flags[order[k]]
-        let x = snap(placed[k])
-        let cr = ui_im.rect(x, chip_y, chip, chip)
-        ui_im.draw.rect_filled(mut ctx, cr, team_color(f.owner_team))
-        if f.contested {
-            ui_im.draw.rect_stroke(mut ctx, cr, 1.0f32, col_ochre())
-        }
-        list.clear(mut t)
-        list.push(mut t, flag_letter(f.id))
-        draw_t(mut ctx, t, cr.x + 2.0f32, cr.y + 2.0f32, ts, if f.owner_team ==
-            game_rules.TEAM_NONE_U8 {
-            col_ink()
-        } else {
-            col_concrete()
-        })
-    }
-    // View-direction notch.
-    ui_im.draw.rect_filled(mut ctx, ui_im.rect(snap(cx) - 1.0f32, r.y, 2.0f32, pad), col_ochre())
-}
-
-// --- Center reticle ---------------------------------------------------------------------------
-fn draw_reticle(mut ctx: ui_im.UiContext, mut t: Bytes, vm: client_core.HudViewModel, vw: f32,
-    vh: f32) {
-    let u = ui_unit(vh)
-    let ts = text_scale(vh)
-    let c = reticle_center(vw, vh)
-    let spread = reticle_spread_px(vm, vh)
-    let ads = clamp01(vm.ads_blend)
-    let arm = snap((10.0f32 - 4.0f32 * ads) * u + 2.0f32)
-    let thick = if float.ge(u, 0.99f32) {
-        2.0f32
-    } else {
-        1.0f32
-    }
-    if vm.life_state == game_rules.LIFE_ALIVE {
-        ui_im.hud.crosshair(mut ctx, c, ui_im.hud.CrosshairConfig(gap: snap(3.0f32 * u),
-            length: arm, thickness: thick, spread_px: snap(spread), dot_size: thick,
-            outline_px: 1.0f32, color: col_concrete(), outline_color: col_ink()))
-    }
-    // Hit marker: concrete X on a down, Signal Red on a kill, Safety Ochre on a headshot.
-    let hm = vm.hit_marker
-    if hm.active && hm.ttl_ticks > 0u16 {
-        let ttl: f32 = float.from_int(hm.ttl_ticks)
-        let total: f32 = float.from_int(client_core.HIT_MARKER_TTL_TICKS)
-        let fade = clamp01(ttl * 2.0f32 / total)
-        let base = if hm.headshot {
-            col_ochre()
-        } else if hm.kill {
-            col_red()
-        } else {
-            col_concrete()
-        }
-        let hc = ui_im.color_scale_alpha(base, fade)
-        let r0 = snap(8.0f32 * u) + 2.0f32
-        let r1 = snap((if hm.kill {
-            22.0f32
-        } else {
-            17.0f32
-        }) * u) + 4.0f32
-        let ht = if hm.kill {
-            thick + 1.0f32
-        } else {
-            thick
-        }
-        let dirs: Inline[f32, 8] = [1.0f32, 1.0f32, -1.0f32, 1.0f32, 1.0f32, -1.0f32, -1.0f32,
-            -1.0f32]
-        for k in 0u64 .. 4u64 {
-            let dx = dirs[k * 2u64] * 0.7071068f32
-            let dy = dirs[k * 2u64 + 1u64] * 0.7071068f32
-            let start = math3d.Vec2(x: c.x + dx * r0, y: c.y + dy * r0)
-            let end = math3d.Vec2(x: c.x + dx * r1, y: c.y + dy * r1)
-            ui_im.draw.line_segment(mut ctx, start, end, ht + 2.0f32,
-                ui_im.color_scale_alpha(col_ink(), fade))
-            ui_im.draw.line_segment(mut ctx, start, end, ht, hc)
-        }
-        if hm.kill || hm.headshot {
-            let title = if hm.headshot {
-                "HEADSHOT"
-            } else {
-                "KILL"
-            }
-            let y = c.y + r1 + snap(10.0f32 * u)
-            set_lit(mut t, title)
-            let w = text_width(t, ts)
-            ui_im.draw.rect_filled(mut ctx, ui_im.rect(c.x - w * 0.5f32 - 4.0f32, y - 2.0f32, w +
-                8.0f32, ts * 8.0f32 + 4.0f32), ui_im.color_scale_alpha(col_slab(), fade))
-            draw_t(mut ctx, t, c.x - w * 0.5f32, y, ts, hc)
-        }
-    }
-    // Directional damage ticks around the reticle ring.
-    let ring0 = snap(84.0f32 * u)
-    let ring1 = snap(112.0f32 * u)
-    for i in 0u64 .. client_core.DAMAGE_TICKS {
-        let d = vm.damage[i]
-        if !d.active || float.le(d.intensity, 0.0f32) {
-            continue
-        }
-        let sx = std.float.sin_f32(d.bearing_rad)
-        let sy = -std.float.cos_f32(d.bearing_rad)
-        ui_im.draw.line_segment(mut ctx, math3d.Vec2(x: c.x + sx * ring0, y: c.y + sy * ring0),
-            math3d.Vec2(x: c.x + sx * ring1, y: c.y + sy * ring1), snap(6.0f32 * u) + 1.0f32,
-            ui_im.color_scale_alpha(col_red(), clamp01(d.intensity)))
-    }
-    // Bleed / downed / revive banner below the reticle.
-    let pad = snap(8.0f32 * u)
-    let bw = std.float.max_f32(snap(380.0f32 * u), 8.0f32 * ts * 20.0f32 + pad * 2.0f32)
-    let bh = std.float.max_f32(snap(40.0f32 * u), 8.0f32 * ts + pad * 2.0f32)
-    let banner = ui_im.rect(snap(c.x - bw * 0.5f32), snap(c.y + 150.0f32 * u), bw, bh)
-    if vm.life_state == game_rules.LIFE_DOWNED {
-        ui_im.draw.rect_filled(mut ctx, banner, col_red())
-        let _ = label(mut ctx, mut t, "DOWNED", banner.x + pad, banner.y + pad, ts, col_concrete())
-        label_r(mut ctx, mut t, "AWAIT MEDIC", banner.x + banner.w - pad, banner.y + pad, ts,
-            col_concrete())
-        if float.gt(vm.revive_progress, 0.0f32) {
-            ui_im.draw.progress_bar(mut ctx,
-                ui_im.rect(banner.x, banner.y + banner.h, banner.w, snap(6.0f32 * u)),
-                vm.revive_progress, col_ink(), col_green())
-        }
-    } else if vm.revive_prompt {
-        ui_im.draw.rect_filled(mut ctx, banner, col_green())
-        let _ = label(mut ctx, mut t, "REVIVE", banner.x + pad, banner.y + pad, ts, col_concrete())
-        label_r(mut ctx, mut t, "HOLD [E]", banner.x + banner.w - pad, banner.y + pad, ts,
-            col_concrete())
-        if float.gt(vm.revive_progress, 0.0f32) {
-            ui_im.draw.progress_bar(mut ctx,
-                ui_im.rect(banner.x, banner.y + banner.h, banner.w, snap(6.0f32 * u)),
-                vm.revive_progress, col_ink(), col_concrete())
-        }
-    } else if vm.bleeding {
-        ui_im.draw.rect_filled(mut ctx, banner, col_ochre())
-        let _ = label(mut ctx, mut t, "BLEEDING", banner.x + pad, banner.y + pad, ts, col_ink())
-        label_r(mut ctx, mut t, "BANDAGE [4]", banner.x + banner.w - pad, banner.y + pad, ts,
-            col_ink())
-    }
-}
-
-// --- Bottom-left status & comms ---------------------------------------------------------------
-pub fn status_panel_rect(vw: f32, vh: f32) -> ui_im.Rect noalloc {
-    let u = ui_unit(vh)
-    let pad = snap(8.0f32 * u)
-    let w = std.float.max_f32(snap(400.0f32 * u), squad_card_w(vh) * 4.0f32 + pad * 5.0f32)
-    let h = status_badge_h(vh) + (squad_card_h(vh) + pad) * 2.0f32 + pad
-    let _ = vw
-    ui_im.rect(snap(24.0f32 * u), vh - snap(24.0f32 * u) - h, w, h)
-}
-
-// A squad card holds an accent bar, a "P253" tag and a health bar.
-fn squad_card_w(vh: f32) -> f32 noalloc {
-    let u = ui_unit(vh)
-    8.0f32 * text_scale(vh) * 4.0f32 + snap(8.0f32 * u) * 2.0f32
-}
-
-fn squad_card_h(vh: f32) -> f32 noalloc {
-    let u = ui_unit(vh)
-    std.float.max_f32(snap(34.0f32 * u), 8.0f32 * text_scale(vh) + snap(4.0f32 * u) + 1.0f32 +
-        8.0f32)
-}
-
-// Class badge / vitals row: HP line, health bar and armor bar.
-fn status_badge_h(vh: f32) -> f32 noalloc {
-    let u = ui_unit(vh)
-    let pad = snap(8.0f32 * u)
-    std.float.max_f32(snap(52.0f32 * u), pad * 2.0f32 + 8.0f32 * text_scale(vh) + snap(4.0f32 * u) *
-        2.0f32 + snap(10.0f32 * u) + snap(5.0f32 * u))
-}
-
-fn occupied_squad_count(vm: client_core.HudViewModel) -> u64 noalloc {
-    let mut occupied = 0u64
-    for i in 0u64 .. client_core.SQUAD_SLOTS {
-        if vm.squad[i].valid {
-            occupied += 1u64
-        }
-    }
-    occupied
-}
-
-fn draw_status_panel(mut ctx: ui_im.UiContext, mut t: Bytes, vm: client_core.HudViewModel, vw: f32,
-    vh: f32) {
-    let u = ui_unit(vh)
-    let ts = text_scale(vh)
-    let full = status_panel_rect(vw, vh)
-    let pad = snap(8.0f32 * u)
-    let occupied = occupied_squad_count(vm)
-    let rows: f32 = float.from_int((occupied + 3u64) / 4u64)
-    let slot_h = squad_card_h(vh)
-    let badge_h = status_badge_h(vh)
-    let extra = rows * (slot_h + pad)
-    let height = badge_h + pad + extra
-    let p = ui_im.rect(full.x, full.y + full.h - height, full.w, height)
-    ui_im.draw.rect_filled(mut ctx, p, col_slab())
-    // Class badge: solid class-colored block, concrete caps.
-    let badge = ui_im.rect(p.x, p.y, std.float.max_f32(snap(112.0f32 * u), 8.0f32 * ts * 7.0f32 +
-        pad * 2.0f32), badge_h)
-    ui_im.draw.rect_filled(mut ctx, badge, class_color(vm.class_id))
-    label_c(mut ctx, mut t, class_name(vm.class_id), badge.x + badge.w * 0.5f32, badge.y +
-        (badge.h - 8.0f32 * ts) * 0.5f32, ts, if vm.class_id == game_rules.CLASS_ENGINEER {
-        col_ink()
-    } else {
-        col_concrete()
-    })
-    // Health: big tabular number + bar.
-    let hx = badge.x + badge.w + pad
-    let hw = p.x + p.w - pad - hx
-    let hp: u64 = int.widen(vm.health)
-    let hp_col = if hp <= 30u64 {
-        col_red()
-    } else {
-        col_concrete()
-    }
-    let _ = label(mut ctx, mut t, "HP", hx, p.y + pad, ts,
-        ui_im.color_with_alpha(col_concrete(), 170u8))
-    number_r(mut ctx, mut t, hp, hx + hw, p.y + pad, ts, hp_col)
-    let hbar = ui_im.rect(hx, p.y + pad + 8.0f32 * ts + snap(4.0f32 * u), hw, snap(10.0f32 * u))
-    let hp_f: f32 = float.from_int(vm.health)
-    ui_im.draw.progress_bar(mut ctx, hbar, hp_f / 100.0f32, col_ink(), hp_col)
-    let abar = ui_im.rect(hx, hbar.y + hbar.h + snap(4.0f32 * u), hw, snap(5.0f32 * u))
-    let ar_f: f32 = float.from_int(vm.armor)
-    ui_im.draw.progress_bar(mut ctx, abar, ar_f / 100.0f32, col_ink(), col_cobalt())
-    // Squad roster strip.
-    let sy = badge.y + badge.h + pad
-    let slot_w = (p.w - pad * 5.0f32) / 4.0f32
-    let mut slot = 0u64
-    for i in 0u64 .. client_core.SQUAD_SLOTS {
-        let s = vm.squad[i]
-        if !s.valid {
-            continue
-        }
-        let col: f32 = float.from_int(slot % 4u64)
-        let row: f32 = float.from_int(slot / 4u64)
-        let sr = ui_im.rect(snap(p.x + pad + col * (slot_w + pad)), sy + row * (slot_h + pad),
-            snap(slot_w), slot_h)
-        slot += 1u64
-        let alive = s.life_state == game_rules.LIFE_ALIVE
-        let accent = if s.life_state == game_rules.LIFE_DOWNED {
-            col_red()
-        } else if alive {
-            col_green()
-        } else {
-            ui_im.color_with_alpha(col_concrete(), 90u8)
-        }
-        ui_im.draw.rect_filled(mut ctx, ui_im.rect(sr.x, sr.y, snap(4.0f32 * u) + 1.0f32, sr.h),
-            accent)
-        player_tag(mut t, s.player_id)
-        draw_t(mut ctx, t, sr.x + snap(8.0f32 * u), sr.y + 4.0f32, ts, col_concrete())
-        let hf: f32 = float.from_int(s.health)
-        ui_im.draw.progress_bar(mut ctx, ui_im.rect(sr.x + snap(8.0f32 * u),
-            sr.y + sr.h - snap(8.0f32 * u), sr.w - snap(8.0f32 * u), snap(4.0f32 * u) + 1.0f32),
-            hf / 100.0f32, col_ink(), accent)
-    }
-    // VoIP talkers stacked above the panel (squad = green, proximity = concrete outline).
-    let th = std.float.max_f32(snap(22.0f32 * u), 8.0f32 * ts + 6.0f32)
-    let tw = std.float.max_f32(snap(124.0f32 * u),
-        snap(22.0f32 * u) + 8.0f32 * ts * 7.0f32 + snap(12.0f32 * u))
-    let mut row: f32 = 0.0f32
-    for i in 0u64 .. client_core.VOIP_TALKER_SLOTS {
-        let tk = vm.talkers[i]
-        if !tk.active {
-            continue
-        }
-        let tr = ui_im.rect(p.x, p.y - pad - (row + 1.0f32) * (th + snap(4.0f32 * u)), tw, th)
-        let fg = if tk.squad {
-            ui_im.draw.rect_filled(mut ctx, tr, col_green())
-            col_concrete()
-        } else {
-            ui_im.draw.rect_filled(mut ctx, tr, col_slab())
-            ui_im.draw.rect_stroke(mut ctx, tr, 1.0f32, col_concrete())
-            col_concrete()
-        }
-        // Speaker glyph: two stacked bars.
-        let gx = tr.x + snap(6.0f32 * u)
-        ui_im.draw.rect_filled(mut ctx, ui_im.rect(gx, tr.y + th * 0.3f32, snap(3.0f32 * u) +
-            1.0f32, th * 0.4f32), fg)
-        ui_im.draw.rect_filled(mut ctx, ui_im.rect(gx + snap(5.0f32 * u) + 1.0f32, tr.y + th *
-            0.2f32, snap(3.0f32 * u) + 1.0f32, th * 0.6f32), fg)
-        label_r(mut ctx, mut t, if tk.squad {
-            "SQ"
-        } else {
-            "PX"
-        }, tr.x + tr.w - snap(6.0f32 * u), tr.y + (th - 8.0f32 * ts) * 0.5f32, ts, fg)
-        player_tag(mut t, tk.player_id)
-        draw_t(mut ctx, t, gx + snap(16.0f32 * u), tr.y + (th - 8.0f32 * ts) * 0.5f32, ts, fg)
-        row += 1.0f32
-    }
-}
-
-// --- Bottom-right weapon & vehicle ------------------------------------------------------------
-pub fn weapon_panel_rect(vw: f32, vh: f32) -> ui_im.Rect noalloc {
-    let u = ui_unit(vh)
-    let ts = text_scale(vh)
-    let w = std.float.max_f32(snap(380.0f32 * u), 192.0f32 * ts)
-    let h = std.float.max_f32(snap(170.0f32 * u), 82.0f32 * ts)
-    ui_im.rect(vw - snap(24.0f32 * u) - w, vh - snap(24.0f32 * u) - h, w, h)
-}
-
-fn weapon_metadata_width(vh: f32) -> f32 noalloc {
-    std.float.max_f32(snap(96.0f32 * ui_unit(vh)), 56.0f32 * text_scale(vh))
-}
-
-fn draw_weapon_panel(mut ctx: ui_im.UiContext, mut t: Bytes, vm: client_core.HudViewModel, vw: f32,
-    vh: f32) {
-    let u = ui_unit(vh)
-    let ts = text_scale(vh)
-    let p = weapon_panel_rect(vw, vh)
-    let pad = snap(8.0f32 * u)
-    ui_im.draw.rect_filled(mut ctx, p, col_slab())
-    // Name plate: concrete band, ink caps.
-    let plate = ui_im.rect(p.x, p.y, p.w, std.float.max_f32(snap(30.0f32 * u), 8.0f32 * ts +
-        8.0f32))
-    ui_im.draw.rect_filled(mut ctx, plate, col_concrete())
-    let _ = label(mut ctx, mut t, weapon_name(vm.weapon_id), plate.x + pad, plate.y + (plate.h -
-        8.0f32 * ts) * 0.5f32, ts, col_ink())
-    // Ammo: huge tabular mag, small reserve.
-    let big = ts * 2.0f32
-    let mag: u64 = int.widen(vm.mag)
-    let mag_col = if mag == 0u64 {
-        col_red()
-    } else {
-        col_concrete()
-    }
-    let ay = plate.y + plate.h + pad
-    let mw = number(mut ctx, mut t, mag, p.x + pad, ay, big, mag_col)
-    let reserve_x = p.x + pad + mw + pad
-    let reserve_y = ay + 8.0f32 * (big - ts)
-    let dim = ui_im.color_with_alpha(col_concrete(), 180u8)
-    let slash = label(mut ctx, mut t, "/", reserve_x, reserve_y, ts, dim)
-    let _ = number(mut ctx, mut t, int.widen(vm.reserve), reserve_x + slash, reserve_y, ts, dim)
-    // Keep metadata in a separate right column with room for "FRG 9".
-    let bw = weapon_metadata_width(vh)
-    let bh = std.float.max_f32(snap(24.0f32 * u), 12.0f32 * ts)
-    let fm = ui_im.rect(p.x + p.w - pad - bw, ay, bw, bh)
-    ui_im.draw.rect_stroke(mut ctx, fm, 1.0f32, col_concrete())
-    label_c(mut ctx, mut t, fire_mode_name(vm.fire_mode), fm.x + fm.w * 0.5f32, fm.y + (bh -
-        8.0f32 * ts) * 0.5f32, ts, col_concrete())
-    let gd = ui_im.rect(fm.x, fm.y + bh + snap(4.0f32 * u), bw, bh)
-    ui_im.draw.rect_filled(mut ctx, gd, col_terracotta())
-    let text_y = gd.y + (bh - 8.0f32 * ts) * 0.5f32
-    let _ = label(mut ctx, mut t, weapon_tag(game_rules.WPN_FRAG_GRENADE), gd.x + 4.0f32 * ts,
-        text_y, ts, col_concrete())
-    number_r(mut ctx, mut t, int.widen(vm.gadget_count), gd.x + gd.w - 4.0f32 * ts, text_y, ts,
-        col_concrete())
-    // Reload progress across the panel foot.
-    let rb = ui_im.rect(p.x + pad, p.y + p.h - pad - snap(8.0f32 * u), p.w - pad * 2.0f32,
-        snap(8.0f32 * u))
-    if vm.reloading {
-        ui_im.draw.progress_bar(mut ctx, rb, vm.reload_progress, col_ink(), col_ochre())
-        let _ = label(mut ctx, mut t, if vm.reload_tactical {
-            "RELOAD"
-        } else {
-            "RELOAD EMPTY"
-        }, rb.x + pad, rb.y - snap(4.0f32 * u) - 8.0f32 * ts, ts, col_ochre())
-    } else {
-        ui_im.draw.rect_filled(mut ctx, rb, ui_im.color_with_alpha(col_concrete(), 40u8))
-    }
-    // Vehicle block above the weapon panel when embarked.
-    if vm.vehicle.embarked {
-        let pip = snap(12.0f32 * u) + 2.0f32
-        let bar_h = snap(8.0f32 * u)
-        let vh_block = std.float.max_f32(snap(64.0f32 * u), pad * 2.0f32 + 8.0f32 * ts + 4.0f32 +
-            bar_h + 4.0f32 + pip)
-        let vr = ui_im.rect(p.x, p.y - pad - vh_block, p.w, vh_block)
-        ui_im.draw.rect_filled(mut ctx, vr, col_slab())
-        let tag = ui_im.rect(vr.x, vr.y, std.float.max_f32(snap(84.0f32 * u), 8.0f32 * ts * 4.0f32 +
-            pad * 2.0f32), vr.h)
-        ui_im.draw.rect_filled(mut ctx, tag, col_terracotta())
-        label_c(mut ctx, mut t, vehicle_name(vm.vehicle.kind), tag.x + tag.w * 0.5f32, tag.y +
-            (tag.h - 8.0f32 * ts) * 0.5f32, ts, col_concrete())
-        let hx = tag.x + tag.w + pad
-        let hw = vr.x + vr.w - pad - hx
-        let _ = label(mut ctx, mut t, "HULL", hx, vr.y + pad, ts, col_concrete())
-        let hp: f32 = float.from_int(vm.vehicle.hull_hp)
-        let hm: f32 = float.from_int(if vm.vehicle.hull_max == 0u16 {
-            1u16
-        } else {
-            vm.vehicle.hull_max
-        })
-        let frac = clamp01(hp / hm)
-        number_r(mut ctx, mut t, int.widen(vm.vehicle.hull_hp), hx + hw, vr.y + pad, ts,
-            col_concrete())
-        ui_im.draw.progress_bar(mut ctx,
-            ui_im.rect(hx, vr.y + pad + 8.0f32 * ts + 4.0f32, hw, bar_h), frac, col_ink(),
-            if float.lt(frac, 0.3f32) {
-            col_red()
-        } else {
-            col_green()
-        })
-        // Seat pips: own seat ochre, others concrete outlines.
-        let seats: u64 = int.widen(if vm.vehicle.seats > 8u8 {
-            8u8
-        } else {
-            vm.vehicle.seats
-        })
-        for s in 0u64 .. seats {
-            let sf: f32 = float.from_int(s)
-            let pr = ui_im.rect(hx + sf * (pip + snap(4.0f32 * u)), vr.y + vr.h - pad - pip, pip,
-                pip)
-            if s == int.widen(vm.vehicle.seat) {
-                ui_im.draw.rect_filled(mut ctx, pr, col_ochre())
-            } else {
-                ui_im.draw.rect_stroke(mut ctx, pr, 1.0f32, col_concrete())
-            }
-        }
-    }
-}
-
-// --- Top-right killfeed -----------------------------------------------------------------------
-pub fn killfeed_rect(vw: f32, vh: f32) -> ui_im.Rect noalloc {
-    let u = ui_unit(vh)
-    let w = snap(440.0f32 * u)
-    let x = vw - snap(24.0f32 * u) - w
-    let h = killfeed_step(vh) * float.from_int(client_core.KILLFEED_ROWS)
-    // Compact windows: the conquest strip and compass reach under the feed's column, so it starts
-    // below them instead of over the tickets.
-    let cluster = compass_rect(vw, vh)
-    let strip = conquest_strip_rect(vw, vh)
-    let right = std.float.max_f32(cluster.x + cluster.w, strip.x + strip.w)
-    let top = if float.lt(x, right) {
-        cluster.y + cluster.h + snap(8.0f32 * u)
-    } else {
-        snap(24.0f32 * u)
-    }
-    ui_im.rect(x, top, w, h)
-}
-
-fn killfeed_row_h(vh: f32) -> f32 noalloc {
-    std.float.max_f32(snap(26.0f32 * ui_unit(vh)), 8.0f32 * text_scale(vh) + 10.0f32)
-}
-
-fn killfeed_step(vh: f32) -> f32 noalloc {
-    killfeed_row_h(vh) + snap(4.0f32 * ui_unit(vh))
-}
-
-fn draw_killfeed(mut ctx: ui_im.UiContext, mut t: Bytes, vm: client_core.HudViewModel, vw: f32,
-    vh: f32) {
-    let u = ui_unit(vh)
-    let ts = text_scale(vh)
-    let box = killfeed_rect(vw, vh)
-    let row_h = killfeed_row_h(vh)
-    let step = killfeed_step(vh)
-    let pad = snap(6.0f32 * u)
-    let _ = ui_im.layout.push_clip(mut ctx, box)
-    let n: u64 = int.widen(vm.killfeed_count)
-    for i in 0u64 .. client_core.KILLFEED_ROWS {
-        if i >= n {
-            break
-        }
-        let kr = vm.killfeed[i]
-        if !kr.valid {
-            continue
-        }
-        let fi: f32 = float.from_int(i)
-        let rr = ui_im.rect(box.x, box.y + fi * step, box.w, row_h)
-        let mine = kr.actor_id == vm.local_id || kr.target_id == vm.local_id
-        ui_im.draw.rect_filled(mut ctx, rr, if mine {
-            col_ink()
-        } else {
-            col_slab()
-        })
-        let actor_c = team_color(kr.team)
-        let target_c = team_color(client_core.other_team(kr.team))
-        // Faction block on the left edge.
-        ui_im.draw.rect_filled(mut ctx, ui_im.rect(rr.x, rr.y, snap(6.0f32 * u) + 1.0f32, rr.h),
-            actor_c)
-        let ty = rr.y + (rr.h - 8.0f32 * ts) * 0.5f32
-        let mut pen = rr.x + snap(14.0f32 * u)
-        player_tag(mut t, kr.actor_id)
-        draw_t(mut ctx, t, pen, ty, ts, actor_c)
-        pen += text_width(t, ts) + pad
-        // Weapon tag block (ochre on a headshot, terracotta on a down, concrete otherwise).
-        let tag_bg = if kr.headshot {
-            col_ochre()
-        } else if kr.kind == server.CH0_EV_DOWNED {
-            col_terracotta()
-        } else if kr.kind == server.CH0_EV_REVIVE {
-            col_green()
-        } else {
-            col_concrete()
-        }
-        set_lit(mut t, if kr.kind == server.CH0_EV_REVIVE {
-            "REV"
-        } else {
-            weapon_tag(kr.weapon_id)
-        })
-        let tw = text_width(t, ts) + pad * 2.0f32
-        let tr = ui_im.rect(pen, rr.y + 2.0f32, tw, rr.h - 4.0f32)
-        ui_im.draw.rect_filled(mut ctx, tr, tag_bg)
-        draw_t(mut ctx, t, tr.x + pad, tr.y + (tr.h - 8.0f32 * ts) * 0.5f32, ts, col_ink())
-        pen += tw + pad
-        player_tag(mut t, kr.target_id)
-        draw_t(mut ctx, t, pen, ty, ts, if kr.kind == server.CH0_EV_REVIVE {
-            actor_c
-        } else {
-            target_c
-        })
-    }
-    ui_im.layout.pop_clip(mut ctx)
-}
-
-// --- Net telemetry strip ----------------------------------------------------------------------
-pub fn net_strip_rect(vw: f32, vh: f32) -> ui_im.Rect noalloc {
-    let u = ui_unit(vh)
-    let w = snap(620.0f32 * u)
-    let h = snap(22.0f32 * u) + 4.0f32
-    ui_im.rect(snap((vw - w) * 0.5f32), vh - snap(12.0f32 * u) - h, w, h)
-}
-
-fn round_u64(v: f32) -> u64 noalloc {
-    if !float.gt(v, 0.0f32) {
-        return 0u64
-    }
-    let r: Result[u64, FloatError] = float.to_int(float.round(v))
-    match r {
-        Ok(n) => n,
-        Error(_) => 0u64
-    }
-}
-
-fn draw_net_strip(mut ctx: ui_im.UiContext, mut t: Bytes, vm: client_core.HudViewModel, vw: f32,
-    vh: f32) {
-    let u = ui_unit(vh)
-    let s = net_strip_rect(vw, vh)
-    let pad = snap(8.0f32 * u)
-    ui_im.draw.rect_filled(mut ctx, s, col_slab())
-    let ty = s.y + (s.h - 8.0f32) * 0.5f32
-    let net = vm.net
-    let rtt_c = if !net.synced {
-        col_terracotta()
-    } else if float.lt(net.rtt_ms, 60.0f32) {
-        col_green()
-    } else if float.lt(net.rtt_ms, 120.0f32) {
-        col_ochre()
-    } else {
-        col_red()
-    }
-    ui_im.draw.rect_filled(mut ctx, ui_im.rect(s.x, s.y, snap(6.0f32 * u) + 1.0f32, s.h), rtt_c)
-    let mut pen = s.x + pad * 2.0f32
-    pen += label(mut ctx, mut t, "RTT ", pen, ty, 1.0f32,
-        ui_im.color_with_alpha(col_concrete(), 150u8))
-    pen += number(mut ctx, mut t, round_u64(net.rtt_ms), pen, ty, 1.0f32, rtt_c)
-    pen += label(mut ctx, mut t, "MS  JIT ", pen, ty, 1.0f32,
-        ui_im.color_with_alpha(col_concrete(), 150u8))
-    list.clear(mut t)
-    ui_im.draw.fmt_f32_1_into(mut t, net.jitter_ms)
-    draw_t(mut ctx, t, pen, ty, 1.0f32, col_concrete())
-    pen += text_width(t, 1.0f32)
-    pen += label(mut ctx, mut t, "  LOSS ", pen, ty, 1.0f32,
-        ui_im.color_with_alpha(col_concrete(), 150u8))
-    list.clear(mut t)
-    ui_im.draw.fmt_f32_1_into(mut t, net.loss_pct)
-    list.push(mut t, b'%')
-    let loss_c = if float.gt(net.loss_pct, 2.0f32) {
-        col_red()
-    } else {
-        col_concrete()
-    }
-    draw_t(mut ctx, t, pen, ty, 1.0f32, loss_c)
-    pen += text_width(t, 1.0f32)
-    pen += label(mut ctx, mut t, "  SLEW ", pen, ty, 1.0f32,
-        ui_im.color_with_alpha(col_concrete(), 150u8))
-    list.clear(mut t)
-    if !float.lt(net.clock_slew_pct, 0.0f32) {
-        list.push(mut t, b'+')
-    }
-    ui_im.draw.fmt_f32_1_into(mut t, net.clock_slew_pct)
-    list.push(mut t, b'%')
-    draw_t(mut ctx, t, pen, ty, 1.0f32, col_concrete())
-    pen += text_width(t, 1.0f32)
-    pen += label(mut ctx, mut t, "  P3 ", pen, ty, 1.0f32,
-        ui_im.color_with_alpha(col_concrete(), 150u8))
-    let _ = number(mut ctx, mut t, int.widen(net.duel_count), pen, ty, 1.0f32, col_ochre())
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1193,7 +1209,7 @@ pub fn draw_stats(dl: ui_im.DrawList) -> DrawStats noalloc {
     let n: u64 = int.widen(dl.command_count)
     for i in 0u64 .. n {
         let c = ui_im.draw.read_command(dl, i)
-        if c.pipeline_mode == ui_im.PIPELINE_BITMAP_TEXT {
+        if c.pipeline_mode == ui_im.PIPELINE_SDF_TEXT {
             glyphs += int.widen(c.index_count / 6u32)
         }
     }

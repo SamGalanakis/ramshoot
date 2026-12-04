@@ -1,12 +1,17 @@
-// Ramshoot client HUD laws (lane 14003b).
+// Ramshoot client HUD laws (lanes 14003b, 14045).
 // - Law 1: full HUD + minimap + killfeed + open 254p scoreboard renders 120 consecutive frames
 //   at 1920x1080 and 1280x720 with zero allocation (`bound bytes 0` per frame).
 // - Law 2: every emitted vertex is finite, inside its command's scissor, every scissor is inside
-//   the viewport, every index is in range, and every color is an Industrial Works palette color.
-// - Law 3: crosshair spread follows the game_rules cone through the FOV and tightens on ADS.
+//   the viewport, every index is in range, text goes only through the SDF pipeline, and every
+//   color is a design-system color under both team palettes.
+// - Law 3: crosshair spread follows the game_rules cone through the FOV, and the crosshair fades
+//   out with ADS (none at full ADS).
 // - Law 4: Ch 0 events drive the pixels: a local headshot kill paints an ochre X, a plain kill a
-//   red X, and a flag capture flips the badge from Cobalt to Signal Red.
+//   red X, and a flag capture flips the chip to the capturing team's plate (both palettes).
 // - Law 5: the scoreboard ranks each team by score and always shows the local player's row.
+// - Compact law: panels never overlap, stay on screen (minimap included) at 100 % and 200 % UI
+//   scale, and keep every glyph readable inside its panel.
+// - Compass law: objective bearings follow the local heading.
 fn require(cond: bool, msg: String) -> Result[(), String] {
     if cond {
         Ok(())
@@ -23,11 +28,24 @@ fn rgb(c: ui_im.Color) -> u32 noalloc {
     c.rgba & 0x00ffffffu32
 }
 
-// The seven Industrial Works colors, written out from DESIGN.md 1.1 (independent of hud_render).
+// Packed like `ui_im.Color.rgba` (red in the low byte).
+fn rgb_of(r: u32, g: u32, b: u32) -> u32 noalloc {
+    r | (g << 8u32) | (b << 16u32)
+}
+
+fn solid(r: u32, g: u32, b: u32) -> ui_im.Color noalloc {
+    ui_im.Color(rgba: rgb_of(r, g, b) | 0xff000000u32)
+}
+
+// The design-system colors, written out from 14045/DESIGN-SYSTEM.md (independent of ui_kit).
 fn on_palette(rgba: u32) -> bool noalloc {
     let c = rgba & 0x00ffffffu32
-    c == 0xd0dde6u32 || c == 0x241f1cu32 || c == 0x2b3ec8u32 || c == 0xa05a2cu32 || c ==
-        0x5e6f2fu32 || c == 0x2ba8e3u32 || c == 0x3c5bc9u32
+    c == rgb_of(230u32, 221u32, 208u32) || c == rgb_of(28u32, 31u32, 36u32) || c == rgb_of(96u32,
+        94u32, 90u32) || c == rgb_of(161u32, 156u32, 150u32) || c == rgb_of(200u32, 62u32, 43u32) ||
+        c == rgb_of(168u32, 44u32, 28u32) || c == rgb_of(44u32, 90u32, 160u32) || c == rgb_of(
+        227u32, 168u32, 43u32) || c == rgb_of(47u32, 111u32, 94u32) || c == rgb_of(110u32, 196u32,
+        168u32) || c == rgb_of(36u32, 76u32, 140u32) || c == rgb_of(128u32, 164u32, 226u32) || c ==
+        rgb_of(240u32, 120u32, 98u32) || c == rgb_of(236u32, 186u32, 80u32)
 }
 
 fn ev(seq: u16, kind: u8, flags: u8, actor: u16, target: u16, param_a: u32) ->
@@ -153,8 +171,10 @@ fn check_geometry(dl: ui_im.DrawList, vw: f32, vh: f32) -> Result[(), String] {
         let c = ui_im.draw.read_command(dl, ci)
         require(c.first_index == covered, "commands must tile the index buffer in order")?
         covered += c.index_count
-        require(c.texture_id == ui_im.TEXTURE_SOLID || c.texture_id == ui_im.TEXTURE_BITMAP_FONT,
-            "only the solid and bitmap-font textures are bound for the HUD")?
+        // Slot 1 carries the SDF type atlas (`gpu_bridge`): solid quads and SDF text only.
+        require((c.texture_id == ui_im.TEXTURE_SOLID && c.pipeline_mode == ui_im.PIPELINE_SOLID) ||
+            (c.texture_id == ui_im.TEXTURE_BITMAP_FONT && c.pipeline_mode ==
+            ui_im.PIPELINE_SDF_TEXT), "HUD draws only solid quads and SDF text")?
         require(float.ge(c.clip.x, 0.0f32) && float.ge(c.clip.y, 0.0f32) && float.le(c.clip.x +
             c.clip.w, vw + eps) && float.le(c.clip.y + c.clip.h, vh + eps),
             "scissor rectangle must lie inside the viewport")?
@@ -180,7 +200,7 @@ fn check_geometry(dl: ui_im.DrawList, vw: f32, vh: f32) -> Result[(), String] {
     let nv: u64 = int.widen(dl.vertex_count)
     for v in 0u64 .. nv {
         require(on_palette(ui_im.draw.read_vertex_color(dl, v).rgba),
-            "vertex color is off the Industrial Works palette")?
+            "vertex color is off the design-system palette")?
     }
     Ok(())
 }
@@ -217,8 +237,8 @@ fn reticle_right_extent(dl: ui_im.DrawList, c: math3d.Vec2) -> f32 noalloc {
     best
 }
 
-/// bug: a per-frame heap allocation anywhere in the HUD path (text formatting, scoreboard
-///      ranking, clip stack, draw-list growth) stutters every frame on the client.
+/// bug: a per-frame heap allocation anywhere in the HUD path (text formatting, layout measuring,
+///      scoreboard ranking, clip stack, draw-list growth) stutters every frame on the client.
 /// oracle: `bound bytes 0` admits zero bytes; 120 frames per resolution with changing inputs.
 @test
 fn law_1_zero_alloc_120_frames_1080p_and_720p(out: Stdout) -> Result[(), String] {
@@ -280,9 +300,10 @@ fn law_1_zero_alloc_120_frames_1080p_and_720p(out: Stdout) -> Result[(), String]
     Ok(())
 }
 
-/// bug: an element drawn off-screen, outside its scissor, with NaN/Inf coordinates, a bad
-///      index, or a stray non-palette color (e.g. ui_im's default theme leaking through).
-/// oracle: README draw-list layout read back byte by byte; palette from DESIGN.md 1.1.
+/// bug: an element drawn off-screen, outside its scissor, with NaN/Inf coordinates, a bad index,
+///      text through the bitmap pipeline, or a stray non-palette color (e.g. ui_im's default
+///      theme leaking through, or a colour-blind palette color missing from the design system).
+/// oracle: README draw-list layout read back byte by byte; palette from 14045/DESIGN-SYSTEM.md.
 @test
 fn law_2_geometry_scissor_and_palette_invariants() -> Result[(), String] {
     let layout = conquest_map.build_riverfront_layout(LAW_SEED)
@@ -290,25 +311,30 @@ fn law_2_geometry_scissor_and_palette_invariants() -> Result[(), String] {
     populate_busy_hud(mut hm.vm)
     let mut r = new_hud_renderer()
     let dims: Inline[f32, 6] = [1920.0f32, 1080.0f32, 1280.0f32, 720.0f32, 800.0f32, 600.0f32]
-    for d in 0u64 .. 3u64 {
-        let vw = dims[d * 2u64]
-        let vh = dims[d * 2u64 + 1u64]
-        render_hud_frame(mut r, hm.vm, layout, vw, vh)
-        check_geometry(r.ctx.draw_list, vw, vh)?
-        // Scoreboard closed: every HUD element still on screen and on palette.
-        let mut closed = hm.vm
-        closed.scoreboard_open = false
-        render_hud_frame(mut r, closed, layout, vw, vh)
-        check_geometry(r.ctx.draw_list, vw, vh)?
+    for pal in [StandardTeams, ColourSafeTeams] {
+        r.palette = pal
+        for d in 0u64 .. 3u64 {
+            let vw = dims[d * 2u64]
+            let vh = dims[d * 2u64 + 1u64]
+            render_hud_frame(mut r, hm.vm, layout, vw, vh)
+            check_geometry(r.ctx.draw_list, vw, vh)?
+            // Scoreboard closed: every HUD element still on screen and on palette.
+            let mut closed = hm.vm
+            closed.scoreboard_open = false
+            render_hud_frame(mut r, closed, layout, vw, vh)
+            check_geometry(r.ctx.draw_list, vw, vh)?
+        }
     }
     Ok(())
 }
 
-/// bug: the crosshair ignores the weapon cone / FOV, or fails to tighten when aiming down sights.
+/// bug: the crosshair ignores the weapon cone / FOV, stays on screen while aiming down sights
+///      (the sights are the reticle), or ignores movement spread.
 /// oracle: AR spec (hip 3.0 deg, ADS 0.20 deg cone; FOV 90 -> 70) projected by hand at 1080p:
-///         hip tan(1.5 deg)/tan(45 deg)*540 = 14.14 px; ADS tan(0.1 deg)/tan(35 deg)*540 = 1.346 px.
+///         hip tan(1.5 deg)/tan(45 deg)*540 = 14.14 px; ADS tan(0.1 deg)/tan(35 deg)*540 = 1.346 px;
+///         SPEC-DESKTOP-FEEL: no crosshair at full ADS.
 @test
-fn law_3_crosshair_follows_cone_and_tightens_on_ads() -> Result[(), String] {
+fn law_3_crosshair_follows_cone_and_hides_in_ads() -> Result[(), String] {
     let layout = conquest_map.build_riverfront_layout(LAW_SEED)
     let mut hm = busy_model(layout)
     hm.vm.bleeding = false
@@ -319,16 +345,18 @@ fn law_3_crosshair_follows_cone_and_tightens_on_ads() -> Result[(), String] {
     require(float.lt(float.abs(hip_px - 14.14f32), 0.02f32), "hip spread must project to 14.14 px")?
     let mut r = new_hud_renderer()
     let c = reticle_center(1920.0f32, 1080.0f32)
+    let center_box = ui_im.rect(c.x - 60.0f32, c.y - 60.0f32, 120.0f32, 120.0f32)
     render_hud_frame(mut r, hm.vm, layout, 1920.0f32, 1080.0f32)
     let hip_ext = reticle_right_extent(r.ctx.draw_list, c)
+    require(float.gt(hip_ext, c.x + 14.0f32), "hip crosshair arms must sit outside the spread")?
     hm.vm.ads_blend = 1.0f32
     hm.vm.fov_deg = client_core.fov_for_blend(hm.vm.weapon_id, 1.0f32)
     let ads_px = reticle_spread_px(hm.vm, 1080.0f32)
     require(float.lt(float.abs(ads_px - 1.346f32), 0.02f32), "ADS spread must project to 1.346 px")?
     render_hud_frame(mut r, hm.vm, layout, 1920.0f32, 1080.0f32)
-    let ads_ext = reticle_right_extent(r.ctx.draw_list, c)
-    require(float.gt(hip_ext, c.x + 14.0f32) && float.lt(ads_ext, hip_ext - 8.0f32),
-        "ADS must pull the crosshair arms in by the spread delta and shorter arms")?
+    require(count_color_in(r.ctx.draw_list, center_box, solid(230u32, 221u32, 208u32)) == 0u64 &&
+        count_color_in(r.ctx.draw_list, center_box, solid(28u32, 31u32, 36u32)) == 0u64,
+        "no crosshair at full ADS")?
     // Sprinting widens past the standing hip cone.
     hm.vm.ads_blend = 0.0f32
     hm.vm.fov_deg = client_core.fov_for_blend(hm.vm.weapon_id, 0.0f32)
@@ -340,10 +368,12 @@ fn law_3_crosshair_follows_cone_and_tightens_on_ads() -> Result[(), String] {
 }
 
 /// bug: Ch 0 feedback not reaching the pixels: no hit-marker ticks after a confirmed kill, the
-///      wrong confirmation color, or a captured flag badge keeping its old owner color.
-/// oracle: client_core's real event path (`hud_apply_control_event`), colors from DESIGN.md 1.1.
+///      wrong confirmation color, a captured flag chip keeping its old owner color, or the
+///      colour-blind palette setting not reaching the flag chips.
+/// oracle: client_core's real event path (`hud_apply_control_event`); colors from
+///      14045/DESIGN-SYSTEM.md (ochre headshot, signal red kill, team plates).
 @test
-fn law_4_events_drive_hit_marker_and_flag_badge_colors() -> Result[(), String] {
+fn law_4_events_drive_hit_marker_and_flag_chip_colors() -> Result[(), String] {
     let layout = conquest_map.build_riverfront_layout(LAW_SEED)
     let mut hm = client_core.new_hud_model(LOCAL_ID, game_rules.TEAM_A_U8, game_rules.CLASS_ASSAULT,
         60u32, layout)
@@ -352,8 +382,8 @@ fn law_4_events_drive_hit_marker_and_flag_badge_colors() -> Result[(), String] {
     let vh = 1080.0f32
     let c = reticle_center(vw, vh)
     let center_box = ui_im.rect(c.x - 40.0f32, c.y - 40.0f32, 80.0f32, 80.0f32)
-    let ochre = col_ochre()
-    let red = col_red()
+    let ochre = solid(227u32, 168u32, 43u32)
+    let red = solid(200u32, 62u32, 43u32)
     render_hud_frame(mut r, hm.vm, layout, vw, vh)
     require(count_color_in(r.ctx.draw_list, center_box, ochre) == 0u64 && count_color_in(
         r.ctx.draw_list, center_box, red) == 0u64, "no hit marker before any confirmation")?
@@ -374,19 +404,28 @@ fn law_4_events_drive_hit_marker_and_flag_badge_colors() -> Result[(), String] {
     render_hud_frame(mut r, hm.vm, layout, vw, vh)
     require(count_color_in(r.ctx.draw_list, center_box, red) >= 16u64 && count_color_in(
         r.ctx.draw_list, center_box, ochre) == 0u64,
-        "body-shot kill must draw a Signal Red confirmation X, not ochre")?
-    // Flag C captured by Team A, then by Team B: badge fill follows the owner.
-    let badge = flag_badge_rect(2u64, vw, vh)
+        "body-shot kill must draw a signal red confirmation X, not ochre")?
+    // Flag C captured by Team A, then by Team B: chip fill follows the owner's plate.
+    let plate_a = solid(36u32, 76u32, 140u32)
+    let plate_b = solid(168u32, 44u32, 28u32)
+    let plate_b_safe = solid(227u32, 168u32, 43u32)
     client_core.hud_apply_control_event(mut hm,
         ev(3u16, server.CH0_EV_FLAG_CAPTURED, game_rules.TEAM_A_U8, 0u16, 0u16, 2u32))
     render_hud_frame(mut r, hm.vm, layout, vw, vh)
-    require(count_color_in(r.ctx.draw_list, badge, col_cobalt()) >= 4u64 && count_color_in(
-        r.ctx.draw_list, badge, red) == 0u64, "Team A flag badge must be Cobalt")?
+    let chip = flag_chip_rect(r.layout, 2u64)
+    require(count_color_in(r.ctx.draw_list, chip, plate_a) >= 4u64 && count_color_in(
+        r.ctx.draw_list, chip, plate_b) == 0u64, "Team A flag chip must carry the Team A plate")?
     client_core.hud_apply_control_event(mut hm,
         ev(4u16, server.CH0_EV_FLAG_CAPTURED, game_rules.TEAM_B_U8, 0u16, 0u16, 2u32))
     render_hud_frame(mut r, hm.vm, layout, vw, vh)
-    require(count_color_in(r.ctx.draw_list, badge, red) >= 4u64 && count_color_in(r.ctx.draw_list,
-        badge, col_cobalt()) == 0u64, "captured flag badge must flip to Signal Red")?
+    require(count_color_in(r.ctx.draw_list, chip, plate_b) >= 4u64 && count_color_in(
+        r.ctx.draw_list, chip, plate_a) == 0u64,
+        "captured flag chip must flip to the Team B plate")?
+    r.palette = ColourSafeTeams
+    render_hud_frame(mut r, hm.vm, layout, vw, vh)
+    require(count_color_in(r.ctx.draw_list, chip, plate_b_safe) >= 4u64 && count_color_in(
+        r.ctx.draw_list, chip, plate_b) == 0u64,
+        "the colour-blind palette must repaint Team B chips ochre")?
     Ok(())
 }
 
@@ -425,59 +464,96 @@ fn law_5_scoreboard_ranks_teams_and_pins_local_row() -> Result[(), String] {
     let mut r = new_hud_renderer()
     let vw = 1920.0f32
     let vh = 1080.0f32
-    let sb = scoreboard_rect(vw, vh)
+    let ochre = solid(227u32, 168u32, 43u32)
+    render_hud_frame(mut r, hm.vm, layout, vw, vh)
+    let sb = r.layout.scoreboard
     let mut closed = hm.vm
     closed.scoreboard_open = false
     render_hud_frame(mut r, closed, layout, vw, vh)
     let closed_stats = draw_stats(r.ctx.draw_list)
-    let closed_ochre = count_color_in(r.ctx.draw_list, sb, col_ochre())
+    let closed_ochre = count_color_in(r.ctx.draw_list, sb, ochre)
     render_hud_frame(mut r, hm.vm, layout, vw, vh)
     let open_stats = draw_stats(r.ctx.draw_list)
     require(open_stats.glyph_quads > closed_stats.glyph_quads + 1000u64 && open_stats.commands >
         closed_stats.commands, "opening the scoreboard must add the table")?
     // Local player has score 0 (last of 127): must still be on screen as the ochre band.
-    require(count_color_in(r.ctx.draw_list, sb, col_ochre()) >= closed_ochre + 4u64,
+    require(count_color_in(r.ctx.draw_list, sb, ochre) >= closed_ochre + 4u64,
         "local player's row must be pinned and highlighted")?
     Ok(())
 }
 
-// Glyph cells of the bitmap font whose top-left lies in `area`: each must stay inside the panel, be at
-// least `min_cell` px tall and not intersect another cell. Returns the number of cells.
-fn hud_text_rects_do_not_overlap(dl: ui_im.DrawList, area: ui_im.Rect, min_cell: f32) -> Result[u64,
+// SDF glyph quads carry the atlas padding: SPREAD / 2 + 1 = 7 texels per side at a 48 px em
+// (`build_type_atlas.py`). Deflating by it recovers each glyph's ink box; the texel scale comes
+// from the quad's own uv span.
+const ATLAS_PAD_TEXELS: f32 = 7.0f32
+
+const ATLAS_EM_TEXELS: f32 = 48.0f32
+
+type GlyphBox {
+    ink: ui_im.Rect,
+    em_px: f32,
+    uv0: math3d.Vec2,
+    color: u32,
+}
+
+fn glyph_box(dl: ui_im.DrawList, at: u64) -> GlyphBox noalloc {
+    let ia: u64 = int.widen(ui_im.draw.read_index(dl, at))
+    let ib: u64 = int.widen(ui_im.draw.read_index(dl, at + 2u64))
+    let a = ui_im.draw.read_vertex_pos(dl, ia)
+    let b = ui_im.draw.read_vertex_pos(dl, ib)
+    let ua = ui_im.draw.read_vertex_uv(dl, ia)
+    let ub = ui_im.draw.read_vertex_uv(dl, ib)
+    let h = float.abs(b.y - a.y)
+    let tex_h = float.abs(ub.y - ua.y) * float.from_int(TYPE_ATLAS_HEIGHT)
+    let px_per_texel = if float.gt(tex_h, 0.0f32) {
+        h / tex_h
+    } else {
+        0.0f32
+    }
+    let pad = ATLAS_PAD_TEXELS * px_per_texel
+    let left = std.float.min_f32(a.x, b.x) + pad
+    let top = std.float.min_f32(a.y, b.y) + pad
+    let right = std.float.max_f32(a.x, b.x) - pad
+    let bottom = std.float.max_f32(a.y, b.y) - pad
+    GlyphBox(ink: ui_im.rect(left, top, std.float.max_f32(0.0f32, right - left),
+        std.float.max_f32(0.0f32, bottom - top)), em_px: ATLAS_EM_TEXELS * px_per_texel,
+        uv0: math3d.Vec2(x: std.float.min_f32(ua.x, ub.x), y: std.float.min_f32(ua.y, ub.y)),
+        color: rgb(ui_im.draw.read_vertex_color(dl, ia)))
+}
+
+// SDF glyphs whose ink box starts in `area`: each must stay inside it, be set at `min_em` px or
+// larger, and not overlap another glyph's ink (1 px slack for kerned pairs). Returns the count.
+fn hud_text_rects_do_not_overlap(dl: ui_im.DrawList, area: ui_im.Rect, min_em: f32) -> Result[u64,
     String] {
     let empty = ui_im.rect(0.0f32, 0.0f32, 0.0f32, 0.0f32)
-    let mut glyphs: Inline[ui_im.Rect, 96] = [empty; 96]
+    let mut glyphs: Inline[ui_im.Rect, 128] = [empty; 128]
     let mut count = 0u64
+    let slack = 1.0f32
     for cmd_id in 0u64 .. int.widen(dl.command_count) {
         let cmd = ui_im.draw.read_command(dl, cmd_id)
-        if cmd.texture_id != ui_im.TEXTURE_BITMAP_FONT {
+        if cmd.pipeline_mode != ui_im.PIPELINE_SDF_TEXT {
             continue
         }
         let first: u64 = int.widen(cmd.first_index)
         let quads: u64 = int.widen(cmd.index_count / 6u32)
         for q in 0u64 .. quads {
-            let at = first + q * 6u64
-            let a = ui_im.draw.read_vertex_pos(dl, int.widen(ui_im.draw.read_index(dl, at)))
-            let b = ui_im.draw.read_vertex_pos(dl, int.widen(ui_im.draw.read_index(dl, at + 2u64)))
-            let left = std.float.min_f32(a.x, b.x)
-            let right = std.float.max_f32(a.x, b.x)
-            let top = std.float.min_f32(a.y, b.y)
-            let bottom = std.float.max_f32(a.y, b.y)
-            if !float.ge(left, area.x) || !float.lt(left, area.x + area.w) || !float.ge(top,
-                area.y) || !float.lt(top, area.y + area.h) {
+            let g = glyph_box(dl, first + q * 6u64)
+            let k = g.ink
+            if !float.ge(k.x, area.x) || !float.lt(k.x, area.x + area.w) || !float.ge(k.y,
+                area.y) || !float.lt(k.y, area.y + area.h) {
                 continue
             }
-            require(float.le(right, area.x + area.w) && float.le(bottom, area.y + area.h),
-                "HUD glyph escapes its panel")?
-            require(float.ge(bottom - top, min_cell), "HUD glyph is below the minimum type size")?
+            require(float.le(k.x + k.w, area.x + area.w + 0.5f32) && float.le(k.y + k.h, area.y +
+                area.h + 0.5f32), "HUD glyph escapes its panel")?
+            require(float.ge(g.em_px, min_em), "HUD glyph is below the minimum type size")?
             for i in 0u64 .. count {
-                let prior = glyphs[i]
-                require(float.ge(left, prior.x + prior.w) || float.le(right, prior.x) || float.ge(
-                    top, prior.y + prior.h) || float.le(bottom, prior.y),
-                    "HUD glyphs overlap in compact layout")?
+                let p = glyphs[i]
+                require(float.ge(k.x + slack, p.x + p.w) || float.le(k.x + k.w, p.x + slack) ||
+                    float.ge(k.y + slack, p.y + p.h) || float.le(k.y + k.h, p.y + slack),
+                    "HUD glyphs overlap")?
             }
-            require(count < 96u64, "HUD text fixture has too many glyphs")?
-            glyphs[count] = ui_im.rect(left, top, right - left, bottom - top)
+            require(count < 128u64, "HUD text fixture has too many glyphs")?
+            glyphs[count] = k
             count += 1u64
         }
     }
@@ -489,39 +565,53 @@ fn rects_disjoint(a: ui_im.Rect, b: ui_im.Rect) -> bool noalloc {
         b.y + b.h, a.y)
 }
 
-fn team_b_ticket_glyphs(dl: ui_im.DrawList, strip: ui_im.Rect) -> Bytes {
+fn inside_viewport(a: ui_im.Rect, vw: f32, vh: f32) -> bool noalloc {
+    float.ge(a.x, 0.0f32) && float.ge(a.y, 0.0f32) && float.le(a.x + a.w, vw) && float.le(a.y + a.h,
+        vh)
+}
+
+// Paper-colored digits right of the strip centre (Team B tickets), decoded through the atlas
+// position of each digit glyph in the bold face.
+fn team_b_ticket_glyphs(dl: ui_im.DrawList, face: Typeface, strip: ui_im.Rect) -> Bytes {
     let mut digits: Bytes = list.with_capacity(4u64)
     let centre_x = strip.x + strip.w * 0.5f32
     for i in 0u64 .. int.widen(dl.command_count) {
         let cmd = ui_im.draw.read_command(dl, i)
-        if cmd.texture_id != ui_im.TEXTURE_BITMAP_FONT {
+        if cmd.pipeline_mode != ui_im.PIPELINE_SDF_TEXT {
             continue
         }
         let first: u64 = int.widen(cmd.first_index)
         let count: u64 = int.widen(cmd.index_count / 6u32)
         for q in 0u64 .. count {
-            let vertex: u64 = int.widen(ui_im.draw.read_index(dl, first + q * 6u64))
-            let p = ui_im.draw.read_vertex_pos(dl, vertex)
-            let c = ui_im.draw.read_vertex_color(dl, vertex)
-            if float.gt(p.x, centre_x) && float.lt(p.x, strip.x + strip.w) && float.ge(p.y,
-                strip.y) && float.lt(p.y, strip.y + strip.h) && rgb(c) == 0xd0dde6u32 {
-                // Printable ASCII starts at space in the 16-column, 8-row bitmap atlas.
-                let uv = ui_im.draw.read_vertex_uv(dl, vertex)
-                let column = round_u64(uv.x * 16.0f32)
-                let row = round_u64(uv.y * 8.0f32)
-                list.push(mut digits, int.narrow(32u64 + row * 16u64 + column))
+            let g = glyph_box(dl, first + q * 6u64)
+            if !float.gt(g.ink.x, centre_x) || !float.lt(g.ink.x, strip.x + strip.w) || !float.ge(
+                g.ink.y, strip.y) || !float.lt(g.ink.y, strip.y + strip.h) || g.color != rgb_of(
+                230u32, 221u32, 208u32) {
+                continue
+            }
+            for d in 0u8 .. 10u8 {
+                let cp: u32 = int.widen(b'0' + d)
+                if let Some(m) = ui_im.font.lookup_sdf_glyph(face.bold, cp) {
+                    if float.lt(float.abs(m.u0 - g.uv0.x), 0.0001f32) && float.lt(float.abs(m.v0 -
+                        g.uv0.y), 0.0001f32) {
+                        list.push(mut digits, b'0' + d)
+                    }
+                }
             }
         }
     }
     take digits
 }
 
-/// bug: HUD type collapsing to 8 px cells at ordinary window heights, compact panels overlapping
-///      tickets, clock, ammo, map title, squad tags or killfeed text, the killfeed covering the
-///      conquest strip, or empty squad cards drawn for a solo join.
-/// oracle: hand-set limits: 16 px glyph cells from 600 px tall (8 px below), no two glyph cells
-///      intersecting inside a panel, every glyph inside its panel, panels pairwise disjoint, and a
-///      vertex count that grows only with occupied squad positions.
+/// bug: compact panels overlapping (killfeed over the conquest strip, status over the minimap),
+///      the minimap pushed partly off screen at small windows or 200 % UI scale, text spilling
+///      out of its panel or colliding inside it, HUD type below a readable size, a stale Team B
+///      ticket count after a resize, or empty squad cards drawn for a solo join.
+/// oracle: hand-set limits: every glyph's ink inside its panel and disjoint from its neighbours,
+///      no type set below 10.5 px from 1280x720 up (caption 12 px at the 0.9 floor of the UI unit;
+///      9.5 px in the width-bound 800x600 window), panels pairwise
+///      disjoint and inside the viewport, digits decoded from the atlas, and a vertex count that
+///      grows only with occupied squad positions.
 @test
 fn law_compact_hud_reflows_tickets_clock_ammo_map_and_squad() -> Result[(), String] {
     let layout = conquest_map.build_riverfront_layout(LAW_SEED)
@@ -544,74 +634,88 @@ fn law_compact_hud_reflows_tickets_clock_ammo_map_and_squad() -> Result[(), Stri
     vm.killfeed_count = int.truncate(client_core.KILLFEED_ROWS)
     let mut r = new_hud_renderer()
     r.show_telemetry = false
-    for height in [360.0f32, 720.0f32, 1080.0f32, 1440.0f32] {
-        let shorter = float.eq(height, 720.0f32)
-        vm.tickets_b = if shorter {
-            999i32
-        } else {
-            1000i32
-        }
-        let expected = if shorter {
-            b"999"
-        } else {
-            b"1000"
-        }
-        let width = height * (16.0f32 / 9.0f32)
-        let cell = if float.ge(height, 600.0f32) {
-            16.0f32
-        } else {
-            8.0f32
-        }
-        if let Error(_) = bound bytes 0 {
-            render_hud_frame(mut r, vm, layout, width, height)
-        } {
-            return Error("compact HUD allocated while rendering")
-        }
-        let strip = conquest_strip_rect(width, height)
-        let map = minimap_rect(width, height)
-        let title = ui_im.rect(map.x, map.y, map.w, minimap_title_height(height))
-        let feed = killfeed_rect(width, height)
-        let status = status_panel_rect(width, height)
-        let ammo = weapon_panel_rect(width, height)
-        let compass = compass_rect(width, height)
-        let panels: Inline[ui_im.Rect, 6] = [strip, map, feed, status, ammo, compass]
-        for i in 0u64 .. 6u64 {
-            for j in i + 1u64 .. 6u64 {
-                require(rects_disjoint(panels[i], panels[j]), "HUD panels must not overlap")?
+    let rows: u64 = client_core.KILLFEED_ROWS
+    let sizes: Inline[f32, 8] = [1280.0f32, 720.0f32, 1920.0f32, 1080.0f32, 2560.0f32, 1440.0f32,
+        800.0f32, 600.0f32]
+    for scale in [1.0f32, 2.0f32] {
+        r.ui_scale = scale
+        for s in 0u64 .. 4u64 {
+            let width = sizes[s * 2u64]
+            let height = sizes[s * 2u64 + 1u64]
+            let shorter = s == 1u64
+            vm.tickets_b = if shorter {
+                999i32
+            } else {
+                1000i32
             }
-        }
-        let top_glyphs = hud_text_rects_do_not_overlap(r.ctx.draw_list, strip, cell)?
-        let ammo_glyphs = hud_text_rects_do_not_overlap(r.ctx.draw_list, ammo, cell)?
-        let map_glyphs = hud_text_rects_do_not_overlap(r.ctx.draw_list, title, cell)?
-        let feed_glyphs = hud_text_rects_do_not_overlap(r.ctx.draw_list, feed, cell)?
-        require(top_glyphs >= 19u64 + list.len(expected),
-            "compact HUD must retain the clock and both ticket counts")?
-        require(team_b_ticket_glyphs(r.ctx.draw_list, strip) == expected,
-            "resizing a reused HUD must replace the visible Team B ticket digits")?
-        require(ammo_glyphs >= 20u64, "compact HUD must retain ammo, fire mode and grenades")?
-        require(map_glyphs >= 10u64, "compact HUD must retain the map name")?
-        require(feed_glyphs >= 66u64, "compact HUD must retain every killfeed row")?
-        let solo = r.ctx.draw_list.vertex_count
-        let squadmate = client_core.SquadSlot(valid: true, player_id: 253u16,
-            class_id: game_rules.CLASS_MEDIC, health: 100u8, life_state: game_rules.LIFE_ALIVE)
-        vm.squad[6] = squadmate
-        render_hud_frame(mut r, vm, layout, width, height)
-        let with_squad = r.ctx.draw_list.vertex_count
-        require(with_squad > solo, "solo status must omit empty squad cells")?
-        vm.squad[6].valid = false
-        vm.squad[0] = squadmate
-        render_hud_frame(mut r, vm, layout, width, height)
-        require(r.ctx.draw_list.vertex_count == with_squad,
-            "sparse squad positions must produce only occupied cards")?
-        for i in 0u64 .. client_core.SQUAD_SLOTS {
-            vm.squad[i] = squadmate
-            vm.squad[i].player_id = 247u16 + int.truncate(i)
-        }
-        render_hud_frame(mut r, vm, layout, width, height)
-        let squad_glyphs = hud_text_rects_do_not_overlap(r.ctx.draw_list, status, cell)?
-        require(squad_glyphs >= 28u64, "a full squad must show every three-digit tag")?
-        for i in 0u64 .. client_core.SQUAD_SLOTS {
-            vm.squad[i].valid = false
+            let expected = if shorter {
+                b"999"
+            } else {
+                b"1000"
+            }
+            if let Error(_) = bound bytes 0 {
+                render_hud_frame(mut r, vm, layout, width, height)
+            } {
+                return Error("compact HUD allocated while rendering")
+            }
+            let l = r.layout
+            let map = l.minimap
+            let title = ui_im.rect(map.x, map.y, map.w, l.minimap_band)
+            let panels: Inline[ui_im.Rect, 7] = [l.strip, map, l.killfeed, l.status, l.weapon,
+                l.compass, l.chips]
+            for i in 0u64 .. 7u64 {
+                require(inside_viewport(panels[i], width, height),
+                    "HUD panels (minimap included) must be whole on screen")?
+                for j in i + 1u64 .. 7u64 {
+                    require(rects_disjoint(panels[i], panels[j]), "HUD panels must not overlap")?
+                }
+            }
+            // 12 px caption x the 0.9 unit floor from 1280x720 up; 800x600 is width-bound (u = 0.83).
+            let min_em = if float.ge(height, 720.0f32) {
+                10.5f32
+            } else {
+                9.5f32
+            }
+            let top_glyphs = hud_text_rects_do_not_overlap(r.ctx.draw_list, l.strip, min_em)?
+            let ammo_glyphs = hud_text_rects_do_not_overlap(r.ctx.draw_list, l.weapon, min_em)?
+            let map_glyphs = hud_text_rects_do_not_overlap(r.ctx.draw_list, title, min_em)?
+            let feed_glyphs = hud_text_rects_do_not_overlap(r.ctx.draw_list, l.killfeed, min_em)?
+            // "TEAM A" + "TEAM B" + "1000" + "12:34" = 19 glyphs, plus Team B's tickets.
+            require(top_glyphs >= 19u64 + list.len(expected),
+                "compact HUD must retain the clock and both ticket counts")?
+            require(team_b_ticket_glyphs(r.ctx.draw_list, r.face, l.strip) == expected,
+                "resizing a reused HUD must replace the visible Team B ticket digits")?
+            require(ammo_glyphs >= 20u64, "compact HUD must retain ammo, fire mode and grenades")?
+            require(map_glyphs >= 10u64, "compact HUD must retain the map name")?
+            // Each row: two four-glyph player tags and a weapon tag.
+            require(feed_glyphs >= rows * 9u64, "compact HUD must retain every killfeed row")?
+            let solo = r.ctx.draw_list.vertex_count
+            let squadmate = client_core.SquadSlot(valid: true, player_id: 253u16,
+                class_id: game_rules.CLASS_MEDIC, health: 100u8, life_state: game_rules.LIFE_ALIVE)
+            vm.squad[6] = squadmate
+            render_hud_frame(mut r, vm, layout, width, height)
+            let with_squad = r.ctx.draw_list.vertex_count
+            require(with_squad > solo, "solo status must omit empty squad cells")?
+            vm.squad[6].valid = false
+            vm.squad[0] = squadmate
+            render_hud_frame(mut r, vm, layout, width, height)
+            require(r.ctx.draw_list.vertex_count == with_squad,
+                "sparse squad positions must produce only occupied cards")?
+            for i in 0u64 .. client_core.SQUAD_SLOTS {
+                vm.squad[i] = squadmate
+                vm.squad[i].player_id = 247u16 + int.truncate(i)
+            }
+            render_hud_frame(mut r, vm, layout, width, height)
+            let l2 = r.layout
+            require(
+                inside_viewport(l2.status, width, height) && rects_disjoint(l2.status, l2.minimap),
+                "a full squad must keep the status panel on screen")?
+            let squad_glyphs = hud_text_rects_do_not_overlap(r.ctx.draw_list, l2.status, min_em)?
+            // Seven "P2xx" tags (4 glyphs each), plus the class chip and HP readout.
+            require(squad_glyphs >= 28u64, "a full squad must show every three-digit tag")?
+            for i in 0u64 .. client_core.SQUAD_SLOTS {
+                vm.squad[i].valid = false
+            }
         }
     }
     Ok(())
@@ -643,9 +747,9 @@ fn color_centroid_x(dl: ui_im.DrawList, r: ui_im.Rect, want: ui_im.Color) -> Opt
 /// bug: a mirrored compass (yaw handedness flipped) that points the player away from objectives,
 ///      or bearings drawn from a made-up origin when the local soldier has no marker.
 /// oracle: hand geometry with yaw 0 facing +X and turning toward +Z to the right
-///      (`game_rules.aim_sample` forward = (cos yaw, sin yaw), right-handed view): a cobalt flag
+///      (`game_rules.aim_sample` forward = (cos yaw, sin yaw), right-handed view): a Team A flag
 ///      50 m east sits on the centre notch; after a 45 degree right turn it sits a quarter of the
-///      strip left of centre, and after a 45 degree left turn a quarter right. Two flags on one
+///      compass left of centre, and after a 45 degree left turn a quarter right. Two flags on one
 ///      bearing must not draw over each other.
 @test
 fn law_compass_places_objective_bearings_from_the_local_heading() -> Result[(), String] {
@@ -663,11 +767,12 @@ fn law_compass_places_objective_bearings_from_the_local_heading() -> Result[(), 
     vm.flags[2].pos_x = 150.0f32
     vm.minimap_count = 0u8
     let (w, h) = (1280.0f32, 720.0f32)
-    let strip = compass_rect(w, h)
+    let plate_a = solid(36u32, 76u32, 140u32)
     let mut r = new_hud_renderer()
     r.show_telemetry = false
     render_hud_frame(mut r, vm, layout, w, h)
-    if let Some(_) = color_centroid_x(r.ctx.draw_list, strip, col_cobalt()) {
+    let strip = r.layout.compass
+    if let Some(_) = color_centroid_x(r.ctx.draw_list, strip, plate_a) {
         return Error("no local marker must mean no objective bearings")
     }
     let quarter = strip.w * 0.25f32
@@ -680,7 +785,7 @@ fn law_compass_places_objective_bearings_from_the_local_heading() -> Result[(), 
             team: game_rules.TEAM_A_U8, x: 100.0f32, z: 100.0f32, yaw_q16: yaw)
         vm.minimap_count = 1u8
         render_hud_frame(mut r, vm, layout, w, h)
-        let Some(x) = color_centroid_x(r.ctx.draw_list, strip, col_cobalt()) else {
+        let Some(x) = color_centroid_x(r.ctx.draw_list, strip, plate_a) else {
             return Error("the east flag must appear on the compass")
         }
         require(float.le(float.abs(x - want), 1.5f32), "flag bearing must follow the heading")?
@@ -688,7 +793,7 @@ fn law_compass_places_objective_bearings_from_the_local_heading() -> Result[(), 
     // Two objectives on one bearing stay two readable letters.
     vm.flags[3].pos_x = 150.0f32
     render_hud_frame(mut r, vm, layout, w, h)
-    let letters = hud_text_rects_do_not_overlap(r.ctx.draw_list, strip, 16.0f32)?
+    let letters = hud_text_rects_do_not_overlap(r.ctx.draw_list, strip, 10.5f32)?
     require(letters >= 3u64, "both flags on one bearing must be drawn beside the cardinal")?
     Ok(())
 }

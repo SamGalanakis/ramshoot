@@ -28,34 +28,34 @@ fn law_poster_vertices(draw: ui_im.DrawList, width: f32, height: f32) {
         assert(float.ge(x, 0.0f32) && float.le(x + w, width))
         assert(float.ge(y, 0.0f32) && float.le(y + h, height))
         if texture == ui_im.TEXTURE_BITMAP_FONT {
-            law_poster_glyphs(draw, int.widen(start), int.widen(count))
+            let pipeline: u32 = list.word_le(draw.commands, at + 12u64)
+            assert(pipeline == ui_im.PIPELINE_SDF_TEXT)
+            law_poster_glyphs(draw, int.widen(start), int.widen(count), if float.ge(height,
+                720.0f32) {
+                10.5f32
+            } else {
+                0.0f32
+            })
         }
     }
 }
 
-/// Each 8x8 atlas glyph must land on whole pixels at a whole multiple of 8, at least 16 pixels:
-/// a fractional scale samples neighbouring glyphs and blurs, and one cell is unreadable.
-fn law_poster_glyphs(draw: ui_im.DrawList, start: u64, count: u64) {
+/// Menu text is SDF type from the Inter atlas (font slot, SDF pipeline), and from 1280x720 up no
+/// glyph is set below 10.5 px: the caption token is 12 px at the 0.9 floor of the UI unit, so a
+/// smaller em means a style or unit bug. The em comes from the quad's own pixel-to-texel scale
+/// and the atlas's 48-texel em (`client_hud/build_type_atlas.py`).
+fn law_poster_glyphs(draw: ui_im.DrawList, start: u64, count: u64, min_em: f32) {
+    let atlas_h: f32 = float.from_int(client_hud.TYPE_ATLAS_HEIGHT)
     for quad in 0u64 .. count / 6u64 {
-        let mut x0 = 1000000.0f32
-        let mut y0 = 1000000.0f32
-        let mut x1 = -1.0f32
-        let mut y1 = -1.0f32
-        for k in 0u64 .. 6u64 {
-            let index: u32 = list.word_le(draw.indices, (start + quad * 6u64 + k) *
-                ui_im.INDEX_STRIDE)
-            let at = (int.widen(index) : u64) * ui_im.VERTEX_STRIDE
-            let x = float.from_bits32(list.word_le(draw.vertices, at))
-            let y = float.from_bits32(list.word_le(draw.vertices, at + 4u64))
-            x0 = std.float.min_f32(x0, x)
-            y0 = std.float.min_f32(y0, y)
-            x1 = std.float.max_f32(x1, x)
-            y1 = std.float.max_f32(y1, y)
-        }
-        let size = x1 - x0
-        assert(float.eq(float.floor(x0), x0) && float.eq(float.floor(y0), y0))
-        assert(float.eq(y1 - y0, size) && float.ge(size, 16.0f32))
-        assert(float.eq(float.floor(size / 8.0f32) * 8.0f32, size))
+        let at = start + quad * 6u64
+        let ia: u64 = int.widen(ui_im.draw.read_index(draw, at))
+        let ib: u64 = int.widen(ui_im.draw.read_index(draw, at + 2u64))
+        let a = ui_im.draw.read_vertex_pos(draw, ia)
+        let b = ui_im.draw.read_vertex_pos(draw, ib)
+        let tex_h = float.abs(
+            ui_im.draw.read_vertex_uv(draw, ib).y - ui_im.draw.read_vertex_uv(draw, ia).y) * atlas_h
+        assert(float.gt(tex_h, 0.0f32))
+        assert(float.ge(48.0f32 * float.abs(b.y - a.y) / tex_h, min_em))
     }
 }
 
@@ -140,7 +140,7 @@ fn law_poster_screens_fit_every_label_without_allocating() -> Result[(), String]
                     ui.confirm_leave = confirm
                     ui.settings_open = settings
                     let Ok(LobbyIdle) = (bound bytes 0 {
-                        poster_frame(mut ui, mut active, model, ui_im.empty_input(), keys, w, h)
+                        menu_frame(mut ui, mut active, model, ui_im.empty_input(), keys, w, h)
                     }) else {
                         return Error("POSTER render failed its zero-byte frame budget")
                     }
@@ -162,15 +162,15 @@ fn law_poster_overlay_handles_pointer_and_keyboard() -> Result[(), String] {
     for (w, h) in [(640.0f32, 360.0f32), (1280.0f32, 720.0f32)] {
         let mut ui = new_lobby_overlay()
         let mut play: LobbyScreen = Lobby(QuickPlay)
-        let JoinLiveMatch = law_poster_press(mut ui, mut play, model, "JOIN LIVE MATCH", w,
+        let JoinLiveMatch = law_poster_press(mut ui, mut play, model, "Join live match", w,
             h)? else {
             return Error("Quick Play click should join the live match")
         }
-        let PlayPractice = law_poster_press(mut ui, mut play, model, "PRACTICE VS BOTS", w,
+        let PlayPractice = law_poster_press(mut ui, mut play, model, "Practice vs bots", w,
             h)? else {
             return Error("Practice must start from the first screen")
         }
-        let practice = law_poster_find(mut ui, mut play, model, "PRACTICE VS BOTS", w, h)?
+        let practice = law_poster_find(mut ui, mut play, model, "Practice vs bots", w, h)?
         let mut press = law_poster_click_at(practice, 0.5f32)
         press.pointer_released = false
         press.pointer_down = true
@@ -216,7 +216,7 @@ fn law_poster_overlay_handles_pointer_and_keyboard() -> Result[(), String] {
             w, h) else {
             return Error("Tab shortcut should open the server directory")
         }
-        let JoinListedMatch(1u64) = law_poster_press(mut ui, mut servers, model, "JOIN", w,
+        let JoinListedMatch(1u64) = law_poster_press(mut ui, mut servers, model, "Join", w,
             h)? else {
             return Error("Directory JOIN must include the match ID")
         }
@@ -235,7 +235,7 @@ fn law_poster_overlay_handles_pointer_and_keyboard() -> Result[(), String] {
             return Error("Escape must cancel server wake")
         }
         let mut deploy: LobbyScreen = DeploySelect(initial_deploy_choice())
-        let _ = law_poster_press(mut ui, mut deploy, model, "RECON", w, h)?
+        let _ = law_poster_press(mut ui, mut deploy, model, "Recon", w, h)?
         let _ = law_poster_press(mut ui, mut deploy, model, "DMR-14", w, h)?
         let mut ready = law_poster_model(false)?
         ready.deploy_wait = 0u64
@@ -253,10 +253,10 @@ fn law_poster_overlay_handles_pointer_and_keyboard() -> Result[(), String] {
             return Error("Server failed to decode the overlay's deploy request")
         }
         assert(decoded.primary_weapon_id == game_rules.WPN_DMR)
-        let LobbyIdle = law_poster_press(mut ui, mut deploy, model, "LEAVE", w, h)? else {
+        let LobbyIdle = law_poster_press(mut ui, mut deploy, model, "Leave match", w, h)? else {
             return Error("Leaving Deploy must ask for confirmation first")
         }
-        let DisconnectMatch = law_poster_press(mut ui, mut deploy, model, "LEAVE", w, h)? else {
+        let DisconnectMatch = law_poster_press(mut ui, mut deploy, model, "Leave", w, h)? else {
             return Error("Confirmed leave must disconnect")
         }
         let LobbyIdle = law_poster_input(mut ui, mut deploy, model, law_poster_key(b'x'), w,
@@ -273,20 +273,30 @@ fn law_poster_overlay_handles_pointer_and_keyboard() -> Result[(), String] {
             return Error("Escape must pause a playing client")
         }
         let mut pause: LobbyScreen = Pause(default_mixer_volumes())
-        let master = law_poster_find(mut ui, mut pause, model, "MASTER", w, h)?
+        let LobbyIdle = law_poster_press(mut ui, mut pause, model, "Settings", w, h)? else {
+            return Error("Pause settings must open without leaving the pause screen")
+        }
+        let LobbyIdle = law_poster_press(mut ui, mut pause, model, "Audio", w, h)? else {
+            return Error("Choosing a settings tab must not act")
+        }
+        let master = law_poster_find(mut ui, mut pause, model, "Master", w, h)?
         let SetMixerVolumes(volumes) = law_poster_input(mut ui, mut pause, model,
             law_poster_click_at(master, 0.5f32), w, h) else {
-            return Error("Pause slider click must emit a mixer setting")
+            return Error("Audio slider click must emit a mixer setting")
         }
         assert(volumes.master == 50u8)
+        let LobbyIdle = law_poster_input(mut ui, mut pause, model, law_poster_key(b'x'), w,
+            h) else {
+            return Error("Escape must close settings before it resumes")
+        }
         let ResumeMatch = law_poster_input(mut ui, mut pause, model, law_poster_key(b'x'), w,
             h) else {
             return Error("Escape must resume a paused client")
         }
-        let LobbyIdle = law_poster_press(mut ui, mut pause, model, "LEAVE MATCH", w, h)? else {
+        let LobbyIdle = law_poster_press(mut ui, mut pause, model, "Leave match", w, h)? else {
             return Error("Leaving a live match must ask for confirmation first")
         }
-        let DisconnectMatch = law_poster_press(mut ui, mut pause, model, "LEAVE", w, h)? else {
+        let DisconnectMatch = law_poster_press(mut ui, mut pause, model, "Leave", w, h)? else {
             return Error("Confirmed leave must disconnect")
         }
     }
@@ -351,36 +361,42 @@ fn law_settings_page_delivers_one_edit_per_change_and_saves_only_on_save() -> Re
         for host in hosts {
             let mut ui = new_lobby_overlay()
             let mut screen = host
-            let LobbyIdle = law_poster_press(mut ui, mut screen, model, "SETTINGS", w, h)? else {
+            let LobbyIdle = law_poster_press(mut ui, mut screen, model, "Settings", w, h)? else {
                 return Error("Opening settings must not act on the screen underneath")
             }
             let LobbyIdle = law_poster_input(mut ui, mut screen, model, law_poster_key(b'e'), w,
                 h) else {
                 return Error("Enter on the settings page must not resume, join or save")
             }
-            let SetSensitivity(low) = law_settings_drag_edit(mut ui, mut screen, model, "SENS",
-                -0.5f32, w, h)? else {
+            let SetSensitivity(low) = law_settings_drag_edit(mut ui, mut screen, model,
+                "Sensitivity", -0.5f32, w, h)? else {
                 return Error("SENS must edit sensitivity")
             }
-            let SetSensitivity(high) = law_settings_drag_edit(mut ui, mut screen, model, "SENS",
+            let SetSensitivity(high) = law_settings_drag_edit(mut ui, mut screen, model,
+                "Sensitivity", 1.5f32, w, h)? else {
+                return Error("SENS must edit sensitivity")
+            }
+            let SetAdsRatio(ads) = law_settings_drag_edit(mut ui, mut screen, model, "ADS ratio",
                 1.5f32, w, h)? else {
-                return Error("SENS must edit sensitivity")
-            }
-            let SetAdsRatio(ads) = law_settings_drag_edit(mut ui, mut screen, model, "ADS", 1.5f32,
-                w, h)? else {
                 return Error("ADS must edit the aim ratio")
             }
-            let SetHipFov(fov) = law_settings_drag_edit(mut ui, mut screen, model, "FOV", -0.5f32,
-                w, h)? else {
+            let LobbyIdle = law_poster_press(mut ui, mut screen, model, "Video", w, h)? else {
+                return Error("Choosing a settings tab must not act")
+            }
+            let SetHipFov(fov) = law_settings_drag_edit(mut ui, mut screen, model, "Field of view",
+                -0.5f32, w, h)? else {
                 return Error("FOV must edit the hip field of view")
             }
             require(float.eq(low, 0.01f32) && float.eq(high, 1.0f32) && float.eq(ads, 2.0f32) &&
                 float.eq(fov, 60.0f32), "Track ends must reach the stored setting range")?
+            let LobbyIdle = law_poster_press(mut ui, mut screen, model, "Controls", w, h)? else {
+                return Error("Choosing a settings tab must not act")
+            }
             let EditDesktopSettings(SetInvertY(true)) = law_poster_press(mut ui, mut screen, model,
-                "INVERT Y OFF", w, h)? else {
+                "Invert Y On", w, h)? else {
                 return Error("The invert toggle must deliver one flipped edit")
             }
-            let sens = law_poster_find(mut ui, mut screen, model, "SENS", w, h)?
+            let sens = law_poster_find(mut ui, mut screen, model, "Sensitivity", w, h)?
             let LobbyIdle = law_poster_input(mut ui, mut screen, model,
                 law_poster_pointer(sens, 0.5f32, true, true, false), w, h) else {
                 return Error("Pressing a settings track must not edit before release")
@@ -389,7 +405,7 @@ fn law_settings_page_delivers_one_edit_per_change_and_saves_only_on_save() -> Re
                 h) else {
                 return Error("A drag lost without a release must not edit")
             }
-            let SaveDesktopSettings = law_poster_press(mut ui, mut screen, model, "SAVE", w,
+            let SaveDesktopSettings = law_poster_press(mut ui, mut screen, model, "Save", w,
                 h)? else {
                 return Error("SAVE after a lost drag must save, not finish the old drag")
             }
@@ -403,7 +419,7 @@ fn law_settings_page_delivers_one_edit_per_change_and_saves_only_on_save() -> Re
                     return Error("Escape after closing settings must resume")
                 }
             } else {
-                let PlayPractice = law_poster_press(mut ui, mut screen, model, "PRACTICE VS BOTS",
+                let PlayPractice = law_poster_press(mut ui, mut screen, model, "Practice vs bots",
                     w, h)? else {
                     return Error("Closing settings must return to the play tab")
                 }
