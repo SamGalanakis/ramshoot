@@ -1370,6 +1370,10 @@ fn law_desktop_config_restores_angular_gain_and_replaces_bad_record(config: Dir,
     // One non-default value per tab, so a field the record drops or misplaces shows on reload.
     require(edit_desktop_settings(mut settings, SetSprintToggle(true)), "sprint toggle rejected")?
     require(edit_desktop_settings(mut settings, SetFrameCap(144u16)), "frame cap rejected")?
+    require(edit_desktop_settings(mut settings, SetMsaa(false)), "anti-aliasing rejected")?
+    require(edit_desktop_settings(mut settings, SetShadows(4096u16)), "shadow size rejected")?
+    require(edit_desktop_settings(mut settings, SetRenderScale(67u8)), "render scale rejected")?
+    require(edit_desktop_settings(mut settings, SetBrightness(1.25f32)), "brightness rejected")?
     require(edit_desktop_settings(mut settings,
         SetVolumes(MixerVolumes(master: 80u8, sfx: 70u8, music: 25u8, voice: 90u8))),
         "volumes rejected")?
@@ -1382,6 +1386,9 @@ fn law_desktop_config_restores_angular_gain_and_replaces_bad_record(config: Dir,
     require(edit_desktop_settings(mut settings, SetColourSafe(true)), "palette rejected")?
     require(edit_desktop_settings(mut settings, Bind(16u8, 33u16)), "rebind rejected")?
     require(!edit_desktop_settings(mut settings, SetFrameCap(75u16)), "an unoffered cap accepted")?
+    require(!edit_desktop_settings(mut settings, SetShadows(3072u16)) && !edit_desktop_settings(
+        mut settings, SetRenderScale(60u8)) && !edit_desktop_settings(mut settings,
+        SetBrightness(1.55f32)), "an unoffered video value accepted")?
     require(!edit_desktop_settings(mut settings, SetCrosshair(3u8)),
         "an unknown crosshair accepted")?
     require(!edit_desktop_settings(mut settings, SetAdsRatio(float.from_bits32(0x7fc00000u32))),
@@ -1399,13 +1406,15 @@ fn law_desktop_config_restores_angular_gain_and_replaces_bad_record(config: Dir,
         loaded.volumes.music == 25u8 && loaded.volumes.voice == 90u8 && float.eq(
         loaded.interface_scale, 1.5f32) && loaded.crosshair_colour == 3u8 && !loaded.minimap &&
         loaded.colour_safe && loaded.bindings[16u64] == 33u16 && loaded.mic.mode == OpenMic &&
-        loaded.mic.level == 70u8 && loaded.mic.threshold == 9u8,
-        "the config must restore every tab's values")?
+        loaded.mic.level == 70u8 && loaded.mic.threshold == 9u8 && !loaded.msaa &&
+        loaded.shadow_px == 4096u16 && loaded.render_scale_pct == 67u8 && float.eq(
+        loaded.brightness, 1.25f32), "the config must restore every tab's values")?
     // A record that binds one key to two actions is refused.
-    let mut doubled: Bytes = list.with_capacity(SETTINGS_V4_BYTES)
-    if let Error(_) = std.file.read_bounded(config, mut doubled, SETTINGS_FILE, SETTINGS_V4_BYTES) {
+    let mut saved: Bytes = list.with_capacity(SETTINGS_V5_BYTES)
+    if let Error(_) = std.file.read_bounded(config, mut saved, SETTINGS_FILE, SETTINGS_V5_BYTES) {
         return Error("could not read the saved settings")
     }
+    let mut doubled: Bytes = clone(saved)
     doubled[SETTINGS_BINDINGS_AT + 2u64] = doubled[SETTINGS_BINDINGS_AT]
     doubled[SETTINGS_BINDINGS_AT + 3u64] = doubled[SETTINGS_BINDINGS_AT + 1u64]
     require(option.is_none(decode_desktop_settings(doubled)),
@@ -1414,6 +1423,10 @@ fn law_desktop_config_restores_angular_gain_and_replaces_bad_record(config: Dir,
     require(edit_desktop_settings(mut reset, ResetTab(AudioTab)), "audio reset refused")?
     require(reset.volumes.music == default_mixer_volumes().music && reset.frame_cap_hz == 144u16 &&
         reset.colour_safe, "resetting one tab must leave the others")?
+    require(edit_desktop_settings(mut reset, ResetTab(VideoTab)), "video reset refused")?
+    require(reset.frame_cap_hz == 0u16 && reset.msaa && reset.shadow_px == 2048u16 &&
+        reset.render_scale_pct == 100u8 && float.eq(reset.brightness, 1.0f32) && reset.colour_safe,
+        "resetting the Video tab must restore every video value")?
     let optics = client_core.desktop_optic(game_rules.WPN_SNIPER_RIFLE, 1.0f32,
         loaded.hip_fov_y_deg, loaded.ads_ratio)
     require(float.gt(optics.fov_y_deg, 38.0f32) && float.lt(optics.fov_y_deg, 39.0f32),
@@ -1424,14 +1437,13 @@ fn law_desktop_config_restores_angular_gain_and_replaces_bad_record(config: Dir,
     input_mouse(mut input, 655360i64, 655360i64)
     require(input.yaw == 365i64 && input.pitch == 731i64,
         "scoped sensitivity and inversion must take effect on both axes")?
-    // A version-1 record (magic, three f32 values, invert byte) is refused, not migrated.
-    let mut v1: Bytes = list.with_capacity(17u64)
-    list.put_word_le(mut v1, 0x01535352u32)
-    list.put_word_le(mut v1, float.to_bits32(0.5f32))
-    list.put_word_le(mut v1, float.to_bits32(1.5f32))
-    list.put_word_le(mut v1, float.to_bits32(105.0f32))
-    list.push(mut v1, 1u8)
-    if let Error(_) = std.file.replace(config, SETTINGS_FILE, v1) {
+    // A version-4 record (this one without its trailing video values) is refused, not migrated.
+    let mut v4: Bytes = list.with_capacity(117u64)
+    list.put_word_le(mut v4, 0x04535352u32)
+    for i in 4u64 .. 117u64 {
+        list.push(mut v4, saved[i])
+    }
+    if let Error(_) = std.file.replace(config, SETTINGS_FILE, v4) {
         return Error("could not install unsupported settings fixture")
     }
     let (defaults, unsupported) = load_desktop_settings(config)
