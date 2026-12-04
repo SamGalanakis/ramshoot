@@ -565,7 +565,9 @@ fn observe_vehicle_clock(mut srv: MatchServer, network: Net, clk: Clock, match_i
     let mut forward_z: i32 = 0i32
     let mut forward_vz: i16 = 0i16
     let mut reverse_z: i32 = 0i32
-    for tick in 1u32 ..= 5u32 * hz {
+    let drive_end = 5u32 * hz
+    let mut exit_cell = (0i32, 0i32, 0i32)
+    for tick in 1u32 ..= drive_end + 3u32 {
         let mut cmd = netcode.types.empty_input_cmd(tick)
         if tick == hz + 1u32 {
             physics.body.set_transform(mut srv.battlefield.world.bodies, jeep, xf.p, xf.q)
@@ -579,8 +581,20 @@ fn observe_vehicle_clock(mut srv: MatchServer, network: Net, clk: Clock, match_i
             cmd.move_y = 127i8
         } else if tick > 2u32 * hz && tick <= 3u32 * hz {
             cmd.move_y = 127i8
-        } else if tick > 3u32 * hz {
+        } else if tick > 3u32 * hz && tick <= drive_end {
             cmd.move_y = -127i8
+        } else if tick == drive_end + 1u32 {
+            let exit = vehicles.exit_point_m(srv.battlefield, 0u32)
+            exit_cell = (conquest_map.meters_to_voxel_floor(exit.x),
+                conquest_map.meters_to_voxel_floor(exit.y + 0.9f32),
+                conquest_map.meters_to_voxel_floor(exit.z))
+            let (x, y, z) = exit_cell
+            let _ = voxel.world_set_voxel(mut srv.map.world, x, y, z, conquest_map.MAT_CONCRETE)
+            cmd.buttons = netcode.types.BTN_USE_SEAT
+        } else if tick == drive_end + 3u32 {
+            let (x, y, z) = exit_cell
+            let _ = voxel.world_set_voxel(mut srv.map.world, x, y, z, voxel.MAT_AIR)
+            cmd.buttons = netcode.types.BTN_USE_SEAT
         }
         // The script supplies one exact command tick per manual server step.
         observer.net_cli.client_tick = tick - 1u32
@@ -621,10 +635,20 @@ fn observe_vehicle_clock(mut srv: MatchServer, network: Net, clk: Clock, match_i
         } else if tick == 3u32 * hz + 1u32 {
             require(jeep_sample.vel_z_cms > 0i16 && jeep_sample.vel_z_cms < forward_vz,
                 "opposing input must brake before reversing the moving hull")?
-        } else if tick == 5u32 * hz {
+        } else if tick == drive_end {
             require(jeep_sample.vel_z_cms < -100i16 && jeep_sample.pos_z_mm < forward_z - 1000i32,
                 "held opposing input must reverse after braking")?
             reverse_z = jeep_sample.pos_z_mm
+        } else if tick == drive_end + 1u32 || tick == drive_end + 3u32 {
+            let (_, occupied) = unpack_body_rotation(jeep_sample.yaw_pitch,
+                jeep_sample.event_seq_type)
+            let expected = if tick == drive_end + 1u32 {
+                1u8
+            } else {
+                0u8
+            }
+            require(occupied == expected,
+                "published seat must stay occupied behind the block and release when the seam opens")?
         }
     }
     Ok((float.from_int(forward_z - stopped_z), float.from_int(forward_z - reverse_z)))

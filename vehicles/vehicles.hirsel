@@ -454,6 +454,64 @@ pub fn exit_seat(mut bf: Battlefield, player: u16) -> Option[math3d.Vec3] noallo
     Some(exit_point_m(bf, slot))
 }
 
+fn battlefield_pose_clear(w: physics.World, grid: voxel.World, kind: physics.shape.ShapeKind,
+    xf: physics.math.Transform, center: math3d.Vec3) -> bool noalloc {
+    let aabb = physics.shape.shape_aabb(kind, xf)
+    if physics.voxel_collide.box_has_solid(grid, conquest_map.VOXEL_SIZE_M, aabb) {
+        let terrain = physics.voxel_collide.collide_shape_with_voxels(grid,
+            conquest_map.VOXEL_SIZE_M, kind, xf, center)
+        for mi in 0u32 .. terrain.count {
+            let manifold = terrain.manifolds[mi].manifold
+            for pi in 0u32 .. manifold.point_count {
+                if float.lt(manifold.points[pi].separation, -physics.math.VOXEL_REST_OFFSET) {
+                    return false
+                }
+            }
+        }
+    }
+    for i in 0u32 .. w.bodies.count {
+        if !physics.body.is_enabled(w.bodies, i) || !physics.math.aabb_overlaps(aabb,
+            w.bodies.metas.aabb[i]) {
+            continue
+        }
+        let manifold = physics.narrowphase.collide_shapes(w.bodies.metas.shape[i].kind,
+            w.bodies.sims.transform[i], w.bodies.sims.center[i], kind, xf, center)
+        for pi in 0u32 .. manifold.point_count {
+            if float.lt(manifold.points[pi].separation, 0.0f32) {
+                return false
+            }
+        }
+    }
+    true
+}
+
+// A deliberate exit keeps the seat occupied until the standing capsule fits beside the hull.
+pub fn try_exit_seat(mut bf: Battlefield, grid: voxel.World, player: u16) -> Option[
+    math3d.Vec3] noalloc {
+    let (slot, seat) = find_player_seat(bf, player)
+    if slot == NO_SLOT {
+        return None
+    }
+    let pos = exit_point_m(bf, slot)
+    let radius = physics.character.CHARACTER_DEFAULT.radius
+    let max_x = (float.from_int(conquest_map.MAP_SIZE_X) : f32) * conquest_map.VOXEL_SIZE_M
+    let max_z = (float.from_int(conquest_map.MAP_SIZE_Z) : f32) * conquest_map.VOXEL_SIZE_M
+    if float.lt(pos.x, radius) || float.gt(pos.x, max_x - radius) || float.lt(pos.z, radius) ||
+        float.gt(pos.z, max_z - radius) || float.lt(pos.y, 0.0f32) {
+        return None
+    }
+    let capsule = physics.character.character_capsule(math3d.vec3.zero(), radius, Stand)
+    let kind: physics.shape.ShapeKind = Capsule(capsule)
+    let xf = physics.math.Transform(p: pos, q: physics.math.QUAT_IDENTITY)
+    let center = math3d.vec3.add(pos,
+        v3(0.0f32, physics.character.stance_height(Stand) * 0.5f32, 0.0f32))
+    if !battlefield_pose_clear(bf.world, grid, kind, xf, center) {
+        return None
+    }
+    bf.slots[slot].seats[seat] = NO_OCCUPANT
+    Some(pos)
+}
+
 // ---------------------------------------------------------------- controls
 // Driver (Jeep/Tank seat 0) or Pilot (Heli seat 0) controls; refused for any other occupant.
 pub fn set_drive_input(
