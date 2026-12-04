@@ -361,12 +361,14 @@ pub fn interp_render_vehicle(slot: u8, buf: netcode.predict.RemoteInterpBuffer,
 
 // Every replicated body slot's current lifetime.
 pub type BodyLifetimes {
+    observed_tick: Option[u32],
     vehicles: Inline[BodyWindow, 8],
     rubble: Inline[BodyWindow, 64],
 }
 
 pub fn new_body_lifetimes() -> BodyLifetimes noalloc {
-    BodyLifetimes(vehicles: [unbounded_body_window(); 8], rubble: [unbounded_body_window(); 64])
+    BodyLifetimes(observed_tick: None, vehicles: [unbounded_body_window(); 8],
+        rubble: [unbounded_body_window(); 64])
 }
 
 // The start of a new lifetime is an authoritative cutoff for late old samples.
@@ -391,9 +393,20 @@ pub fn body_lifetimes_observe(mut lt: BodyLifetimes, mut remotes: List[
             retire_old_lifetime(mut remotes[vbase + vi], lt.vehicles[vi])
         }
     }
+    // If the gap could have hidden a retirement and reuse, the live bit cannot certify a
+    // sample from before that interval. More recent samples cannot predate a hidden reuse.
+    let uncertain = match lt.observed_tick {
+        Some(prior) => int.wrapping_sub(server_tick, prior) > vehicles.RUBBLE_REUSE_DELAY_TICKS,
+        None => false,
+    }
+    lt.observed_tick = Some(server_tick)
     for ri in 0u64 .. MAX_REPLICATED_RUBBLE {
         let eid = server.SERVER_RUBBLE_ENTITY_BASE + ri
         let live = ((rubble_live >> ri) & 1u64) != 0u64
+        if uncertain && live && eid < total {
+            netcode.predict.retire_remote_samples(mut remotes[eid],
+                int.wrapping_sub(server_tick, vehicles.RUBBLE_REUSE_DELAY_TICKS + 1u32))
+        }
         let generation = if eid < total && remotes[eid].count > 0u8 {
             remotes[eid].states[0u64].vehicle_seat
         } else {
@@ -401,7 +414,11 @@ pub fn body_lifetimes_observe(mut lt: BodyLifetimes, mut remotes: List[
         }
         body_window_observe(mut lt.rubble[ri], server_tick, live, generation)
         if eid < total {
-            retire_old_lifetime(mut remotes[eid], lt.rubble[ri])
+            if live {
+                retire_old_lifetime(mut remotes[eid], lt.rubble[ri])
+            } else {
+                netcode.predict.retire_remote_samples(mut remotes[eid], server_tick)
+            }
         }
     }
 }
@@ -459,7 +476,7 @@ pub fn interp_render_all(mut iv: InterpView, remotes: List[netcode.predict.Remot
     for ri in 0u64 .. MAX_REPLICATED_RUBBLE {
         let eid = server.SERVER_RUBBLE_ENTITY_BASE + ri
         iv.rubble[ri] = empty_rubble_render()
-        if eid >= total_remotes || remotes[eid].count == 0u8 {
+        if !lifetimes.rubble[ri].live || eid >= total_remotes || remotes[eid].count == 0u8 {
             continue
         }
         if let Some(r) = interp_render_rubble(remotes[eid], server_est_tick, lifetimes.rubble[ri]) {

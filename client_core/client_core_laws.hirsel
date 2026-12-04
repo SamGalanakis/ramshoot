@@ -640,10 +640,30 @@ fn law_4_live_udp_client_sessions_against_match_server(clk: Clock, network: Net,
     require(st.bound_refusals == 0u64 && s1.stats.bound_refusals == 0u64 &&
         srv.stats.bound_zero_refusals == 0u64, "no bound bytes 0 refusals on client or server")?
     let _ = max_duel
+    require_live_rubble_retirement(mut srv, mut s0, clk)?
     close_session(take s0)
     close_session(take s1)
     server.close_match_server(take srv)
     Ok(())
+}
+
+fn require_live_rubble_retirement(mut srv: server.MatchServer, mut session: ClientSession,
+    clk: Clock) -> Result[(), String] waits {
+    session_render(mut session, clk)
+    require(session.iv.rubble_count > 0u8, "collapse must leave rubble to retire")?
+    for ri in 0u64 .. MAX_REPLICATED_RUBBLE {
+        if srv.battlefield.rubble.live[ri] {
+            physics.body.set_transform(mut srv.battlefield.world.bodies,
+                srv.battlefield.rubble.bodies[ri],
+                math3d.Vec3(x: -10.0f32, y: -10.0f32, z: -10.0f32), math3d.quat.identity())
+        }
+    }
+    let report = server.server_step_and_send_tick(mut srv, clk)
+    require(report.bound_zero_ok, "the authoritative retirement tick must allocate zero bytes")?
+    let _ = session_poll(mut session, clk, 50000000u64)?
+    session_render(mut session, clk)
+    require(srv.battlefield.rubble.live_count == 0u32 && session.iv.rubble_count == 0u8,
+        "an opened retirement snapshot must hide rubble before delayed render time catches up")
 }
 
 fn same_voxel_occupancy(a: voxel.World, b: voxel.World) -> bool {
@@ -1327,6 +1347,22 @@ fn law_body_lifetimes_and_terrain_revision() -> Result[(), String] {
     let cube = view_at(remotes, lt, 93.0).rubble[5]
     require(cube.live && !float.gt(float.abs(cube.x - 9.0f32), POS_TOL),
         "the current rubble generation must draw")?
+    body_lifetimes_observe(mut lt, mut remotes, 97u32, 0u8, reused, 0u64)
+    netcode.predict.push_remote_sample(mut remotes[eid], 94u32, body_sample(10.0f32, 8u16), false)
+    require(view_at(remotes, lt, 93.0).rubble_count == 0u8,
+        "an observed retirement hides rubble even at delayed render time after a late packet")?
+    netcode.predict.push_remote_sample(mut remotes[eid], 128u32, body_sample(20.0f32, 9u16), false)
+    body_lifetimes_observe(mut lt, mut remotes, 128u32, 0u8, reused, 32u64)
+    require(view_at(remotes, lt, 129.0).rubble[5].live, "the reused rubble slot draws")?
+    body_lifetimes_observe(mut lt, mut remotes, 159u32, 0u8, reused, 32u64)
+    netcode.predict.push_remote_sample(mut remotes[eid], 128u32, body_sample(20.0f32, 9u16), false)
+    require(view_at(remotes, lt, 158.0).rubble_count == 0u8,
+        "an unchanged live bit after enough loss to hide reuse cannot certify the old sample")?
+    netcode.predict.push_remote_sample(mut remotes[eid], 160u32, body_sample(30.0f32, 10u16), false)
+    body_lifetimes_observe(mut lt, mut remotes, 160u32, 0u8, reused, 32u64)
+    let reused_cube = view_at(remotes, lt, 161.0).rubble[5]
+    require(reused_cube.live && float.lt(float.abs(reused_cube.x - 30.0f32), POS_TOL),
+        "a fresh generation after the gap must draw at its own position")?
     // Terrain revision: 45 single-cell chips clear the pad's top layer under the jeep.
     let mut grid = rig_fixture(false)
     let mut history = new_terrain_history()
@@ -1343,14 +1379,20 @@ fn law_body_lifetimes_and_terrain_revision() -> Result[(), String] {
     require(history.revision == 45u32, "each Ch 1 command is one revision")?
     terrain_history_note_snapshot(mut history, 100u32, 0u32)
     terrain_history_note_snapshot(mut history, 130u32, 45u32)
-    require(terrain_revision_at(history, 115u32) == 0u32 && terrain_revision_at(history, 90u32) ==
-        0u32 && terrain_revision_at(history, 131u32) == 45u32,
-        "a sample tick maps to its snapshot's revision")?
+    terrain_history_note_snapshot(mut history, 120u32, 45u32)
+    terrain_history_note_snapshot(mut history, 115u32, 0u32)
+    require(terrain_revision_at(history, 115u32) == Some(0u32) && terrain_revision_at(history,
+        120u32) == Some(45u32) && terrain_revision_at(history, 118u32) == None,
+        "a reordered sample keeps its own terrain revision and a missing tick has no revision")?
     let mut rig = new_vehicle_rig()
-    require_rig_on_fixture(mut rig, grid, history, terrain_revision_at(history, 115u32), false, 0u8,
-        4u8, 5.628f32, 0.0f32, "jeep sampled before the chips stands on the old pad top")?
-    let now = pose_vehicle_rig(mut rig, grid, history, 45u32, 0u8,
-        math3d.Vec3(x: 20.0f32, y: 5.628f32, z: 20.0f32), math3d.quat.identity())
+    let old = option.unwrap(terrain_revision_at(history, 115u32))
+    require_rig_on_fixture(mut rig, grid, history, old, false, 0u8, 4u8, 5.628f32, 0.0f32,
+        "jeep sampled before the chips stands on the old pad top")?
+    let position = math3d.Vec3(x: 20.0f32, y: 5.628f32, z: 20.0f32)
+    let rotation = math3d.quat.identity()
+    require(pose_vehicle_rig(mut rig, grid, history, 46u32, 0u8, position, rotation).wheel_count ==
+        0u8, "rig must wait for a carve the snapshot reports but Ch 1 has not delivered")?
+    let now = pose_vehicle_rig(mut rig, grid, history, 45u32, 0u8, position, rotation)
     for i in 0u64 .. 4u64 {
         require(!now.wheels[i].grounded, "at the current revision the chipped layer is gone")?
     }

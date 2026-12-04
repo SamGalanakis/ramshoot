@@ -87,7 +87,7 @@ fn to_catalog(v: math3d.Vec3) -> math3d.Vec3 noalloc {
 pub fn pose_vehicle_rig(mut rig: VehicleRig, grid: voxel.World, history: TerrainHistory,
     revision: u32, kind: u8, position: math3d.Vec3, rotation: math3d.Quat) ->
     VehicleRigPose noalloc {
-    if kind > 1u8 {
+    if kind > 1u8 || revision < history.complete_from || revision > history.revision {
         return empty_rig_pose()
     }
     let wheels = if kind == 1u8 {
@@ -146,13 +146,16 @@ pub fn pose_view_vehicle_rigs(mut iv: InterpView, mut rig: VehicleRig, grid: vox
         if !v.active {
             continue
         }
-        let rev = if driven == Some(vi) {
-            history.revision
+        let revision = if driven == Some(vi) {
+            Some(history.revision)
         } else {
             terrain_revision_at(history, v.sample_tick)
         }
-        iv.vehicles[vi].rig = pose_vehicle_rig(mut rig, grid, history, rev, v.kind,
-            math3d.Vec3(x: v.x, y: v.y, z: v.z), v.rotation)
+        iv.vehicles[vi].rig = match revision {
+            Some(rev) => pose_vehicle_rig(mut rig, grid, history, rev, v.kind,
+                math3d.Vec3(x: v.x, y: v.y, z: v.z), v.rotation),
+            None => empty_rig_pose(),
+        }
     }
 }
 
@@ -189,7 +192,6 @@ pub type TerrainHistory {
     stage_overflow: bool,
     snap_tick: Inline[u32, 64],
     snap_rev: Inline[u32, 64],
-    snap_head: u64,
     snap_count: u64,
 }
 
@@ -198,7 +200,7 @@ pub fn new_terrain_history() -> TerrainHistory noalloc {
         cell_z: [0i32; 4096], cell_mat: [0u8; 4096], cell_rev: [0u32; 4096], cell_head: 0u64,
         cell_count: 0u64, stage_x: [0i32; 4096], stage_y: [0i32; 4096], stage_z: [0i32; 4096],
         stage_mat: [0u8; 4096], stage_count: 0u64, stage_overflow: false, snap_tick: [0u32; 64],
-        snap_rev: [0u32; 64], snap_head: 0u64, snap_count: 0u64)
+        snap_rev: [0u32; 64], snap_count: 0u64)
 }
 
 // Records the solid cells `cmd` may remove; call before applying it to `grid`.
@@ -243,7 +245,7 @@ pub fn terrain_history_commit(mut h: TerrainHistory, grid: voxel.World) noalloc 
         }
         let at = h.cell_head
         if h.cell_count == TERRAIN_HISTORY_CELLS {
-            h.complete_from = order.max(h.complete_from, h.cell_rev[at] + 1u32)
+            h.complete_from = order.max(h.complete_from, h.cell_rev[at])
         } else {
             h.cell_count += 1u64
         }
@@ -257,43 +259,40 @@ pub fn terrain_history_commit(mut h: TerrainHistory, grid: voxel.World) noalloc 
     h.stage_count = 0u64
 }
 
-// Notes the terrain revision a snapshot reported for its server tick.
+// Keep the newest distinct snapshot ticks, including reordered packets that supplied a sample.
 pub fn terrain_history_note_snapshot(mut h: TerrainHistory, server_tick: u32,
     revision: u32) noalloc {
-    let at = h.snap_head
+    let mut oldest = 0u64
+    for i in 0u64 .. h.snap_count {
+        if h.snap_tick[i] == server_tick {
+            return
+        }
+        if tick_before(h.snap_tick[i], h.snap_tick[oldest]) {
+            oldest = i
+        }
+    }
+    let at = if h.snap_count < TERRAIN_HISTORY_SNAPSHOTS {
+        let next = h.snap_count
+        h.snap_count += 1u64
+        next
+    } else {
+        if tick_before(server_tick, h.snap_tick[oldest]) {
+            return
+        }
+        oldest
+    }
     h.snap_tick[at] = server_tick
     h.snap_rev[at] = revision
-    h.snap_head = (at + 1u64) % TERRAIN_HISTORY_SNAPSHOTS
-    if h.snap_count < TERRAIN_HISTORY_SNAPSHOTS {
-        h.snap_count += 1u64
-    }
 }
 
-// The revision of the newest noted snapshot at or before `tick`; the oldest noted revision for an
-// earlier tick (terrain only loses cells); the client's current revision when none is noted.
-pub fn terrain_revision_at(h: TerrainHistory, tick: u32) -> u32 noalloc {
-    let mut found = false
-    let mut best_t: u32 = 0u32
-    let mut rev = h.revision
-    let mut oldest_t: u32 = TICK_NEVER
-    let mut oldest_rev = h.revision
+// Use the revision of the actual bracket sample. A gap may contain a carve.
+pub fn terrain_revision_at(h: TerrainHistory, tick: u32) -> Option[u32] noalloc {
     for i in 0u64 .. h.snap_count {
-        let t = h.snap_tick[i]
-        if t <= tick && (!found || t > best_t) {
-            found = true
-            best_t = t
-            rev = h.snap_rev[i]
-        }
-        if t < oldest_t {
-            oldest_t = t
-            oldest_rev = h.snap_rev[i]
+        if h.snap_tick[i] == tick {
+            return Some(h.snap_rev[i])
         }
     }
-    if found {
-        rev
-    } else {
-        oldest_rev
-    }
+    None
 }
 
 fn removed_after(h: TerrainHistory, revision: u32, i: u64) -> bool noalloc {
