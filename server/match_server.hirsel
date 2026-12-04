@@ -1655,14 +1655,14 @@ fn find_nearest_boardable_vehicle(srv: MatchServer, px: f32, py: f32, pz: f32) -
     (best_slot, best_seat)
 }
 
-fn vehicle_input_from_cmd(kind: conquest_map.VehicleKind, cmd: netcode.types.InputCmd) ->
+fn vehicle_input_from_cmd(bf: vehicles.Battlefield, slot: u32, cmd: netcode.types.InputCmd) ->
     physics.vehicle.VehicleInput noalloc {
     let mx_f: f32 = float.from_int(cmd.move_x)
     let my_f: f32 = float.from_int(cmd.move_y)
     let steer = std.float.clamp_f32(mx_f / 127.0f32, -1.0f32, 1.0f32)
     let fwd = std.float.clamp_f32(my_f / 127.0f32, -1.0f32, 1.0f32)
     let mut inp = physics.vehicle.VEHICLE_INPUT_ZERO
-    match kind {
+    match bf.slots[slot].kind {
         Heli => {
             inp.collective = if (cmd.buttons & netcode.types.BTN_JUMP) != 0u16 {
                 1.0f32
@@ -1682,10 +1682,14 @@ fn vehicle_input_from_cmd(kind: conquest_map.VehicleKind, cmd: netcode.types.Inp
             }
         },
         _ => {
-            if float.gt(fwd, 0.0f32) {
+            let speed = physics.math.v3_dot(vehicles.vehicle_velocity_mps(bf, slot),
+                vehicles.vehicle_forward(bf, slot))
+            // Brake opposing motion before engaging drive. The 0.1 m/s band absorbs tire creep.
+            if (float.lt(fwd, 0.0f32) && float.gt(speed, 0.1f32)) || (float.gt(fwd, 0.0f32) &&
+                float.lt(speed, -0.1f32)) {
+                inp.brake = float.abs(fwd)
+            } else {
                 inp.throttle = fwd
-            } else if float.lt(fwd, 0.0f32) {
-                inp.brake = -fwd
             }
             inp.steer = steer
             inp.handbrake = (cmd.buttons & netcode.types.BTN_JUMP) != 0u16
@@ -1922,7 +1926,7 @@ fn prepare_movement(mut srv: MatchServer) {
             if vs2 != vehicles.NO_SLOT {
                 let vkind = srv.battlefield.slots[vs2].kind
                 if seat2 == 0u64 {
-                    let vin = vehicle_input_from_cmd(vkind, cmd)
+                    let vin = vehicle_input_from_cmd(srv.battlefield, vs2, cmd)
                     let _ = vehicles.set_drive_input(mut srv.battlefield, vs2, pid16, vin)
                 }
                 let is_tank = match vkind {

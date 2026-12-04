@@ -524,6 +524,7 @@ fn soak_decode_snapshot(mut bot: TestUdpClient, pkt: Bytes, now_ns: u64, expecte
 @test
 fn law_vehicle_clock_matches_published_match_time(clk: Clock, network: Net, tasks: Tasks) -> Result[
     (), String] waits {
+    let mut previous: Option[(f32, f32)] = None
     for hz in [60u32, 120u32] {
         let match_id: u64 = 14022u64 + (int.widen(hz) : u64)
         let mut cfg = default_test_server_cfg(match_id, 0x14001a03u64, false)
@@ -531,13 +532,19 @@ fn law_vehicle_clock_matches_published_match_time(clk: Clock, network: Net, task
         let mut srv = result.unwrap(new_match_server(network, clk, tasks, cfg))
         let checked = observe_vehicle_clock(mut srv, network, clk, match_id, hz)
         close_match_server(take srv)
-        checked?
+        let (forward, reverse) = checked?
+        if let Some((prev_forward, prev_reverse)) = previous {
+            require(float.le(float.abs(forward - prev_forward), prev_forward * 0.05f32) && float.le(
+                float.abs(reverse - prev_reverse), prev_reverse * 0.05f32),
+                "driven and reversed distance must agree within 5% at equal wall time")?
+        }
+        previous = Some((forward, reverse))
     }
     Ok(())
 }
 
 fn observe_vehicle_clock(mut srv: MatchServer, network: Net, clk: Clock, match_id: u64, hz: u32) ->
-    Result[(), String] waits {
+    Result[(f32, f32), String] waits {
     let now_ms = 30000u64
     let key = fleet_control.directory_signing_key()
     let ticket = fleet_control.sign_join_ticket(key, match_id, 1u64, "vehicle-observer", now_ms,
@@ -554,10 +561,29 @@ fn observe_vehicle_clock(mut srv: MatchServer, network: Net, clk: Clock, match_i
     let mut rx_pkts: List[UdpPacket] = list.with_capacity(16u64)
     let mut open_plain: Bytes = list.with_capacity(SERVER_MAX_DATAGRAM_BYTES)
     let empty_extra: Bytes = list.new()
-    for tick in 1u32 ..= hz {
+    let mut stopped_z: i32 = 0i32
+    let mut forward_z: i32 = 0i32
+    let mut forward_vz: i16 = 0i16
+    let mut reverse_z: i32 = 0i32
+    for tick in 1u32 ..= 5u32 * hz {
+        let mut cmd = netcode.types.empty_input_cmd(tick)
+        if tick == hz + 1u32 {
+            physics.body.set_transform(mut srv.battlefield.world.bodies, jeep, xf.p, xf.q)
+            physics.body.set_velocity(mut srv.battlefield.world.bodies, jeep,
+                physics.math.VEC3_ZERO, physics.math.VEC3_ZERO)
+            game_rules.set_player_position(mut srv.rules, int.widen(observer.net_cli.client_id),
+                xf.p.x - 2.0f32, 4.0f32, xf.p.z)
+            cmd.buttons = netcode.types.BTN_USE_SEAT
+        } else if tick > hz + 1u32 && tick <= 2u32 * hz {
+            cmd.weapon_slot = 1u8
+            cmd.move_y = 127i8
+        } else if tick > 2u32 * hz && tick <= 3u32 * hz {
+            cmd.move_y = 127i8
+        } else if tick > 3u32 * hz {
+            cmd.move_y = -127i8
+        }
         // The script supplies one exact command tick per manual server step.
         observer.net_cli.client_tick = tick - 1u32
-        let cmd = netcode.types.empty_input_cmd(tick)
         let _ = soak_send_input(mut observer, srv.bound_addr, host.mono_ns(clk), cmd, mut tx_meta)?
         require(server_poll_udp(mut srv, clk, now_ms, 50000000u64, 4u64) == 1u64,
             "vehicle observer input did not arrive")?
@@ -567,18 +593,41 @@ fn observe_vehicle_clock(mut srv: MatchServer, network: Net, clk: Clock, match_i
         let pkt = recv_one_udp(mut observer.sock, clk, 100000000u64, mut rx_buf, mut rx_pkts)?
         let _ = soak_decode_snapshot(mut observer, pkt, host.mono_ns(clk), tick, mut open_plain,
             empty_extra)?
+        let jeep_buf = observer.net_cli.remotes[SERVER_VEHICLE_ENTITY_BASE]
+        let jeep_sample = jeep_buf.states[((int.widen(jeep_buf.cursor) : u64) + 7u64) & 7u64]
+        if tick == hz {
+            let jeep_y: f32 = float.from_int(jeep_sample.pos_y_mm)
+            let expected_y = start_y - vehicles.GRAVITY_MPS2 * 0.5f32
+            let one_tick = vehicles.GRAVITY_MPS2 / float.from_int(hz)
+            require(float.le(float.abs(jeep_y * 0.001f32 - expected_y), one_tick + 0.001f32),
+                "published jeep free fall must cover one second within one tick of integration error")?
+            let heli_buf = observer.net_cli.remotes[SERVER_VEHICLE_ENTITY_BASE + 2u16]
+            let heli_sample = heli_buf.states[((int.widen(heli_buf.cursor) : u64) + 7u64) & 7u64]
+            require(heli_sample.vehicle_seat == rad_to_u16_angle(18.0f32),
+                "published rotor must cover 18 radians after one second")?
+        } else if tick == 2u32 * hz {
+            let (_, occupied) = unpack_body_rotation(jeep_sample.yaw_pitch,
+                jeep_sample.event_seq_type)
+            require(occupied == 2u8 && int.abs(jeep_sample.pos_z_mm - f32_to_mm(xf.p.z)) <= 30i32,
+                "non-driver forward input must not drive the hull")?
+            stopped_z = jeep_sample.pos_z_mm
+        } else if tick == 3u32 * hz {
+            let (_, occupied) = unpack_body_rotation(jeep_sample.yaw_pitch,
+                jeep_sample.event_seq_type)
+            require(occupied == 1u8 && jeep_sample.vel_z_cms > 100i16 && jeep_sample.pos_z_mm >
+                stopped_z + 1000i32, "driver did not accelerate forward after the seat handoff")?
+            forward_z = jeep_sample.pos_z_mm
+            forward_vz = jeep_sample.vel_z_cms
+        } else if tick == 3u32 * hz + 1u32 {
+            require(jeep_sample.vel_z_cms > 0i16 && jeep_sample.vel_z_cms < forward_vz,
+                "opposing input must brake before reversing the moving hull")?
+        } else if tick == 5u32 * hz {
+            require(jeep_sample.vel_z_cms < -100i16 && jeep_sample.pos_z_mm < forward_z - 1000i32,
+                "held opposing input must reverse after braking")?
+            reverse_z = jeep_sample.pos_z_mm
+        }
     }
-    let jeep_buf = observer.net_cli.remotes[SERVER_VEHICLE_ENTITY_BASE]
-    let jeep_sample = jeep_buf.states[((int.widen(jeep_buf.cursor) : u64) + 7u64) & 7u64]
-    let jeep_y: f32 = float.from_int(jeep_sample.pos_y_mm)
-    let expected_y = start_y - vehicles.GRAVITY_MPS2 * 0.5f32
-    let one_tick = vehicles.GRAVITY_MPS2 / float.from_int(hz)
-    require(float.le(float.abs(jeep_y * 0.001f32 - expected_y), one_tick + 0.001f32),
-        "published jeep free fall must cover one second within one tick of integration error")?
-    let heli_buf = observer.net_cli.remotes[SERVER_VEHICLE_ENTITY_BASE + 2u16]
-    let heli_sample = heli_buf.states[((int.widen(heli_buf.cursor) : u64) + 7u64) & 7u64]
-    require(heli_sample.vehicle_seat == rad_to_u16_angle(18.0f32),
-        "published rotor must cover 18 radians after one second")
+    Ok((float.from_int(forward_z - stopped_z), float.from_int(forward_z - reverse_z)))
 }
 
 fn write_soak_percentiles(out: Stdout, stage: String, take times: List[u64]) waits {
