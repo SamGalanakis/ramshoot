@@ -642,6 +642,12 @@ fn law_desktop_movement_projects_right_and_forward_at_cardinal_headings() -> Res
 @test
 fn law_desktop_latches_taps_and_accepts_both_crouch_keys() -> Result[(), String] {
     let mut input = new_input()
+    input_key(mut input, 42u32, true)
+    input_key(mut input, 54u32, true)
+    input_key(mut input, 42u32, false)
+    assert(input_command(input).buttons & netcode.types.BTN_SPRINT != 0u16)
+    input_key(mut input, 54u32, false)
+    assert(input_command(input).buttons & netcode.types.BTN_SPRINT == 0u16)
     input_key(mut input, 46u32, true)
     assert(input_command(input).buttons & netcode.types.BTN_CROUCH != 0u16)
     input_key(mut input, 29u32, true)
@@ -666,6 +672,45 @@ fn law_desktop_latches_taps_and_accepts_both_crouch_keys() -> Result[(), String]
     for _ in 0u64 .. 4u64 {
         input_mouse(mut input, motion)
     }
-    assert(input.yaw == 3i64 && input.pitch == 3i64)
+    assert(input.yaw == 3i64 && input.pitch == 6i64)
     Ok(())
+}
+
+@test
+fn law_desktop_config_restores_angular_gain_and_replaces_bad_record(config: Dir) -> Result[(),
+    String] waits {
+    let (_, missing_notice) = load_desktop_settings(config)
+    require(missing_notice == "", "missing settings must use defaults without a notice")?
+    let mut settings = default_desktop_settings()
+    require(edit_desktop_settings(mut settings, SetSensitivity(0.5f32)), "sensitivity rejected")?
+    require(edit_desktop_settings(mut settings, SetAdsRatio(1.5f32)), "ADS ratio rejected")?
+    require(edit_desktop_settings(mut settings, SetHipFov(105.0f32)), "hip FOV rejected")?
+    require(edit_desktop_settings(mut settings, SetInvertY(true)), "inversion rejected")?
+    require(!edit_desktop_settings(mut settings, SetAdsRatio(float.from_bits32(0x7fc00000u32))),
+        "NaN ADS ratio accepted")?
+    save_desktop_settings(config, settings)?
+    let (loaded, notice) = load_desktop_settings(config)
+    require(notice == "" && float.eq(loaded.sensitivity_deg_per_count, 0.5f32) && float.eq(
+        loaded.ads_ratio, 1.5f32) && float.eq(loaded.hip_fov_y_deg, 105.0f32) && loaded.invert_y,
+        "the config must restore all four values")?
+    let optics = client_core.desktop_optic(game_rules.WPN_SNIPER_RIFLE, 1.0f32,
+        loaded.hip_fov_y_deg, loaded.ads_ratio)
+    require(float.gt(optics.fov_y_deg, 38.0f32) && float.lt(optics.fov_y_deg, 39.0f32),
+        "105-degree hip FOV must preserve the authored scope magnification")?
+    let mut input = new_input()
+    input.settings = loaded
+    input.optic_gain = optics.gain
+    input_mouse(mut input, gfx.RawMouse(dx_fp16: 655360i64, dy_fp16: 655360i64, wheel_x_fp16: 0i64,
+        wheel_y_fp16: 0i64, buttons_mask: 0i64, last_event_ns: 0i64))
+    require(input.yaw == 365i64 && input.pitch == 731i64,
+        "scoped sensitivity and inversion must take effect on both axes")?
+    if let Error(_) = std.file.replace(config, SETTINGS_FILE, string.as_bytes("bad version")) {
+        return Error("could not install unsupported settings fixture")
+    }
+    let (defaults, unsupported) = load_desktop_settings(config)
+    require(unsupported != "" && float.eq(defaults.hip_fov_y_deg, 90.0f32) && !defaults.invert_y,
+        "unsupported settings must use defaults and supply a diagnostic")?
+    save_desktop_settings(config, defaults)?
+    let (_, replaced_notice) = load_desktop_settings(config)
+    require(replaced_notice == "", "explicit save must replace an unsupported record")
 }

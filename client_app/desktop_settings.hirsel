@@ -1,0 +1,97 @@
+pub type DesktopSettings: cross {
+    sensitivity_deg_per_count: f32,
+    ads_ratio: f32,
+    hip_fov_y_deg: f32,
+    invert_y: bool,
+}
+
+pub type DesktopSettingsEdit: cross =
+    SetSensitivity(f32)
+    | SetAdsRatio(f32)
+    | SetHipFov(f32)
+    | SetInvertY(bool)
+
+const SETTINGS_FILE: String = "settings"
+
+const SETTINGS_V1: u32 = 0x01535352u32
+
+const SETTINGS_V1_BYTES: u64 = 17u64
+
+fn default_desktop_settings() -> DesktopSettings noalloc {
+    DesktopSettings(sensitivity_deg_per_count: 0.1318359375f32, ads_ratio: 1.0f32,
+        hip_fov_y_deg: 90.0f32, invert_y: false)
+}
+
+fn setting_in_range(value: f32, low: f32, high: f32) -> bool noalloc {
+    float.ge(value, low) && float.le(value, high)
+}
+
+fn valid_desktop_settings(s: DesktopSettings) -> bool noalloc {
+    setting_in_range(s.sensitivity_deg_per_count, 0.01f32, 1.0f32) && setting_in_range(s.ads_ratio,
+        0.25f32, 2.0f32) && setting_in_range(s.hip_fov_y_deg, 60.0f32, 110.0f32)
+}
+
+fn edit_desktop_settings(mut settings: DesktopSettings, edit: DesktopSettingsEdit) -> bool noalloc {
+    let mut next = settings
+    match edit {
+        SetSensitivity(value) => {
+            next.sensitivity_deg_per_count = value
+        },
+        SetAdsRatio(value) => {
+            next.ads_ratio = value
+        },
+        SetHipFov(value) => {
+            next.hip_fov_y_deg = value
+        },
+        SetInvertY(value) => {
+            next.invert_y = value
+        },
+    }
+    if !valid_desktop_settings(next) {
+        return false
+    }
+    settings = next
+    true
+}
+
+fn load_desktop_settings(config: Dir) -> (DesktopSettings, String) waits {
+    let mut raw: Bytes = list.with_capacity(SETTINGS_V1_BYTES)
+    match std.file.read_bounded(config, mut raw, SETTINGS_FILE, SETTINGS_V1_BYTES) {
+        Error(ReadError(Io(NotFound))) => return (default_desktop_settings(), ""),
+        Error(ReadError(_)) => return (default_desktop_settings(),
+            "Could not read desktop settings. Using defaults."),
+        _ => {},
+    }
+    if list.len(raw) == SETTINGS_V1_BYTES && (list.word_le(raw, 0u64) : u32) == SETTINGS_V1 &&
+        raw[16u64] <= 1u8 {
+        let settings = DesktopSettings(
+            sensitivity_deg_per_count: float.from_bits32(list.word_le(raw, 4u64)),
+            ads_ratio: float.from_bits32(list.word_le(raw, 8u64)),
+            hip_fov_y_deg: float.from_bits32(list.word_le(raw, 12u64)), invert_y: raw[16u64] == 1u8)
+        if valid_desktop_settings(settings) {
+            return (settings, "")
+        }
+    }
+    (default_desktop_settings(), "Invalid or unsupported desktop settings. Using defaults.")
+}
+
+fn save_desktop_settings(config: Dir, settings: DesktopSettings) -> Result[(), String] waits {
+    if !valid_desktop_settings(settings) {
+        return Error("Desktop settings are out of range.")
+    }
+    let mut raw: Bytes = list.with_capacity(SETTINGS_V1_BYTES)
+    list.put_word_le(mut raw, SETTINGS_V1)
+    list.put_word_le(mut raw, float.to_bits32(settings.sensitivity_deg_per_count))
+    list.put_word_le(mut raw, float.to_bits32(settings.ads_ratio))
+    list.put_word_le(mut raw, float.to_bits32(settings.hip_fov_y_deg))
+    list.push(mut raw, if settings.invert_y {
+        1u8
+    } else {
+        0u8
+    })
+    match std.file.replace(config, SETTINGS_FILE, raw) {
+        Ok(()) => Ok(()),
+        Error(NotReplaced(_)) => Error("Could not save desktop settings."),
+        Error(Unsynced(_)) => Error("Settings were replaced, but the save could not be synced."),
+    }
+}

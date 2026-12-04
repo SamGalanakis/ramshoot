@@ -319,6 +319,12 @@ fn camera_angles(input: InputState) -> (f32, f32) noalloc {
     (yaw * (math3d.TAU / 65536.0f32), pitch * (math3d.FRAC_PI_2 / 32768.0f32))
 }
 
+fn match_optic(game: Match, settings: DesktopSettings) -> client_core.DesktopOptic noalloc {
+    let weapon = game.session.predictor.current.weapon
+    client_core.desktop_optic(client_core.weapon_row_active_id(weapon), weapon.ads_blend,
+        settings.hip_fov_y_deg, settings.ads_ratio)
+}
+
 fn camera_for(mut game: Match, input: InputState, gpu: Gpu, now: u64) ->
     client_render.CameraParams noalloc {
     let target = server.stance_eye_height_m(game.session.hud.vm.stance)
@@ -335,8 +341,8 @@ fn camera_for(mut game: Match, input: InputState, gpu: Gpu, now: u64) ->
     let w: f32 = float.from_int(gpu.targets.width)
     let h: f32 = float.from_int(gpu.targets.height)
     client_render.CameraParams(pos_m: math3d.vec3.new(me.x, me.y + game.eye_height_m, me.z),
-        yaw_rad: yaw, pitch_rad: pitch, fov_y_deg: game.session.hud.vm.fov_deg, aspect: w / h,
-        z_near: 0.1f32, z_far: 256.0f32, cull_widen_rad: 0.20f32)
+        yaw_rad: yaw, pitch_rad: pitch, fov_y_deg: match_optic(game, input.settings).fov_y_deg,
+        aspect: w / h, z_near: 0.1f32, z_far: 256.0f32, cull_widen_rad: 0.20f32)
 }
 
 fn seed_pages(mut pool: client_render.ChunkPagePool, map: conquest_map.GeneratedMap) -> Result[(),
@@ -449,6 +455,7 @@ fn render_match_frame(mut gpu: Gpu, mut game: Match, mut pool: client_render.Chu
     gfx_result(gpu_encode(mut gpu, pool, base_cam, game.session.iv,
         game.session.predictor.current.weapon, map, draw))?
     if locked && !gpu.headless {
+        input.optic_gain = match_optic(game, input.settings).gain
         let mouse = gfx_result(gfx.drain_raw_mouse(mut gpu.ctx))?
         input_mouse(mut input, mouse)
     }
@@ -469,18 +476,20 @@ fn advance_presented_match(mut game: Match, mut gpu: Gpu, clk: Clock,
 }
 
 fn run_match(mut game: Match, mut gpu: Gpu, mut audio: Option[AudioBridge],
-    mut pool: client_render.ChunkPagePool, clk: Clock, out: Stdout, limit: Option[u64]) -> Result[
-    u64, String] waits {
+    mut pool: client_render.ChunkPagePool, clk: Clock, out: Stdout, limit: Option[u64],
+    settings: DesktopSettings) -> Result[u64, String] waits {
     seed_pages(mut pool, game.session.replica.map)?
     gfx_result(gpu_upload_pages(mut gpu, mut pool))?
     prepare_scene_map(mut gpu, game.session.replica.map.layout)?
     let mut hud = client_hud.new_hud_renderer()
     let mut input = new_input()
+    input.settings = settings
     gpu.scene.tick_hz = game.session.tick_hz
     gpu.scene.timing = client_render.new_held_reload_timing(game.session.tick_hz)
     let mut submitted = 0u64
     let mut next_tick = host.mono_ns(clk)
     loop {
+        input.optic_gain = match_optic(game, input.settings).gain
         if !gpu.headless {
             gfx_result(poll_input(mut gpu.ctx, mut input, gpu.surface.backend_id))?
             if input.closed {
@@ -979,7 +988,8 @@ fn lobby_camera(gpu: Gpu, now: u64) -> client_render.CameraParams noalloc {
 
 fn run_desktop_lobby(mut lobby: DesktopLobby, worker: LobbyNetwork, mut gpu: Gpu, mut audio: Option[
     AudioBridge], mut pool: client_render.ChunkPagePool, network: Net, clk: Clock, rnd: Random,
-    tasks: Tasks, out: Stdout, limit: Option[u64]) -> Result[u64, String] waits {
+    tasks: Tasks, out: Stdout, limit: Option[u64], settings: DesktopSettings) -> Result[u64,
+    String] waits {
     let mut layout = if let Some(game) = lobby.game {
         seed_pages(mut pool, game.session.replica.map)?
         gpu.scene.tick_hz = game.session.tick_hz
@@ -994,6 +1004,7 @@ fn run_desktop_lobby(mut lobby: DesktopLobby, worker: LobbyNetwork, mut gpu: Gpu
     prepare_scene_map(mut gpu, layout)?
     lobby.next_tick = host.mono_ns(clk)
     let mut input = new_desktop_input()
+    input.game.settings = settings
     let mut hud = client_hud.new_hud_renderer()
     let mut locked = false
     let mut submitted = 0u64
@@ -1014,6 +1025,11 @@ fn run_desktop_lobby(mut lobby: DesktopLobby, worker: LobbyNetwork, mut gpu: Gpu
             } else {
                 locked = desired
             }
+        }
+        input.game.optic_gain = if let Some(game) = lobby.game {
+            match_optic(game, input.game.settings).gain
+        } else {
+            1.0f32
         }
         poll_desktop(mut gpu, mut input, locked)?
         if input.game.closed {
@@ -1111,10 +1127,11 @@ fn print_error(err: Stderr, message: String) waits {
 
 fn run_client_mode(options: Options, mut gpu: Gpu, mut audio: Option[AudioBridge],
     mut pool: client_render.ChunkPagePool, network: Net, clk: Clock, rnd: Random, tasks: Tasks,
-    audio_notice: String, out: Stdout) -> Result[u64, String] waits {
+    audio_notice: String, out: Stdout, settings: DesktopSettings) -> Result[u64, String] waits {
     if options.headless {
         let mut game = open_match(network, clk, rnd, tasks, options)?
-        let result = run_match(mut game, mut gpu, mut audio, mut pool, clk, out, options.frames)
+        let result = run_match(mut game, mut gpu, mut audio, mut pool, clk, out, options.frames,
+            settings)
         close_match(take game)
         return result
     }
@@ -1134,7 +1151,7 @@ fn run_client_mode(options: Options, mut gpu: Gpu, mut audio: Option[AudioBridge
     let worker = start_lobby_network(network, clk, tasks, System, LIVE_LOBBY_URL)
     let mut lobby = new_desktop_lobby(take flow, take game)
     let result = run_desktop_lobby(mut lobby, worker, mut gpu, mut audio, mut pool, network, clk,
-        rnd, tasks, out, options.frames)
+        rnd, tasks, out, options.frames, settings)
     close_lobby_match(mut lobby)
     stop_lobby_network(take worker)
     result
@@ -1142,7 +1159,8 @@ fn run_client_mode(options: Options, mut gpu: Gpu, mut audio: Option[AudioBridge
 
 fn start_client(options: Options, network: Net, clk: Clock, rnd: Random, tasks: Tasks,
     graphics: Foreign[gfx.Gfx], playback: Foreign[miniaudio.Audio], opus: Foreign[opus_dnn.Opus],
-    stereo_opus: Foreign[opus_native.Opus], cwd: Dir, out: Stdout) -> Result[u64, String] waits {
+    stereo_opus: Foreign[opus_native.Opus], cwd: Dir, out: Stdout, settings: DesktopSettings) ->
+    Result[u64, String] waits {
     let mut pool = client_render.new_chunk_page_pool(client_render.DEFAULT_PAGE_CAPACITY,
         client_render.MAX_CHUNKS_TRACKED)
     let mut gpu = gfx_result(
@@ -1154,7 +1172,7 @@ fn start_client(options: Options, network: Net, clk: Clock, rnd: Random, tasks: 
         let _ = stdout.write(out, "\n")
     }
     let result = run_client_mode(options, mut gpu, mut audio, mut pool, network, clk, rnd, tasks,
-        audio_notice, out)
+        audio_notice, out, settings)
     let idle = gfx_result(gfx.wait_idle(mut gpu.ctx))
     disable_audio(mut audio)
     let frames = result?
@@ -1164,8 +1182,8 @@ fn start_client(options: Options, network: Net, clk: Clock, rnd: Random, tasks: 
 
 pub fn main(argv: Args, network: Net, clk: Clock, rnd: Random, tasks: Tasks, graphics: Foreign[
     gfx.Gfx], playback: Foreign[miniaudio.Audio], opus: Foreign[opus_dnn.Opus],
-    stereo_opus: Foreign[opus_native.Opus], out: Stdout, err: Stderr, cwd: Dir, temporary: Dir) ->
-    Result[(), Exit] waits {
+    stereo_opus: Foreign[opus_native.Opus], out: Stdout, err: Stderr, cwd: Dir, temporary: Dir,
+    config: Dir) -> Result[(), Exit] waits {
     if args.len(argv) == 1u64 && option.unwrap(args.get(argv, 0u64)) == "--help" {
         let _ = stdout.write(out, USAGE)
         return Ok(())
@@ -1186,8 +1204,12 @@ pub fn main(argv: Args, network: Net, clk: Clock, rnd: Random, tasks: Tasks, gra
             capture_heroes(cwd, dir, graphics, clk)
         }
     } else {
+        let (settings, notice) = load_desktop_settings(config)
+        if notice != "" {
+            print_error(err, notice)
+        }
         start_client(options, network, clk, rnd, tasks, graphics, playback, opus, stereo_opus, cwd,
-            out)
+            out, settings)
     }
     match result {
         Ok(frames) => {

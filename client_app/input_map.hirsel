@@ -11,11 +11,14 @@ type InputState {
     buttons: u16,
     taps: u16,
     crouch_keys: u16,
+    sprint_keys: u16,
     weapon_slot: u8,
     yaw: i64,
     pitch: i64,
-    yaw_remainder: i64,
-    pitch_remainder: i64,
+    yaw_remainder: f64,
+    pitch_remainder: f64,
+    settings: DesktopSettings,
+    optic_gain: f32,
     scoreboard: bool,
     telemetry: bool,
     telemetry_down: bool,
@@ -25,10 +28,11 @@ type InputState {
 
 fn new_input() -> InputState {
     let events = client_audio.alloc_zero_bytes(256u64 * 16u64)
-    InputState(movement: 0u16, buttons: 0u16, taps: 0u16, crouch_keys: 0u16,
-        weapon_slot: game_rules.SLOT_PRIMARY, yaw: 0i64, pitch: 0i64, yaw_remainder: 0i64,
-        pitch_remainder: 0i64, scoreboard: false, telemetry: false, telemetry_down: false,
-        closed: false, events: take events)
+    InputState(movement: 0u16, buttons: 0u16, taps: 0u16, crouch_keys: 0u16, sprint_keys: 0u16,
+        weapon_slot: game_rules.SLOT_PRIMARY, yaw: 0i64, pitch: 0i64, yaw_remainder: 0.0f64,
+        pitch_remainder: 0.0f64, settings: default_desktop_settings(), optic_gain: 1.0f32,
+        scoreboard: false, telemetry: false, telemetry_down: false, closed: false,
+        events: take events)
 }
 
 fn set_bit(bits: u16, mask: u16, down: bool) -> u16 noalloc {
@@ -69,10 +73,14 @@ fn input_key(mut input: InputState, key: u32, down: bool) noalloc {
             input_button(mut input, netcode.types.BTN_JUMP, down)
         },
         42u32 => {
-            input.buttons = set_bit(input.buttons, netcode.types.BTN_SPRINT, down)
+            input.sprint_keys = set_bit(input.sprint_keys, 1u16, down)
+            input.buttons = set_bit(input.buttons, netcode.types.BTN_SPRINT, input.sprint_keys !=
+                0u16)
         },
         54u32 => {
-            input.buttons = set_bit(input.buttons, netcode.types.BTN_SPRINT, down)
+            input.sprint_keys = set_bit(input.sprint_keys, 2u16, down)
+            input.buttons = set_bit(input.buttons, netcode.types.BTN_SPRINT, input.sprint_keys !=
+                0u16)
         },
         29u32 => {
             input_crouch(mut input, 1u16, down)
@@ -155,18 +163,29 @@ fn input_keycode(backend: u32, key: u32) -> u32 noalloc {
 }
 
 fn input_mouse(mut input: InputState, mouse: gfx.RawMouse) noalloc {
-    // One pixel of relative motion rotates by 24 angle units (0.132 degrees).
-    let dx = order.clamp(mouse.dx_fp16, -4294967296i64, 4294967296i64) * 24i64 + input.yaw_remainder
-    let dy = order.clamp(mouse.dy_fp16, -4294967296i64, 4294967296i64) * 24i64 +
-        input.pitch_remainder
-    input.yaw = (input.yaw + dx / 65536i64) & 65535i64
-    let pitch = input.pitch - dy / 65536i64
-    input.pitch = order.clamp(pitch, -32000i64, 32000i64)
-    input.yaw_remainder = dx % 65536i64
-    input.pitch_remainder = if pitch == input.pitch {
-        dy % 65536i64
+    let yaw_per_fp16 = float.widen(input.settings.sensitivity_deg_per_count * input.optic_gain) /
+        360.0f64
+    let pitch_per_fp16 = if input.settings.invert_y {
+        2.0f64
     } else {
-        0i64
+        -2.0f64
+    } * yaw_per_fp16
+    let dx = (float.from_int(mouse.dx_fp16) : f64) * yaw_per_fp16 + input.yaw_remainder
+    let dy = (float.from_int(mouse.dy_fp16) : f64) * pitch_per_fp16 + input.pitch_remainder
+    let Ok(yaw_delta) = (float.to_int(float.trunc(dx)) : Result[i64, FloatError]) else {
+        return
+    }
+    let Ok(pitch_delta) = (float.to_int(float.trunc(dy)) : Result[i64, FloatError]) else {
+        return
+    }
+    input.yaw = (input.yaw + yaw_delta) & 65535i64
+    let pitch = input.pitch + pitch_delta
+    input.pitch = order.clamp(pitch, -32000i64, 32000i64)
+    input.yaw_remainder = dx - float.from_int(yaw_delta)
+    input.pitch_remainder = if pitch == input.pitch {
+        dy - float.from_int(pitch_delta)
+    } else {
+        0.0f64
     }
 }
 
@@ -192,8 +211,9 @@ fn reset_game_buttons(mut input: InputState) noalloc {
     input.movement = 0u16
     input.taps = 0u16
     input.crouch_keys = 0u16
-    input.yaw_remainder = 0i64
-    input.pitch_remainder = 0i64
+    input.sprint_keys = 0u16
+    input.yaw_remainder = 0.0f64
+    input.pitch_remainder = 0.0f64
     input.scoreboard = false
     input.telemetry_down = false
 }
