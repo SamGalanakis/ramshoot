@@ -21,6 +21,8 @@ type StatusIdentity: shareable + send {
 type LobbyPolicy {
     trust_fly_client_ip: fn(Ip) -> bool,
     squad_idle_ms: u64,
+    room_grace_ms: u64,
+    room_source_slots: u16,
 }
 
 const SQUAD_IDLE_MS: u64 = 1800000u64
@@ -148,7 +150,7 @@ fn append_match_fields(mut json: String, identity: StatusIdentity,
     string.push(mut json, ",")
     json_text(mut json, "region", entry.zone)
     string.push(mut json, ",")
-    append_endpoint(mut json, identity)
+    append_endpoint(mut json, identity_place(identity))
     string.push(mut json, ",")
     json_number(mut json, "humans", int.widen(live.humans))
     string.push(mut json, ",")
@@ -357,14 +359,19 @@ fn start_status_http(network: Net, clk: Clock, rnd: Random, tasks: Tasks, err: S
         STATUS_CONNECTIONS)) else {
         return Error("could not bind the status HTTP listener")
     }
-    let (take calls, take worker) = start_lobby(clk, rnd, tasks, key, opts.match_id,
-        policy.squad_idle_ms, take seats)?
+    let rooms = RoomConfig(ports: clone(opts.room_ports), bind_ip: opts.bind_addr.ip,
+        endpoint_host: endpoint_host(endpoint), udp_ipv4: clone(opts.udp_ipv4),
+        udp_buffer_bytes: opts.udp_buffer_bytes, tick_hz: opts.tick_hz,
+        zone: clone(opts.site_region), enable_fow: opts.enable_fow,
+        empty_grace_ms: policy.room_grace_ms, max_slots_per_source: policy.room_source_slots)
+    let (take activity_tx, take activity_rx): (Sender[()], Receiver[()]) = channel.new(1u64)
+    let (take calls, take worker) = start_lobby(network, clk, rnd, tasks, key, opts.match_id,
+        policy.squad_idle_ms, take seats, take rooms, channel.sender(activity_tx))?
     let snapshot = latest.new(arc.new(initial))
     let identity = arc.new(StatusIdentity(site_region: clone(opts.site_region),
         endpoint: take endpoint, udp_ipv4: clone(opts.udp_ipv4), tick_hz: opts.tick_hz,
         match_id: opts.match_id, poster: arc.new(build_poster(opts.release_base_url)),
         script: arc.new(web_script()), wasm: arc.new(web_wasm()), brand: web_brand_assets()))
-    let (take activity_tx, take activity_rx): (Sender[()], Receiver[()]) = channel.new(1u64)
     let (take arena, take hub) = start_arena(clk, tasks, activity_tx)
     let summary = latest.handle(arena.summary)
     let arena_origin = result.unwrap(

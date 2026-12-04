@@ -1,0 +1,462 @@
+// Page rooms this process hosts, each a match of its own with its own ID, ticket key, cookie keys
+// and UDP port. The lobby task owns the driver, so allocation, readiness and retirement run beside
+// lobby calls and never on a match tick. The Fleet directory in the lobby Store names each room's
+// class, region, generation and ready placement; the owning match decides its seats.
+// How often the lobby looks at its rooms for readiness, ended owners and empty grace.
+const ROOM_SWEEP_MS: u64 = 1000u64
+
+// How long a join waits before asking again while its room starts.
+pub const ROOM_RETRY_MS: u64 = 250u64
+
+// How long an exhausted port pool asks a join to wait.
+pub const ROOM_CAPACITY_RETRY_MS: u64 = 5000u64
+
+const PUBLIC_PREFIX: String = "PUBLIC-"
+
+// How long a room with no humans and no holds keeps its match and port. Room counts reach the
+// lobby once a second, so the grace must be well above that for a fresh hold to show.
+pub const ROOM_EMPTY_GRACE_MS: u64 = 60000u64
+
+const ROOM_GRACE_FLOOR_MS: u64 = 3000u64
+
+pub type RoomConfig: send {
+    // UDP ports rooms may own. Empty hosts no rooms; port 0 binds an ephemeral port.
+    ports: List[u16],
+    bind_ip: Ip,
+    // The public host of every room endpoint; a room adds its own port.
+    endpoint_host: String,
+    udp_ipv4: String,
+    udp_buffer_bytes: u32,
+    tick_hz: u32,
+    zone: String,
+    enable_fow: bool,
+    empty_grace_ms: u64,
+    // Admitted humans one source address may hold in a room.
+    max_slots_per_source: u16,
+}
+
+// Where a ticket admits: the endpoint, address family hint and rate of one match.
+type TicketPlace: send {
+    endpoint: String,
+    udp_ipv4: String,
+    tick_hz: u32,
+}
+
+pub type RoomJoin: send {
+    // None asks for any public room in this region.
+    code: Option[String],
+    player: String,
+    team: u8,
+    class_id: u8,
+}
+
+pub type RoomSeat: send {
+    code: String,
+    class: fleet_control.RoomClass,
+    ticket: LobbyTicket,
+    place: TicketPlace,
+    // Humans in the room and seats promised to joins not yet admitted, counted apart.
+    joined: u16,
+    held: u16,
+    capacity: u16,
+}
+
+type RoomHost {
+    code: String,
+    class: fleet_control.RoomClass,
+    generation: u64,
+    port: u64,
+    key: Bytes,
+    match_id: u64,
+    task: Task[()],
+    stop: Sender[()],
+    seats: Sender[server.SeatRequest],
+    status: Latest[server.MatchStatus],
+    opened: Receiver[Result[HostOpened, String]],
+    placement: Option[fleet_control.RoomPlacement],
+    empty_since: Option[u64],
+}
+
+type RoomDriver {
+    config: RoomConfig,
+    network: Net,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+    // In opening order, so public fill reaches the earliest room first.
+    hosts: List[RoomHost],
+    ports_in_use: List[bool],
+    next_generation: u64,
+    next_sweep: Option[u64],
+    create_sources: List[RateSource],
+    // Wakes the process's idle shutdown while a room has humans or holds.
+    activity: Sender[()],
+}
+
+fn new_room_driver(take config: RoomConfig, network: Net, clock: Clock, random: Random,
+    tasks: Tasks, take activity: Sender[()]) -> RoomDriver {
+    let mut ports_in_use: List[bool] = list.with_capacity(list.len(config.ports))
+    for _ in config.ports {
+        list.push(mut ports_in_use, false)
+    }
+    RoomDriver(config: take config, network: network, clock: clock, random: random, tasks: tasks,
+        hosts: list.new(), ports_in_use: take ports_in_use, next_generation: 1u64, next_sweep: None,
+        create_sources: list.new(), activity: take activity)
+}
+
+// The budget the lobby task needs to host one match on every room port.
+fn rooms_budget(config: RoomConfig) -> u64 {
+    list.len(config.ports) * MATCH_HOST_BYTES
+}
+
+fn room_endpoint(host_name: String, port: u16) -> String {
+    let mut out: String = clone(host_name)
+    string.push(mut out, ":")
+    string.push_u64(mut out, int.widen(port))
+    take out
+}
+
+// The host part of `HOST:PORT` or `[IPv6]:PORT`.
+fn endpoint_host(endpoint: String) -> String {
+    match std.string.rsplit_once(endpoint, ":") {
+        Some((host_name, _)) => clone(host_name),
+        None => clone(endpoint),
+    }
+}
+
+fn find_host(driver: RoomDriver, code: String) -> Option[u64] {
+    for i in 0u64 .. list.len(driver.hosts) {
+        if driver.hosts[i].code == code {
+            return Some(i)
+        }
+    }
+    None
+}
+
+type RoomOpen {
+    tables: LobbyTables,
+    record: fleet_control.RoomRecord,
+}
+
+fn room_open_tx(mut tx: store.Tx, input: RoomOpen) -> Result[(), fleet_control.RoomError] {
+    let _ = fleet_control.open_room(mut tx, input.tables.rooms, clone(input.record))?
+    Ok(())
+}
+
+type RoomReady {
+    tables: LobbyTables,
+    code: String,
+    generation: u64,
+    placement: fleet_control.RoomPlacement,
+}
+
+fn room_ready_tx(mut tx: store.Tx, input: RoomReady) -> Result[bool, fleet_control.RoomError] {
+    fleet_control.room_ready(mut tx, input.tables.rooms, input.code, input.generation,
+        clone(input.placement))
+}
+
+type RoomClose {
+    tables: LobbyTables,
+    code: String,
+    generation: u64,
+}
+
+fn room_close_tx(mut tx: store.Tx, input: RoomClose) -> Result[bool, fleet_control.RoomError] {
+    fleet_control.close_room(mut tx, input.tables.rooms, input.code, input.generation)
+}
+
+// Removes an ended owner's listing and frees its port. Only that owner's generation is removed.
+fn release_room(mut driver: RoomDriver, mut db: store.Db, tables: LobbyTables, code: String,
+    generation: u64, port: u64) waits {
+    let _ = store.run(mut db, Some(10000000u64),
+        RoomClose(tables: store.copy_env(tables), code: clone(code), generation: generation),
+        room_close_tx)
+    driver.ports_in_use[port] = false
+}
+
+// Publishes rooms whose matches opened, removes rooms whose owner ended or failed to open, and
+// retires rooms left empty for the grace period. A retired code opens again as a new generation.
+fn sweep_rooms(mut driver: RoomDriver, mut db: store.Db, tables: LobbyTables, now_ms: u64) waits {
+    let mut reversed: List[RoomHost] = list.new()
+    while let Some(take host) = list.pop(mut driver.hosts) {
+        list.push(mut reversed, take host)
+    }
+    while let Some(take next) = list.pop(mut reversed) {
+        let mut room = take next
+        if option.is_none(room.placement) {
+            match channel.try_receive(room.opened) {
+                Ok(Ok(opened)) => {
+                    let placement = fleet_control.RoomPlacement(match_id: room.match_id,
+                        epoch: opened.epoch,
+                        endpoint: room_endpoint(driver.config.endpoint_host, opened.udp.port),
+                        tick_hz: driver.config.tick_hz)
+                    let _ = store.run(mut db, Some(10000000u64), RoomReady(
+                        tables: store.copy_env(tables), code: clone(room.code),
+                        generation: room.generation, placement: clone(placement)), room_ready_tx)
+                    room.placement = Some(take placement)
+                    room.empty_since = Some(now_ms)
+                },
+                Error(Empty) => {},
+                _ => {
+                    let RoomHost(code: take code, generation, port, task: take worker, ..) =
+                        take room
+                    let _ = std.task.join(take worker)
+                    release_room(mut driver, mut db, tables, code, generation, port)
+                    continue
+                },
+            }
+        }
+        let RoomHost(code: take code, class, generation, port, key: take key, match_id,
+            task: take worker, stop: take stop, seats: take seats, status: take status,
+            opened: take opened, placement: take placement, empty_since) = take room
+        let alive = match task.try_join(take worker) {
+            Ok(_) => None,
+            Error(take running) => Some(take running),
+        }
+        let Some(take running) = take alive else {
+            release_room(mut driver, mut db, tables, code, generation, port)
+            continue
+        }
+        let mut idle_since = empty_since
+        if option.is_some(placement) {
+            let counts = latest.read(status)
+            if counts.humans != 0u16 || counts.held != 0u16 {
+                let _ = channel.try_send(driver.activity, ())
+            }
+            let grace = order.max(driver.config.empty_grace_ms, ROOM_GRACE_FLOOR_MS)
+            if counts.humans == 0u16 && counts.held == 0u16 {
+                let since = match empty_since {
+                    Some(ms) => ms,
+                    None => now_ms,
+                }
+                if now_ms - since >= grace {
+                    let _ = channel.try_send(stop, ())
+                    let _ = std.task.join(take running)
+                    release_room(mut driver, mut db, tables, code, generation, port)
+                    continue
+                }
+                idle_since = Some(since)
+            } else {
+                idle_since = None
+            }
+        }
+        list.push(mut driver.hosts, RoomHost(code: take code, class: class, generation: generation,
+            port: port, key: take key, match_id: match_id, task: take running, stop: take stop,
+            seats: take seats, status: take status, opened: take opened, placement: take placement,
+            empty_since: idle_since))
+    }
+    driver.next_sweep = if list.len(driver.hosts) == 0u64 {
+        None
+    } else {
+        Some(now_ms + ROOM_SWEEP_MS)
+    }
+}
+
+// Opens one pending room on a free port and starts its match without waiting for it. Each room
+// gets a fresh match ID, seed, ticket key and cookie keys, so a reopened code is a new epoch and
+// no ticket of an earlier owner admits at it.
+fn allocate_room(mut driver: RoomDriver, mut db: store.Db, tables: LobbyTables, code: String,
+    class: fleet_control.RoomClass, creator: String, now_ms: u64, wall_ms: u64) -> Result[
+    LobbyReply, fleet_control.SquadError] waits {
+    let mut port = list.len(driver.ports_in_use)
+    for i in 0u64 .. list.len(driver.ports_in_use) {
+        if !driver.ports_in_use[i] {
+            port = i
+            break
+        }
+    }
+    if port == list.len(driver.ports_in_use) {
+        return Ok(NoCapacity)
+    }
+    let generation = driver.next_generation
+    driver.next_generation += 1u64
+    let record = fleet_control.RoomRecord(code: clone(code), class: class,
+        zone: clone(driver.config.zone), creator: clone(creator), sequence: generation,
+        generation: generation, owner: Pending, humans: fleet_control.ROOM_HUMANS,
+        population: fleet_control.ROOM_POPULATION, created_ms: wall_ms)
+    match store.run(mut db, Some(10000000u64),
+        RoomOpen(tables: store.copy_env(tables), record: take record), room_open_tx) {
+        Ok(Committed(_)) => {},
+        Ok(Aborted(aborted)) => {
+            return match aborted.value {
+                CreatorRooms => Ok(RateLimited),
+                _ => Error(Storage),
+            }
+        },
+        _ => return Error(Storage),
+    }
+    let mut entropy: Bytes = list.with_capacity(64u64)
+    host.random(driver.random, mut entropy)
+    let mut key: Bytes = list.with_capacity(32u64)
+    host.random(driver.random, mut key)
+    let match_id = list.word_be(entropy, 0u64) | 0x100000000u64
+    let config = server.MatchServerConfig(match_id: match_id, seed: list.word_be(entropy, 8u64),
+        zone: clone(driver.config.zone), tick_hz: driver.config.tick_hz, shards: 1u64,
+        bind_addr: Addr(ip: driver.config.bind_ip, port: driver.config.ports[port]),
+        udp_buffer_bytes: driver.config.udp_buffer_bytes, cookie_k0: list.word_be(entropy, 16u64),
+        cookie_k1: list.word_be(entropy, 24u64), ticket_key: clone(key),
+        enable_fow: driver.config.enable_fow,
+        max_slots_per_source: driver.config.max_slots_per_source)
+    let policy = server.SeatPolicy(humans: fleet_control.ROOM_HUMANS,
+        population: fleet_control.ROOM_POPULATION)
+    let Ok(take started) = spawn_hosted_match(driver.network, driver.clock, driver.tasks,
+        take config, policy, fleet_control.ROOM_POPULATION) else {
+        release_room(mut driver, mut db, tables, code, generation, port)
+        return Ok(NoCapacity)
+    }
+    let HostStart(task: take worker, stop: take stop, seats: take seats, status: take status,
+        opened: take opened) = take started
+    driver.ports_in_use[port] = true
+    list.push(mut driver.hosts, RoomHost(code: clone(code), class: class, generation: generation,
+        port: port, key: take key, match_id: match_id, task: take worker, stop: take stop,
+        seats: take seats, status: take status, opened: take opened, placement: None,
+        empty_since: None))
+    if driver.next_sweep == None {
+        driver.next_sweep = Some(now_ms + ROOM_SWEEP_MS)
+    }
+    Ok(Provisioning(clone(code)))
+}
+
+// Names one join to one room incarnation: the room, its generation, the address and the player.
+// A retry of the same join reaches the same hold.
+fn room_claim(room: RoomHost, source: Ip, player: String) -> u64 {
+    let mut input = string.from("ramshoot.room.claim/")
+    string.push(mut input, room.code)
+    string.push(mut input, "/")
+    string.push_u64(mut input, room.generation)
+    string.push(mut input, "/")
+    net.push_ip(mut input, source)
+    string.push(mut input, "/")
+    string.push(mut input, player)
+    order.max(grant_digest(std.sha256.hash(string.as_bytes(input))), 1u64)
+}
+
+type RoomCaller {
+    source: Ip,
+    instance: Inline[u8, 32],
+    carrier: u8,
+    wall_ms: u64,
+}
+
+// Takes a seat in a ready room: the owner installs the hold, then the lobby signs a ticket for
+// that hold with the room's own key. A full room answers RoomFull with its code.
+fn seat_in_room(mut driver: RoomDriver, at: u64, join: RoomJoin, caller: RoomCaller) -> Result[
+    LobbyReply, fleet_control.SquadError] waits {
+    if option.is_none(driver.hosts[at].placement) {
+        return Ok(Provisioning(clone(driver.hosts[at].code)))
+    }
+    let claim = room_claim(driver.hosts[at], caller.source, join.player)
+    let held = match reserve_seat(driver.hosts[at].seats, driver.clock, Some(caller.source), claim,
+        caller.wall_ms + fleet_control.DIRECTORY_TICKET_TTL_MS) {
+        Some(Held(held)) => held,
+        Some(SeatsFull) => return Ok(RoomFull(clone(driver.hosts[at].code))),
+        Some(SourceHoldsFull) => return Ok(RateLimited),
+        None => return Error(Storage),
+    }
+    // The room's published counts lag the hold by up to a second; a fresh hold restarts its
+    // empty grace so retirement never takes a seat just promised.
+    driver.hosts[at].empty_since = None
+    let room = view driver.hosts[at]
+    let Some(placement) = view room.placement else {
+        return Error(Storage)
+    }
+    let context = fleet_control.GrantContext(epoch: held.epoch, reservation: held.reservation,
+        instance: caller.instance, carrier: caller.carrier)
+    let ticket = lobby_ticket(room.key, room.match_id, 0u64, join.player, caller.wall_ms, join.team,
+        join.class_id, join.class_id, context)
+    Ok(Seat(RoomSeat(code: clone(room.code), class: room.class, ticket: take ticket,
+        place: TicketPlace(endpoint: clone(placement.endpoint),
+        udp_ipv4: clone(driver.config.udp_ipv4), tick_hz: placement.tick_hz), joined: held.joined,
+        held: held.held, capacity: fleet_control.ROOM_HUMANS)))
+}
+
+// Joins the named room, opening it when no room has that code. A full named room keeps its code
+// in the answer so the invite still names the destination.
+fn join_named_room(mut driver: RoomDriver, mut db: store.Db, tables: LobbyTables, code: String,
+    join: RoomJoin, caller: RoomCaller, now_ms: u64) -> Result[LobbyReply,
+    fleet_control.SquadError] waits {
+    if let Some(at) = find_host(driver, code) {
+        return seat_in_room(mut driver, at, join, caller)
+    }
+    // Public rooms are opened only by public fill, so a named room cannot take a public code.
+    if std.string.starts_with(code, PUBLIC_PREFIX) {
+        return Error(NotFound)
+    }
+    // Only an opened room spends the create budget, so a caller retrying an exhausted pool keeps
+    // seeing that it may retry.
+    if !admit_source(mut driver.create_sources, CREATE_RATE, caller.source, now_ms, false) {
+        return Ok(RateLimited)
+    }
+    let mut creator = string.new()
+    net.push_ip(mut creator, caller.source)
+    let answer = allocate_room(mut driver, mut db, tables, code, Named, creator, now_ms,
+        caller.wall_ms)
+    if let Ok(Provisioning(_)) = answer {
+        let _ = admit_source(mut driver.create_sources, CREATE_RATE, caller.source, now_ms, true)
+    }
+    answer
+}
+
+// Seats a public join in the earliest public room with a seat. While a public room is starting,
+// joins wait for it rather than open another; when every public room is full, one more opens.
+fn join_public_room(mut driver: RoomDriver, mut db: store.Db, tables: LobbyTables, join: RoomJoin,
+    caller: RoomCaller, now_ms: u64) -> Result[LobbyReply, fleet_control.SquadError] waits {
+    let mut starting: Option[String] = None
+    for at in 0u64 .. list.len(driver.hosts) {
+        if driver.hosts[at].class != Public {
+            continue
+        }
+        if option.is_none(driver.hosts[at].placement) {
+            if starting == None {
+                starting = Some(clone(driver.hosts[at].code))
+            }
+            continue
+        }
+        match seat_in_room(mut driver, at, join, caller) {
+            Ok(RoomFull(_)) => {},
+            answer => return answer,
+        }
+    }
+    if let Some(take code) = take starting {
+        return Ok(Provisioning(take code))
+    }
+    let mut code = string.from(PUBLIC_PREFIX)
+    string.push_u64(mut code, driver.next_generation)
+    allocate_room(mut driver, mut db, tables, code, Public, "", now_ms, caller.wall_ms)
+}
+
+// One room join from the lobby inbox. A join that reaches a room's seats spends the mint budget
+// of its address, so polling a starting room does not; a named join that finds its room full or
+// names a reserved code spends the failed-join budget. An address out of either budget is refused
+// before it reaches a room.
+fn serve_room_join(mut driver: RoomDriver, mut db: store.Db, tables: LobbyTables,
+    take join: RoomJoin, caller: RoomCaller, now_ms: u64, mut mint_sources: List[RateSource],
+    mut join_sources: List[RateSource]) -> Result[LobbyReply, fleet_control.SquadError] waits {
+    if !admit_source(mut mint_sources, MINT_RATE, caller.source, now_ms, false) {
+        return Ok(RateLimited)
+    }
+    sweep_rooms(mut driver, mut db, tables, now_ms)
+    let answer = match join.code {
+        None => join_public_room(mut driver, mut db, tables, join, caller, now_ms),
+        Some(code) => {
+            if !admit_source(mut join_sources, INVITE_RATE, caller.source, now_ms, false) {
+                return Ok(RateLimited)
+            }
+            let named = join_named_room(mut driver, mut db, tables, code, join, caller, now_ms)
+            match named {
+                Ok(RoomFull(_)) | Error(NotFound) => {
+                    let _ = admit_source(mut join_sources, INVITE_RATE, caller.source, now_ms, true)
+                },
+                _ => {},
+            }
+            named
+        },
+    }
+    match answer {
+        Ok(Seat(_)) | Ok(RoomFull(_)) => {
+            let _ = admit_source(mut mint_sources, MINT_RATE, caller.source, now_ms, true)
+        },
+        _ => {},
+    }
+    answer
+}

@@ -15,8 +15,9 @@ pub fn host_tick(mut srv: server.MatchServer, seats: Receiver[server.SeatRequest
     (server.server_step_and_send_tick(mut srv, clk), now)
 }
 
-// Budget of a match hosted on its own task: one lead unit, no shard workers.
-const MATCH_HOST_BYTES: u64 = 536870912u64
+// Budget of a match hosted on its own task: one lead unit, no shard workers, up to 30 humans and
+// 30 population. A 30/30 match does not start at 128 MiB.
+pub const MATCH_HOST_BYTES: u64 = 201326592u64
 
 // Seat requests the lobby may queue for one match between ticks.
 pub const SEAT_QUEUE: u64 = 64u64
@@ -25,14 +26,25 @@ pub type HostedMatch {
     task: Task[()],
     stop: Sender[()],
     seats: Sender[server.SeatRequest],
+    status: Latest[server.MatchStatus],
     udp: Addr,
     match_id: u64,
     epoch: u64,
 }
 
-type HostOpened: send {
+pub type HostOpened: send {
     udp: Addr,
     epoch: u64,
+}
+
+// A hosted match that is opening on its own task. `opened` answers once, when its socket, bots
+// and seats are ready or when it could not open.
+pub type HostStart {
+    task: Task[()],
+    stop: Sender[()],
+    seats: Sender[server.SeatRequest],
+    status: Latest[server.MatchStatus],
+    opened: Receiver[Result[HostOpened, String]],
 }
 
 type HostJob: send {
@@ -44,12 +56,13 @@ type HostJob: send {
     bots: u16,
     seats: Receiver[server.SeatRequest],
     stop: Receiver[()],
+    status: Latest[server.MatchStatus],
     ready: Sender[Result[HostOpened, String]],
 }
 
 fn drive_hosted_match(take job: HostJob) waits {
     let HostJob(network, clock, tasks, config: take config, policy, bots, seats: take seats,
-        stop: take stop, ready: take ready) = take job
+        stop: take stop, status: take status, ready: take ready) = take job
     let mut srv = match server.new_match_server(network, clock, tasks, take config) {
         Ok(take opened) => take opened,
         Error(_) => {
@@ -67,6 +80,7 @@ fn drive_hosted_match(take job: HostJob) waits {
         server.close_match_server(take srv)
         return
     }
+    latest.publish(status, arc.new(server.match_status(srv)))
     let _ = channel.try_send(ready, Ok(HostOpened(udp: srv.bound_addr, epoch: srv.match_epoch)))
     let _ = take ready
     let hz: u64 = int.widen(srv.tick_hz)
@@ -82,32 +96,52 @@ fn drive_hosted_match(take job: HostJob) waits {
         if !report.bound_zero_ok {
             break
         }
-        // A vanished human frees its seat, as on the primary match.
+        // A vanished human frees its seat, as on the primary match. The lobby reads the counts
+        // once a second, off the tick.
         if tick % hz == 0u64 {
             server.expire_idle_peers(mut srv, host.mono_ns(clock), PEER_IDLE_NS)
+            latest.publish(status, arc.new(server.match_status(srv)))
         }
     }
     server.close_match_server(take srv)
+}
+
+fn idle_status() -> server.MatchStatus {
+    server.MatchStatus(tick: 0u32, humans: 0u16, held: 0u16, bots: 0u16, carves: 0u64,
+        tickets_a: 0i32, tickets_b: 0i32)
+}
+
+// Starts a match on its own task without waiting for it to open. Fails only when the caller's
+// budget has no room for another match.
+pub fn spawn_hosted_match(network: Net, clk: Clock, tasks: Tasks,
+    take config: server.MatchServerConfig, policy: server.SeatPolicy, bots: u16) -> Result[
+    HostStart, String] {
+    let (take seat_calls, take seat_inbox): (Sender[server.SeatRequest], Receiver[
+        server.SeatRequest]) = channel.new(SEAT_QUEUE)
+    let (take stop, take stopped): (Sender[()], Receiver[()]) = channel.new(1u64)
+    let (take ready, take opened): (Sender[Result[HostOpened, String]], Receiver[Result[HostOpened,
+        String]]) = channel.new(1u64)
+    let status = latest.new(arc.new(idle_status()))
+    let job = HostJob(network: network, clock: clk, tasks: tasks, config: take config,
+        policy: policy, bots: bots, seats: take seat_inbox, stop: take stopped,
+        status: latest.handle(status), ready: take ready)
+    let Ok(take worker) = task.try_spawn(tasks, bytes MATCH_HOST_BYTES, take job,
+        drive_hosted_match) else {
+        return Error("no capacity for another hosted match")
+    }
+    Ok(HostStart(task: take worker, stop: take stop, seats: take seat_calls, status: take status,
+        opened: take opened))
 }
 
 pub fn start_hosted_match(network: Net, clk: Clock, tasks: Tasks,
     take config: server.MatchServerConfig, policy: server.SeatPolicy, bots: u16) -> Result[
     HostedMatch, String] waits {
     let match_id = config.match_id
-    let (take seat_calls, take seat_inbox): (Sender[server.SeatRequest], Receiver[
-        server.SeatRequest]) = channel.new(SEAT_QUEUE)
-    let (take stop, take stopped): (Sender[()], Receiver[()]) = channel.new(1u64)
-    let (take ready, take opened): (Sender[Result[HostOpened, String]], Receiver[Result[HostOpened,
-        String]]) = channel.new(1u64)
-    let job = HostJob(network: network, clock: clk, tasks: tasks, config: take config,
-        policy: policy, bots: bots, seats: take seat_inbox, stop: take stopped, ready: take ready)
-    let Ok(take worker) = task.try_spawn(tasks, bytes MATCH_HOST_BYTES, take job,
-        drive_hosted_match) else {
-        return Error("no capacity for another hosted match")
-    }
+    let HostStart(task: take worker, stop: take stop, seats: take seats, status: take status,
+        opened: take opened) = spawn_hosted_match(network, clk, tasks, take config, policy, bots)?
     match channel.receive(opened) {
-        Ok(Ok(started)) => Ok(HostedMatch(task: take worker, stop: take stop,
-            seats: take seat_calls, udp: started.udp, match_id: match_id, epoch: started.epoch)),
+        Ok(Ok(started)) => Ok(HostedMatch(task: take worker, stop: take stop, seats: take seats,
+            status: take status, udp: started.udp, match_id: match_id, epoch: started.epoch)),
         Ok(Error(take error)) => {
             let _ = std.task.join(take worker)
             Error(take error)

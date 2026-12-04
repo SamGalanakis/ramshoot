@@ -1,0 +1,163 @@
+// Fleet room directory. A room code names one placement: its class, region, owning match
+// incarnation, endpoint and seat ceiling. The owning match decides seats; the directory decides
+// destinations. A record is Pending from allocation until its match reports ready, and only a
+// Ready room is offered to a join. A new owner for the same code is a new generation, with a new
+// match ID and epoch, so no ticket of the old owner admits at the new one.
+pub const ROOM_CODE_MAX: u64 = 16u64
+
+pub const ROOM_HUMANS: u16 = 30u16
+
+pub const ROOM_POPULATION: u16 = 30u16
+
+// Named rooms one address may keep open. Each costs a match and a port until it empties.
+pub const LIVE_ROOMS_PER_CREATOR: u64 = 2u64
+
+pub type RoomClass: codec + key + send = Public | Named
+
+pub type RoomPlacement: codec + send {
+    match_id: u64,
+    epoch: u64,
+    endpoint: String,
+    tick_hz: u32,
+}
+
+pub type RoomOwner: codec + send = Pending | Ready(RoomPlacement)
+
+pub type RoomRecord: codec + send {
+    code: String,
+    class: RoomClass,
+    zone: String,
+    // The address that opened a named room; empty for a public room.
+    creator: String,
+    // Opening order. Public autofill takes the earliest room with a seat.
+    sequence: u64,
+    generation: u64,
+    owner: RoomOwner,
+    humans: u16,
+    population: u16,
+    created_ms: u64,
+}
+
+pub type RoomTables: shareable + send {
+    rooms: store.Table[String, RoomRecord],
+}
+
+pub type RoomError: codec + send = RoomStorage | RoomExists | CreatorRooms
+
+// Room codes keep the existing invite alphabet of ASCII letters, digits, underscore and hyphen,
+// at most 16 bytes, and compare in uppercase.
+pub fn normalize_room_code(input: String) -> Option[String] {
+    let raw = string.as_bytes(input)
+    if list.len(raw) == 0u64 || list.len(raw) > ROOM_CODE_MAX {
+        return None
+    }
+    let mut code: Bytes = list.with_capacity(list.len(raw))
+    for ch in raw {
+        let upper = if ch >= 97u8 && ch <= 122u8 {
+            ch - 32u8
+        } else {
+            ch
+        }
+        if !((upper >= 65u8 && upper <= 90u8) || (upper >= 48u8 && upper <= 57u8) || upper ==
+            95u8 || upper == 45u8) {
+            return None
+        }
+        list.push(mut code, upper)
+    }
+    Some(result.unwrap(string.from_utf8(take code)))
+}
+
+pub fn rooms_schema(mut d: store.Declare) -> Result[RoomTables, store.Error] {
+    let rooms = store.declare_table(mut d, "fleet.rooms", std.codec.key_string(),
+        (std.codec.of() : std.codec.Codec[RoomRecord]))?
+    Ok(RoomTables(rooms: store.finish(mut d, take rooms)?))
+}
+
+pub fn room_storage_error(take _error: store.Error) -> RoomError {
+    RoomStorage
+}
+
+pub fn find_room(tx: store.Tx, h: RoomTables, code: String) -> Result[Option[RoomRecord],
+    RoomError] {
+    Ok(store.fetch(tx, h.rooms, clone(code)) ?=> room_storage_error)
+}
+
+pub fn all_rooms(tx: store.Tx, h: RoomTables) -> Result[List[RoomRecord], RoomError] {
+    let mut out: List[RoomRecord] = list.new()
+    let mut rows = store.range(tx, h.rooms, Unbounded, Unbounded) ?=> room_storage_error
+    while let Some((_, take rec)) = store.next_in(tx, mut rows) ?=> room_storage_error {
+        list.push(mut out, take rec)
+    }
+    Ok(take out)
+}
+
+// The public rooms of one region in opening order, the earliest first.
+pub fn public_rooms(tx: store.Tx, h: RoomTables, zone: String) -> Result[List[RoomRecord],
+    RoomError] {
+    let mut out: List[RoomRecord] = list.new()
+    for take rec in all_rooms(tx, h)? {
+        if rec.class == Public && rec.zone == zone {
+            let mut at = list.len(out)
+            while at > 0u64 && out[at - 1u64].sequence > rec.sequence {
+                at -= 1u64
+            }
+            list.insert(mut out, at, take rec)
+        }
+    }
+    Ok(take out)
+}
+
+// Opens a Pending room. A code names one room at a time, and one address keeps at most
+// LIVE_ROOMS_PER_CREATOR named rooms open.
+pub fn open_room(mut tx: store.Tx, h: RoomTables, take rec: RoomRecord) -> Result[RoomRecord,
+    RoomError] {
+    if option.is_some(store.fetch(tx, h.rooms, clone(rec.code)) ?=> room_storage_error) {
+        return Error(RoomExists)
+    }
+    if rec.creator != "" {
+        let mut live = 0u64
+        for other in all_rooms(tx, h)? {
+            if other.creator == rec.creator {
+                live += 1u64
+            }
+        }
+        if live >= LIVE_ROOMS_PER_CREATOR {
+            return Error(CreatorRooms)
+        }
+    }
+    store.put(mut tx, h.rooms, clone(rec.code), clone(rec)) ?=> room_storage_error
+    Ok(take rec)
+}
+
+// Publishes a ready owner. Only the generation that was allocated may publish, so a late report
+// from a replaced owner changes nothing.
+pub fn room_ready(mut tx: store.Tx, h: RoomTables, code: String, generation: u64,
+    take placement: RoomPlacement) -> Result[bool, RoomError] {
+    let Some(take found) = store.fetch(tx, h.rooms, clone(code)) ?=> room_storage_error else {
+        return Ok(false)
+    }
+    let mut rec = take found
+    let pending = match rec.owner {
+        Pending => true,
+        Ready(_) => false,
+    }
+    if rec.generation != generation || !pending {
+        return Ok(false)
+    }
+    rec.owner = Ready(take placement)
+    store.put(mut tx, h.rooms, clone(code), take rec) ?=> room_storage_error
+    Ok(true)
+}
+
+// Removes a room whose owner of this generation has ended.
+pub fn close_room(mut tx: store.Tx, h: RoomTables, code: String, generation: u64) -> Result[bool,
+    RoomError] {
+    let Some(rec) = store.fetch(tx, h.rooms, clone(code)) ?=> room_storage_error else {
+        return Ok(false)
+    }
+    if rec.generation != generation {
+        return Ok(false)
+    }
+    let _ = store.delete(mut tx, h.rooms, clone(code)) ?=> room_storage_error
+    Ok(true)
+}

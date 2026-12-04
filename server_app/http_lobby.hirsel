@@ -28,6 +28,7 @@ type LobbyOp: send =
     | Read(String)
     | Edit(String, String, Bytes, MemberEdit)
     | Mint(u64, String, Bytes, u8, u8)
+    | JoinRoom(RoomJoin)
 
 type LobbyTicket: send {
     ticket: fleet_control.JoinTicket,
@@ -42,6 +43,12 @@ type LobbyReply: send =
     | Ticket(LobbyTicket)
     | Left
     | RateLimited
+    | Seat(RoomSeat)
+    // The room is starting; ask again shortly.
+    | Provisioning(String)
+    | RoomFull(String)
+    // Every room port is in use; ask again later.
+    | NoCapacity
 
 type LobbyCall: send {
     op: LobbyOp,
@@ -60,6 +67,10 @@ type LobbyJob: send {
     match_id: u64,
     squad_idle_ms: u64,
     seats: Sender[server.SeatRequest],
+    network: Net,
+    tasks: Tasks,
+    rooms: RoomConfig,
+    activity: Sender[()],
 }
 
 // How long a mint waits for the owning match to set a seat aside. The match answers between
@@ -220,6 +231,8 @@ fn lobby_transaction(mut tx: store.Tx, input: LobbyTransaction) -> Result[LobbyR
             Ok(Ticket(lobby_ticket(key, match_id, squad_id, member.player_id, now_ms,
                 rec.assigned_team, member.class_id, member.weapon_id, input.context)))
         },
+        // Rooms are served by the room driver, outside any squad transaction.
+        JoinRoom(_) => Error(InvalidArg),
     }
 }
 
@@ -302,7 +315,8 @@ fn admit_source(mut sources: List[RateSource], policy: RatePolicy, ip: Ip, now_m
 
 fn serve_lobby(take job: LobbyJob) waits {
     let LobbyJob(inbox: take inbox, clock, random, ready: take ready, key: take key, match_id,
-        squad_idle_ms, seats: take seats) = take job
+        squad_idle_ms, seats: take seats, network, tasks, rooms: take rooms,
+        activity: take activity) = take job
     let opening = store.writer_opening(Memory, 67108864u64, store.default_settings())
     let Ok(take opened) = store.memory(clock, random, opening) else {
         let _ = channel.try_send(ready, Error("could not create the lobby store"))
@@ -315,13 +329,19 @@ fn serve_lobby(take job: LobbyJob) waits {
     }
     let _ = channel.try_send(ready, Ok(()))
     let _ = take ready
+    let mut driver = new_room_driver(take rooms, network, clock, random, tasks, take activity)
     let mut mint_sources: List[RateSource] = list.new()
     let mut create_sources: List[RateSource] = list.new()
     let mut join_sources: List[RateSource] = list.new()
     let mut lookup_sources: List[RateSource] = list.new()
     let mut next_due: Option[u64] = None
     loop {
-        let deadline = match next_due {
+        let wake = match (next_due, driver.next_sweep) {
+            (Some(due), Some(sweep)) => Some(order.min(due, sweep)),
+            (Some(due), None) => Some(due),
+            (None, sweep) => sweep,
+        }
+        let deadline = match wake {
             Some(ms) => At(clock, ms * 1000000u64),
             None => Never,
         }
@@ -337,12 +357,28 @@ fn serve_lobby(take job: LobbyJob) waits {
             }
             next_due = done.value
         }
+        if let Some(sweep) = driver.next_sweep {
+            if sweep <= now {
+                sweep_rooms(mut driver, mut store_db, tables, now)
+            }
+        }
         let call = match take received {
             Ok(take call) => take call,
             Error(Empty) => continue,
             Error(_) => return,
         }
-        let LobbyCall(op: take op, instance, carrier, source, reply: take reply) = take call
+        let LobbyCall(op: take call_op, instance, carrier, source, reply: take reply) = take call
+        let op = match take call_op {
+            JoinRoom(take join) => {
+                let caller = RoomCaller(source: source, instance: instance, carrier: carrier,
+                    wall_ms: host.wall_ms(clock))
+                let answer = serve_room_join(mut driver, mut store_db, tables, take join, caller,
+                    now, mut mint_sources, mut join_sources)
+                let _ = channel.try_send(reply, take answer)
+                continue
+            },
+            take other => take other,
+        }
         let needs_match = match op {
             Mint(..) => true,
             Edit(_, _, _, Deploy(..)) => true,
@@ -438,15 +474,21 @@ fn serve_lobby(take job: LobbyJob) waits {
     }
 }
 
-fn start_lobby(clk: Clock, rnd: Random, tasks: Tasks, key: Bytes, match_id: u64, squad_idle_ms: u64,
-    take seats: Sender[server.SeatRequest]) -> Result[(Sender[LobbyCall], Task[()]), String] waits {
+// The lobby task hosts every room match, so its budget grows by one hosted match per room port.
+fn start_lobby(network: Net, clk: Clock, rnd: Random, tasks: Tasks, key: Bytes, match_id: u64,
+    squad_idle_ms: u64, take seats: Sender[server.SeatRequest], take rooms: RoomConfig,
+    take activity: Sender[()]) -> Result[(Sender[LobbyCall], Task[()]), String] waits {
     let (take calls, take inbox): (Sender[LobbyCall], Receiver[LobbyCall]) = channel.new(
         LOBBY_QUEUE)
     let (take ready, take started): (Sender[Result[(), String]], Receiver[Result[(), String]]) =
         channel.new(1u64)
-    let worker = task.spawn(tasks, bytes 134217728u64, LobbyJob(inbox: take inbox, clock: clk,
-        random: rnd, ready: take ready, key: clone(key), match_id: match_id,
-        squad_idle_ms: squad_idle_ms, seats: take seats), serve_lobby)
+    let budget = 134217728u64 + rooms_budget(rooms)
+    let Ok(take worker) = task.try_spawn(tasks, bytes budget, LobbyJob(inbox: take inbox,
+        clock: clk, random: rnd, ready: take ready, key: clone(key), match_id: match_id,
+        squad_idle_ms: squad_idle_ms, seats: take seats, network: network, tasks: tasks,
+        rooms: take rooms, activity: take activity), serve_lobby) else {
+        return Error("no capacity for the lobby and its room matches")
+    }
     match channel.receive(started) {
         Ok(Ok(())) => Ok((take calls, take worker)),
         Ok(Error(take error)) => {
@@ -616,6 +658,27 @@ fn ticket_op(fields: LobbyFields, listed_match: u64) -> Result[LobbyOp, fleet_co
     Ok(Mint(0u64, take player, [], int.narrow(team), int.narrow(class)))
 }
 
+// A room join: `room` names an invite room, and without it the join takes a public seat.
+fn room_op(fields: LobbyFields) -> Result[LobbyOp, fleet_control.SquadError] {
+    let code = if let Some(_) = map.get(fields, "room") {
+        let raw = required_field(fields, "room", read_json_string)?
+        let Some(take normalized) = fleet_control.normalize_room_code(raw) else {
+            return Error(InvalidArg)
+        }
+        Some(take normalized)
+    } else {
+        None
+    }
+    let player = player_field(fields, "player_id")?
+    let team = optional_number(fields, "team", 0u64)?
+    let class = optional_number(fields, "class_id", 0u64)?
+    if team > 2u64 || class > 3u64 {
+        return Error(InvalidArg)
+    }
+    Ok(JoinRoom(RoomJoin(code: take code, player: take player, team: int.narrow(team),
+        class_id: int.narrow(class))))
+}
+
 fn edit_op(reference: String, verb: String, fields: LobbyFields) -> Result[LobbyOp,
     fleet_control.SquadError] {
     let player = player_field(fields, if verb == "deploy" || verb == "kick" {
@@ -689,12 +752,17 @@ fn json_bool(mut out: String, key: String, value: bool) {
     })
 }
 
-fn append_endpoint(mut out: String, identity: StatusIdentity) {
-    json_text(mut out, "udp_endpoint", identity.endpoint)
+fn identity_place(identity: StatusIdentity) -> TicketPlace {
+    TicketPlace(endpoint: clone(identity.endpoint), udp_ipv4: clone(identity.udp_ipv4),
+        tick_hz: identity.tick_hz)
+}
+
+fn append_endpoint(mut out: String, place: TicketPlace) {
+    json_text(mut out, "udp_endpoint", place.endpoint)
     string.push(mut out, ",")
-    json_text(mut out, "udp_ipv4", identity.udp_ipv4)
+    json_text(mut out, "udp_ipv4", place.udp_ipv4)
     string.push(mut out, ",")
-    json_number(mut out, "tick_hz", int.widen(identity.tick_hz))
+    json_number(mut out, "tick_hz", int.widen(place.tick_hz))
 }
 
 fn grant_decimal(n: u64) -> String {
@@ -703,7 +771,7 @@ fn grant_decimal(n: u64) -> String {
     take value
 }
 
-fn append_ticket(mut out: String, entry: LobbyTicket, identity: StatusIdentity, sealed: Bytes) {
+fn append_ticket(mut out: String, entry: LobbyTicket, place: TicketPlace, sealed: Bytes) {
     let t = view entry.ticket
     string.push(mut out, "{")
     json_number(mut out, "match_id", t.match_id)
@@ -740,12 +808,12 @@ fn append_ticket(mut out: String, entry: LobbyTicket, identity: StatusIdentity, 
     string.push(mut out, ",")
     json_number(mut out, "weapon_id", int.widen(entry.weapon_id))
     string.push(mut out, ",")
-    append_endpoint(mut out, identity)
+    append_endpoint(mut out, place)
     string.push(mut out, "}")
 }
 
 fn append_squad(mut out: String, rec: fleet_control.SquadRecord, token: Option[Bytes],
-    leader_ticket: Option[LobbyTicket], identity: StatusIdentity, sealed: Bytes) {
+    leader_ticket: Option[LobbyTicket], place: TicketPlace, sealed: Bytes) {
     string.push(mut out, "{")
     json_number(mut out, "version", rec.version)
     string.push(mut out, ",")
@@ -796,7 +864,7 @@ fn append_squad(mut out: String, rec: fleet_control.SquadRecord, token: Option[B
         string.push(mut out, ",")
         json_number(mut out, "team", int.widen(rec.assigned_team))
         string.push(mut out, ",")
-        append_endpoint(mut out, identity)
+        append_endpoint(mut out, place)
         string.push(mut out, "}")
     } else {
         string.push(mut out, "\"target_match_id\":null,\"deploy_order\":null")
@@ -807,8 +875,31 @@ fn append_squad(mut out: String, rec: fleet_control.SquadRecord, token: Option[B
     }
     if let Some(ticket) = leader_ticket {
         string.push(mut out, ",\"ticket\":")
-        append_ticket(mut out, ticket, identity, sealed)
+        append_ticket(mut out, ticket, place, sealed)
     }
+    string.push(mut out, "}")
+}
+
+fn append_room_seat(mut out: String, seat: RoomSeat, sealed: Bytes) {
+    string.push(mut out, "{")
+    json_text(mut out, "room", seat.code)
+    string.push(mut out, ",")
+    json_text(mut out, "class", match seat.class {
+        Public => "public",
+        Named => "named",
+    })
+    string.push(mut out, ",")
+    let mut url = string.from("/?room=")
+    string.push(mut url, seat.code)
+    json_text(mut out, "url", url)
+    string.push(mut out, ",")
+    json_number(mut out, "joined", int.widen(seat.joined))
+    string.push(mut out, ",")
+    json_number(mut out, "held", int.widen(seat.held))
+    string.push(mut out, ",")
+    json_number(mut out, "capacity", int.widen(seat.capacity))
+    string.push(mut out, ",\"ticket\":")
+    append_ticket(mut out, seat.ticket, seat.place, sealed)
     string.push(mut out, "}")
 }
 
@@ -829,7 +920,9 @@ fn send_lobby_op(req: std.http.Request, state: StatusState, take op: LobbyOp, ta
         return lobby_error(Storage)
     }
     let sealed: Bytes = match response {
-        Ok(Ticket(t)) | Ok(Snapshot(_, Some(t))) => {
+            Ok(Ticket(t))
+            | Ok(Snapshot(_, Some(t)))
+            | Ok(Seat(RoomSeat(ticket: t, ..))) => {
             let grant = fleet_control.TicketGrant(ticket: clone(t.ticket),
                 traffic: clone(t.traffic))
             let Ok(take envelope) = fleet_control.wrap_traffic(seed, grant) else {
@@ -844,12 +937,35 @@ fn send_lobby_op(req: std.http.Request, state: StatusState, take op: LobbyOp, ta
         Error(error) => return lobby_error(error),
         Ok(Left) => string.push(mut json, "{\"ok\":true}"),
         Ok(RateLimited) => return json_reply(429u16, "{\"error\":\"RateLimited\"}"),
-        Ok(Ticket(take ticket)) => append_ticket(mut json, ticket, state.identity, sealed),
+        Ok(Ticket(take ticket)) => append_ticket(mut json, ticket, identity_place(state.identity),
+            sealed),
+        Ok(Seat(take seat)) => append_room_seat(mut json, seat, sealed),
+        Ok(Provisioning(take code)) => {
+            string.push(mut json, "{")
+            json_text(mut json, "room", code)
+            string.push(mut json, ",\"state\":\"provisioning\",")
+            json_number(mut json, "retry_ms", ROOM_RETRY_MS)
+            string.push(mut json, "}")
+            return json_reply(202u16, take json)
+        },
+        Ok(RoomFull(take code)) => {
+            string.push(mut json, "{\"error\":\"RoomFull\",")
+            json_text(mut json, "room", code)
+            string.push(mut json, "}")
+            return json_reply(409u16, take json)
+        },
+        Ok(NoCapacity) => {
+            string.push(mut json, "{\"error\":\"NoCapacity\",")
+            json_number(mut json, "retry_ms", ROOM_CAPACITY_RETRY_MS)
+            string.push(mut json, "}")
+            return json_reply(503u16, take json)
+        },
         Ok(Snapshot(take record, take leader_ticket)) => {
             if since == Some(record.version) {
                 return json_reply(304u16, "")
             }
-            append_squad(mut json, record, token, leader_ticket, state.identity, sealed)
+            append_squad(mut json, record, token, leader_ticket, identity_place(state.identity),
+                sealed)
         },
     }
     json_reply(200u16, take json)
@@ -889,7 +1005,12 @@ fn lobby_route(req: std.http.Request, _scratch: Region, mut body: std.http.Respo
     let Ok(take fields) = read_lobby_body(req, mut body) else {
         return lobby_error(InvalidArg)
     }
-    let parsed = if n == 3u64 && parts[2u64] == "tickets" {
+    let parsed = if n == 3u64 && parts[2u64] == "rooms" {
+        match room_op(fields) {
+            Ok(take op) => Ok((take op, None)),
+            Error(error) => Error(error),
+        }
+    } else if n == 3u64 && parts[2u64] == "tickets" {
         match ticket_op(fields, state.identity.match_id) {
             Ok(take op) => Ok((take op, None)),
             Error(error) => Error(error),
@@ -914,7 +1035,7 @@ fn lobby_route(req: std.http.Request, _scratch: Region, mut body: std.http.Respo
     match take parsed {
         Ok((take op, take token)) => {
             let (take seed, carrier) = match op {
-                Mint(..) | Edit(_, _, _, Deploy(..)) => {
+                Mint(..) | Edit(_, _, _, Deploy(..)) | JoinRoom(_) => {
                     let Ok(hex) = required_field(fields, "recipient_hex", read_json_string) else {
                         return lobby_error(InvalidArg)
                     }
@@ -925,6 +1046,12 @@ fn lobby_route(req: std.http.Request, _scratch: Region, mut body: std.http.Respo
                     if string.byte_len(hex) != 64u64 || !std.hex.decode(mut raw,
                         string.as_bytes(hex)) || (carrier != 1u64 && carrier != 2u64) {
                         return lobby_error(InvalidArg)
+                    }
+                    // Rooms admit native UDP only until the browser carrier opens.
+                    if let JoinRoom(_) = op {
+                        if carrier != int.widen(fleet_control.GRANT_NATIVE) {
+                            return lobby_error(InvalidArg)
+                        }
                     }
                     (take raw, (int.narrow(carrier) : u8))
                 },

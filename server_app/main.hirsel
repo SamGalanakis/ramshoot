@@ -14,10 +14,12 @@ type Options {
     seed: u64,
     match_id: u64,
     enable_fow: bool,
+    // UDP ports for page rooms, each owned by one room match at a time. Empty hosts no rooms.
+    room_ports: List[u16],
 }
 
 const USAGE: String =
-    "ramshoot-server [--bind IP:PORT] [--udp-buffer-bytes N] [--http-bind IP:PORT] [--region NAME] [--public-endpoint HOST:PORT] [--release-base-url HTTPS_URL] [--tick-hz 60|120] [--bots 0..253] [--shards 1..8] [--max-ticks N] [--idle-shutdown-secs N] [--seed U64] [--match-id U64] [--no-fow]\n"
+    "ramshoot-server [--bind IP:PORT] [--udp-buffer-bytes N] [--http-bind IP:PORT] [--region NAME] [--public-endpoint HOST:PORT] [--release-base-url HTTPS_URL] [--tick-hz 60|120] [--bots 0..253] [--shards 1..8] [--max-ticks N] [--idle-shutdown-secs N] [--seed U64] [--match-id U64] [--room-ports FIRST-LAST] [--no-fow]\n"
 
 const PEER_IDLE_NS: u64 = 30000000000u64
 
@@ -39,6 +41,27 @@ fn parse_endpoint(flag: String, raw: String) -> Result[Addr, String] {
     Ok(Addr(ip: ip, port: port))
 }
 
+// `FIRST-LAST`, at most 64 ports, none of them 0.
+fn parse_room_ports(raw: String) -> Result[List[u16], String] {
+    let Some((first_text, last_text)) = std.string.split_once(raw, "-") else {
+        return Error("--room-ports expects FIRST-LAST")
+    }
+    let Ok(first) = (int.parse(first_text) : Result[u16, ParseError]) else {
+        return Error("--room-ports expects FIRST-LAST in 1..65535")
+    }
+    let Ok(last) = (int.parse(last_text) : Result[u16, ParseError]) else {
+        return Error("--room-ports expects FIRST-LAST in 1..65535")
+    }
+    if first == 0u16 || last < first || last - first >= 64u16 {
+        return Error("--room-ports expects 1..64 nonzero ports, FIRST-LAST")
+    }
+    let mut ports: List[u16] = list.new()
+    for port in first .. last + 1u16 {
+        list.push(mut ports, port)
+    }
+    Ok(take ports)
+}
+
 fn cli_error(flag: String, message: String) -> String {
     let mut error: String = clone(flag)
     string.push(mut error, " ")
@@ -51,7 +74,8 @@ fn parse_options(argv: List[String]) -> Result[Options, String] {
         udp_buffer_bytes: server.DEFAULT_UDP_KERNEL_BUFFER_BYTES, http_bind: None,
         site_region: "standalone", public_endpoint: None, release_base_url: DEFAULT_RELEASE_BASE,
         udp_ipv4: "", tick_hz: 120u32, bots: 64u16, shards: 8u64, max_ticks: 0u64,
-        idle_shutdown_secs: 0u64, seed: 0x52414d53484f4f54u64, match_id: 1u64, enable_fow: true)
+        idle_shutdown_secs: 0u64, seed: 0x52414d53484f4f54u64, match_id: 1u64, enable_fow: true,
+        room_ports: list.new())
     let len = list.len(argv)
     let mut i = 0u64
     while i < len {
@@ -74,6 +98,9 @@ fn parse_options(argv: List[String]) -> Result[Options, String] {
             "--http-bind" => {
                 opts.http_bind = Some(parse_endpoint(flag, raw)?)
                 continue
+            },
+            "--room-ports" => {
+                opts.room_ports = parse_room_ports(raw)?
             },
             "--release-base-url" => {
                 opts.release_base_url = release_base(raw)?
@@ -239,8 +266,10 @@ fn run_server(opts: Options, network: Net, clk: Clock, rnd: Random, tasks: Tasks
             direct_peer
         }
         match start_status_http(network, clk, rnd, tasks, err, addr, opts, take endpoint,
-            server.match_status(srv), key, take seat_calls,
-            LobbyPolicy(trust_fly_client_ip: trust_proxy, squad_idle_ms: SQUAD_IDLE_MS)) {
+            server.match_status(srv), key, take seat_calls, LobbyPolicy(
+            trust_fly_client_ip: trust_proxy, squad_idle_ms: SQUAD_IDLE_MS,
+            room_grace_ms: ROOM_EMPTY_GRACE_MS,
+            room_source_slots: server.DEFAULT_MAX_SLOTS_PER_SOURCE)) {
             Ok(take http) => Some(take http),
             Error(message) => {
                 server.close_match_server(take srv)

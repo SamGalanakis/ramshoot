@@ -165,8 +165,9 @@ fn law_loopback_proxy(ip: Ip) -> bool {
 
 fn law_http_with_proxy(network: Net, clk: Clock, rnd: Random, tasks: Tasks, err: Stderr, key: Bytes,
     proxy: fn(Ip) -> bool) -> Result[LawLobby, String] waits {
-    law_http_with_policy(network, clk, rnd, tasks, err, key,
-        LobbyPolicy(trust_fly_client_ip: proxy, squad_idle_ms: SQUAD_IDLE_MS))
+    law_http_with_policy(network, clk, rnd, tasks, err, key, LobbyPolicy(trust_fly_client_ip: proxy,
+        squad_idle_ms: SQUAD_IDLE_MS, room_grace_ms: ROOM_EMPTY_GRACE_MS,
+        room_source_slots: server.DEFAULT_MAX_SLOTS_PER_SOURCE))
 }
 
 fn law_http_with_policy(network: Net, clk: Clock, rnd: Random, tasks: Tasks, err: Stderr,
@@ -646,8 +647,10 @@ fn law_live_squad_limit_follows_creator(network: Net, clk: Clock, rnd: Random, t
 fn law_idle_squad_retires_record_invite_and_capacity(network: Net, clk: Clock, rnd: Random,
     tasks: Tasks, err: Stderr) -> Result[(), String] waits {
     let idle = 3000u64
-    let http = law_http_with_policy(network, clk, rnd, tasks, err, b"idle",
-        LobbyPolicy(trust_fly_client_ip: law_loopback_proxy, squad_idle_ms: idle))?
+    let http = law_http_with_policy(network, clk, rnd, tasks, err, b"idle", LobbyPolicy(
+        trust_fly_client_ip: law_loopback_proxy, squad_idle_ms: idle,
+        room_grace_ms: ROOM_EMPTY_GRACE_MS,
+        room_source_slots: server.DEFAULT_MAX_SLOTS_PER_SOURCE))?
     let first = law_proxy_op(network, clk, http.addr, "192.0.2.1", "POST", "/api/v1/squads",
         LAW_SQUAD_CREATE)?
     let abandoned = result.unwrap(lobby_fields(first.body))
@@ -727,8 +730,9 @@ fn law_mint_body(player: String, squad: Option[u64]) -> String {
 fn law_thirty_one_public_joins_race_for_thirty_seats(network: Net, clk: Clock, rnd: Random,
     tasks: Tasks, err: Stderr) -> Result[(), String] waits {
     let key = b"seat-race-fixture"
-    let http = law_hosted_lobby(network, clk, rnd, tasks, err, key,
-        LobbyPolicy(trust_fly_client_ip: law_loopback_proxy, squad_idle_ms: SQUAD_IDLE_MS),
+    let http = law_hosted_lobby(network, clk, rnd, tasks, err, key, LobbyPolicy(
+        trust_fly_client_ip: law_loopback_proxy, squad_idle_ms: SQUAD_IDLE_MS,
+        room_grace_ms: ROOM_EMPTY_GRACE_MS, room_source_slots: server.DEFAULT_MAX_SLOTS_PER_SOURCE),
         server.SeatPolicy(humans: 30u16, population: 30u16), 30u16)?
     for _ in 0u64 .. 3u64 {
         let refused = law_proxy_op(network, clk, http.addr, "198.51.100.1", "POST",
@@ -772,6 +776,365 @@ fn law_thirty_one_public_joins_race_for_thirty_seats(network: Net, clk: Clock, r
     law_stop(take http)
     if seated != 30u64 || full != 1u64 {
         return Error("the race did not seat exactly thirty")
+    }
+    Ok(())
+}
+
+// A lobby whose rooms may own `ports` (0 binds an ephemeral port), beside a small primary match.
+// Every law client reaches a room from 127.0.0.1, so one source may hold a whole room.
+fn law_room_lobby(network: Net, clk: Clock, rnd: Random, tasks: Tasks, err: Stderr, key: Bytes,
+    ports: List[u16], grace_ms: u64) -> Result[LawLobby, String] waits {
+    let config = server.MatchServerConfig(match_id: 1u64, seed: 7u64, zone: "ams", tick_hz: 60u32,
+        shards: 1u64, bind_addr: std.net.localhost(0u16), udp_buffer_bytes: 262144u32,
+        cookie_k0: 11u64, cookie_k1: 13u64, ticket_key: clone(key), enable_fow: false,
+        max_slots_per_source: server.DEFAULT_MAX_SLOTS_PER_SOURCE)
+    let hosted = start_hosted_match(network, clk, tasks, take config,
+        server.SeatPolicy(humans: 30u16, population: 30u16), 0u16)?
+    let mut opts = result.unwrap(parse_options(["--region", "ams", "--release-base-url",
+        "https://downloads.example.test/ramshoot/latest/", "--bind", "127.0.0.1:0"]))
+    opts.room_ports = clone(ports)
+    opts.udp_buffer_bytes = 262144u32
+    let initial = server.MatchStatus(tick: 0u32, humans: 0u16, held: 0u16, bots: 0u16, carves: 0u64,
+        tickets_a: 0i32, tickets_b: 0i32)
+    let seat_calls = channel.sender(hosted.seats)
+    let policy = LobbyPolicy(trust_fly_client_ip: law_loopback_proxy, squad_idle_ms: SQUAD_IDLE_MS,
+        room_grace_ms: grace_ms, room_source_slots: 30u16)
+    match start_status_http(network, clk, rnd, tasks, err, std.net.localhost(0u16), opts,
+        "ramshoot.hirsel.ai:27015", initial, key, take seat_calls, policy) {
+        Ok(take http) => Ok(LawLobby(addr: http.addr, epoch: hosted.epoch, udp: hosted.udp,
+            http: take http, hosted: take hosted)),
+        Error(take error) => {
+            stop_hosted_match(take hosted)
+            Error(take error)
+        },
+    }
+}
+
+fn law_pause(clk: Clock, ms: u64) waits {
+    let (take never, take wait): (Sender[()], Receiver[()]) = channel.new(1u64)
+    let _ = channel.receive_until(wait, At(clk, host.mono_ns(clk) + ms * 1000000u64))
+    let _ = take never
+}
+
+fn law_room_body(room: Option[String], player: String, seed: Bytes) -> String {
+    let mut body = string.from("{\"carrier\":1,")
+    json_text(mut body, "recipient_hex", hex_string(seed))
+    string.push(mut body, ",")
+    if let Some(code) = room {
+        json_text(mut body, "room", code)
+        string.push(mut body, ",")
+    }
+    json_text(mut body, "player_id", player)
+    string.push(mut body, "}")
+    take body
+}
+
+// Asks for a room seat until the answer is neither a starting room nor a busy lobby.
+fn law_join_room(network: Net, clk: Clock, addr: Addr, source: String, body: String) -> Result[(u16,
+    String), String] waits {
+    for _ in 0u64 .. 600u64 {
+        let Ok(take reply) = law_proxy_op(network, clk, addr, source, "POST", "/api/v1/rooms",
+            body) else {
+            continue
+        }
+        let LawHttpReply(status, body: take answered, ..) = take reply
+        if status == 202u16 || (status == 503u16 && law_has(answered, "LobbyUnavailable")) {
+            law_pause(clk, 50u64)
+            continue
+        }
+        return Ok((status, take answered))
+    }
+    Error("a room join was never answered")
+}
+
+fn law_raw(fields: LobbyFields, name: String) -> String {
+    match map.get(fields, name) {
+        Some(raw) => clone(raw),
+        None => "",
+    }
+}
+
+fn law_endpoint_port(ticket: LobbyFields) -> u16 {
+    let endpoint = law_text(ticket, "udp_endpoint")
+    let Some((_, port)) = std.string.rsplit_once(endpoint, ":") else {
+        return 0u16
+    }
+    result.unwrap(int.parse(port))
+}
+
+// A seat a law holds in a room: its ticket, the client half of its grant and the room's port.
+type LawRoomSeat: send {
+    room: String,
+    ticket: fleet_control.JoinTicket,
+    confirmation: Bytes,
+    port: u16,
+    joined: u16,
+    held: u16,
+}
+
+// Joins a room as a native client would: the first answer names the room's match, and a retry
+// of the same join, now bound to that match, takes the same seat with a grant it can open.
+fn law_room_seat(network: Net, clk: Clock, rnd: Random, addr: Addr, source: String, room: Option[
+    String], player: String) -> Result[Result[LawRoomSeat, (u16, String)], String] waits {
+    let probe = law_room_body(clone(room), clone(player), clone(
+        b"\x11\x11\x11\x11\x11\x11\x11\x11\x11\x11\x11\x11\x11\x11\x11\x11\x11\x11\x11\x11\x11\x11\x11\x11\x11\x11\x11\x11\x11\x11\x11\x11"))
+    let (status, take answered) = law_join_room(network, clk, addr, source, probe)?
+    if status != 200u16 {
+        return Ok(Error((status, take answered)))
+    }
+    let first = law_response_ticket(
+        result.unwrap(lobby_fields(law_raw(result.unwrap(lobby_fields(answered)), "ticket"))))
+    let (take recipient, take seed) = fleet_control.new_grant_recipient(rnd,
+        fleet_control.GRANT_NATIVE, first.match_id, 0u64, player)?
+    let (again, take body) = law_join_room(network, clk, addr, source,
+        law_room_body(clone(room), clone(player), seed))?
+    if again != 200u16 {
+        return Error("a retried room join lost its seat")
+    }
+    let fields = result.unwrap(lobby_fields(body))
+    let ticket_fields = result.unwrap(lobby_fields(law_raw(fields, "ticket")))
+    let ticket = law_response_ticket(ticket_fields)
+    if ticket.match_id != first.match_id || ticket.context.epoch != first.context.epoch ||
+        ticket.context.reservation <= first.context.reservation {
+        return Error("a retried room join moved to another match or reused its reservation")
+    }
+    let mut envelope: Bytes = list.with_capacity(80u64)
+    assert(std.hex.decode(mut envelope, string.as_bytes(law_text(ticket_fields, "grant_hex"))))
+    let mut opener = take recipient
+    let traffic = fleet_control.consume_grant(mut opener, ticket, envelope, ticket.issued_ms)?
+    Ok(Ok(LawRoomSeat(room: law_text(fields, "room"), ticket: take ticket,
+        confirmation: clone(traffic.confirmation), port: law_endpoint_port(ticket_fields),
+        joined: int.narrow(law_number(fields, "joined")),
+        held: int.narrow(law_number(fields, "held")))))
+}
+
+fn law_udp_exchange(mut sock: UdpSocket, clk: Clock, to: Addr, data: Bytes) -> Result[Bytes,
+    String] waits {
+    let mut txs: List[UdpTx] = list.with_capacity(1u64)
+    list.push(mut txs, UdpTx(to: to, at: 0u64, len: list.len(data), ecn: 0u8, dscp: 0u8))
+    let deadline = host.mono_ns(clk) + 2000000000u64
+    let Ok(1u64) = host.udp_send(mut sock, data, txs, At(clk, deadline)) else {
+        return Error("a room datagram was not sent")
+    }
+    let mut buf: Bytes = list.with_capacity(16u64 * 1536u64)
+    let mut pkts: List[UdpPacket] = list.with_capacity(16u64)
+    let Ok(got) = host.udp_recv(mut sock, mut buf, mut pkts, At(clk, deadline)) else {
+        return Error("a room did not answer")
+    }
+    if got == 0u64 {
+        return Error("a room did not answer")
+    }
+    let UdpPacket(at, len, ..) = pkts[0]
+    Ok(clone(list.slice(buf, at, at + len)))
+}
+
+// The challenge and connect a native client sends to a room's own port.
+fn law_room_connect(network: Net, clk: Clock, seat: LawRoomSeat, port: u16, nonce: u64) -> Result[
+    server.ConnectResponse, String] waits {
+    let Ok(take opened) = host.udp_open(network, false,
+        UdpOptions(slots: 16u32, slot_bytes: 1536u32, recv_bytes: 32768u32,
+        send_bytes: 32768u32)) else {
+        return Error("a law client could not open UDP")
+    }
+    let mut sock = take opened
+    let to = std.net.localhost(port)
+    let mut out: Bytes = list.with_capacity(1536u64)
+    let Ok(_) = netcode.wire.encode_challenge_request(mut out, nonce) else {
+        return Error("the challenge did not encode")
+    }
+    let challenge = law_udp_exchange(mut sock, clk, to, out)?
+    let Ok((echoed, cookie)) = netcode.wire.decode_challenge_response(challenge) else {
+        return Error("a room sent no challenge")
+    }
+    if echoed != nonce {
+        return Error("a room echoed another nonce")
+    }
+    let mut req = server.ConnectRequest(revision: server.MATCH_WIRE_REVISION, client_nonce: nonce,
+        cookie: cookie, desired_team: game_rules.TEAM_A_U8, desired_class: game_rules.CLASS_ASSAULT,
+        ticket: clone(seat.ticket), proof: [0u8; 32])
+    req.proof = server.connect_proof(seat.confirmation, req)
+    let _ = server.encode_connect_request(mut out, take req)?
+    let answer = law_udp_exchange(mut sock, clk, to, out)?
+    server.verify_response(answer, seat.confirmation, seat.ticket.mac)
+}
+
+type LawRoomJob: send {
+    network: Net,
+    clock: Clock,
+    random: Random,
+    addr: Addr,
+    source: String,
+    room: Option[String],
+    player: String,
+    admit: bool,
+    nonce: u64,
+}
+
+type LawRoomOutcome: send = Seated(LawRoomSeat, bool) | Refused(u16, String)
+
+fn law_room_racer(take job: LawRoomJob) -> Result[LawRoomOutcome, String] waits {
+    let LawRoomJob(network, clock, random, addr, source: take source, room: take room,
+        player: take player, admit, nonce) = take job
+    match law_room_seat(network, clock, random, addr, source, take room, take player)? {
+        Error((status, take body)) => Ok(Refused(status, take body)),
+        Ok(take seat) => {
+            if !admit {
+                return Ok(Seated(take seat, false))
+            }
+            let admitted = law_room_connect(network, clock, seat, seat.port, nonce)?
+            Ok(Seated(take seat, admitted.accepted))
+        },
+    }
+}
+
+fn law_race_rooms(network: Net, clk: Clock, rnd: Random, tasks: Tasks, addr: Addr, room: Option[
+    String], admit: bool) -> Result[List[LawRoomOutcome], String] waits {
+    let mut racers: List[Task[Result[LawRoomOutcome, String]]] = list.new()
+    // A racer that only asks HTTP needs no UDP client of its own.
+    let budget = if admit {
+        4194304u64
+    } else {
+        2097152u64
+    }
+    for i in 0u64 .. 31u64 {
+        let mut source = string.from("203.0.113.")
+        string.push_u64(mut source, 10u64 + i)
+        let mut player = string.from("racer")
+        string.push_u64(mut player, i)
+        list.push(mut racers, task.spawn(tasks, bytes budget, LawRoomJob(network: network,
+            clock: clk, random: rnd, addr: addr, source: take source, room: clone(room),
+            player: take player, admit: admit, nonce: 7000u64 + i), law_room_racer))
+    }
+    let mut outcomes: List[LawRoomOutcome] = list.new()
+    while let Some(take racer) = list.pop(mut racers) {
+        match std.task.join(take racer) {
+            Ok(Ok(take outcome)) => list.push(mut outcomes, take outcome),
+            Ok(Error(take error)) => return Error(take error),
+            Error(_) => return Error("a room racer stopped"),
+        }
+    }
+    Ok(take outcomes)
+}
+
+// Thirty-one players racing into one invite room get thirty seats in one match, all of them
+// admitted over UDP, and one full answer that keeps the room's code. With the only port owned,
+// a new room is a visible, retryable capacity refusal.
+@test
+fn law_thirty_one_joins_race_for_one_named_room(network: Net, clk: Clock, rnd: Random, tasks: Tasks,
+    err: Stderr) -> Result[(), String] waits {
+    let http = law_room_lobby(network, clk, rnd, tasks, err, b"named-room-fixture", [0u16],
+        ROOM_EMPTY_GRACE_MS)?
+    let outcomes = law_race_rooms(network, clk, rnd, tasks, http.addr, Some("lan-party"), true)?
+    let mut seated = 0u64
+    let mut admitted = 0u64
+    let mut full = 0u64
+    let mut owner: Option[(u64, u64)] = None
+    let mut reservations: List[u64] = list.new()
+    for outcome in outcomes {
+        match outcome {
+            Seated(seat, accepted) => {
+                let place = (seat.ticket.match_id, seat.ticket.context.epoch)
+                if seat.room != "LAN-PARTY" || (option.is_some(owner) && owner != Some(place)) ||
+                    list.contains(reservations, seat.ticket.context.reservation) || seat.held ==
+                    0u16 || seat.joined + seat.held > 30u16 {
+                    return Error("a named room seat was not one hold in the one room match")
+                }
+                owner = Some(place)
+                list.push(mut reservations, seat.ticket.context.reservation)
+                seated += 1u64
+                if accepted {
+                    admitted += 1u64
+                }
+            },
+            Refused(status, body) => {
+                if status != 409u16 || !law_has(body, "RoomFull") || !law_has(body,
+                    "\"room\":\"LAN-PARTY\"") {
+                    return Error("a named room refusal was not a full answer with its code")
+                }
+                full += 1u64
+            },
+        }
+    }
+    if seated != 30u64 || full != 1u64 || admitted != 30u64 {
+        return Error("the named room did not seat and admit exactly thirty")
+    }
+    let other = law_proxy_op(network, clk, http.addr, "203.0.113.200", "POST", "/api/v1/rooms",
+        law_room_body(Some("other"), "late", clone(
+        b"\x22\x22\x22\x22\x22\x22\x22\x22\x22\x22\x22\x22\x22\x22\x22\x22\x22\x22\x22\x22\x22\x22\x22\x22\x22\x22\x22\x22\x22\x22\x22\x22")))?
+    let wide = law_proxy_op(network, clk, http.addr, "203.0.113.201", "POST", "/api/v1/rooms",
+        law_room_body(None, "public", clone(
+        b"\x22\x22\x22\x22\x22\x22\x22\x22\x22\x22\x22\x22\x22\x22\x22\x22\x22\x22\x22\x22\x22\x22\x22\x22\x22\x22\x22\x22\x22\x22\x22\x22")))?
+    law_stop(take http)
+    if other.status != 503u16 || !law_has(other.body, "NoCapacity") || !law_has(other.body,
+        "retry_ms") || wide.status != 503u16 || !law_has(wide.body, "NoCapacity") {
+        return Error("an exhausted room pool did not answer a retryable capacity refusal")
+    }
+    Ok(())
+}
+
+// Thirty-one public joins fill the earliest public room before a second one opens, and a ticket
+// for one room never admits at another.
+@test
+fn law_public_joins_fill_the_earliest_room_first(network: Net, clk: Clock, rnd: Random,
+    tasks: Tasks, err: Stderr) -> Result[(), String] waits {
+    let http = law_room_lobby(network, clk, rnd, tasks, err, b"public-room-fixture", [0u16, 0u16],
+        ROOM_EMPTY_GRACE_MS)?
+    let outcomes = law_race_rooms(network, clk, rnd, tasks, http.addr, None, false)?
+    let mut first = 0u64
+    let mut second = 0u64
+    let mut first_port = 0u16
+    for outcome in outcomes {
+        let Seated(seat, _) = outcome else {
+            return Error("a public join was refused while a room could open")
+        }
+        if seat.room == "PUBLIC-1" {
+            first += 1u64
+            first_port = seat.port
+        } else if seat.room == "PUBLIC-2" {
+            second += 1u64
+        } else {
+            return Error("a public join landed outside the two public rooms")
+        }
+    }
+    if first != 30u64 || second != 1u64 {
+        return Error("public fill did not take the earliest room first")
+    }
+    let late = law_room_seat(network, clk, rnd, http.addr, "203.0.113.150", None, "late")?
+    let Ok(take seat) = take late else {
+        return Error("a public join found no seat in the second room")
+    }
+    let wrong = law_room_connect(network, clk, seat, first_port, 9001u64)?
+    let right = law_room_connect(network, clk, seat, seat.port, 9002u64)?
+    law_stop(take http)
+    if seat.room != "PUBLIC-2" || wrong.accepted || wrong.reject_reason !=
+        server.REJECT_INVALID_TICKET || !right.accepted {
+        return Error("a room ticket admitted outside its own room")
+    }
+    Ok(())
+}
+
+// A room left empty past its grace gives up its match and port. Its code opens again as a new
+// owner with a new match ID and epoch, and the old owner's ticket does not admit there.
+@test
+fn law_retired_room_reopens_as_a_new_owner(network: Net, clk: Clock, rnd: Random, tasks: Tasks,
+    err: Stderr) -> Result[(), String] waits {
+    let http = law_room_lobby(network, clk, rnd, tasks, err, b"retire-room-fixture", [0u16], 0u64)?
+    let Ok(take old) = law_room_seat(network, clk, rnd, http.addr, "203.0.113.70", Some("solo"),
+        "first")? else {
+        return Error("an invite room did not open")
+    }
+    // The unused hold lapses with its ticket, then the empty grace runs out.
+    law_pause(clk, fleet_control.DIRECTORY_TICKET_TTL_MS + 6000u64)
+    let Ok(take renewed) = law_room_seat(network, clk, rnd, http.addr, "203.0.113.71", Some("solo"),
+        "second")? else {
+        return Error("a retired invite room did not open again")
+    }
+    let stale = law_room_connect(network, clk, old, renewed.port, 9101u64)?
+    law_stop(take http)
+    if renewed.ticket.match_id == old.ticket.match_id || renewed.ticket.context.epoch ==
+        old.ticket.context.epoch || stale.accepted || stale.reject_reason !=
+        server.REJECT_INVALID_TICKET {
+        return Error("a reopened room kept its old owner or admitted the old ticket")
     }
     Ok(())
 }
