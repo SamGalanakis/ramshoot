@@ -31,6 +31,7 @@ pub type SfxCue: send + cross =
     | NearMiss
     | Explosion(BlastSound)
     | Collapse(u64)
+    | GlassBreak(u64)
     | Footstep(FootstepSurface)
     | Landing
     | EnginePulse
@@ -135,6 +136,7 @@ fn cue_spl(cue: SfxCue) -> (f64, f64) noalloc {
     match cue {
         Explosion(_) => (122.0, 8.0),
         Collapse(_) => (122.0, 8.0),
+        GlassBreak(_) => (102.0, 0.0),
         Gunshot(RocketLauncher) => (112.0, 4.0),
         Gunshot(SniperRifle) => (112.0, 4.0),
         Gunshot(LightMachineGun) => (112.0, 4.0),
@@ -178,6 +180,10 @@ fn cue_duration(cue: SfxCue) -> f64 noalloc {
         Collapse(count) => {
             let removed: f64 = float.from_int(count)
             std.float.clamp(0.4 + removed / 650.0, 0.4, 1.2)
+        },
+        GlassBreak(cells) => {
+            let n: f64 = float.from_int(cells)
+            std.float.clamp(0.55 + n / 40.0, 0.55, 1.1)
         },
         Footstep(SurfaceConcrete) => 0.045,
         Landing => 0.045,
@@ -306,6 +312,21 @@ fn chime_pair(t: f64, first: f64, second: f64, start: f64, end: f64) -> f64 noal
     x
 }
 
+// A bright shatter: a broadband crack, then a spray of short high pings as shards land.
+fn glass_wave(v: SfxVoice, t: f64, n: f64, band: f64, duration: f64) -> f64 noalloc {
+    let mut s = 0.62 * n * env_decay(t, 0.010) + 0.58 * band * env_decay(t, 0.070)
+    let offsets: Inline[f64, 7] = [0.030, 0.062, 0.095, 0.140, 0.205, 0.290, 0.400]
+    let pitches: Inline[f64, 7] = [4300.0, 5650.0, 3720.0, 6280.0, 4870.0, 5930.0, 4120.0]
+    let spread = duration / 1.1
+    for i in 0u64 .. 7u64 {
+        let age = t - offsets[i] * spread
+        if float.ge(age, 0.0) {
+            s += (0.24 * sine(pitches[i] * v.jitter, age) + 0.16 * band) * env_decay(age, 0.045)
+        }
+    }
+    s
+}
+
 fn other_sfx(v: SfxVoice, t: f64, n: f64, band: f64, duration: f64) -> f64 noalloc {
     match v.cue {
         NearMiss => {
@@ -333,6 +354,7 @@ fn other_sfx(v: SfxVoice, t: f64, n: f64, band: f64, duration: f64) -> f64 noall
             0.51 * sine(52.0 - 10.0 * t, t) * env_decay(t, duration) + 0.72 * n * env_decay(t,
                 0.024) + 0.65 * band * grain * env_decay(t, duration)
         },
+        GlassBreak(_) => glass_wave(v, t, n, band, duration),
         Footstep(surface) => step_wave(surface, t, n, band),
         EnginePulse => (0.54 * sine(95.0, t) + 0.24 * sine(190.0, t) + 0.09 * n) * env_decay(t,
             duration),
@@ -375,6 +397,7 @@ fn synth_voice(mut v: SfxVoice, mut mono: Bytes, mut dry: Bytes, spatial: bool,
     let crack = match v.cue {
         Gunshot(weapon) => pole(shot_profile(weapon).crack_hz * v.jitter),
         Footstep(SurfaceWater) => pole(2600.0),
+        GlassBreak(_) => pole(6200.0),
         Footstep(_) => pole(1400.0),
         _ => pole(1800.0),
     }

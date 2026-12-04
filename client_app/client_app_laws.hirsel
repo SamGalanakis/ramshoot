@@ -495,6 +495,116 @@ fn law_full_fx_pool_and_nearest_lights_under_zero_bytes() -> Result[(), String] 
         "expired combat particles or lights survived")
 }
 
+fn law_world_solid(w: voxel.World, p: math3d.Vec3) -> bool noalloc {
+    voxel.world_material(w, conquest_map.meters_to_voxel_floor(p.x),
+        conquest_map.meters_to_voxel_floor(p.y), conquest_map.meters_to_voxel_floor(p.z)) !=
+        voxel.MAT_AIR
+}
+
+// An RPG or C4 carve through a window gives exactly one glass cue and one burst of three shards
+// per removed glass cell (at most 72). Shards that touch down rest on solid ground, and all
+// retire within the 1.8 s longest life. Neither step allocates.
+@test
+fn law_glass_carve_shatters_once_within_fx_budget() -> Result[(), String] {
+    let fresh = conquest_map.generate_riverfront_map(MAP_SEED)
+    let pool = client_render.new_chunk_page_pool(2u32, 1u64)
+    let scene = client_render.new_scene_buffers()
+    let (cam, _) = hero_camera(2u32)
+    let weapons: Inline[u8, 2] = [game_rules.WPN_RPG7, game_rules.WPN_C4_CHARGE]
+    for k in 0u64 .. 2u64 {
+        let mut replica = client_core.new_voxel_replica(MAP_SEED)
+        // Centre of the ground-floor south pane at voxels x 55..57, y 10..12, z 65.
+        let cmd = option.unwrap(
+            conquest_map.weapon_explosive_carve_cmd(weapons[k], 56i16, 11i16, 65i16, 7u16))
+        let mut ring = client_core.new_audio_event_ring()
+        let removed = client_core.replica_apply_carve(mut replica, cmd)
+        if let Error(_) = bound bytes 0 {
+            client_core.carve_audio_events(mut ring, replica, cmd, removed)
+        } {
+            return Error("carve audio events allocated")
+        }
+        let mut expected = 0u32
+        for y in 2i32 .. 21i32 {
+            for z in 57i32 .. 74i32 {
+                for x in 47i32 .. 66i32 {
+                    if voxel.world_material(fresh.world, x, y, z) == conquest_map.MAT_GLASS &&
+                        voxel.world_material(replica.map.world, x, y, z) != conquest_map.MAT_GLASS {
+                        expected += 1u32
+                    }
+                }
+            }
+        }
+        let listener = math3d.vec3.new(28.0f32, 5.5f32, 40.0f32)
+        let mut breaks = 0u32
+        let mut cues = 0u32
+        let mut glass: Option[client_core.GlassBreak] = None
+        while let Some(event) = client_core.audio_event_pop(mut ring) {
+            if let EvGlassBreak(g) = event {
+                breaks += 1u32
+                glass = Some(g)
+            }
+            if let Some(sfx) = forward_audio_event(event, replica.map.world, 0u16, listener,
+                1.0f32) {
+                if let GlassBreak(_) = sfx.cue {
+                    cues += 1u32
+                }
+            }
+        }
+        require(expected > 0u32 && breaks == 1u32 && cues == 1u32,
+            "a carve through glass must give exactly one glass break and one glass cue")?
+        let g = option.unwrap(glass)
+        require(g.cells == expected,
+            "the glass break must count the glass cells the carve removed")?
+        let mut fx = new_effects()
+        fx_queue_glass(mut fx, g, 1.0f32)
+        let event = fx.events[0u64]
+        list.clear(mut fx.events)
+        let world = view replica.map.world
+        if let Error(_) = bound bytes 0 {
+            fx_spawn(mut fx, event, scoped fn(p: math3d.Vec3) -> bool noalloc {
+                law_world_solid(world, p)
+            }, cam.pos_m)
+        } {
+            return Error("shard spawn allocated")
+        }
+        let want = order.min(3u32 * expected, 72u32)
+        let mut shards = 0u32
+        let mut landed = 0u32
+        for i in 0u64 .. FX_COMBAT {
+            let p = fx.particles[i]
+            if float.le(p.life, 0.0f32) {
+                continue
+            }
+            require(p.kind == FX_SHARD, "a glass break must spawn only shards")?
+            require(float.ge(p.life, 1.1f32) && float.le(p.life, 1.8f32),
+                "shard life must stay within 1.1..1.8 s")?
+            shards += 1u32
+            if float.ge(p.hit, 0.0f32) {
+                let at = math3d.vec3.add(p.pos, math3d.vec3.add(math3d.vec3.scale(p.vel, p.hit),
+                    math3d.vec3.scale(p.accel, 0.5f32 * p.hit * p.hit)))
+                let below = math3d.vec3.new(at.x, at.y - 0.25f32, at.z)
+                let above = math3d.vec3.new(at.x, at.y + 0.25f32, at.z)
+                require(float.lt(float.abs(at.y - p.plane), 0.01f32) && (law_world_solid(world,
+                    below) || law_world_solid(world, above)),
+                    "a shard must touch down on solid ground at its contact time")?
+                landed += 1u32
+            }
+        }
+        require(shards == want, "the burst must hold three shards per removed cell, at most 72")?
+        require(landed > 0u32, "shards must find the ground below the window")?
+        if let Error(_) = bound bytes 0 {
+            fx_prepare(mut fx, pool, cam, scene, 1.5f32)
+        } {
+            return Error("shard frame preparation allocated")
+        }
+        require(fx.alpha_count == want, "live shards must draw in the translucent FX pass")?
+        fx_prepare(mut fx, pool, cam, scene, 2.801f32)
+        require(fx.alpha_count == 0u32 && list.len(fx.free) == FX_COMBAT,
+            "every shard must retire and free its slot after the longest life")?
+    }
+    Ok(())
+}
+
 fn srgb8_linear(c: u8) -> f32 noalloc {
     let x = (float.from_int(c) : f32) / 255.0f32
     if float.le(x, 0.04045f32) {
@@ -1626,4 +1736,45 @@ fn law_desktop_session_pacing_tracks_clock_skew(network: Net, clk: Clock, rnd: R
     desktop_pacing_case(network, clk, rnd, tasks, out, 60u32, true, -41667i64, false)?
     let _ = stdout.write(out, "120 Hz server deadline 0.25% slower than the client nominal clock\n")
     desktop_pacing_case(network, clk, rnd, tasks, out, 120u32, true, 20833i64, false)
+}
+
+// Shards are drawn only in the alpha pass, so a burst with no solid particle alive must still
+// reach the frame: the contact buffer that holds each shard's ground plane is uploaded whenever
+// any particle is live. With a stale (zeroed) contact buffer every shard snaps to y = 0, under
+// the floor, and the frame does not change.
+@test
+fn law_alpha_only_glass_shards_reach_the_frame(graphics: Foreign[gfx.Gfx], clk: Clock) -> Result[(),
+    String] waits {
+    let map = conquest_map.generate_riverfront_map(MAP_SEED)
+    let mut pool = client_render.new_chunk_page_pool(client_render.DEFAULT_PAGE_CAPACITY,
+        client_render.MAX_CHUNKS_TRACKED)
+    seed_pages(mut pool, map)?
+    let mut gpu = gfx_result(new_gpu(graphics, LAW_WIDTH, LAW_HEIGHT, true, true, pool))?
+    gfx_result(gpu_upload_pages(mut gpu, mut pool))?
+    gpu.encoder.draw_viewmodel = false
+    let hud = client_hud.new_hud_renderer()
+    let iv = client_core.new_interp_view()
+    let predictor = client_core.new_weapon_predictor(game_rules.CLASS_ENGINEER, 60u32)
+    let weapon = client_core.weapon_predictor_row(predictor)
+    let (cam, _) = hero_camera(4u32)
+    gpu.encoder.scene_time = 6.0f32
+    let pixels = (int.widen(LAW_WIDTH) : u64) * (int.widen(LAW_HEIGHT) : u64)
+    let mut before = client_audio.alloc_zero_bytes(pixels * 4u64)
+    let mut after = client_audio.alloc_zero_bytes(pixels * 4u64)
+    capture_frame(mut gpu, pool, cam, iv, weapon, map.layout, hud.ctx.draw_list, clk, mut before)?
+    fx_queue_glass(mut gpu.fx, client_core.GlassBreak(
+        origin: math3d.vec3.new(22.25f32, 5.75f32, 32.0f32),
+        lo: math3d.vec3.new(21.5f32, 5.0f32, 32.0f32), hi: math3d.vec3.new(23.0f32, 6.5f32,
+        32.5f32), cells: 24u32, seed: 12345u32), 5.92f32)
+    capture_frame(mut gpu, pool, cam, iv, weapon, map.layout, hud.ctx.draw_list, clk, mut after)?
+    require(gpu.fx.solid_count == 0u32 && gpu.fx.alpha_count == 72u32,
+        "the burst must be 72 alpha-pass shards with no solid particle")?
+    let mut changed = 0u64
+    for i in 0u64 .. pixels {
+        if (list.word_le(before, i * 4u64) : u32) != (list.word_le(after, i * 4u64) : u32) {
+            changed += 1u64
+        }
+    }
+    require(changed > 200u64,
+        "an alpha-only shard burst in front of the camera left the frame unchanged")
 }

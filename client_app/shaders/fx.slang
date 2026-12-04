@@ -47,6 +47,21 @@ FxVertex vs_fx(uint vertex : SV_VertexID, uint inst : SV_VulkanInstanceID) {
         local.xy = float2(local.x*cos(roll)-local.y*sin(roll),local.x*sin(roll)+local.y*cos(roll));
         local.yz = float2(local.y*cos(roll*.7)-local.z*sin(roll*.7),local.y*sin(roll*.7)+local.z*cos(roll*.7));
         pos = center+local;
+    } else if (kind == 8) {
+        // Glass shard: a tumbling flat card; after its ground hit it rests flat on the plane.
+        float2 contact = g_heap.buffers[NonUniformResourceIndex(g_pc.stream_c_id)].Load<float2>(id*8);
+        float spin = float((tags.z >> 8) & 255) * .02454;
+        float3 a = float3(cos(roll*9+spin), sin(roll*9+spin)*cos(roll*6), sin(roll*9+spin)*sin(roll*6));
+        float3 b = normalize(cross(a, float3(sin(spin), .6, cos(spin))));
+        if (contact.y >= 0 && t > contact.y) {
+            float th = contact.y;
+            center = birth.xyz + th*(velocity.xyz + .5*th*accel.xyz);
+            center.xz += velocity.xz*.06*(1-exp(-(t-th)*9));
+            center.y = contact.x + .012;
+            a = float3(cos(spin),0,sin(spin));
+            b = float3(-sin(spin),0,cos(spin));
+        }
+        pos = center + (a*uv.x + b*uv.y)*size;
     } else if (kind == 6) {
         pos = birth.xyz + (uv.x*velocity.xyz+uv.y*accel.xyz)*size;
     } else if (kind <= 1) {
@@ -78,6 +93,15 @@ float4 fs_fx(FxVertex i) : SV_Target0 {
     } else if (i.kind==0 || i.kind==1) {
         alpha *= (1-smoothstep(.55,1,abs(i.uv.x)))*(1-i.age);
         rgb = lerp(float3(1,.95,.71),rgb,saturate(abs(i.uv.x)+i.age));
+    } else if (i.kind==8) {
+        float3 n = normalize(cross(ddx(i.pos),ddy(i.pos)));
+        float3 v = normalize(cam.cam_eye.xyz-i.pos);
+        float3 l = f.sun_dir_and_span.xyz;
+        float glint = pow(saturate(dot(reflect(-v,n),l)),48.0);
+        float edge = abs(i.uv.x)*.85 + abs(i.uv.y) + .35*i.uv.x*i.uv.y;
+        alpha *= (1-smoothstep(.78,.9,edge)) * saturate((1-i.age)*4);
+        rgb = rgb*(.45+.35*abs(dot(n,l))) + f.sun_color_and_intensity.rgb*glint*1.6;
+        alpha = saturate(alpha + glint*alpha*1.5);
     } else if (i.kind==3 || i.kind==4) {
         float edge = radius + .08*cos(6*atan2(i.uv.y,i.uv.x)+i.roll);
         alpha *= (1-smoothstep(.62,1,edge))*(1-i.age);

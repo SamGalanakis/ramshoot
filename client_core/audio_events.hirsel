@@ -8,8 +8,19 @@ pub type AudioEvent =
     | EvFootstep(u16, u8, math3d.Vec3)
     | EvExplosion(u8, math3d.Vec3, f32)
     | EvVoxelCollapse(math3d.Vec3, u32)
+    | EvGlassBreak(GlassBreak)
     | EvHitConfirm(bool, bool, bool)
     | EvFlagState(bool, bool, u16)
+
+// Window glass removed by one authoritative carve: the carve point, the meter bounds of the glass
+// that stood in its footprint, the cells removed and a seed derived from the carve.
+pub type GlassBreak: cross {
+    origin: math3d.Vec3,
+    lo: math3d.Vec3,
+    hi: math3d.Vec3,
+    cells: u32,
+    seed: u32,
+}
 
 pub type AudioEventRing {
     slots: Inline[Option[AudioEvent], 64],
@@ -20,6 +31,32 @@ pub type AudioEventRing {
 
 pub fn new_audio_event_ring() -> AudioEventRing noalloc {
     AudioEventRing(slots: [None; 64], head: 0u64, count: 0u64, dropped: 0u64)
+}
+
+// Events for one carve the replica just applied: at most one glass break for the glass it removed
+// and one collapse for the rest.
+pub fn carve_audio_events(mut ring: AudioEventRing, r: VoxelReplica, cmd: voxel.VoxelCarveCmd,
+    removed: u32) noalloc {
+    if removed == 0u32 {
+        return
+    }
+    let origin = conquest_map.voxel_to_meters(int.widen(cmd.x), int.widen(cmd.y), int.widen(cmd.z))
+    let glass = r.last_glass
+    if glass.cells > 0u32 {
+        let seq: u32 = int.widen(cmd.seq)
+        let x: u32 = int.truncate((int.widen(cmd.x) : i32))
+        let y: u32 = int.truncate((int.widen(cmd.y) : i32))
+        let z: u32 = int.truncate((int.widen(cmd.z) : i32))
+        let seed = int.wrapping_mul(seq, 0x9E3779B1u32) ^ int.wrapping_mul(x, 73856093u32) ^
+            int.wrapping_mul(y, 19349663u32) ^ int.wrapping_mul(z, 83492791u32)
+        audio_event_push(mut ring, EvGlassBreak(GlassBreak(origin: origin,
+            lo: conquest_map.voxel_to_meters(glass.lo.x, glass.lo.y, glass.lo.z),
+            hi: conquest_map.voxel_to_meters(glass.hi.x + 1i32, glass.hi.y + 1i32, glass.hi.z +
+            1i32), cells: glass.cells, seed: seed)))
+    }
+    if removed > glass.cells {
+        audio_event_push(mut ring, EvVoxelCollapse(origin, removed - glass.cells))
+    }
 }
 
 fn audio_event_push(mut ring: AudioEventRing, event: AudioEvent) noalloc {

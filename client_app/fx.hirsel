@@ -18,6 +18,16 @@ const FX_BRASS: u32 = 5u32
 
 const FX_ROTOR: u32 = 6u32
 
+pub const FX_SHARD: u32 = 8u32
+
+// Shards per removed glass cell, and the most one glass break may spawn.
+const FX_SHARDS_PER_CELL: u32 = 3u32
+
+pub const FX_SHARD_BURST_CAP: u32 = 72u32
+
+// Longest shard life: every shard of a burst has retired this long after it.
+pub const FX_SHARD_MAX_LIFE_S: f32 = 1.8f32
+
 pub type FxParticle: cross {
     pos: math3d.Vec3,
     birth: f32,
@@ -50,6 +60,11 @@ pub type FxEvent: cross {
     dir: math3d.Vec3,
     time_s: f32,
     weapon_id: u8,
+    // FX_SHARD only: the broken glass bounds in meters, cell count and carve seed.
+    lo: math3d.Vec3,
+    hi: math3d.Vec3,
+    cells: u32,
+    seed: u32,
 }
 
 pub type Effects {
@@ -103,7 +118,18 @@ fn fx_queue(mut fx: Effects, kind: u32, pos: math3d.Vec3, dir: math3d.Vec3, t: f
 
 fn fx_queue_weapon(mut fx: Effects, kind: u32, pos: math3d.Vec3, dir: math3d.Vec3, t: f32,
     weapon_id: u8) noalloc {
-    if !list.push_within(mut fx.events, FxEvent(kind, pos, dir, time_s: t, weapon_id)) {
+    let zero = math3d.vec3.zero()
+    if !list.push_within(mut fx.events,
+        FxEvent(kind, pos, dir, time_s: t, weapon_id, lo: zero, hi: zero, cells: 0u32,
+        seed: 0u32)) {
+        fx.dropped += 1u64
+    }
+}
+
+fn fx_queue_glass(mut fx: Effects, glass: client_core.GlassBreak, t: f32) noalloc {
+    if !list.push_within(mut fx.events, FxEvent(kind: FX_SHARD, pos: glass.origin,
+        dir: math3d.vec3.unit_y(), time_s: t, weapon_id: 0u8, lo: glass.lo, hi: glass.hi,
+        cells: glass.cells, seed: glass.seed)) {
         fx.dropped += 1u64
     }
 }
@@ -180,6 +206,86 @@ fn fx_light(mut fx: Effects, p: math3d.Vec3, v: math3d.Vec3, t: f32, life: f32, 
     fx.dropped += 1u64
 }
 
+// Next uniform in [0, 1) from a burst-local LCG, so a carve's shards depend only on its seed.
+fn shard_rand(mut state: u32) -> f32 noalloc {
+    state = int.wrapping_add(int.wrapping_mul(state, 1664525u32), 1013904223u32)
+    (float.from_int(state >> 8u32) : f32) / 16777216.0f32
+}
+
+// Top of the first solid cell at or below `p` within 12 m, if any.
+fn shard_floor(solid: scoped[view] fn(math3d.Vec3) -> bool noalloc, p: math3d.Vec3) -> Option[
+    f32] noalloc {
+    for step in 0u32 .. 24u32 {
+        let probe = math3d.vec3.new(p.x, p.y - (float.from_int(step) : f32) * 0.5f32, p.z)
+        if solid(probe) {
+            return Some((float.floor(probe.y * 2.0f32) + 1.0f32) * 0.5f32)
+        }
+    }
+    None
+}
+
+// Seconds until a shard launched upward at `vy` has fallen `drop` meters below its start.
+fn shard_fall_s(vy: f32, fall_m: f32) -> f32 noalloc {
+    (vy + float.sqrt(std.float.max_f32(0.0f32, vy * vy + 19.62f32 * fall_m))) / 9.81f32
+}
+
+// Translucent shards thrown from the broken glass: gravity, a ground plane probed under the
+// predicted landing point and a 1.1..1.8 s life.
+fn fx_spawn_shards(mut fx: Effects, e: FxEvent, solid: scoped[view] fn(math3d.Vec3) ->
+    bool noalloc) {
+    let gravity = math3d.vec3.new(0.0f32, -9.81f32, 0.0f32)
+    let count = order.min(int.wrapping_mul(e.cells, FX_SHARDS_PER_CELL), FX_SHARD_BURST_CAP)
+    let extent = math3d.vec3.sub(e.hi, e.lo)
+    let mut state = e.seed | 1u32
+    for i in 0u32 .. count {
+        let p = math3d.vec3.add(e.lo, math3d.vec3.new(extent.x * shard_rand(mut state), extent.y *
+            shard_rand(mut state), extent.z * shard_rand(mut state)))
+        let away = math3d.vec3.sub(p, e.pos)
+        let push = math3d.vec3.scale(away,
+            1.6f32 / std.float.max_f32(0.25f32, math3d.vec3.length(away)))
+        let launch = math3d.vec3.add(push, math3d.vec3.new((shard_rand(mut state) - 0.5f32) *
+            3.2f32, 0.4f32 + 1.8f32 * shard_rand(mut state), (shard_rand(mut state) - 0.5f32) *
+            3.2f32))
+        let life = 1.1f32 + (FX_SHARD_MAX_LIFE_S - 1.1f32) * shard_rand(mut state)
+        let size = 0.035f32 + 0.05f32 * shard_rand(mut state)
+        let mut v = launch
+        let mut plane: Option[f32] = None
+        if let Some(below) = shard_floor(solid, p) {
+            if float.le(below, p.y) {
+                // Follow the touchdown column; a blocked or open column drops the shard straight
+                // onto the floor under its spawn point.
+                let mut ground = below
+                let mut settled = false
+                for _ in 0u32 .. 3u32 {
+                    let fall = shard_fall_s(v.y, p.y - ground)
+                    let landing = math3d.vec3.new(p.x + v.x * fall, p.y, p.z + v.z * fall)
+                    match shard_floor(solid, landing) {
+                        Some(g) if float.le(g, p.y) => if float.eq(g, ground) {
+                            settled = true
+                            break
+                        } else {
+                            ground = g
+                        },
+                        _ => break,
+                    }
+                }
+                if !settled {
+                    v = math3d.vec3.new(0.0f32, v.y, 0.0f32)
+                    ground = below
+                }
+                plane = Some(ground)
+            }
+        }
+        let mut shard = fx_particle(FX_SHARD, p, e.time_s, v, life, gravity, size, 0x9acec7a4u32,
+            int.wrapping_add(state >> 8u32, i), size)
+        if let Some(ground) = plane {
+            shard.plane = ground
+            shard.hit = shard_fall_s(v.y, p.y - ground)
+        }
+        fx_store(mut fx, shard)
+    }
+}
+
 fn fx_cell_solid(pool: client_render.ChunkPagePool, p: math3d.Vec3) -> bool noalloc {
     client_render.pool_l0_is_solid(pool, conquest_map.meters_to_voxel_floor(p.x),
         conquest_map.meters_to_voxel_floor(p.y), conquest_map.meters_to_voxel_floor(p.z))
@@ -221,6 +327,10 @@ pub fn fx_spawn(mut fx: Effects, e: FxEvent, solid: scoped[view] fn(math3d.Vec3)
     eye: math3d.Vec3) {
     let zero = math3d.vec3.zero()
     let gravity = math3d.vec3.new(0.0f32, -9.81f32, 0.0f32)
+    if e.kind == FX_SHARD {
+        fx_spawn_shards(mut fx, e, solid)
+        return
+    }
     let shot = e.kind == FX_FLASH
     if shot && e.weapon_id == game_rules.WPN_RPG7 {
         fx_spawn_rocket(mut fx, e, solid, eye)
@@ -550,6 +660,7 @@ fn fx_observe_events(mut fx: Effects, mut scene: client_render.SceneBuffers,
             EvRemoteShot(_, weapon_id, pos, dir) => fx_queue_weapon(mut fx, FX_FLASH, pos, dir, t,
                 weapon_id),
             EvVoxelCollapse(pos, _) => fx_queue(mut fx, FX_DUST, pos, math3d.vec3.unit_y(), t),
+            EvGlassBreak(glass) => fx_queue_glass(mut fx, glass, t),
             EvExplosion(weapon_id, pos, _) => fx_queue_weapon(mut fx, FX_SMOKE, pos,
                 math3d.vec3.unit_y(), t, weapon_id),
             _ => {},
@@ -567,7 +678,7 @@ fn law_weapon_fx_emit_distinct_particles() -> Result[(), String] {
     for i in 0u64 .. 4u64 {
         let mut fx = new_effects()
         let event = FxEvent(kind: FX_FLASH, pos: eye, dir: dir, time_s: 1.0f32,
-            weapon_id: weapons[i])
+            weapon_id: weapons[i], lo: eye, hi: eye, cells: 0u32, seed: 0u32)
         if let Error(_) = bound bytes 0 {
             fx_spawn_from_pool(mut fx, event, pool, eye)
         } {
