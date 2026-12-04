@@ -147,7 +147,7 @@ fn law_c4_sever_watchtower_pillars_triggers_a2_collapse() -> Result[(), String] 
     require(total_detached > 0u32,
         "severing watchtower piers must detach upper support components")?
     require(total_cleared > 500u32, "A2 collapse must clear detached upper watchtower voxels")?
-    require(d.collapse_spawn_count > 0u8, "A2 collapse must emit CollapseSpawn descriptors")?
+    require(list.len(d.collapse_spawns) > 0u64, "A2 collapse must emit CollapseSpawn descriptors")?
     require(!voxel.world_is_solid(g.world, x0 + 1i32, 24i32, z0 + 1i32),
         "upper watchtower wall should be cleared after A2 collapse")
 }
@@ -206,4 +206,39 @@ fn law_conquest_capture_carve_collapse_bound_bytes_zero() -> Result[(), String] 
         "TeamA presence on Flag C must advance capture progress")?
     require(removed > 0u32, "FragGrenade carve inside bound bytes 0 must remove voxels")?
     require(quads > 0u32, "remesh inside bound bytes 0 must emit quads")
+}
+
+@test
+fn law_collapse_publishes_all_clusters_beyond_thirty_two() -> Result[(), String] {
+    let mut world = voxel.world_new()
+    let mats = conquest_material_table()
+    let cells = 272i32
+    for i in 0i32 .. cells {
+        let x = 1i32 + 4i32 * (i % 17i32)
+        let z = 1i32 + 4i32 * (i / 17i32)
+        let _ = voxel.world_set_voxel(mut world, x, 17i32, z, MAT_CONCRETE)
+    }
+    let _ = voxel.world_set_voxel(mut world, 0i32, 0i32, 0i32, MAT_GROUND)
+    let mut replica: voxel.World = clone(world)
+    let mut d = new_destruction_state(world, mats)
+    let collapsed = bound bytes 0 {
+        step_destruction(mut world, mut d, DEFAULT_COLLAPSE_STEP_BUDGET)
+    }
+    let Ok(result) = collapsed else {
+        return Error("collapse exhausted preallocated storage")
+    }
+    require(result.converged && result.cleared_voxels == (int.narrow(cells) : u32),
+        "collapse must clear every disconnected cell")?
+    require(result.debris_clusters == 34u32 && list.len(d.collapse_spawns) == 34u64 &&
+        d.collapse_spawns[32u64].approx_bricks == 8u16 && d.collapse_spawns[33u64].material_id ==
+        MAT_CONCRETE, "collapse must deliver all 34 cluster descriptors")?
+    for i in 0u64 .. list.len(d.out_carves) {
+        let _ = voxel.apply_carve_cmd(mut replica, d.out_carves[i])
+    }
+    for i in 0u64 .. voxel.world_chunk_count(world) {
+        require(world.chunks[i].occ_l0 == replica.chunks[i].occ_l0 && world.chunks[i].materials ==
+            replica.chunks[i].materials,
+            "carve commands did not reproduce exact collapsed occupancy and material")?
+    }
+    require(voxel.world_is_solid(world, 0i32, 0i32, 0i32), "collapse cleared the anchored cell")
 }

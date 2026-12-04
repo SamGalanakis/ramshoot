@@ -517,3 +517,46 @@ fn law_lag_comp_rewind_hits_at_t_minus_10_bound_bytes_zero_deterministic() -> Re
     require(a.digest == b.digest, "battlefield canonical digest must be deterministic")?
     require(a.match_digest == b.match_digest, "match digest must be deterministic")
 }
+
+@test
+fn law_collapse_pass_never_recycles_its_first_rubble_for_excess_debris() -> Result[(), String] {
+    let mut bf = new_battlefield()
+    let world = voxel.world_new()
+    let mats = conquest_map.conquest_material_table()
+    let mut d = conquest_map.new_destruction_state(world, mats)
+    for i in 0u32 .. 17u32 {
+        let x: f32 = float.from_int(i)
+        list.push(mut d.collapse_spawns, conquest_map.CollapseSpawn(cluster_id: i,
+            pos_m: v3(2.0f32 + x * 2.0f32, 4.0f32, 4.0f32), vel_mps: v3(0.0f32, -1.5f32, 0.0f32),
+            approx_bricks: 4u16, material_id: conquest_map.MAT_CONCRETE))
+    }
+    let spawned = bound bytes 0 {
+        spawn_rubble_from_collapse(mut bf.rubble, mut bf.world, world, mut d)
+    }
+    let Ok(count) = spawned else {
+        return Error("rubble admission used allocation")
+    }
+    require(count == MAX_RUBBLE_CUBES && bf.rubble.live_count == MAX_RUBBLE_CUBES &&
+        bf.rubble.total_spawned == 64u64, "68 visual requests must admit 64 representatives")?
+    let first = rubble_position_m(bf, 0u32)
+    require(float.eq(first.x, 1.7f32) && float.eq(first.z, 3.7f32),
+        "a later visual request replaced the first body from this pass")
+}
+
+@test
+fn law_collapse_spawn_rejects_a_voxel_that_clips_only_the_cube_edge() -> Result[(), String] {
+    let mut bf = new_battlefield()
+    let mut world = voxel.world_new()
+    let _ = voxel.world_set_voxel(mut world, 4i32, 8i32, 5i32, conquest_map.MAT_CONCRETE)
+    let mats = conquest_map.conquest_material_table()
+    let mut d = conquest_map.new_destruction_state(world, mats)
+    let center = v3(3.0f32, 4.0f32, 3.0f32)
+    list.push(mut d.collapse_spawns, conquest_map.CollapseSpawn(cluster_id: 0u32, pos_m: center,
+        vel_mps: v3(0.0f32, -1.5f32, 0.0f32), approx_bricks: 1u16,
+        material_id: conquest_map.MAT_CONCRETE))
+    require(spawn_rubble_from_collapse(mut bf.rubble, mut bf.world, world, mut d) == 1u32,
+        "collapse should admit the clear centred representative")?
+    let actual = rubble_position_m(bf, 0u32)
+    require(float.eq(actual.x, center.x) && float.eq(actual.z, center.z),
+        "collapse used a cube offset whose edge clipped a solid voxel")
+}

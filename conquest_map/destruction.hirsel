@@ -2,11 +2,14 @@
 // Preallocated Dirty-Chunk Tracking (`bound bytes 0`), and Zero-Adapter Binary Greedy Meshing.
 pub const MAX_DIRTY_CHUNKS: u64 = 128u64
 
-pub const MAX_COLLAPSE_SPAWNS: u64 = 32u64
-
 pub const DEFAULT_COLLAPSE_MAX_DEPTH: u16 = 24u16
 
 pub const DEFAULT_COLLAPSE_MAX_NODES: u64 = 32768u64
+
+const COLLAPSE_CLUSTER_BRICKS: u64 = 8u64
+
+const MAX_COLLAPSE_SPAWNS: u64 = (DEFAULT_COLLAPSE_MAX_NODES + COLLAPSE_CLUSTER_BRICKS - 1u64) /
+    COLLAPSE_CLUSTER_BRICKS
 
 pub const DEFAULT_COLLAPSE_BUCKET_CAP: u64 = 4096u64
 
@@ -36,8 +39,7 @@ pub type DestructionState: send {
     solver: voxel.CollapseSolver,
     dirty_chunks: Inline[voxel.ChunkCoord, 128],
     dirty_count: u8,
-    collapse_spawns: Inline[CollapseSpawn, 32],
-    collapse_spawn_count: u8,
+    collapse_spawns: List[CollapseSpawn],
     out_carves: List[voxel.VoxelCarveCmd],
     out_debris: List[voxel.DebrisSpawnCmd],
     air_scratch: voxel.AirFloodScratch,
@@ -51,16 +53,6 @@ pub type DestructionState: send {
 
 fn zero_chunk_coord() -> voxel.ChunkCoord {
     voxel.ChunkCoord(x: 0i32, y: 0i32, z: 0i32)
-}
-
-fn empty_collapse_spawn() -> CollapseSpawn {
-    CollapseSpawn(
-        cluster_id: 0u32,
-        pos_m: math3d.vec3.zero(),
-        vel_mps: math3d.vec3.zero(),
-        approx_bricks: 0u16,
-        material_id: 0u8,
-    )
 }
 
 pub fn new_destruction_state(w: voxel.World, mats: voxel.MaterialTable) -> DestructionState {
@@ -84,8 +76,7 @@ pub fn new_destruction_state(w: voxel.World, mats: voxel.MaterialTable) -> Destr
         solver: solver,
         dirty_chunks: [zero_chunk_coord(); 128],
         dirty_count: 0u8,
-        collapse_spawns: [empty_collapse_spawn(); 32],
-        collapse_spawn_count: 0u8,
+        collapse_spawns: list.with_capacity(MAX_COLLAPSE_SPAWNS),
         out_carves: take out_carves,
         out_debris: take out_debris,
         air_scratch: voxel.air_flood_scratch_new(),
@@ -150,10 +141,6 @@ pub fn pop_dirty_chunk(mut d: DestructionState) -> Option[voxel.ChunkCoord] {
     d.dirty_count -= 1u8
     let idx: u64 = int.widen(d.dirty_count)
     Some(d.dirty_chunks[idx])
-}
-
-pub fn clear_collapse_spawns(mut d: DestructionState) {
-    d.collapse_spawn_count = 0u8
 }
 
 fn clamp_i32(v: i32, lo: i32, hi: i32) -> i32 {
@@ -268,11 +255,6 @@ pub fn apply_carve_explosion(
     )
 }
 
-fn collapse_brick_center(voxel_coord: i16) -> i32 noalloc {
-    let v: i32 = int.widen(voxel_coord)
-    ((v >> 2i32) << 2i32) + 2i32
-}
-
 // Advances the A2 structural support-forest collapse solver within `step_budget` work units.
 // Clears detached bricks (emitting op 2 whole-brick clears or op 5 masked partial-brick clears),
 // marks affected chunks dirty, refreshes A3 air_vis, and records `CollapseSpawn` descriptors.
@@ -283,11 +265,12 @@ pub fn step_destruction(
 ) -> voxel.CollapseTickResult {
     list.clear(mut d.out_carves)
     list.clear(mut d.out_debris)
+    list.clear(mut d.collapse_spawns)
     let res = voxel.collapse_step(
         mut d.solver,
         mut w,
         step_budget,
-        8u32,
+        int.narrow(COLLAPSE_CLUSTER_BRICKS),
         mut d.out_carves,
         mut d.out_debris,
     )
@@ -317,26 +300,22 @@ pub fn step_destruction(
     let n_debris = list.len(d.out_debris)
     let mut previous: Option[u32] = None
     for i in 0u64 .. n_debris {
-        let sc: u64 = int.widen(d.collapse_spawn_count)
-        if sc == MAX_COLLAPSE_SPAWNS {
-            break
-        }
         let dcmd = d.out_debris[i]
         if previous == Some(dcmd.cluster_id) {
             continue
         }
         previous = Some(dcmd.cluster_id)
-        // Preserve the brick-centered spawn used by the physics rubble ring.
-        let px = voxel_to_meters(collapse_brick_center(dcmd.x), collapse_brick_center(dcmd.y),
-            collapse_brick_center(dcmd.z))
-        d.collapse_spawns[sc] = CollapseSpawn(
+        // Anchor the representative cubes at an actual cleared cell.
+        let corner = voxel_to_meters(int.widen(dcmd.x), int.widen(dcmd.y), int.widen(dcmd.z))
+        let px = math3d.vec3.add(corner, math3d.vec3.splat(0.5f32 * VOXEL_SIZE_M))
+        let spawn = CollapseSpawn(
             cluster_id: dcmd.cluster_id,
             pos_m: px,
             vel_mps: math3d.vec3.new(0.0f32, -1.5f32, 0.0f32),
             approx_bricks: dcmd.vel_packed & 0x3Fu16,
             material_id: dcmd.material_id,
         )
-        d.collapse_spawn_count += 1u8
+        assert(list.push_within(mut d.collapse_spawns, spawn))
     }
     d.total_collapsed_voxels += int.widen(res.cleared_voxels)
     d.total_collapse_clusters += int.widen(res.debris_clusters)

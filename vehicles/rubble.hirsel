@@ -151,17 +151,52 @@ pub fn spawn_rubble_cube(
     idx
 }
 
-// Consumes every pending `conquest_map.CollapseSpawn` into ring cubes (1..4 cubes each, from
-// `approx_bricks`; offsets inside surviving voxels are skipped) and clears the spawn list. Returns the number of cubes spawned.
+fn rubble_spawn_clear(w: physics.World, grid: voxel.World, pos: math3d.Vec3) -> bool noalloc {
+    let kind = rubble_shape().kind
+    let xf = physics.math.Transform(p: pos, q: physics.math.QUAT_IDENTITY)
+    let aabb = physics.shape.shape_aabb(kind, xf)
+    if physics.voxel_collide.box_has_solid(grid, conquest_map.VOXEL_SIZE_M, aabb) {
+        let terrain = physics.voxel_collide.collide_shape_with_voxels(grid,
+            conquest_map.VOXEL_SIZE_M, kind, xf, pos)
+        for mi in 0u32 .. terrain.count {
+            let manifold = terrain.manifolds[mi].manifold
+            for pi in 0u32 .. manifold.point_count {
+                if float.lt(manifold.points[pi].separation, -physics.math.VOXEL_REST_OFFSET) {
+                    return false
+                }
+            }
+        }
+    }
+    for i in 0u32 .. w.bodies.count {
+        if !physics.body.is_enabled(w.bodies, i) || !physics.math.aabb_overlaps(aabb,
+            w.bodies.metas.aabb[i]) {
+            continue
+        }
+        let manifold = physics.narrowphase.collide_shapes(w.bodies.metas.shape[i].kind,
+            w.bodies.sims.transform[i], w.bodies.sims.center[i], kind, xf, pos)
+        for pi in 0u32 .. manifold.point_count {
+            if float.lt(manifold.points[pi].separation, 0.0f32) {
+                return false
+            }
+        }
+    }
+    true
+}
+
+// Considers collapse descriptors in solver order and admits at most one ring of representative cubes.
+// A single collapse pass cannot recycle a slot it just filled.
 pub fn spawn_rubble_from_collapse(
     mut rr: RubbleRing,
     mut w: physics.World,
     grid: voxel.World,
     mut d: conquest_map.DestructionState,
 ) -> u32 {
-    let n: u64 = int.widen(d.collapse_spawn_count)
+    let n = list.len(d.collapse_spawns)
     let mut spawned: u32 = 0u32
     for i in 0u64 .. n {
+        if spawned == MAX_RUBBLE_CUBES {
+            break
+        }
         let s = d.collapse_spawns[i]
         let mut cubes = s.approx_bricks
         if cubes < 1u16 {
@@ -171,25 +206,23 @@ pub fn spawn_rubble_from_collapse(
             cubes = RUBBLE_CUBES_PER_SPAWN_MAX
         }
         let mut k: u16 = 0u16
-        while k < cubes {
+        while k < cubes && spawned < MAX_RUBBLE_CUBES {
             let p = physics.math.v3_add(s.pos_m, cube_offset_m(k))
-            // A cube centred inside surviving voxels can never be pushed out: the first cube falls
-            // back to the (cleared) spawn voxel itself, further offsets are skipped.
-            let blocked = voxel.world_is_solid(grid, physics.math.floor_to_i32(p.x * 2.0),
-                physics.math.floor_to_i32(p.y * 2.0), physics.math.floor_to_i32(p.z * 2.0))
-            if !blocked || k == 0u16 {
-                let at = if blocked {
-                    s.pos_m
-                } else {
-                    p
-                }
-                let _ = spawn_rubble_cube(mut rr, mut w, at, s.vel_mps, s.material_id)
+            let at = if rubble_spawn_clear(w, grid, p) {
+                Some(p)
+            } else if k == 0u16 && rubble_spawn_clear(w, grid, s.pos_m) {
+                Some(s.pos_m)
+            } else {
+                None
+            }
+            if let Some(position) = at {
+                let _ = spawn_rubble_cube(mut rr, mut w, position, s.vel_mps, s.material_id)
                 spawned += 1u32
             }
             k += 1u16
         }
     }
-    conquest_map.clear_collapse_spawns(mut d)
+    list.clear(mut d.collapse_spawns)
     spawned
 }
 
