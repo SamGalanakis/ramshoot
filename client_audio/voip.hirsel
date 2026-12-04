@@ -306,33 +306,47 @@ pub fn voip_drain_and_mix(
         mixed_speakers[speaker] = true
         let voice_id = VOIP_VOICE_BASE + slot
         if vp.spatial_speaker_ids[slot] != frame.speaker_id {
-            if let Error(_) = miniaudio.reset_voice(mut eng.mixer, voice_id) {
+            if let Error(_) = miniaudio.reset_voice(mut eng.dsp.mixer, voice_id) {
                 return Error("miniaudio could not reset the VoIP mixer slot")
             }
             vp.spatial_speaker_ids[slot] = frame.speaker_id
         }
+        let listener = eng.dsp.listener_pos
+        let spatial = mix_decoded_voice(mut eng.dsp.mixer, voice_id, vp.dec_pcm_scratch,
+            frame.squad, vp.speaker_positions[speaker], listener, scoped fn(pos: math3d.Vec3) ->
+            AcousticOcclusion {
+            probe_source_occlusion(world, mats, pos, listener)
+        }, mut spatial_accum, mut radio_accum)?
         if frame.squad {
-            for i in 0u64 .. AUDIO_BLOCK_FRAMES {
-                add_panned(mut radio_accum, i, 1.4 * float.widen(read_f32_le(vp.dec_pcm_scratch,
-                    i)), 0.0)
-            }
             vp.squad_frames_mixed += 1u64
-        } else if let Some(position) = vp.speaker_positions[speaker] {
-            let relative = math3d.vec3.sub(position, eng.listener_pos)
-            if float.le(math3d.vec3.length_squared(relative), 1225.0f32) {
-                let occ = probe_source_occlusion(world, mats, position, eng.listener_pos)
-                if let Error(_) = spatial_mix(mut eng.mixer, voice_id, vp.dec_pcm_scratch,
-                    mut spatial_accum, position, occ.weighted_thickness, 0.85f32 *
-                    occ.transmission) {
-                    return Error("miniaudio could not mix the proximity VoIP frame")
-                }
-                vp.proximity_frames_mixed += 1u64
-            }
+        } else if spatial {
+            vp.proximity_frames_mixed += 1u64
         }
         vp.frames_decoded += 1u64
         mixed += 1u64
     }
     Ok(mixed)
+}
+
+fn mix_decoded_voice(mut mixer: miniaudio.Mixer, voice_id: u64, mono: Bytes, squad: bool,
+    position: Option[math3d.Vec3], listener: math3d.Vec3, occlusion: scoped fn(math3d.Vec3) ->
+    AcousticOcclusion, mut spatial: Bytes, mut radio: Bytes) -> Result[bool, String] {
+    if squad {
+        for i in 0u64 .. AUDIO_BLOCK_FRAMES {
+            add_panned(mut radio, i, 1.4 * float.widen(read_f32_le(mono, i)), 0.0)
+        }
+    } else if let Some(pos) = position {
+        let relative = math3d.vec3.sub(pos, listener)
+        if float.le(math3d.vec3.length_squared(relative), 1225.0f32) {
+            let occ = occlusion(pos)
+            if let Error(_) = spatial_mix(mut mixer, voice_id, mono, mut spatial, pos,
+                occ.weighted_thickness, 0.85f32 * occ.transmission) {
+                return Error("miniaudio could not mix the proximity VoIP frame")
+            }
+            return Ok(true)
+        }
+    }
+    Ok(false)
 }
 
 /// Sums `radio_accum` (dry 2D squad VoIP) into `master_stereo` (post-reverb spatial mix) in place.

@@ -49,6 +49,12 @@ type SfxQueue {
 }
 
 pub type AudioEngine {
+    dsp: AudioMixer,
+    music: Option[MusicBus],
+    music_decode_failed: bool,
+}
+
+pub type AudioMixer {
     mixer: miniaudio.Mixer,
     listener_pos: math3d.Vec3,
     listener_dir: math3d.Vec3,
@@ -59,8 +65,6 @@ pub type AudioEngine {
     delayed: SfxQueue,
     distant: DistantBattleBed,
     hdr: HdrMixer,
-    music: Option[MusicBus],
-    music_decode_failed: bool,
     mono_scratch: Bytes,
     bus_dry: Bytes,
     bus_spatial: Bytes,
@@ -133,17 +137,22 @@ pub fn stereo_rms(buf: Bytes, frames: u64) -> f64 {
 }
 
 pub fn create_audio_engine() -> Result[AudioEngine, miniaudio.Error] {
+    let dsp = create_audio_mixer()?
+    Ok(AudioEngine(dsp: take dsp, music: None, music_decode_failed: false))
+}
+
+pub fn create_audio_mixer() -> Result[AudioMixer, miniaudio.Error] {
     let voice_count = MIXER_MAX_VOICES + 4u64
     let mut mixer = miniaudio.create_mixer(voice_count)?
     let zero = math3d.vec3.zero()
     let fwd = math3d.vec3.new(0.0f32, 0.0f32, -1.0f32)
     miniaudio.set_listener(mut mixer, to_ma_vec3(zero), to_ma_vec3(fwd), to_ma_vec3(zero))?
     miniaudio.set_reverb(mut mixer, 0.0f32, 0.15f32)?
-    Ok(AudioEngine(mixer: take mixer, listener_pos: zero, listener_dir: fwd, listener_vel: zero,
+    Ok(AudioMixer(mixer: take mixer, listener_pos: zero, listener_dir: fwd, listener_vel: zero,
         reverb: default_reverb_env(), sfx_voices: [empty_sfx_voice(); 20],
         vehicle_voices: [empty_vehicle_voice(); 4],
         delayed: SfxQueue(voices: [empty_sfx_voice(); 64], write: 0u64, count: 0u64),
-        distant: new_distant_bed(), hdr: new_hdr(), music: None, music_decode_failed: false,
+        distant: new_distant_bed(), hdr: new_hdr(),
         mono_scratch: alloc_zero_bytes(AUDIO_BLOCK_FRAMES * 4u64),
         bus_dry: alloc_zero_bytes(STEREO_BLOCK_BYTES),
         bus_spatial: alloc_zero_bytes(STEREO_BLOCK_BYTES),
@@ -195,29 +204,28 @@ pub fn engine_music_volume(eng: AudioEngine) -> Option[f32] noalloc {
     }
 }
 
-/// Updates listener pose, runs the A8 16-ray reverb probe against `world`, and pushes
-/// the resulting wet send + RT60 decay into `hirsel.ai/miniaudio`.
-pub fn engine_update_listener(
-    mut eng: AudioEngine,
-    world: voxel.World,
-    pos_m: math3d.Vec3,
-    dir: math3d.Vec3,
-    vel_mps: math3d.Vec3,
-) -> Result[ReverbEnvironment, miniaudio.Error] {
+/// Updates the native listener using the current terrain replica.
+pub fn engine_update_listener(mut eng: AudioEngine, world: voxel.World, pos_m: math3d.Vec3,
+    dir: math3d.Vec3, vel_mps: math3d.Vec3) -> Result[ReverbEnvironment, miniaudio.Error] {
+    let env = probe_listener_reverb(world, pos_m, REVERB_PROBE_MAX_DIST_M)
+    mixer_update_listener(mut eng.dsp, pos_m, dir, vel_mps, env)?
+    Ok(env)
+}
+
+pub fn mixer_update_listener(mut dsp: AudioMixer, pos_m: math3d.Vec3, dir: math3d.Vec3,
+    vel_mps: math3d.Vec3, env: ReverbEnvironment) -> Result[(), miniaudio.Error] {
     let normalized = if float.gt(math3d.vec3.length_squared(dir), 0.000001f32) {
         math3d.vec3.normalize(dir)
     } else {
         math3d.vec3.new(0.0f32, 0.0f32, -1.0f32)
     }
-    eng.listener_pos = pos_m
-    eng.listener_dir = normalized
-    eng.listener_vel = vel_mps
-    miniaudio.set_listener(mut eng.mixer, to_ma_vec3(pos_m), to_ma_vec3(normalized),
+    dsp.listener_pos = pos_m
+    dsp.listener_dir = normalized
+    dsp.listener_vel = vel_mps
+    miniaudio.set_listener(mut dsp.mixer, to_ma_vec3(pos_m), to_ma_vec3(normalized),
         to_ma_vec3(vel_mps))?
-    let env = probe_listener_reverb(world, pos_m, REVERB_PROBE_MAX_DIST_M)
-    eng.reverb = env
-    miniaudio.set_reverb(mut eng.mixer, env.reverb_wet_gain, env.decay_sec)?
-    Ok(env)
+    dsp.reverb = env
+    miniaudio.set_reverb(mut dsp.mixer, env.reverb_wet_gain, env.decay_sec)
 }
 
 fn clear_path() -> AcousticOcclusion noalloc {
@@ -259,7 +267,7 @@ fn queue_voice(mut queue: SfxQueue, voice: SfxVoice) -> bool {
     false
 }
 
-fn dry_slot(eng: AudioEngine, cue: SfxCue) -> u64 {
+fn dry_slot(eng: AudioMixer, cue: SfxCue) -> u64 {
     let mut best = SFX_VOICE_SLOTS
     let mut priority = dry_priority(cue)
     for slot in 0u64 .. SPATIAL_VOICE_BASE {
@@ -277,7 +285,7 @@ fn dry_slot(eng: AudioEngine, cue: SfxCue) -> u64 {
     best
 }
 
-fn spatial_slot(eng: AudioEngine, voice: SfxVoice) -> u64 {
+fn spatial_slot(eng: AudioMixer, voice: SfxVoice) -> u64 {
     let mut best = SFX_VOICE_SLOTS
     let mut threshold = voice.score - 6.0
     for slot in SPATIAL_VOICE_BASE .. SFX_VOICE_SLOTS {
@@ -303,6 +311,14 @@ fn source_spl(base: f64, distance: f64, transmission: f32, gain: f32) -> f64 noa
 /// Ingests a sound on the game thread. Spatial occlusion is resolved before the audio pump.
 pub fn engine_queue_cue(mut eng: AudioEngine, world: voxel.World, mats: voxel.MaterialTable,
     event: SfxEvent) -> Result[AcousticOcclusion, miniaudio.Error] {
+    let listener = eng.dsp.listener_pos
+    mixer_queue_cue(mut eng.dsp, event, scoped fn() -> AcousticOcclusion {
+        probe_source_occlusion(world, mats, event.pos_m, listener)
+    })
+}
+
+pub fn mixer_queue_cue(mut eng: AudioMixer, event: SfxEvent, occlusion: scoped fn() ->
+    AcousticOcclusion) -> Result[AcousticOcclusion, miniaudio.Error] {
     let relative = math3d.vec3.sub(event.pos_m, eng.listener_pos)
     let distance = float.widen(math3d.vec3.length(relative))
     let dry = is_dry(event)
@@ -320,7 +336,7 @@ pub fn engine_queue_cue(mut eng: AudioEngine, world: voxel.World, mats: voxel.Ma
     let occ = if dry {
         clear_path()
     } else {
-        probe_source_occlusion(world, mats, event.pos_m, eng.listener_pos)
+        occlusion()
     }
     let (base, bias) = cue_spl(event.cue)
     let spl = source_spl(base, distance, occ.transmission, event.gain)
@@ -371,13 +387,13 @@ pub fn engine_trigger_sfx(mut eng: AudioEngine, world: voxel.World, mats: voxel.
         SfxFootstep => Footstep(SurfaceConcrete),
         SfxVehicleEngine => EnginePulse,
     }
-    let offset = math3d.vec3.sub(pos_m, eng.listener_pos)
+    let offset = math3d.vec3.sub(pos_m, eng.dsp.listener_pos)
     let local = float.le(math3d.vec3.length_squared(offset), 1.0f32)
     engine_queue_cue(mut eng, world, mats, SfxEvent(cue: cue, pos_m: pos_m, gain: gain,
         local: local, enemy_aimed: false, dealt_damage: false))
 }
 
-fn render_sfx(mut eng: AudioEngine, slot: u64, offset: u64, fade_start: u64, end: u64) -> Result[(),
+fn render_sfx(mut eng: AudioMixer, slot: u64, offset: u64, fade_start: u64, end: u64) -> Result[(),
     miniaudio.Error] {
     let mut voice = eng.sfx_voices[slot]
     let spatial = slot >= SPATIAL_VOICE_BASE
@@ -404,7 +420,7 @@ fn render_sfx(mut eng: AudioEngine, slot: u64, offset: u64, fade_start: u64, end
     Ok(())
 }
 
-fn begin_due_voice(mut eng: AudioEngine, voice: SfxVoice) -> Result[(), miniaudio.Error] {
+fn begin_due_voice(mut eng: AudioMixer, voice: SfxVoice) -> Result[(), miniaudio.Error] {
     let slot = if voice.dry {
         dry_slot(eng, voice.cue)
     } else {
@@ -438,7 +454,7 @@ fn begin_due_voice(mut eng: AudioEngine, voice: SfxVoice) -> Result[(), miniaudi
     Ok(())
 }
 
-fn mix_effects(mut eng: AudioEngine) -> Result[u64, miniaudio.Error] {
+fn mix_effects(mut eng: AudioMixer) -> Result[u64, miniaudio.Error] {
     clear_pcm_bytes(mut eng.bus_dry)
     let end = eng.frames_pumped + AUDIO_BLOCK_FRAMES
     while eng.delayed.count > 0u64 {
@@ -499,18 +515,28 @@ fn mix_effects(mut eng: AudioEngine) -> Result[u64, miniaudio.Error] {
     Ok(mixed)
 }
 
+fn render_effects_and_radio(mut dsp: AudioMixer) -> Result[u64, miniaudio.Error] {
+    let mixed = mix_effects(mut dsp)?
+    miniaudio.apply_reverb(mut dsp.mixer, mut dsp.bus_spatial)?
+    if dsp.hdr.blast_hold == 0u64 && transient_peak(dsp.bus_dry, dsp.bus_spatial) {
+        dsp.hdr.blast_hold = 4u64
+    }
+    radio_filter(mut dsp.hdr, mut dsp.bus_radio)
+    Ok(mixed)
+}
+
+fn finish_audio_block(mut dsp: AudioMixer, mut output: Bytes) {
+    master_mix(mut dsp.hdr, dsp.bus_dry, dsp.bus_spatial, dsp.bus_distant, dsp.bus_radio,
+        dsp.bus_music, mut output)
+}
+
 fn render_audio_buses(mut eng: AudioEngine, mut output: Bytes) -> Result[u64, miniaudio.Error] {
     if list.len(output) != STEREO_BLOCK_BYTES {
         return Error(BadArg)
     }
-    let mixed = mix_effects(mut eng)?
-    miniaudio.apply_reverb(mut eng.mixer, mut eng.bus_spatial)?
-    if eng.hdr.blast_hold == 0u64 && transient_peak(eng.bus_dry, eng.bus_spatial) {
-        eng.hdr.blast_hold = 4u64
-    }
-    radio_filter(mut eng.hdr, mut eng.bus_radio)
+    let mixed = render_effects_and_radio(mut eng.dsp)?
     let failed = if let Some(mut music) = eng.music {
-        match music_mix_block(mut music, mut eng.bus_music) {
+        match music_mix_block(mut music, mut eng.dsp.bus_music) {
             Ok(()) => false,
             Error(_) => true,
         }
@@ -520,10 +546,9 @@ fn render_audio_buses(mut eng: AudioEngine, mut output: Bytes) -> Result[u64, mi
     if failed {
         eng.music = None
         eng.music_decode_failed = true
-        clear_pcm_bytes(mut eng.bus_music)
+        clear_pcm_bytes(mut eng.dsp.bus_music)
     }
-    master_mix(mut eng.hdr, eng.bus_dry, eng.bus_spatial, eng.bus_distant, eng.bus_radio,
-        eng.bus_music, mut output)
+    finish_audio_block(mut eng.dsp, mut output)
     Ok(mixed)
 }
 
@@ -533,9 +558,26 @@ pub fn engine_mix_block(mut eng: AudioEngine, spatial: Bytes, radio: Bytes, mut 
     if list.len(spatial) != STEREO_BLOCK_BYTES || list.len(radio) != STEREO_BLOCK_BYTES {
         return Error(BadArg)
     }
-    copy_pcm(mut eng.bus_spatial, spatial)
-    copy_pcm(mut eng.bus_radio, radio)
+    copy_pcm(mut eng.dsp.bus_spatial, spatial)
+    copy_pcm(mut eng.dsp.bus_radio, radio)
     render_audio_buses(mut eng, mut output)
+}
+
+/// DSP entry for shells that supply decoded music and accumulate voice directly in the mixer.
+pub fn mixer_render_pcm(mut dsp: AudioMixer, music: Bytes, mut output: Bytes) -> Result[(),
+    miniaudio.Error] {
+    if list.len(output) != STEREO_BLOCK_BYTES || list.len(music) != STEREO_BLOCK_BYTES {
+        return Error(BadArg)
+    }
+    copy_pcm(mut dsp.bus_music, music)
+    let _ = render_effects_and_radio(mut dsp)?
+    finish_audio_block(mut dsp, mut output)
+    Ok(())
+}
+
+pub fn mixer_clear_voice_pcm(mut dsp: AudioMixer) {
+    clear_pcm_bytes(mut dsp.bus_spatial)
+    clear_pcm_bytes(mut dsp.bus_radio)
 }
 
 fn transient_peak(dry: Bytes, spatial: Bytes) -> bool {
@@ -560,7 +602,7 @@ pub fn engine_mix_sfx_into(mut eng: AudioEngine, mut stereo_accum: Bytes) -> Res
     if list.len(stereo_accum) != STEREO_BLOCK_BYTES {
         return Error(BadArg)
     }
-    copy_pcm(mut eng.bus_spatial, stereo_accum)
-    clear_pcm_bytes(mut eng.bus_radio)
+    copy_pcm(mut eng.dsp.bus_spatial, stereo_accum)
+    clear_pcm_bytes(mut eng.dsp.bus_radio)
     render_audio_buses(mut eng, mut stereo_accum)
 }

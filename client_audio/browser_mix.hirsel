@@ -1,0 +1,125 @@
+/// Result of cue routing and voxel queries on the client replica.
+pub type AudioCue: codec + cross {
+    event: SfxEvent,
+    occlusion: AcousticOcclusion,
+}
+
+pub type AudioVehicle: codec + cross {
+    source: VehicleAudioSource,
+    occlusion: AcousticOcclusion,
+}
+
+pub type AudioScene: codec + cross {
+    listener: AudioListener,
+    reverb: ReverbEnvironment,
+    cues: List[AudioCue],
+    vehicles: List[AudioVehicle],
+}
+
+pub type DecodedVoice: codec + cross {
+    slot: u8,
+    speaker: u16,
+    squad: bool,
+    position: Option[math3d.Vec3],
+    occlusion: AcousticOcclusion,
+    pcm: Bytes,
+}
+
+pub opaque type BrowserAudio {
+    dsp: AudioMixer,
+    output: Bytes,
+    vehicle_sources: List[VehicleAudioSource],
+    speakers: Inline[u16, 6],
+}
+
+pub fn browser_audio_open() -> BrowserAudio {
+    let Ok(take dsp) = create_audio_mixer() else {
+        fail("Could not initialize Ramshoot audio")
+    }
+    BrowserAudio(dsp: take dsp, output: alloc_zero_bytes(STEREO_BLOCK_BYTES),
+        vehicle_sources: list.with_capacity(8u64), speakers: [game_rules.INVALID_PLAYER_ID; 6])
+}
+
+pub fn browser_audio_observe(mut audio: BrowserAudio, scene: AudioScene) -> u64 {
+    if list.len(scene.cues) > client_core.AUDIO_EVENT_CAPACITY || list.len(scene.vehicles) > 8u64 {
+        fail("Audio scene exceeds the client event or vehicle capacity")
+    }
+    let listener = scene.listener
+    let Ok(()) = mixer_update_listener(mut audio.dsp, listener.pos_m, listener_direction(listener),
+        listener.vel_mps, scene.reverb) else {
+        fail("Could not update the HDR listener")
+    }
+    let mut refused = 0u64
+    for cue in scene.cues {
+        if let Error(_) = mixer_queue_cue(mut audio.dsp, cue.event, scoped fn() ->
+            AcousticOcclusion {
+            cue.occlusion
+        }) {
+            refused += 1u64
+        }
+    }
+    list.clear(mut audio.vehicle_sources)
+    for v in scene.vehicles {
+        let _ = list.push_within(mut audio.vehicle_sources, v.source)
+    }
+    let Ok(()) = mixer_update_vehicles(mut audio.dsp, audio.vehicle_sources, scoped fn(
+        source: VehicleAudioSource) -> AcousticOcclusion {
+        for v in scene.vehicles {
+            if source.id == v.source.id {
+                return v.occlusion
+            }
+        }
+        fail("Missing acoustic sample for vehicle")
+    }) else {
+        fail("Could not update vehicle audio")
+    }
+    refused
+}
+
+/// Render one 48 kHz stereo block. Decode Opus outside compute and supply mono talker frames and
+/// a stereo soundtrack block through the same HDR and master buses as native.
+pub fn browser_audio_block(mut audio: BrowserAudio, voices: List[DecodedVoice], music: Bytes,
+    voice_level: u8, master_level: u8) -> Bytes {
+    if list.len(voices) > VOIP_MAX_TALKERS || list.len(music) != STEREO_BLOCK_BYTES {
+        fail("Invalid playback block size")
+    }
+    let mut seen: Inline[bool, 6] = [false; 6]
+    for v in voices {
+        let slot: u64 = int.widen(v.slot)
+        if slot >= VOIP_MAX_TALKERS || seen[slot] || list.len(v.pcm) != AUDIO_BLOCK_FRAMES * 4u64 ||
+            int.widen(v.speaker) >= game_rules.MAX_PLAYERS {
+            fail("Invalid decoded voice frame")
+        }
+        seen[slot] = true
+    }
+    mixer_clear_voice_pcm(mut audio.dsp)
+    let listener = audio.dsp.listener_pos
+    for v in voices {
+        let slot: u64 = int.widen(v.slot)
+        let id = VOIP_VOICE_BASE + slot
+        if audio.speakers[slot] != v.speaker {
+            let Ok(()) = miniaudio.reset_voice(mut audio.dsp.mixer, id) else {
+                fail("Could not reset the VoIP mixer slot")
+            }
+            audio.speakers[slot] = v.speaker
+        }
+        let Ok(_) = mix_decoded_voice(mut audio.dsp.mixer, id, v.pcm, v.squad, v.position, listener,
+            scoped fn(_pos: math3d.Vec3) -> AcousticOcclusion {
+            v.occlusion
+        }, mut audio.dsp.bus_spatial, mut audio.dsp.bus_radio) else {
+            fail("Could not mix the VoIP frame")
+        }
+    }
+    let voice_gain = audio_percent(voice_level)
+    scale_pcm(mut audio.dsp.bus_spatial, voice_gain)
+    scale_pcm(mut audio.dsp.bus_radio, voice_gain)
+    let Ok(()) = mixer_render_pcm(mut audio.dsp, music, mut audio.output) else {
+        fail("Could not mix the HDR audio block")
+    }
+    scale_pcm(mut audio.output, audio_percent(master_level))
+    clone(audio.output)
+}
+
+pub fn browser_audio_refill(written: u64, callback_frames: u64, underrun_frames: u64) -> u64 {
+    playback_refill_frames(written, callback_frames, underrun_frames)
+}

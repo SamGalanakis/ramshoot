@@ -1,6 +1,6 @@
-pub type VehicleSound: key + send + cross = JeepEngine | TankEngine | HelicopterEngine
+pub type VehicleSound: codec + key + send + cross = JeepEngine | TankEngine | HelicopterEngine
 
-pub type VehicleAudioSource: send + cross {
+pub type VehicleAudioSource: codec + send + cross {
     id: u64,
     kind: VehicleSound,
     pos_m: math3d.Vec3,
@@ -42,7 +42,7 @@ fn empty_vehicle_voice() -> VehicleVoice noalloc {
     VehicleVoice(active: false, l: [empty_vehicle_layer(); 2], front: 0u64, fade: 0u64, spl: 0.0)
 }
 
-fn selected_vehicle(eng: AudioEngine, id: u64) -> bool noalloc {
+fn selected_vehicle(eng: AudioMixer, id: u64) -> bool noalloc {
     for slot in 0u64 .. 4u64 {
         let v = eng.vehicle_voices[slot]
         if v.active && v.l[v.front].source.occupied && v.l[v.front].source.id == id {
@@ -67,6 +67,15 @@ fn find_vehicle(chosen: Inline[Option[VehicleAudioSource], 4], id: u64) -> u64 n
 /// at least four meters closer. Supply the complete occupied-vehicle snapshot each update.
 pub fn engine_update_vehicles(mut eng: AudioEngine, world: voxel.World, mats: voxel.MaterialTable,
     sources: List[VehicleAudioSource]) -> Result[(), miniaudio.Error] {
+    let listener = eng.dsp.listener_pos
+    mixer_update_vehicles(mut eng.dsp, sources, scoped fn(source: VehicleAudioSource) ->
+        AcousticOcclusion {
+        probe_source_occlusion(world, mats, source.pos_m, listener)
+    })
+}
+
+pub fn mixer_update_vehicles(mut eng: AudioMixer, sources: List[VehicleAudioSource],
+    occlusion: scoped fn(VehicleAudioSource) -> AcousticOcclusion) -> Result[(), miniaudio.Error] {
     let mut chosen: Inline[Option[VehicleAudioSource], 4] = [None; 4]
     let mut rank: Inline[f32, 4] = [90.0f32; 4]
     for i in 0u64 .. list.len(sources) {
@@ -103,7 +112,7 @@ pub fn engine_update_vehicles(mut eng: AudioEngine, world: voxel.World, mats: vo
             let at = find_vehicle(chosen, voice.l[voice.front].source.id)
             if at < 4u64 {
                 if let Some(source) = chosen[at] {
-                    refresh_vehicle(mut eng, world, mats, i, source, false)?
+                    refresh_vehicle(mut eng, i, source, false, occlusion(source))?
                     chosen[at] = None
                     retained[i] = true
                 }
@@ -123,7 +132,7 @@ pub fn engine_update_vehicles(mut eng: AudioEngine, world: voxel.World, mats: vo
             }
         }
         if let Some(source) = next {
-            refresh_vehicle(mut eng, world, mats, i, source, true)?
+            refresh_vehicle(mut eng, i, source, true, occlusion(source))?
         } else if eng.vehicle_voices[i].active {
             eng.vehicle_voices[i].front = 1u64 - eng.vehicle_voices[i].front
             eng.vehicle_voices[i].l[eng.vehicle_voices[i].front] = empty_vehicle_layer()
@@ -133,13 +142,12 @@ pub fn engine_update_vehicles(mut eng: AudioEngine, world: voxel.World, mats: vo
     Ok(())
 }
 
-fn refresh_vehicle(mut eng: AudioEngine, world: voxel.World, mats: voxel.MaterialTable, slot: u64,
-    source: VehicleAudioSource, new_source: bool) -> Result[(), miniaudio.Error] {
+fn refresh_vehicle(mut eng: AudioMixer, slot: u64, source: VehicleAudioSource, new_source: bool,
+    occ: AcousticOcclusion) -> Result[(), miniaudio.Error] {
     let native_slot = 20u64 + slot
     miniaudio.set_voice_spatial(mut eng.mixer, native_slot, to_ma_vec3(source.pos_m),
         to_ma_vec3(source.velocity_mps), 1.5f32, 85.0f32, 1.0f32, 1.0f32, Inverse, 0u64)?
     let pitch = miniaudio.doppler_pitch(eng.mixer, native_slot)?
-    let occ = probe_source_occlusion(world, mats, source.pos_m, eng.listener_pos)
     if new_source {
         let front = 1u64 - eng.vehicle_voices[slot].front
         eng.vehicle_voices[slot].front = front
@@ -235,7 +243,7 @@ fn render_vehicle(mut layer: VehicleLayer, mut mono: Bytes, fade: u64, arriving:
     }
 }
 
-fn mix_vehicle_voices(mut eng: AudioEngine) -> Result[(), miniaudio.Error] {
+fn mix_vehicle_voices(mut eng: AudioMixer) -> Result[(), miniaudio.Error] {
     for slot in 0u64 .. 4u64 {
         if !eng.vehicle_voices[slot].active {
             continue
