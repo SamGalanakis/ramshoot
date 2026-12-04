@@ -49,14 +49,16 @@ fn practice_server(take job: PracticeJob) -> Result[(), String] waits {
         server.close_match_server(take srv)
         return Ok(())
     }
-    let result = run_practice_ticks(mut srv, clock, hz, scoped fn(_srv: server.MatchServer) {})
+    let deadline = tick_deadline(host.mono_ns(clock), hz)
+    let result = run_practice_ticks(mut srv, clock, deadline, scoped fn(
+        _srv: server.MatchServer) {})
     server.close_match_server(take srv)
     result
 }
 
-fn run_practice_ticks(mut srv: server.MatchServer, clock: Clock, hz: u32, observe: scoped fn(
-    server.MatchServer)) -> Result[(), String] waits {
-    let mut deadlines = tick_deadline(host.mono_ns(clock), hz)
+fn run_practice_ticks(mut srv: server.MatchServer, clock: Clock, first: TickDeadline,
+    observe: scoped fn(server.MatchServer)) -> Result[(), String] waits {
+    let mut deadlines = first
     advance_deadline(mut deadlines)
     loop {
         let now = host.mono_ns(clock)
@@ -126,7 +128,6 @@ type SessionPicture: send {
     client_id: u16,
     conn_id: u16,
     tick_hz: u32,
-    time_ns: u64,
     input_tick: u32,
     ack_tick: u32,
     inputs_sent: u64,
@@ -136,7 +137,6 @@ type SessionPicture: send {
     iv: client_core.InterpView,
     clock_est: client_core.ServerClockEstimate,
     deploy_seq: u8,
-    last_snap: netcode.types.SnapshotHeader,
     audio: client_core.AudioEventRing,
     voip: client_core.VoipHookState,
     terrain: List[TerrainChange],
@@ -223,7 +223,7 @@ fn connect_desktop_session(network: Net, clock: Clock, take connect: SessionConn
 }
 
 fn session_picture(mut session: client_core.ClientSession, camera: DesktopCamera,
-    mut revisions: List[u32], now: u64) -> SessionPicture {
+    mut revisions: List[u32]) -> SessionPicture {
     let world = view session.replica.map.world
     let mut terrain: List[TerrainChange] = list.new()
     for i in 0u64 .. list.len(world.chunks) {
@@ -238,12 +238,11 @@ fn session_picture(mut session: client_core.ClientSession, camera: DesktopCamera
     session.voip.in_head = (session.voip.in_head + session.voip.in_count) & 7u64
     session.voip.in_count = 0u64
     SessionPicture(map_seed: session.map_seed, client_id: session.client_id,
-        conn_id: session.conn_id, tick_hz: session.tick_hz, time_ns: now,
-        input_tick: session.net.client_tick, ack_tick: session.net.input_ring.last_acked_tick,
-        inputs_sent: session.stats.inputs_sent, own: session.predictor.current, camera: camera,
-        vm: session.hud.vm, iv: session.iv, clock_est: session.clock_est,
-        deploy_seq: session.deploy_seq, last_snap: session.stats.last_snap_hdr, audio: audio,
-        voip: voip, terrain: take terrain)
+        conn_id: session.conn_id, tick_hz: session.tick_hz, input_tick: session.net.client_tick,
+        ack_tick: session.net.input_ring.last_acked_tick, inputs_sent: session.stats.inputs_sent,
+        own: session.predictor.current, camera: camera, vm: session.hud.vm, iv: session.iv,
+        clock_est: session.clock_est, deploy_seq: session.deploy_seq, audio: audio, voip: voip,
+        terrain: take terrain)
 }
 
 fn poll_session_worker(mut session: client_core.ClientSession, clock: Clock, inbox: Receiver[
@@ -289,7 +288,7 @@ fn poll_session_worker(mut session: client_core.ClientSession, clock: Clock, inb
         }
         match channel.try_receive(demand) {
             Ok(_) => {
-                let picture = session_picture(mut session, camera, mut revisions, now)
+                let picture = session_picture(mut session, camera, mut revisions)
                 if let Error(_) = channel.try_send(pictures, take picture) {
                     return Error("Desktop picture receiver closed")
                 }

@@ -439,21 +439,22 @@ fn prepare_scene_map(mut gpu: Gpu, layout: conquest_map.ConquestMapLayout) -> Re
 }
 
 fn render_match(mut gpu: Gpu, mut game: Match, mut pool: client_render.ChunkPagePool,
-    input: InputState, draw: ui_im.DrawList, locked: bool, clk: Clock,
-    cam: client_render.CameraParams, begin_ns: u64) -> Result[(), String] waits {
+    draw: ui_im.DrawList, locked: bool, clk: Clock, cam: client_render.CameraParams,
+    begin_ns: u64) -> Result[(), String] waits {
     present_match(mut gpu, mut pool, mut game.session.replica, game.session.predictor.current,
-        game.session.hud.vm, game.session.iv, game.session.client_id, game.session.tick_hz, input,
-        draw, locked, clk, cam, begin_ns)
+        game.session.hud.vm, game.session.iv, game.session.client_id, game.session.tick_hz, draw,
+        locked, clk, cam, begin_ns, keep_frame_angles)
 }
 
 fn present_match(mut gpu: Gpu, mut pool: client_render.ChunkPagePool,
     mut replica: client_core.VoxelReplica, prediction: client_core.PredictedFrame,
     vm: client_core.HudViewModel, iv: client_core.InterpView, client_id: u16, hz: u32,
-    input: InputState, draw: ui_im.DrawList, locked: bool, clk: Clock,
-    cam: client_render.CameraParams, begin_ns: u64) -> Result[(), String] waits {
+    draw: ui_im.DrawList, locked: bool, clk: Clock, cam: client_render.CameraParams, begin_ns: u64,
+    late: scoped fn(mut gfx.Context) -> Result[Option[(f32, f32)], String] waits) -> Result[(),
+    String] waits {
     match (bound bytes 0 {
-        render_match_frame(mut gpu, mut pool, mut replica, prediction, vm, iv, client_id, hz, input,
-            draw, locked, clk, cam, begin_ns)
+        render_match_frame(mut gpu, mut pool, mut replica, prediction, vm, iv, client_id, hz, draw,
+            locked, clk, cam, begin_ns, late)
     }) {
         Ok(result) => result,
         Error(_) => Error("Match rendering exceeded its zero-byte budget"),
@@ -463,8 +464,9 @@ fn present_match(mut gpu: Gpu, mut pool: client_render.ChunkPagePool,
 fn render_match_frame(mut gpu: Gpu, mut pool: client_render.ChunkPagePool,
     mut replica: client_core.VoxelReplica, prediction: client_core.PredictedFrame,
     vm: client_core.HudViewModel, iv: client_core.InterpView, client_id: u16, hz: u32,
-    input: InputState, draw: ui_im.DrawList, locked: bool, clk: Clock,
-    cam: client_render.CameraParams, begin_ns: u64) -> Result[(), String] waits {
+    draw: ui_im.DrawList, locked: bool, clk: Clock, cam: client_render.CameraParams, begin_ns: u64,
+    late: scoped fn(mut gfx.Context) -> Result[Option[(f32, f32)], String] waits) -> Result[(),
+    String] waits {
     update_pages(mut pool, mut replica, clk)?
     gfx_result(gpu_upload_pages(mut gpu, mut pool))?
     let map = replica.map.layout
@@ -495,8 +497,15 @@ fn render_match_frame(mut gpu: Gpu, mut pool: client_render.ChunkPagePool,
     let mut base_cam = cam
     base_cam.pos_m.y -= server.stance_eye_height_m(body.stance) - server.PLAYER_EYE_HEIGHT_M
     gfx_result(gpu_encode(mut gpu, pool, base_cam, iv, prediction.weapon, map, draw))?
-    let (yaw, pitch) = camera_angles(input)
+    let (yaw, pitch) = match late(mut gpu.ctx)? {
+        Some(angles) => angles,
+        None => (cam.yaw_rad, cam.pitch_rad),
+    }
     gfx_result(gpu_submit(mut gpu, clk, yaw, pitch, base_cam.pos_m, begin_ns))
+}
+
+fn keep_frame_angles(mut _ctx: gfx.Context) -> Result[Option[(f32, f32)], String] {
+    Ok(None)
 }
 
 fn advance_presented_match(mut game: Match, mut gpu: Gpu, clk: Clock,
@@ -664,8 +673,9 @@ fn live_audio(mut bridge: AudioBridge, mut game: LiveMatch, camera: client_rende
 }
 
 fn render_live_match(mut gpu: Gpu, mut game: LiveMatch, mut pool: client_render.ChunkPagePool,
-    input: InputState, draw: ui_im.DrawList, locked: bool, clk: Clock,
-    cam: client_render.CameraParams, begin_ns: u64) -> Result[(), String] waits {
+    draw: ui_im.DrawList, locked: bool, clk: Clock, cam: client_render.CameraParams, begin_ns: u64,
+    late: scoped fn(mut gfx.Context) -> Result[Option[(f32, f32)], String] waits) -> Result[(),
+    String] waits {
     for i in 0u64 .. list.len(game.pending_chunks) {
         if int.widen(client_core.replica_dirty_count(game.replica)) ==
             conquest_map.MAX_DIRTY_CHUNKS {
@@ -678,8 +688,8 @@ fn render_live_match(mut gpu: Gpu, mut game: LiveMatch, mut pool: client_render.
         }
     }
     present_match(mut gpu, mut pool, mut game.replica, game.picture.own, game.picture.vm,
-        game.picture.iv, game.picture.client_id, game.picture.tick_hz, input, draw, locked, clk,
-        cam, begin_ns)
+        game.picture.iv, game.picture.client_id, game.picture.tick_hz, draw, locked, clk, cam,
+        begin_ns, late)
 }
 
 fn run_match(mut game: LiveMatch, mut gpu: Gpu, mut audio: Option[AudioBridge],
@@ -715,8 +725,8 @@ fn run_match(mut game: LiveMatch, mut gpu: Gpu, mut audio: Option[AudioBridge],
         if gfx_result(gpu_begin(mut gpu))? {
             let camera = live_camera(mut game, input, gpu, now)
             render_match_hud(mut hud, game.picture.vm, game.replica.map.layout, input, gpu)?
-            render_live_match(mut gpu, mut game, mut pool, input, hud.ctx.draw_list, true, clk,
-                camera, now)?
+            render_live_match(mut gpu, mut game, mut pool, hud.ctx.draw_list, true, clk, camera,
+                now, keep_frame_angles)?
             submitted += 1u64
             if limit == Some(submitted) {
                 break
@@ -743,6 +753,7 @@ type DesktopInput {
     pointer_dropped: u64,
     pointer_samples: Bytes,
     pointer_meta: List[u64],
+    prefetched_pointer: Option[gfx.PointerPoll],
     events: Bytes,
     held_keys: Inline[bool, 128],
     blocked_keys: Inline[bool, 128],
@@ -762,9 +773,10 @@ fn new_desktop_input() -> DesktopInput {
         held_mouse_buttons: 0i64, blocked_mouse_buttons: 0i64, pointer_epoch: 0u64,
         capture_sequence: 0u64, pointer_dropped: 0u64,
         pointer_samples: client_audio.alloc_zero_bytes(POINTER_CAPACITY * gfx.POINTER_SAMPLE_BYTES),
-        pointer_meta: take pointer_meta, events: client_audio.alloc_zero_bytes(POINTER_CAPACITY *
-        16u64), held_keys: [false; 128], blocked_keys: [false; 128], focus_lost: false,
-        game_captured: false, logical_pointer: hidden_pointer())
+        pointer_meta: take pointer_meta, prefetched_pointer: None,
+        events: client_audio.alloc_zero_bytes(POINTER_CAPACITY * 16u64), held_keys: [false; 128],
+        blocked_keys: [false; 128], focus_lost: false, game_captured: false,
+        logical_pointer: hidden_pointer())
 }
 
 fn desktop_key(mut input: DesktopInput, backend: u32, code: u32, down: bool, locked: bool) noalloc {
@@ -928,13 +940,50 @@ fn clear_desktop_ui_events(mut input: DesktopInput) {
     input.keys = empty_lobby_keys()
 }
 
-fn poll_desktop(mut gpu: Gpu, mut input: DesktopInput, locked: bool) -> Result[(), String] waits {
+fn preview_desktop_pointer(input: DesktopInput, poll: gfx.PointerPoll, cull_margin: f32) -> Option[(
+    f32, f32)] noalloc {
+    if poll.epoch != input.pointer_epoch || poll.dropped_total != input.pointer_dropped ||
+        poll.flags & GAME_POINTER_FLAGS != GAME_POINTER_FLAGS {
+        return None
+    }
+    let mut look = input.game
+    for i in 0u64 .. poll.count {
+        if let Some(sample) = gfx.read_pointer_sample(input.pointer_samples, i) {
+            if sample.kind == gfx.POINTER_MOTION && sample.epoch == poll.epoch {
+                input_mouse(mut look, sample.dx_fp16, sample.dy_fp16)
+            }
+        }
+    }
+    let yaw_step = ((look.yaw - input.game.yaw + 32768i64) & 65535i64) - 32768i64
+    let yaw = (float.from_int(yaw_step) : f32) * (math3d.TAU / 65536.0f32)
+    let pitch = (float.from_int(look.pitch - input.game.pitch) : f32) * (math3d.FRAC_PI_2 /
+        32768.0f32)
+    if float.gt(float.abs(yaw) + float.abs(pitch), cull_margin) {
+        return None
+    }
+    Some(camera_angles(look))
+}
+
+fn prefetch_desktop_pointer(mut ctx: gfx.Context, mut input: DesktopInput, cull_margin: f32) ->
+    Result[Option[(f32, f32)], String] waits {
     let pointer = gfx_result(
-        gfx.poll_pointer_samples(mut gpu.ctx, mut input.pointer_samples, mut input.pointer_meta))?
+        gfx.poll_pointer_samples(mut ctx, mut input.pointer_samples, mut input.pointer_meta))?
+    input.prefetched_pointer = Some(pointer)
+    Ok(preview_desktop_pointer(input, pointer, cull_margin))
+}
+
+fn poll_desktop(mut gpu: Gpu, mut input: DesktopInput, locked: bool) -> Result[(), String] waits {
     // Gfx still delivers keyboard, logical cursor position and wheel through poll_input.
     let poll = gfx_result(gfx.poll_input(mut gpu.ctx, mut input.events))?
     let backend = gpu.surface.backend_id
-    let continuous = pointer.dropped_total == input.pointer_dropped
+    let mut continuous = true
+    if let Some(previous) = replace(mut input.prefetched_pointer, None) {
+        continuous = previous.dropped_total == input.pointer_dropped
+        desktop_pointer_cut(mut input, previous, backend, locked, poll.mouse.buttons_mask)
+    }
+    let pointer = gfx_result(
+        gfx.poll_pointer_samples(mut gpu.ctx, mut input.pointer_samples, mut input.pointer_meta))?
+    continuous = continuous && pointer.dropped_total == input.pointer_dropped
     desktop_pointer_cut(mut input, pointer, backend, locked, poll.mouse.buttons_mask)
     let capturing = locked && continuous && pointer.flags & GAME_POINTER_FLAGS == GAME_POINTER_FLAGS
     input.focus_lost = false
@@ -1380,8 +1429,14 @@ fn run_desktop_lobby(mut lobby: DesktopLobby, worker: LobbyNetwork, mut gpu: Gpu
                     view lobby.overlay.ctx.draw_list
                 }
                 let camera = live_camera(mut game, input.game, gpu, now)
-                render_live_match(mut gpu, mut game, mut pool, input.game, draw, locked, clk,
-                    camera, now)?
+                render_live_match(mut gpu, mut game, mut pool, draw, locked, clk, camera, now,
+                    scoped fn(mut ctx: gfx.Context) -> Result[Option[(f32, f32)], String] waits {
+                    if locked && input.game_captured {
+                        prefetch_desktop_pointer(mut ctx, mut input, camera.cull_widen_rad)
+                    } else {
+                        Ok(None)
+                    }
+                })?
             } else {
                 gpu.encoder.local_body = None
                 gpu.encoder.draw_viewmodel = false

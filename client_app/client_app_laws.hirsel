@@ -157,8 +157,7 @@ fn law_headless_live_udp_solo_60_frames(graphics: Foreign[gfx.Gfx], playback: Fo
         tick_audio_bridge(mut audio, mut game.session, cam, MatchMusic, default_mixer_volumes(),
             begin_ns, 600u64)?
         render_game_hud(mut hud, mut game.session, input, gpu)?
-        render_match(mut gpu, mut game, mut pool, input, hud.ctx.draw_list, true, clk, cam,
-            begin_ns)?
+        render_match(mut gpu, mut game, mut pool, hud.ctx.draw_list, true, clk, cam, begin_ns)?
         if frame == 38u64 || frame == 48u64 || frame == 59u64 {
             let eye = gpu.encoder.camera_ubo_f32[61u64] + gpu.encoder.cam_chunk_origin_m.y -
                 game.session.predictor.current.capsule.position.y
@@ -933,6 +932,16 @@ fn law_desktop_pointer_drain_splits_aim_at_press_and_clears_on_discontinuity() -
     append_law_pointer(mut input.pointer_samples, law_pointer_button(272u32, 0u32, 1u64, 12u64))
     let poll = gfx.PointerPoll(count: 4u64, dropped_total: 0u64, epoch: 1u64,
         flags: GAME_POINTER_FLAGS)
+    input.pointer_epoch = 1u64
+    let Some((yaw, pitch)) = preview_desktop_pointer(input, poll, 0.20f32) else {
+        return Error("the in-margin pointer motion must reach late latch")
+    }
+    require(float.eq(yaw, 3.0f32 * (math3d.TAU / 65536.0f32)) && float.eq(pitch, 6.0f32 *
+        (math3d.FRAC_PI_2 / 32768.0f32)) && input.game.yaw == 0i64 && input.game.taps == 0u16 &&
+        option.is_none(input.game.fire_press),
+        "late latch must preview look without changing gameplay or consuming the fire edge")?
+    require(option.is_none(preview_desktop_pointer(input, poll, 0.00001f32)),
+        "late latch must refuse motion beyond the current cull margin")?
     desktop_pointer_cut(mut input, poll, backend, true, 0i64)
     let Some(press) = input.game.fire_press else {
         return Error("the native stream lost a complete click")
@@ -946,6 +955,8 @@ fn law_desktop_pointer_drain_splits_aim_at_press_and_clears_on_discontinuity() -
         "fractional motion must compose through the release and the click must publish once")?
     let mut changed = poll
     changed.dropped_total = 1u64
+    require(option.is_none(preview_desktop_pointer(input, changed, 0.20f32)),
+        "late latch must refuse an overflowed pointer batch")?
     desktop_pointer_cut(mut input, changed, backend, true, 1i64)
     require(option.is_none(input.game.fire_press) && input.game.yaw == 3i64,
         "a dropped sample must refuse the remaining batch without applying motion")?
@@ -981,12 +992,13 @@ type AuditedPracticeJob: send {
     clock: Clock,
     tasks: Tasks,
     config: server.MatchServerConfig,
+    skew_ns: i64,
     ready: Sender[Addr],
     ticks: Sender[PracticeTickAudit],
 }
 
 fn audited_practice(take job: AuditedPracticeJob) -> Result[(), String] waits {
-    let AuditedPracticeJob(network, clock, tasks, config: take config, ready: take ready,
+    let AuditedPracticeJob(network, clock, tasks, config: take config, skew_ns, ready: take ready,
         ticks: take ticks) = take job
     let hz = config.tick_hz
     let Ok(take opened) = server.new_match_server(network, clock, tasks, take config) else {
@@ -996,7 +1008,10 @@ fn audited_practice(take job: AuditedPracticeJob) -> Result[(), String] waits {
     if let Error(_) = channel.send(ready, srv.bound_addr) {
         return Error("audited practice socket was not received")
     }
-    let result = run_practice_ticks(mut srv, clock, hz, scoped fn(s: server.MatchServer) {
+    let mut deadline = tick_deadline(host.mono_ns(clock), hz)
+    let base_period: i64 = int.narrow(deadline.whole_ns)
+    deadline.whole_ns = int.narrow(base_period + skew_ns)
+    let result = run_practice_ticks(mut srv, clock, deadline, scoped fn(s: server.MatchServer) {
         if s.active_players == 1u16 {
             let at = s.peer_chars[0u64].position
             let _ = channel.try_send(ticks, PracticeTickAudit(at_ns: host.mono_ns(clock),
@@ -1066,7 +1081,7 @@ fn write_pacing_audit(out: Stdout, label: String, hz: u32, stalled: bool, ticks:
 }
 
 fn desktop_pacing_case(network: Net, clk: Clock, rnd: Random, tasks: Tasks, out: Stdout, hz: u32,
-    stalled: bool) -> Result[(), String] waits {
+    stalled: bool, skew_ns: i64) -> Result[(), String] waits {
     let (take announced, take endpoint): (Sender[Addr], Receiver[Addr]) = channel.new(1u64)
     let (take telemetry, take ticks): (Sender[PracticeTickAudit], Receiver[PracticeTickAudit]) =
         channel.new(256u64)
@@ -1076,7 +1091,7 @@ fn desktop_pacing_case(network: Net, clk: Clock, rnd: Random, tasks: Tasks, out:
         udp_buffer_bytes: server.DEFAULT_UDP_KERNEL_BUFFER_BYTES, cookie_k0: 123u64,
         cookie_k1: 456u64, ticket_key: clone(key), enable_fow: true)
     let worker = task.spawn(tasks, bytes 268435456u64, AuditedPracticeJob(network: network,
-        clock: clk, tasks: tasks, config: take config, ready: take announced,
+        clock: clk, tasks: tasks, config: take config, skew_ns: skew_ns, ready: take announced,
         ticks: take telemetry), audited_practice)
     let Ok(addr) = channel.receive(endpoint) else {
         return Error("audited practice did not publish a listening address")
@@ -1203,8 +1218,17 @@ fn desktop_pacing_case(network: Net, clk: Clock, rnd: Random, tasks: Tasks, out:
 fn law_desktop_session_keeps_published_and_acknowledged_ticks_during_a_stall(network: Net,
     clk: Clock, rnd: Random, tasks: Tasks, out: Stdout) -> Result[(), String] waits {
     for hz in [60u32, 120u32] {
-        desktop_pacing_case(network, clk, rnd, tasks, out, hz, false)?
-        desktop_pacing_case(network, clk, rnd, tasks, out, hz, true)?
+        desktop_pacing_case(network, clk, rnd, tasks, out, hz, false, 0i64)?
+        desktop_pacing_case(network, clk, rnd, tasks, out, hz, true, 0i64)?
     }
     Ok(())
+}
+
+@test
+fn law_desktop_session_pacing_tracks_clock_skew(network: Net, clk: Clock, rnd: Random, tasks: Tasks,
+    out: Stdout) -> Result[(), String] waits {
+    let _ = stdout.write(out, "60 Hz server deadline 0.25% faster than the client nominal clock\n")
+    desktop_pacing_case(network, clk, rnd, tasks, out, 60u32, true, -41667i64)?
+    let _ = stdout.write(out, "120 Hz server deadline 0.25% slower than the client nominal clock\n")
+    desktop_pacing_case(network, clk, rnd, tasks, out, 120u32, true, 20833i64)
 }
