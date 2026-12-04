@@ -358,6 +358,9 @@ fn prepare_audio(playback: Foreign[miniaudio.Audio], opus: Foreign[opus_dnn.Opus
         return (None, "MUTED (NO DEVICE)")
     }
     let mut bridge = take opened
+    if !options.headless {
+        open_bridge_mic(mut bridge, playback, options.null_audio)
+    }
     let mut notice = if options.headless {
         ""
     } else {
@@ -700,7 +703,9 @@ fn live_camera(mut game: LiveMatch, input: InputState, gpu: Gpu, now: u64) ->
 }
 
 fn live_audio(mut bridge: AudioBridge, mut game: LiveMatch, camera: client_render.CameraParams,
-    mode: BridgeMusic, volumes: MixerVolumes, now: u64) -> Result[(), String] {
+    mode: BridgeMusic, input: InputState, capture: bool, now: u64) -> Result[(), String] waits {
+    tick_bridge_voice(mut bridge, game.session.requests, input, capture,
+        game.picture.vm.local_squad != game_rules.UNASSIGNED_SQUAD, now)
     let seq = game.picture.deploy_seq
     match replace(mut game.score_deploy_seq, Some(seq)) {
         None => bridge_reset_round(mut bridge),
@@ -713,7 +718,7 @@ fn live_audio(mut bridge: AudioBridge, mut game: LiveMatch, camera: client_rende
         game.picture.tick_hz)
     tick_match_audio(mut bridge, game.replica.map, game.picture.client_id, game.picture.own,
         game.picture.vm, game.picture.iv, mut game.picture.audio, mut game.picture.voip, camera,
-        mode, volumes, now, seconds_left)
+        mode, input.settings.volumes, now, seconds_left)
 }
 
 fn render_live_match(mut gpu: Gpu, mut game: LiveMatch, mut pool: client_render.ChunkPagePool,
@@ -753,8 +758,7 @@ fn run_match(mut game: LiveMatch, mut gpu: Gpu, mut audio: Option[AudioBridge],
         let now = host.mono_ns(clk)
         let sound = if let Some(mut bridge) = audio {
             let camera = live_camera(mut game, input, gpu, now)
-            let result = live_audio(mut bridge, mut game, camera, MatchMusic,
-                default_mixer_volumes(), now)
+            let result = live_audio(mut bridge, mut game, camera, MatchMusic, input, false, now)
             if client_audio.engine_take_music_failure(mut bridge.engine) {
                 let _ = stdout.write(out, MUSIC_FAILURE_NOTICE)
                 let _ = stdout.write(out, "\n")
@@ -1445,13 +1449,18 @@ fn run_desktop_lobby(mut lobby: DesktopLobby, worker: LobbyNetwork, mut gpu: Gpu
         let sound = if let Some(mut bridge) = audio {
             let result = if let Some(mut game) = lobby.game {
                 let camera = live_camera(mut game, input.game, gpu, now)
-                live_audio(mut bridge, mut game, camera, mode, input.game.settings.volumes, now)
+                live_audio(mut bridge, mut game, camera, mode, input.game, locked &&
+                    input.game_captured, now)
             } else {
+                set_bridge_mic_active(mut bridge, false)
                 tick_menu_audio_bridge(mut bridge, mode, input.game.settings.volumes, now)
             }
             lobby.flow.model.audio_underruns = bridge.underruns
+            hud.self_talking = now < bridge.talking_until
             if client_audio.engine_take_music_failure(mut bridge.engine) {
                 lobby.flow.model.audio_notice = MUSIC_FAILURE_NOTICE
+            } else if bridge.mic_failed {
+                lobby.flow.model.audio_notice = MIC_FAILURE_NOTICE
             }
             match result {
                 Ok(()) => start_primed_bridge(mut bridge),
@@ -1462,6 +1471,7 @@ fn run_desktop_lobby(mut lobby: DesktopLobby, worker: LobbyNetwork, mut gpu: Gpu
         }
         if let Error(take message) = take sound {
             disable_audio(mut audio)
+            hud.self_talking = false
             lobby.flow.model.audio_notice = take message
         }
         let mut action: LobbyAction = LobbyIdle

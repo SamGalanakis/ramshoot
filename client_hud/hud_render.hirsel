@@ -55,6 +55,7 @@ pub type HudRenderer {
     show_minimap: bool,
     show_fps: bool,
     show_ping: bool,
+    self_talking: bool,
     // Smoothed frame interval for the FPS readout; 0 until the host reports one.
     frame_ns: f32,
     // Geometry of the last frame.
@@ -96,6 +97,7 @@ pub fn new_hud_renderer() -> HudRenderer {
         show_minimap: true,
         show_fps: false,
         show_ping: false,
+        self_talking: false,
         frame_ns: 0.0f32,
         layout: layout,
     )
@@ -396,7 +398,7 @@ pub fn render_hud_frame(mut r: HudRenderer, vm: client_core.HudViewModel,
     draw_killfeed(mut r.ctx, mut r.text, r.face, pal, l, vm)
     draw_reticle(mut r.ctx, r.face, l, vm, vw, vh, r.crosshair,
         crosshair_colour(r.crosshair_colour))
-    draw_status_panel(mut r.ctx, mut r.text, r.face, l, vm)
+    draw_status_panel(mut r.ctx, mut r.text, r.face, l, vm, r.self_talking)
     draw_weapon_panel(mut r.ctx, mut r.text, r.face, l, vm)
     if r.show_telemetry {
         draw_net_strip(mut r.ctx, mut r.text, r.face, l, vm)
@@ -808,7 +810,7 @@ fn draw_banner(
 
 // --- Bottom-left status & comms ---------------------------------------------------------------
 fn draw_status_panel(mut ctx: ui_im.UiContext, mut t: Bytes, face: Typeface, l: HudLayout,
-    vm: client_core.HudViewModel) {
+    vm: client_core.HudViewModel, self_talking: bool) {
     let u = l.u
     let p = l.status
     let pad = sp(u, 12.0f32)
@@ -893,14 +895,24 @@ fn draw_status_panel(mut ctx: ui_im.UiContext, mut t: Bytes, face: Typeface, l: 
     // VoIP talkers stacked above the panel.
     let th = px(24.0f32 * u)
     let mut stack: f32 = 0.0f32
-    for i in 0u64 .. client_core.VOIP_TALKER_SLOTS {
-        let tk = vm.talkers[i]
-        if !tk.active {
+    for i in 0u64 .. (1u64 + client_core.VOIP_TALKER_SLOTS) {
+        let own = i == 0u64
+        let tk = if own {
+            client_core.empty_voip_talker()
+        } else {
+            vm.talkers[i - 1u64]
+        }
+        let tag_w = if own && self_talking {
+            str_width(face, small, "YOU")
+        } else if tk.active {
+            player_tag(mut t, tk.player_id)
+            text_width(face, small, t)
+        } else {
             continue
         }
-        player_tag(mut t, tk.player_id)
-        let tag_w = text_width(face, small, t)
-        let kind = if tk.squad {
+        let kind = if own {
+            "MIC"
+        } else if tk.squad {
             "SQUAD"
         } else {
             "NEAR"
@@ -912,7 +924,7 @@ fn draw_status_panel(mut ctx: ui_im.UiContext, mut t: Bytes, face: Typeface, l: 
         let tr = ui_im.rect(p.x, p.y - sp(u, 8.0f32) - (stack + 1.0f32) * th - stack * sp(u,
             4.0f32), tw, th)
         ui_im.draw.rect_filled(mut ctx, tr, col_plate())
-        let fg = if tk.squad {
+        let fg = if own || tk.squad {
             col_green_tint()
         } else {
             col_paper_muted()
@@ -924,8 +936,13 @@ fn draw_status_panel(mut ctx: ui_im.UiContext, mut t: Bytes, face: Typeface, l: 
         ui_im.draw.rect_filled(mut ctx, ui_im.rect(x0 + bars + sp(u, 4.0f32), tr.y + px(th *
             0.2f32), bars, px(th * 0.6f32)), fg)
         let tx = x0 + bars * 2.0f32 + sp(u, 4.0f32) + sp(u, 8.0f32)
-        let _ = draw_text(mut ctx, face, small, t, tx, baseline_in(tr.y, tr.h, small), ALIGN_LEFT,
-            col_paper())
+        if own {
+            let _ = draw_str(mut ctx, face, small, "YOU", tx, baseline_in(tr.y, tr.h, small),
+                ALIGN_LEFT, col_paper())
+        } else {
+            let _ = draw_text(mut ctx, face, small, t, tx, baseline_in(tr.y, tr.h, small),
+                ALIGN_LEFT, col_paper())
+        }
         let _ = draw_str(mut ctx, face, cap, kind, tr.x + tr.w - gx, baseline_in(tr.y, tr.h, cap),
             ALIGN_RIGHT, fg)
         stack += 1.0f32

@@ -1031,6 +1031,9 @@ fn law_desktop_config_restores_angular_gain_and_replaces_bad_record(config: Dir,
     require(edit_desktop_settings(mut settings,
         SetVolumes(MixerVolumes(master: 80u8, sfx: 70u8, music: 25u8, voice: 90u8))),
         "volumes rejected")?
+    require(edit_desktop_settings(mut settings,
+        SetMic(client_audio.MicSettings(mode: OpenMic, level: 70u8, threshold: 9u8))),
+        "mic settings rejected")?
     require(edit_desktop_settings(mut settings, SetInterfaceScale(1.5f32)), "scale rejected")?
     require(edit_desktop_settings(mut settings, SetCrosshairColour(3u8)), "colour rejected")?
     require(edit_desktop_settings(mut settings, SetMinimap(false)), "minimap rejected")?
@@ -1053,11 +1056,12 @@ fn law_desktop_config_restores_angular_gain_and_replaces_bad_record(config: Dir,
     require(loaded.sprint_toggle && !loaded.crouch_toggle && loaded.frame_cap_hz == 144u16 &&
         loaded.volumes.music == 25u8 && loaded.volumes.voice == 90u8 && float.eq(
         loaded.interface_scale, 1.5f32) && loaded.crosshair_colour == 3u8 && !loaded.minimap &&
-        loaded.colour_safe && loaded.bindings[16u64] == 33u16,
+        loaded.colour_safe && loaded.bindings[16u64] == 33u16 && loaded.mic.mode == OpenMic &&
+        loaded.mic.level == 70u8 && loaded.mic.threshold == 9u8,
         "the config must restore every tab's values")?
     // A record that binds one key to two actions is refused.
-    let mut doubled: Bytes = list.with_capacity(SETTINGS_V3_BYTES)
-    if let Error(_) = std.file.read_bounded(config, mut doubled, SETTINGS_FILE, SETTINGS_V3_BYTES) {
+    let mut doubled: Bytes = list.with_capacity(SETTINGS_V4_BYTES)
+    if let Error(_) = std.file.read_bounded(config, mut doubled, SETTINGS_FILE, SETTINGS_V4_BYTES) {
         return Error("could not read the saved settings")
     }
     doubled[SETTINGS_BINDINGS_AT + 2u64] = doubled[SETTINGS_BINDINGS_AT]
@@ -1872,4 +1876,145 @@ fn law_alpha_only_glass_shards_reach_the_frame(graphics: Foreign[gfx.Gfx], clk: 
     }
     require(changed > 200u64,
         "an alpha-only shard burst in front of the camera left the frame unchanged")
+}
+
+fn voice_law_client(network: Net, clk: Clock, tasks: Tasks, peer: Addr, key: Bytes, nonce: u64,
+    name: String) -> Result[(DesktopSession, SessionPicture), String] waits {
+    let ticket = fleet_control.grant_join_ticket(clone(key), MATCH_ID, 11u64, name,
+        host.wall_ms(clk), fleet_control.DIRECTORY_TICKET_TTL_MS)
+    let session = start_desktop_session(network, clk, tasks, SessionConnect(endpoint: peer,
+        grant: take ticket, nonce: nonce, team: game_rules.TEAM_A_U8,
+        class_id: game_rules.CLASS_ASSAULT, choose_deploy: false))
+    let deadline = host.mono_ns(clk) + HANDSHAKE_TIMEOUT_NS
+    let Ok(take initial) = channel.receive_until(session.pictures, At(clk, deadline)) else {
+        return Error("headless voice client could not join over UDP")
+    }
+    let mut picture = take initial
+    while picture.vm.local_squad == game_rules.UNASSIGNED_SQUAD {
+        picture = next_pacing_picture(session, clk, deadline)?
+    }
+    Ok((take session, take picture))
+}
+
+// 450 Hz is nine cycles per 20 ms, so the two gain settings see the same signal at every frame.
+fn voice_law_tone(mut pcm: Bytes, mut sample: u64, amplitude: f32) -> u64 {
+    for i in 0u64 .. 240u64 {
+        let t: f32 = float.from_int(sample % 320u64)
+        let (tone, _) = std.float.sin_cos_f32(t * (math3d.TAU * 3.0f32 / 320.0f32))
+        client_audio.write_f32_le(mut pcm, i, tone * amplitude)
+        sample += 1u64
+    }
+    240u64
+}
+
+fn voice_law_phase(mut sender: AudioBridge, mut receiver: AudioBridge, a: DesktopSession,
+    b: DesktopSession, speaker: u16, mut listener: SessionPicture, map: conquest_map.GeneratedMap,
+    clock: Clock, input: InputState, amplitude: f32) -> Result[(bool, f64, u64), String] waits {
+    let mut sample = 0u64
+    let mut pending = client_core.new_voip_hook_state(listener.client_id)
+    let mut got_packet = false
+    let mut max_rms = 0.0f64
+    let mut heard_after = 0u64
+    let mut first_send = 0u64
+    let camera = client_render.CameraParams(pos_m: math3d.vec3.new(12.0f32, 4.0f32, 20.0f32),
+        yaw_rad: 0.0f32, pitch_rad: 0.0f32, fov_y_deg: 70.0f32, aspect: 16.0f32 / 9.0f32,
+        z_near: 0.1f32, z_far: 256.0f32, cull_widen_rad: 0.20f32)
+    client_audio.reset_voice_capture(mut sender.capture)
+    let started = host.mono_ns(clock)
+    let _ = channel.try_send(b.demand, true)
+    for step in 0u64 .. 80u64 {
+        // Drive capture at the audio clock, while continuing to drain and render incoming audio.
+        host.sleep_until(clock, started + (step + 1u64) * 5000000u64)
+        let now = host.mono_ns(clock)
+        if step < 48u64 && queue_bridge_voice(mut sender.capture, mut sender.voip, a.requests,
+            input.settings.mic, input_ptt(input), true, scoped fn(mut pcm: Bytes) -> Result[u64,
+            miniaudio.Error] {
+            Ok(voice_law_tone(mut pcm, mut sample, amplitude))
+        })? && first_send == 0u64 {
+            first_send = now
+        }
+        if let Ok(take incoming) = channel.try_receive(b.pictures) {
+            listener = take incoming
+            let _ = channel.try_send(b.demand, true)
+            while let Some(frame) = client_core.voip_pop_inbound(mut listener.voip) {
+                require(frame.squad && frame.speaker_id == speaker,
+                    "the receiver must hear its squad mate under the authenticated player ID")?
+                got_packet = true
+                let _ = client_core.voip_ingest_inbound(mut pending, frame, listener.input_tick)
+            }
+        }
+        let mut events = client_core.new_audio_event_ring()
+        tick_match_audio(mut receiver, map, listener.client_id, listener.own, listener.vm,
+            listener.iv, mut events, mut pending, camera, MatchMusic, default_mixer_volumes(), now,
+            600u64)?
+        let rms = client_audio.stereo_rms(receiver.radio, client_audio.AUDIO_BLOCK_FRAMES)
+        if float.gt(rms, 0.003f64) && heard_after == 0u64 && first_send != 0u64 {
+            heard_after = now - started
+        }
+        max_rms = std.float.max(max_rms, rms)
+    }
+    Ok((got_packet, max_rms, heard_after))
+}
+
+@test
+fn law_native_squad_voice_gates_and_preserves_mic_level(network: Net, clk: Clock, tasks: Tasks,
+    audio: Foreign[miniaudio.Audio], opus: Foreign[opus_dnn.Opus]) -> Result[(), String] waits {
+    let key = b"ramshoot-client-app-voice-law-tickets"
+    let config = server.MatchServerConfig(match_id: MATCH_ID, seed: MAP_SEED, zone: "solo",
+        tick_hz: 60u32, shards: 1u64, bind_addr: Addr(ip: net.LOCALHOST_V4, port: 0u16),
+        udp_buffer_bytes: server.DEFAULT_UDP_KERNEL_BUFFER_BYTES, cookie_k0: 123u64,
+        cookie_k1: 456u64, ticket_key: clone(key), enable_fow: true, max_slots_per_source: 254u16)
+    let (peer, take worker) = start_practice_server(network, clk, tasks, take config, 0u16)?
+    let (take a, take source) = voice_law_client(network, clk, tasks, peer, key, 2601u64,
+        "voice-a")?
+    let (take b, take joined) = voice_law_client(network, clk, tasks, peer, key, 2602u64,
+        "voice-b")?
+    let mut listener = take joined
+    require(source.client_id != listener.client_id && source.vm.local_team ==
+        listener.vm.local_team && source.vm.local_squad == listener.vm.local_squad,
+        "the two authenticated clients must share a squad")?
+    let mut sender = open_audio(audio, opus, true)?
+    let mut receiver = open_audio(audio, opus, true)?
+    tick_menu_audio_bridge(mut receiver, MatchMusic, default_mixer_volumes(), host.mono_ns(clk))?
+    start_primed_bridge(mut receiver)?
+    let map = conquest_map.generate_riverfront_map(listener.map_seed)
+    let mut input = new_input()
+    input_key(mut input, 47u32, true)
+    require(input_ptt(input), "V must hold push to talk by default")?
+    reset_game_buttons(mut input)
+    let (got_release, released, _) = voice_law_phase(mut sender, mut receiver, a, b,
+        source.client_id, mut listener, map, clk, input, 0.25f32)?
+    require(!got_release && float.eq(released, 0.0f64), "released PTT must send no voice")?
+    input.settings.mic.mode = OpenMic
+    let (got_quiet, quiet, _) = voice_law_phase(mut sender, mut receiver, a, b, source.client_id,
+        mut listener, map, clk, input, 0.01f32)?
+    require(!got_quiet && float.eq(quiet, 0.0f64), "open mic must send no voice below threshold")?
+    input.settings.mic.level = 25u8
+    let (got_low, low, low_ns) = voice_law_phase(mut sender, mut receiver, a, b, source.client_id,
+        mut listener, map, clk, input, 0.25f32)?
+    require(got_low && low_ns > 0u64 && low_ns <= 160000000u64,
+        "open mic must reach the squad voice bus within 160 ms of capture")?
+    input.settings.mic.level = 100u8
+    let (got_full, full, full_ns) = voice_law_phase(mut sender, mut receiver, a, b,
+        source.client_id, mut listener, map, clk, input, 0.25f32)?
+    require(got_full && full_ns > 0u64 && full_ns <= 160000000u64 && float.gt(full, 0.04f64) &&
+        float.gt(full, low * 2.5f64) && float.lt(full, low * 5.5f64),
+        "increasing just mic gain must scale the received Opus signal")?
+    input.settings.mic.mode = PushToTalk
+    // Rebind away from V, then exercise the newly bound physical key.
+    let slot: u8 = int.narrow(2u64 * ACT_PTT)
+    require(edit_desktop_settings(mut input.settings, Bind(slot, 33u16)), "rebind PTT")?
+    input_key(mut input, 47u32, true)
+    require(!input_ptt(input), "V must release its action after rebinding PTT")?
+    input_key(mut input, 33u32, true)
+    let (got_rebound, _, rebound_ns) = voice_law_phase(mut sender, mut receiver, a, b,
+        source.client_id, mut listener, map, clk, input, 0.25f32)?
+    require(got_rebound && rebound_ns > 0u64 && rebound_ns <= 160000000u64,
+        "rebound PTT must reach the squad voice bus within 160 ms of capture")?
+    close_audio_bridge(take receiver)
+    close_audio_bridge(take sender)
+    close_desktop_session(take b)
+    close_desktop_session(take a)
+    let _ = std.task.cancel_join(take worker)
+    Ok(())
 }

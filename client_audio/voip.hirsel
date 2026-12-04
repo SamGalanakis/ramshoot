@@ -117,6 +117,10 @@ pub fn destroy_voip_pipeline(take vp: VoipPipeline) {
     let _ = take ds
 }
 
+pub fn voip_clear_speaker_positions(mut vp: VoipPipeline) noalloc {
+    vp.speaker_positions = [None; 254]
+}
+
 /// Registers or updates a remote speaker's world position (in meters) for proximity 3D audio.
 pub fn voip_set_speaker_position(mut vp: VoipPipeline, speaker_id: u16, pos_m: math3d.Vec3) {
     let id: u64 = int.widen(speaker_id)
@@ -151,7 +155,7 @@ fn resolve_speaker_slot(mut vp: VoipPipeline, speaker_id: u16) -> u64 {
     chosen
 }
 
-/// Encodes one 20 ms (960-sample) mono f32 PCM frame at 12 kb/s into a `client_core.VoipFrame`.
+/// Encodes one 20 ms (960-sample) mono f32 PCM frame into a `client_core.VoipFrame`.
 pub fn voip_encode_frame(
     mut vp: VoipPipeline,
     speaker_id: u16,
@@ -180,36 +184,83 @@ pub fn voip_encode_frame(
     ))
 }
 
-/// Captures one 20 ms mono f32 PCM frame, encodes it with Opus 1.5.2 @ 12 kb/s, and pushes it
-/// into `client_core.VoipHookState`'s outbound queue while PTT is held.
-pub fn voip_capture_and_queue(
-    mut vp: VoipPipeline,
-    mut hook: client_core.VoipHookState,
-    mono_f32_pcm: Bytes,
-    squad: bool,
-) -> Result[u64, opus_dnn.Error] {
-    let written = opus_dnn.encode_f32(mut vp.encoder, mono_f32_pcm, mut vp.enc_scratch)?
-    let mut payload: Inline[u8, 160] = [0u8; 160]
-    let copy_len = if written > client_core.VOIP_FRAME_MAX_BYTES {
-        client_core.VOIP_FRAME_MAX_BYTES
-    } else {
-        written
-    }
-    for i in 0u64 .. copy_len {
-        payload[i] = vp.enc_scratch[i]
-    }
-    let queued = client_core.voip_push_outbound(mut hook, payload, int.truncate(copy_len), squad)
-    if queued {
-        vp.frames_encoded += 1u64
-        vp.total_encoded_bytes += written
-        Ok(copy_len)
-    } else {
-        Ok(0u64)
-    }
+pub type MicMode: key + cross = PushToTalk | OpenMic
+
+pub type MicSettings: cross {
+    mode: MicMode,
+    level: u8,
+    threshold: u8,
 }
 
-/// Drains all inbound frames from `client_core.VoipHookState`, decodes each talker through its
-/// dedicated Opus 1.5.2 decoder slot (up to 6 simultaneous talkers), and mixes:
+/// Two 20 ms frames bound capture backlog after a delayed presenter frame.
+pub const MIC_RING_FRAMES: u64 = 1920u64
+
+pub type VoiceCapture {
+    input: Bytes,
+    pcm: Bytes,
+    filled: u64,
+    power: f32,
+    armed: bool,
+}
+
+pub fn new_voice_capture() -> VoiceCapture {
+    VoiceCapture(input: alloc_zero_bytes(MIC_RING_FRAMES * 4u64),
+        pcm: alloc_zero_bytes(VOIP_FRAME_SAMPLES * 4u64), filled: 0u64, power: 0.0f32, armed: false)
+}
+
+pub fn reset_voice_capture(mut capture: VoiceCapture) noalloc {
+    capture.filled = 0u64
+    capture.power = 0.0f32
+    capture.armed = false
+}
+
+pub type MicError = MicDevice(miniaudio.Error) | MicCodec(opus_dnn.Error)
+
+/// Reads bounded 48 kHz mono capture, applies mic level and gates complete Opus frames.
+pub fn pump_voice_capture(mut capture: VoiceCapture, mut vp: VoipPipeline, settings: MicSettings,
+    ptt: bool, squad: bool, read: scoped fn(mut Bytes) -> Result[u64, miniaudio.Error],
+    send: scoped fn(client_core.VoipFrame) -> bool) -> Result[bool, MicError] {
+    let count = match read(mut capture.input) {
+        Ok(n) => n,
+        Error(e) => return Error(MicDevice(e)),
+    }
+    let open = settings.mode == OpenMic
+    if settings.level == 0u8 || (!open && !ptt) {
+        reset_voice_capture(mut capture)
+        return Ok(false)
+    }
+    if !capture.armed {
+        // Drop input already in the device ring when a talk burst begins.
+        capture.armed = true
+        return Ok(false)
+    }
+    let level = (float.from_int(settings.level) : f32) * 0.01f32
+    let threshold = (float.from_int(settings.threshold) : f32) * 0.01f32
+    let threshold_power = threshold * threshold * (float.from_int(VOIP_FRAME_SAMPLES) : f32)
+    let mut sent = false
+    for i in 0u64 .. count {
+        let sample = std.float.clamp_f32(read_f32_le(capture.input, i) * level, -1.0f32, 1.0f32)
+        write_f32_le(mut capture.pcm, capture.filled, sample)
+        capture.filled += 1u64
+        capture.power += sample * sample
+        if capture.filled == VOIP_FRAME_SAMPLES {
+            let passes = !open || float.gt(capture.power, threshold_power)
+            capture.filled = 0u64
+            capture.power = 0.0f32
+            if passes {
+                let frame = match voip_encode_frame(mut vp, game_rules.INVALID_PLAYER_ID, 0u16,
+                    squad, capture.pcm) {
+                    Ok(value) => value,
+                    Error(e) => return Error(MicCodec(e)),
+                }
+                sent = send(frame) || sent
+            }
+        }
+    }
+    Ok(sent)
+}
+
+/// Mixes at most one 20 ms frame per speaker into this playback block:
 /// - **Proximity talkers** into `spatial_accum` (3D HRTF + exact L0/AND-mip occlusion; receives A8 reverb).
 /// - **Squad talkers** into `radio_accum` (clear 2D radio mix; no occlusion, no room reverb).
 pub fn voip_drain_and_mix(
@@ -222,7 +273,9 @@ pub fn voip_drain_and_mix(
     mut radio_accum: Bytes,
 ) -> Result[u64, String] {
     let mut mixed: u64 = 0u64
-    loop {
+    let mut mixed_speakers: Inline[bool, 254] = [false; 254]
+    let pending = hook.in_count
+    for _ in 0u64 .. pending {
         let Some(frame) = client_core.voip_pop_inbound(mut hook) else {
             break
         }
@@ -232,6 +285,12 @@ pub fn voip_drain_and_mix(
             client_core.VOIP_FRAME_MAX_BYTES {
             continue
         }
+        if mixed_speakers[speaker] {
+            // Reserve later packets from this speaker for subsequent playback blocks.
+            hook.inbound[(hook.in_head + hook.in_count) & 7u64] = frame
+            hook.in_count += 1u64
+            continue
+        }
         list.clear(mut vp.pkt_scratch)
         for i in 0u64 .. pkt_len {
             let _ = list.push_within(mut vp.pkt_scratch, frame.payload[i])
@@ -239,11 +298,12 @@ pub fn voip_drain_and_mix(
         let slot = resolve_speaker_slot(mut vp, frame.speaker_id)
         let Ok(decoded_samples) = opus_dnn.decode_view_f32(mut vp.decoders[slot],
             Some(view vp.pkt_scratch), mut vp.dec_pcm_scratch) else {
-            return Error("opus_dnn.decode_view_f32 failed on inbound VoIP frame")
+            continue
         }
         if decoded_samples != VOIP_FRAME_SAMPLES {
-            return Error("unexpected decoded Opus frame sample count")
+            continue
         }
+        mixed_speakers[speaker] = true
         let voice_id = VOIP_VOICE_BASE + slot
         if vp.spatial_speaker_ids[slot] != frame.speaker_id {
             if let Error(_) = miniaudio.reset_voice(mut eng.mixer, voice_id) {
@@ -336,92 +396,4 @@ pub fn voip_recover_dred_burst_f32(
         vp.dred_frames_recovered += 1u64
     }
     Ok((span.available, recovered))
-}
-
-pub type MicLoopback {
-    dev: miniaudio.Device,
-    encoder: opus_dnn.Encoder,
-    decoder: opus_dnn.Decoder,
-    capture: Bytes,
-    pending: Bytes,
-    pending_frames: u64,
-    packet: Bytes,
-    decoded: Bytes,
-}
-
-pub type MicLoopbackError = MicDevice(miniaudio.Error) | MicCodec(opus_dnn.Error)
-
-/// Opens a mono capture device for the lobby's mic test and runs it through the radio codec.
-pub fn open_mic_loopback(audio: Foreign[miniaudio.Audio], opus: Foreign[opus_dnn.Opus],
-    null_backend: bool) -> Result[MicLoopback, MicLoopbackError] waits {
-    let mut device = match miniaudio.open_device(audio, Duplex, 1u64, AUDIO_RING_FRAMES,
-        null_backend) {
-        Ok(take dev) => take dev,
-        Error(e) => return Error(MicDevice(e)),
-    }
-    let mut enc = match opus_dnn.encoder(opus, Mono) {
-        Ok(take value) => take value,
-        Error(e) => return Error(MicCodec(e)),
-    }
-    if let Error(e) = opus_dnn.set_bitrate(mut enc, VOIP_TARGET_BITRATE_BPS) {
-        return Error(MicCodec(e))
-    }
-    let dec = match opus_dnn.decoder(opus, Mono) {
-        Ok(take value) => take value,
-        Error(e) => return Error(MicCodec(e)),
-    }
-    let capture = alloc_zero_bytes(AUDIO_BLOCK_FRAMES * 4u64)
-    let packet = alloc_zero_bytes(1275u64)
-    if let Error(e) = miniaudio.start_device(mut device) {
-        return Error(MicDevice(e))
-    }
-    Ok(MicLoopback(dev: take device, encoder: take enc, decoder: take dec, capture: take capture,
-        pending: alloc_zero_bytes(AUDIO_BLOCK_FRAMES * 8u64), pending_frames: 0u64,
-        packet: take packet, decoded: alloc_zero_bytes(AUDIO_BLOCK_FRAMES * 4u64)))
-}
-
-pub fn close_mic_loopback(take loopback: MicLoopback) waits {
-    let MicLoopback(dev: take dev, ..) = take loopback
-    miniaudio.close_device(take dev)
-}
-
-pub fn mix_mic_loopback(mut loopback: MicLoopback, mut radio: Bytes) -> Result[u64,
-    MicLoopbackError] {
-    if list.len(radio) != STEREO_BLOCK_BYTES {
-        return Error(MicDevice(BadArg))
-    }
-    if loopback.pending_frames < AUDIO_BLOCK_FRAMES {
-        let frames = match miniaudio.pull_capture(mut loopback.dev, mut loopback.capture) {
-            Ok(count) => count,
-            Error(e) => return Error(MicDevice(e)),
-        }
-        let incoming = frames * 4u64
-        let offset = loopback.pending_frames * 4u64
-        for i in 0u64 .. incoming {
-            loopback.pending[offset + i] = loopback.capture[i]
-        }
-        loopback.pending_frames += frames
-        if loopback.pending_frames < AUDIO_BLOCK_FRAMES {
-            return Ok(0u64)
-        }
-    }
-    let frame_bytes = AUDIO_BLOCK_FRAMES * 4u64
-    let packet = match opus_dnn.encode_f32(mut loopback.encoder,
-        list.slice(loopback.pending, 0u64, frame_bytes), mut loopback.packet) {
-        Ok(n) => n,
-        Error(e) => return Error(MicCodec(e)),
-    }
-    let decoded = match opus_dnn.decode_view_f32(mut loopback.decoder,
-        Some(list.slice(loopback.packet, 0u64, packet)), mut loopback.decoded) {
-        Ok(n) => n,
-        Error(e) => return Error(MicCodec(e)),
-    }
-    loopback.pending_frames -= AUDIO_BLOCK_FRAMES
-    for i in 0u64 .. (loopback.pending_frames * 4u64) {
-        loopback.pending[i] = loopback.pending[frame_bytes + i]
-    }
-    for i in 0u64 .. decoded {
-        add_panned(mut radio, i, float.widen(read_f32_le(loopback.decoded, i)), 0.0)
-    }
-    Ok(decoded)
 }

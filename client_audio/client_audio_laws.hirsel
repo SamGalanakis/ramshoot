@@ -178,23 +178,6 @@ fn law_6_talker_opus_voip_and_miniaudio_null_pump(
     }
     require(float.gt(reverb_env.reverb_wet_gain, 0.35f32),
         "listener inside SWISS WORKS hall must activate A8 reverb")?
-    // Verify local PTT outbound capture path through `client_core.VoipHookState`.
-    client_core.voip_set_ptt(mut hook, true)
-    let local_pcm = synth_voice_tone_f32(310.0, 0.45, VOIP_FRAME_SAMPLES)
-    let Ok(out_bytes) = voip_capture_and_queue(mut vp, mut hook, local_pcm, true) else {
-        destroy_voip_pipeline(take vp)
-        destroy_audio_engine(take eng)
-        return Error("voip_capture_and_queue failed")
-    }
-    require(out_bytes > 0u64 && out_bytes <= client_core.VOIP_FRAME_MAX_BYTES,
-        "12 kb/s Opus frame must fit inside 160-byte VoipFrame payload")?
-    let Some(popped_out) = client_core.voip_pop_outbound(mut hook) else {
-        destroy_voip_pipeline(take vp)
-        destroy_audio_engine(take eng)
-        return Error("expected queued outbound VoipFrame while PTT held")
-    }
-    require(popped_out.squad && popped_out.speaker_id == 100u16,
-        "outbound VoipFrame metadata mismatch")?
     // Trigger procedural spatial SFX cues (rifle crack, explosion, 2D hit-marker).
     let Ok(_) = engine_trigger_sfx(mut eng, g.world, g.mats, SfxRifleCrack,
         math3d.vec3.new(52.0f32, 5.5f32, 22.0f32), 0.5f32) else {
@@ -247,6 +230,14 @@ fn law_6_talker_opus_voip_and_miniaudio_null_pump(
             require(vframe.len > 0u16, "encoded Opus frame must be non-empty")?
             let ingested = client_core.voip_ingest_inbound(mut hook, vframe, block + 1u32)
             require(ingested, "voip_ingest_inbound must accept all 6 simultaneous talkers")?
+        }
+        if block == 3u32 {
+            let pcm = synth_voice_tone_f32(freqs[0u64], 0.45, VOIP_FRAME_SAMPLES)
+            let Ok(later) = voip_encode_frame(mut vp, speaker_ids[0u64], 4u16, true, pcm) else {
+                return Error("could not encode the next packet from the same talker")
+            }
+            require(client_core.voip_ingest_inbound(mut hook, later, block + 1u32),
+                "the receiver must accept a burst of two packets from one talker")?
         }
         // Verify all 6 talker slots are simultaneously active in `client_core.VoipHookState`.
         let mut active_talkers: u64 = 0u64
@@ -315,6 +306,18 @@ fn law_6_talker_opus_voip_and_miniaudio_null_pump(
     let decoded_total = vp.frames_decoded
     let squad_total = vp.squad_frames_mixed
     let prox_total = vp.proximity_frames_mixed
+    clear_pcm_bytes(mut spatial_accum)
+    clear_pcm_bytes(mut radio_accum)
+    let next = bound bytes 0 {
+        voip_drain_and_mix(mut vp, mut hook, mut eng, g.world, g.mats, mut spatial_accum,
+            mut radio_accum)
+    }
+    let Ok(Ok(1u64)) = next else {
+        return Error("a burst must keep the second packet for the next playback block")
+    }
+    require(float.gt(stereo_rms(radio_accum, AUDIO_BLOCK_FRAMES), 0.01f64) && float.eq(
+        stereo_rms(spatial_accum, AUDIO_BLOCK_FRAMES), 0.0f64),
+        "the second squad packet must be audible on the voice bus in its own block")?
     destroy_voip_pipeline(take vp)
     destroy_audio_engine(take eng)
     require(total_pushed == AUDIO_BLOCK_FRAMES * 4u64, "expected 3840 frames pushed")?
@@ -1040,30 +1043,57 @@ fn law_round_score_results_once_per_round() -> Result[(), String] {
 }
 
 @test
-fn law_duplex_mic_loopback_forms_twenty_ms_packets(audio: Foreign[miniaudio.Audio], opus: Foreign[
+fn law_native_capture_forms_twenty_ms_packets(audio: Foreign[miniaudio.Audio], opus: Foreign[
     opus_dnn.Opus], clock: Clock) -> Result[(), String] waits {
-    let Ok(take opened) = open_mic_loopback(audio, opus, true) else {
-        return Error("open null duplex microphone")
+    let Ok(take opened) = miniaudio.open_device(audio, Capture, 1u64, MIC_RING_FRAMES, true) else {
+        return Error("open null capture device")
     }
-    let mut mic = take opened
-    let mut radio = alloc_zero_bytes(STEREO_BLOCK_BYTES)
-    let mut frames = 0u64
-    for _ in 0u64 .. 12u64 {
+    let mut device = take opened
+    let Ok(()) = miniaudio.start_device(mut device) else {
+        return Error("start null capture device")
+    }
+    let Ok(take pipeline) = create_voip_pipeline(opus) else {
+        return Error("open Opus voice pipeline")
+    }
+    let mut vp = take pipeline
+    let mut capture = new_voice_capture()
+    let mut received = client_core.empty_voip_frame()
+    let settings = MicSettings(mode: PushToTalk, level: 100u8, threshold: 4u8)
+    for _ in 0u64 .. 20u64 {
         host.sleep_until(clock, host.mono_ns(clock) + 6000000u64)
         let result = bound bytes 0 {
-            mix_mic_loopback(mut mic, mut radio)
+            pump_voice_capture(mut capture, mut vp, settings, true, true, scoped fn(
+                mut pcm: Bytes) -> Result[u64, miniaudio.Error] {
+                miniaudio.pull_capture(mut device, mut pcm)
+            }, scoped fn(frame: client_core.VoipFrame) -> bool {
+                received = frame
+                true
+            })
         }
-        let Ok(Ok(count)) = result else {
-            return Error("capture and zero-copy microphone loopback must allocate zero bytes")
+        let Ok(Ok(sent)) = result else {
+            return Error("native mono capture and Opus must run within the zero-byte bound")
         }
-        require(count == 0u64 || count == AUDIO_BLOCK_FRAMES,
-            "mic loopback must buffer partial capture periods")?
-        frames += count
-        if frames >= AUDIO_BLOCK_FRAMES {
+        if sent {
             break
         }
     }
-    close_mic_loopback(take mic)
-    require(frames == AUDIO_BLOCK_FRAMES && float.lt(stereo_rms(radio, AUDIO_BLOCK_FRAMES), 0.0001),
-        "null duplex capture must supply one silent 20 ms packet without artificial noise")
+    miniaudio.close_device(take device)
+    let mut packet: Bytes = list.with_capacity(client_core.VOIP_FRAME_MAX_BYTES)
+    for i in 0u64 .. int.widen(received.len) {
+        list.push(mut packet, received.payload[i])
+    }
+    let Ok(take codec) = opus_dnn.decoder(opus, Mono) else {
+        return Error("open independent Opus decoder")
+    }
+    let mut decoder = take codec
+    let mut pcm = alloc_zero_bytes(VOIP_FRAME_SAMPLES * 4u64)
+    let Ok(samples) = opus_dnn.decode_view_f32(mut decoder, Some(view packet), mut pcm) else {
+        return Error("native capture did not emit a decodable Opus packet")
+    }
+    require(samples == 960u64, "native capture must combine partial periods into a 20 ms packet")?
+    for i in 0u64 .. samples {
+        require(float.lt(float.abs(read_f32_le(pcm, i)), 0.0001f32),
+            "null capture must decode to silence")?
+    }
+    Ok(())
 }

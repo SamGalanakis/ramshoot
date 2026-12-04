@@ -10,6 +10,11 @@ pub type BridgeMusic: key + cross = LobbyMusic | DeployMusic | MatchMusic | Paus
 pub type AudioBridge {
     engine: client_audio.AudioEngine,
     voip: client_audio.VoipPipeline,
+    mic: Option[miniaudio.Device],
+    capture: client_audio.VoiceCapture,
+    mic_started: bool,
+    mic_failed: bool,
+    talking_until: u64,
     stereo: Bytes,
     radio: Bytes,
     output: Bytes,
@@ -33,8 +38,9 @@ pub fn default_mixer_volumes() -> MixerVolumes noalloc {
 
 pub fn new_audio_bridge(take engine: client_audio.AudioEngine,
     take voip: client_audio.VoipPipeline) -> AudioBridge {
-    AudioBridge(engine: take engine, voip: take voip,
-        stereo: client_audio.alloc_zero_bytes(client_audio.STEREO_BLOCK_BYTES),
+    AudioBridge(engine: take engine, voip: take voip, mic: None,
+        capture: client_audio.new_voice_capture(), mic_started: false, mic_failed: false,
+        talking_until: 0u64, stereo: client_audio.alloc_zero_bytes(client_audio.STEREO_BLOCK_BYTES),
         radio: client_audio.alloc_zero_bytes(client_audio.STEREO_BLOCK_BYTES),
         output: client_audio.alloc_zero_bytes(client_audio.STEREO_BLOCK_BYTES),
         vehicles: list.with_capacity(8u64),
@@ -75,9 +81,100 @@ fn start_primed_bridge(mut bridge: AudioBridge) -> Result[(), String] waits {
 }
 
 pub fn close_audio_bridge(take bridge: AudioBridge) waits {
-    let AudioBridge(engine: take engine, voip: take voip, ..) = take bridge
+    let AudioBridge(engine: take engine, voip: take voip, mic: take mic, ..) = take bridge
+    if let Some(take device) = take mic {
+        miniaudio.close_device(take device)
+    }
     client_audio.destroy_voip_pipeline(take voip)
     client_audio.destroy_audio_engine(take engine)
+}
+
+const MIC_FAILURE_NOTICE: String = "MIC UNAVAILABLE (CAPTURE ERROR)"
+
+fn open_bridge_mic(mut bridge: AudioBridge, audio: Foreign[miniaudio.Audio],
+    null_audio: bool) waits {
+    match miniaudio.open_device(audio, Capture, 1u64, client_audio.MIC_RING_FRAMES, null_audio) {
+        Ok(take device) => {
+            bridge.mic = Some(take device)
+        },
+        Error(_) => {
+            bridge.mic_failed = true
+        },
+    }
+}
+
+fn set_bridge_mic_active(mut bridge: AudioBridge, active: bool) waits {
+    if active == bridge.mic_started {
+        return
+    }
+    if let Some(mut device) = bridge.mic {
+        let result = if active {
+            miniaudio.start_device(mut device)
+        } else {
+            miniaudio.stop_device(mut device)
+        }
+        if let Error(_) = result {
+            bridge.mic_failed = true
+        } else {
+            bridge.mic_started = active
+        }
+    }
+    if bridge.mic_failed {
+        bridge.mic = None
+        bridge.mic_started = false
+    }
+    client_audio.reset_voice_capture(mut bridge.capture)
+    bridge.talking_until = 0u64
+}
+
+fn queue_bridge_voice(mut capture: client_audio.VoiceCapture, mut voip: client_audio.VoipPipeline,
+    requests: Sender[SessionRequest], settings: client_audio.MicSettings, ptt: bool, squad: bool,
+    read: scoped fn(mut Bytes) -> Result[u64, miniaudio.Error]) -> Result[bool, String] {
+    let work = bound bytes 0 {
+        client_audio.pump_voice_capture(mut capture, mut voip, settings, ptt, squad, read,
+            scoped fn(frame: client_core.VoipFrame) -> bool {
+            match channel.try_send(requests, Voice(frame)) {
+                Ok(()) => true,
+                Error(_) => false,
+            }
+        })
+    }
+    match work {
+        Ok(Ok(sent)) => Ok(sent),
+        Ok(Error(_)) => Error(MIC_FAILURE_NOTICE),
+        Error(_) => Error("Microphone capture exceeded its zero-byte budget"),
+    }
+}
+
+fn tick_bridge_voice(mut bridge: AudioBridge, requests: Sender[SessionRequest], input: InputState,
+    active: bool, squad: bool, now: u64) waits {
+    let settings = input.settings.mic
+    set_bridge_mic_active(mut bridge, active && settings.level != 0u8 && !bridge.mic_failed)
+    if !bridge.mic_started {
+        return
+    }
+    let ptt = input_ptt(input)
+    if let Some(mut device) = bridge.mic {
+        match queue_bridge_voice(mut bridge.capture, mut bridge.voip, requests, settings, ptt,
+            squad, scoped fn(mut pcm: Bytes) -> Result[u64, miniaudio.Error] {
+            miniaudio.pull_capture(mut device, mut pcm)
+        }) {
+            Ok(true) => {
+                bridge.talking_until = now + 120000000u64
+            },
+            Ok(false) => {
+                if settings.mode == PushToTalk && !ptt {
+                    bridge.talking_until = 0u64
+                }
+            },
+            Error(_) => {
+                bridge.mic_failed = true
+            },
+        }
+    }
+    if bridge.mic_failed {
+        set_bridge_mic_active(mut bridge, false)
+    }
 }
 
 fn bridge_percent(value: u8) -> f32 noalloc {
@@ -407,6 +504,7 @@ fn bridge_match_tick(mut bridge: AudioBridge, map: conquest_map.GeneratedMap, cl
         bridge.vehicles) {
         return Error("Could not update vehicle audio")
     }
+    client_audio.voip_clear_speaker_positions(mut bridge.voip)
     for i in 0u64 .. int.widen(iv.count) {
         let e = iv.entities[i]
         client_audio.voip_set_speaker_position(mut bridge.voip, e.entity_id,
