@@ -32,9 +32,12 @@ pub const TANK_HE_MUZZLE_SPEED_MPS: f32 = 300.0
 
 pub const TANK_HE_MAX_FLIGHT_TICKS: u32 = 240u32
 
-pub const TANK_HE_RELOAD_TICKS: u16 = 30u16
-
 pub const TANK_HE_DIRECT_DAMAGE: i32 = 450i32
+
+pub fn tank_he_reload_ticks(hz: u32) -> u32 noalloc {
+    // Round half a second up to the first whole match tick that may fire again.
+    hz / 2u32 + hz % 2u32
+}
 
 pub const VEHICLE_EXPLOSION_PLAYER_DISTANCE_M: f32 = 1.0
 
@@ -72,7 +75,7 @@ pub type VehicleSlot {
     seats: Inline[u16, 4],
     turret_yaw: f32,
     turret_pitch: f32,
-    cannon_cooldown: u16,
+    cannon_cooldown: u32,
     last_attacker: u16,
     destroyed_tick: u32,
 }
@@ -269,7 +272,7 @@ fn empty_slot() -> VehicleSlot noalloc {
         seats: [NO_OCCUPANT; 4],
         turret_yaw: 0.0,
         turret_pitch: 0.0,
-        cannon_cooldown: 0u16,
+        cannon_cooldown: 0u32,
         last_attacker: NO_OCCUPANT,
         destroyed_tick: 0u32,
     )
@@ -535,10 +538,10 @@ pub fn fire_tank_cannon(
         _ => false,
     }
     if !is_tank || bf.slots[slot].destroyed || bf.slots[slot].seats[1] != player || player ==
-        NO_OCCUPANT || bf.slots[slot].cannon_cooldown > 0u16 {
+        NO_OCCUPANT || bf.slots[slot].cannon_cooldown > 0u32 {
         return dud
     }
-    bf.slots[slot].cannon_cooldown = TANK_HE_RELOAD_TICKS
+    bf.slots[slot].cannon_cooldown = tank_he_reload_ticks(m.tick_hz)
     let (muzzle_m, dir) = tank_muzzle_m(bf, slot)
     let mut pos = muzzle_m
     let mut vel = physics.math.v3_scale(TANK_HE_MUZZLE_SPEED_MPS, dir)
@@ -590,7 +593,7 @@ pub fn fire_tank_cannon(
 // ---------------------------------------------------------------- damage & destruction
 // Applies `raw_damage` (pre-armor) to a vehicle. On the lethal hit the hull is wrecked, the
 // `game_rules` `EvVehicleDestroyed` event is recorded, and every occupant is ejected beside the
-// wreck and takes the destroying weapon's damage. Returns true if this hit destroyed it.
+// wreck and takes the destroying weapon's damage. Returns the actual hull HP lost.
 pub fn damage_vehicle(
     mut bf: Battlefield,
     mut m: game_rules.ConquestMatch,
@@ -598,22 +601,26 @@ pub fn damage_vehicle(
     attacker: u16,
     weapon_id: u8,
     raw_damage: i32,
-) -> bool {
+) -> i32 {
     if slot >= bf.slot_count || !bf.slots[slot].active || bf.slots[slot].destroyed || raw_damage <=
         0i32 {
-        return false
+        return 0i32
+    }
+    let aid: u64 = int.widen(attacker)
+    if aid < game_rules.MAX_PLAYERS && m.combatants.team[aid] == bf.slots[slot].team {
+        return 0i32
     }
     let raw_f: f32 = float.from_int(raw_damage)
     let absorbed = raw_f * (1.0 - bf.slots[slot].armor)
     let dmg_r: Result[i32, FloatError] = float.to_int(float.round(absorbed))
-    let dmg = match dmg_r {
-        Ok(v) => v,
-        Error(_) => 0i32,
+    let Ok(after_armor) = dmg_r else {
+        return 0i32
     }
+    let dmg = order.min(after_armor, bf.slots[slot].hp)
     bf.slots[slot].hp = bf.slots[slot].hp - dmg
     bf.slots[slot].last_attacker = attacker
     if bf.slots[slot].hp > 0i32 {
-        return false
+        return dmg
     }
     bf.slots[slot].hp = 0i32
     bf.slots[slot].destroyed = true
@@ -638,18 +645,17 @@ pub fn damage_vehicle(
         }
         k += 1u64
     }
-    true
+    dmg
 }
 
 // ---------------------------------------------------------------- tick
-// One fixed 60 Hz tick: vehicle controllers + Box3D Soft Step against the map voxels (including
-// live rubble cubes), turret reload, rubble ring aging. Allocation-free.
-pub fn step_battlefield(mut bf: Battlefield, grid: voxel.World) {
-    physics.step_world_with_voxels(mut bf.world, grid, bf.char_inputs, bf.veh_inputs, TICK_DT)
+// One match tick: vehicle controllers and Box3D Soft Step against the map, then turret reload.
+pub fn step_battlefield(mut bf: Battlefield, grid: voxel.World, dt: f32) {
+    physics.step_world_with_voxels(mut bf.world, grid, bf.char_inputs, bf.veh_inputs, dt)
     let mut si: u32 = 0u32
     while si < bf.slot_count {
-        if bf.slots[si].cannon_cooldown > 0u16 {
-            bf.slots[si].cannon_cooldown -= 1u16
+        if bf.slots[si].cannon_cooldown > 0u32 {
+            bf.slots[si].cannon_cooldown -= 1u32
         }
         si += 1u32
     }

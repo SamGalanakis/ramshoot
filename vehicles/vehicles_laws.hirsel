@@ -73,6 +73,14 @@ fn xz_dist(a: math3d.Vec3, b: math3d.Vec3) -> f32 {
 // reaches every waypoint in time), never rolling over, and never falling through the deck.
 @test
 fn law_jeep_drives_from_pad_across_rivet_field_bridge() -> Result[(), String] {
+    for hz in [60u32, 120u32] {
+        drive_rivet_field_bridge(hz)?
+    }
+    Ok(())
+}
+
+fn drive_rivet_field_bridge(hz: u32) -> Result[(), String] {
+    let dt = 1.0f32 / float.from_int(hz)
     let mut g = conquest_map.generate_riverfront_map(0x14002c001u64)
     let mut bf = new_battlefield()
     let pad = g.layout.vehicle_pads[0]
@@ -85,8 +93,8 @@ fn law_jeep_drives_from_pad_across_rivet_field_bridge() -> Result[(), String] {
     require(!set_drive_input(mut bf, jeep, 2u16, drive(1.0, 0.0, 0.0)),
         "only the driver may drive")?
     // Settle on the suspension.
-    for _ in 0u32 .. 60u32 {
-        step_battlefield(mut bf, g.world)
+    for _ in 0u32 .. hz {
+        step_battlefield(mut bf, g.world, dt)
     }
     let settled = vehicle_position_m(bf, jeep)
     require(float.gt(settled.y, 4.3) && float.lt(settled.y, 6.0),
@@ -105,7 +113,7 @@ fn law_jeep_drives_from_pad_across_rivet_field_bridge() -> Result[(), String] {
     let mut wp: u64 = 0u64
     let mut max_deck_y: f32 = 0.0
     let mut t: u32 = 0u32
-    while wp < 7u64 && t < 3600u32 {
+    while wp < 7u64 && t < 60u32 * hz {
         let p = vehicle_position_m(bf, jeep)
         if float.lt(xz_dist(p, route[wp]), 4.0) {
             wp += 1u64
@@ -125,7 +133,7 @@ fn law_jeep_drives_from_pad_across_rivet_field_bridge() -> Result[(), String] {
             1.0
         }
         let _ = set_drive_input(mut bf, jeep, driver, drive(throttle, steer, 0.0))
-        step_battlefield(mut bf, g.world)
+        step_battlefield(mut bf, g.world, dt)
         let q = vehicle_position_m(bf, jeep)
         let up = vehicle_up(bf, jeep)
         require(float.gt(up.y, 0.5), fail_at("jeep must not roll over", q, bf.tick))?
@@ -177,7 +185,7 @@ fn law_tank_he_breach_collapses_skybridge_into_settled_cube_rubble() -> Result[(
     require(enter_seat(mut bf, tank, 4u16, 2u64) == Seated, "tank coax/top MG seat")?
     require(enter_seat(mut bf, tank, 6u16, 3u64) == InvalidSeat, "tank has exactly 3 seats")?
     for _ in 0u32 .. 60u32 {
-        step_battlefield(mut bf, g.world)
+        step_battlefield(mut bf, g.world, TICK_DT)
     }
     require(voxel.world_is_solid(g.world, 128i32, 16i32, 38i32),
         "skybridge span must be intact before the breach")?
@@ -195,7 +203,7 @@ fn law_tank_he_breach_collapses_skybridge_into_settled_cube_rubble() -> Result[(
     require(!fire_tank_cannon(mut bf, cb, mut m, tank, gunner, mut g.world, mut d, mats,
         first_tick).detonated, "cannon must be reloading")?
     for _ in 0u32 .. 40u32 {
-        step_battlefield(mut bf, g.world)
+        step_battlefield(mut bf, g.world, TICK_DT)
     }
     require(aim_turret_at(mut bf, tank, gunner, voxel_center_m(142i32, 16i32, 36i32)),
         "gunner must re-aim the turret")?
@@ -225,7 +233,7 @@ fn law_tank_he_breach_collapses_skybridge_into_settled_cube_rubble() -> Result[(
     // Step until every live cube is at rest (bounded: 15 s of simulated time).
     let mut settle_ticks: u32 = 0u32
     while settle_ticks < 900u32 && !rubble_at_rest(bf) {
-        step_battlefield(mut bf, g.world)
+        step_battlefield(mut bf, g.world, TICK_DT)
         settle_ticks += 1u32
     }
     let mut checked: u32 = 0u32
@@ -284,7 +292,7 @@ fn law_heli_lift_off_climb_bank_seat_switch_and_destruction() -> Result[(), Stri
     require(enter_seat(mut bf, heli, rider, 3u64) == Seated, "passenger seat")?
     require(enter_seat(mut bf, heli, rider, 1u64) == AlreadySeated, "one seat per player")?
     for _ in 0u32 .. 30u32 {
-        step_battlefield(mut bf, g.world)
+        step_battlefield(mut bf, g.world, TICK_DT)
     }
     let ground = vehicle_position_m(bf, heli)
     // Lift off and climb on full collective.
@@ -292,7 +300,7 @@ fn law_heli_lift_off_climb_bank_seat_switch_and_destruction() -> Result[(), Stri
     climb.collective = 1.0
     for _ in 0u32 .. 180u32 {
         require(set_drive_input(mut bf, heli, pilot, climb), "pilot flies")?
-        step_battlefield(mut bf, g.world)
+        step_battlefield(mut bf, g.world, TICK_DT)
     }
     let high = vehicle_position_m(bf, heli)
     require(float.gt(high.y, ground.y + 8.0),
@@ -304,7 +312,7 @@ fn law_heli_lift_off_climb_bank_seat_switch_and_destruction() -> Result[(), Stri
     let mut min_up_y: f32 = 1.0
     for _ in 0u32 .. 60u32 {
         require(set_drive_input(mut bf, heli, pilot, bank), "pilot banks")?
-        step_battlefield(mut bf, g.world)
+        step_battlefield(mut bf, g.world, TICK_DT)
         min_up_y = float.min_f32(min_up_y, vehicle_up(bf, heli).y)
     }
     let banked = vehicle_position_m(bf, heli)
@@ -322,12 +330,12 @@ fn law_heli_lift_off_climb_bank_seat_switch_and_destruction() -> Result[(), Stri
     require(!set_drive_input(mut bf, heli, rider, climb), "door gunner cannot fly")?
     // Non-lethal hit, then lethal hit.
     let hp0 = m.combatants.hp[0]
-    require(!damage_vehicle(mut bf, mut m, heli, attacker, game_rules.WPN_RPG7, 300i32),
-        "a single 300 hit must not destroy the heli")?
-    require(bf.slots[heli].hp < bf.slots[heli].max_hp && bf.slots[heli].hp > 0i32,
-        "armor-reduced damage applied")?
-    require(damage_vehicle(mut bf, mut m, heli, attacker, game_rules.WPN_RPG7, 5000i32),
-        "lethal hit must destroy the heli")?
+    let damage = damage_vehicle(mut bf, mut m, heli, attacker, game_rules.WPN_RPG7, 300i32)
+    require(damage == bf.slots[heli].max_hp - bf.slots[heli].hp && bf.slots[heli].hp > 0i32 &&
+        !bf.slots[heli].destroyed, "armor-reduced damage applied")?
+    let remaining = bf.slots[heli].hp
+    require(damage_vehicle(mut bf, mut m, heli, attacker, game_rules.WPN_RPG7, 5000i32) ==
+        remaining, "lethal hit must report remaining hull HP")?
     require(bf.slots[heli].destroyed && bf.slots[heli].hp == 0i32, "heli wrecked")?
     // Occupant kill/downed events follow the VehicleDestroyed event in the ring.
     let mut found = false
@@ -349,7 +357,7 @@ fn law_heli_lift_off_climb_bank_seat_switch_and_destruction() -> Result[(), Stri
     require(float.gt(ex, ground.y), "pilot ejected at the wreck, not at the pad")?
     require(!set_drive_input(mut bf, heli, pilot, climb), "wreck cannot be flown")?
     require(enter_seat(mut bf, heli, pilot, 0u64) == VehicleWrecked, "wreck cannot be boarded")?
-    require(!damage_vehicle(mut bf, mut m, heli, attacker, game_rules.WPN_RPG7, 5000i32),
+    require(damage_vehicle(mut bf, mut m, heli, attacker, game_rules.WPN_RPG7, 5000i32) == 0i32,
         "a wreck is destroyed only once")
 }
 
@@ -403,7 +411,7 @@ fn run_rewind_scenario(seed: u64) -> Result[RewindRun, String] {
             game_rules.set_player_position(mut m, int.widen(shooter), 40.0, 4.0, 4.5)
             game_rules.set_player_position(mut m, int.widen(mg), 30.0, 4.0, 14.0)
             let _ = set_drive_input(mut bf, jeep, 0u16, turret)
-            step_battlefield(mut bf, g.world)
+            step_battlefield(mut bf, g.world, TICK_DT)
             sync_occupant_positions(bf, mut m)
             record_combat_frame(mut cb, bf, m)
             if bf.tick == aim_tick {
@@ -444,8 +452,16 @@ fn run_rewind_scenario(seed: u64) -> Result[RewindRun, String] {
         // Coax/top MG gunner on foot near the tank sprays the tank's neighbour: the jeep hull.
         let jp = vehicle_position_m(bf, jeep)
         let mg_origin = v3(jp.x - 6.0, jp.y, jp.z)
+        let hp = bf.slots[jeep].hp
+        let friendly = resolve_shot(cb, mut bf, mut m, g.world, 2u16, game_rules.WPN_LMG, mg_origin,
+            v3(1.0, 0.0, 0.0), server_tick)
+        let ShotVehicle(friendly_slot) = friendly.hit else {
+            fail("friendly fire did not contact the jeep hull")
+        }
+        assert(friendly_slot == jeep && friendly.damage == 0i32 && bf.slots[jeep].hp == hp)
         let hull = resolve_shot(cb, mut bf, mut m, g.world, mg, game_rules.WPN_LMG, mg_origin,
             v3(1.0, 0.0, 0.0), server_tick)
+        assert(hull.damage > 0i32 && hp - bf.slots[jeep].hp == hull.damage)
         (rewound, unrewound, over_cap, hull)
     }
     let Ok((rewound, unrewound, over_cap, hull)) = hot else {

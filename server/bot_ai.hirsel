@@ -302,7 +302,7 @@ fn bot_tank_gunner(srv: MatchServer, slot: u32, mut cmd: netcode.types.InputCmd)
     }
     // Alternate SWISS WORKS wing faces with the road bridge's concrete approaches.
     // Probe for solid masonry so later volleys can open a fresh breach.
-    let volley = (srv.battlefield.tick / (int.widen(vehicles.TANK_HE_RELOAD_TICKS) : u32)) % 6u32
+    let volley = (srv.battlefield.tick / vehicles.tank_he_reload_ticks(srv.tick_hz)) % 6u32
     let wall_x: Inline[f32, 6] = [51.0f32, 75.0f32, 49.0f32, 77.0f32, 46.0f32, 80.0f32]
     for i in 0u32 .. 7u32 {
         let x = if i == 6u32 {
@@ -374,7 +374,15 @@ fn bot_drive(srv: MatchServer, slot: u32, mut bot: MatchBot,
             })
             let mut waypoint: u64 = int.widen(bot.jeep_waypoint)
             let mut target = jeep_waypoint(lane_x, waypoint, north)
-            while waypoint < 4u64 && float.lt(horizontal_distance_sq(pos, target), 16.0f32) {
+            while waypoint < 6u64 {
+                let reached_z = waypoint >= 3u64 && (if north {
+                    float.ge(pos.z, target.z)
+                } else {
+                    float.le(pos.z, target.z)
+                })
+                if !reached_z && !float.lt(horizontal_distance_sq(pos, target), 16.0f32) {
+                    break
+                }
                 waypoint += 1u64
                 target = jeep_waypoint(lane_x, waypoint, north)
             }
@@ -411,11 +419,14 @@ fn bot_drive(srv: MatchServer, slot: u32, mut bot: MatchBot,
 }
 
 fn jeep_waypoint(lane_x: f32, index: u64, north: bool) -> math3d.Vec3 noalloc {
-    let north_route: Inline[f32, 5] = [10.0f32, 15.0f32, 39.0f32, 64.0f32, 90.0f32]
-    let x = if index == 0u64 {
-        54.0f32
-    } else {
-        lane_x
+    let north_route: Inline[f32, 7] = [10.0f32, 10.0f32, 15.0f32, 30.0f32, 40.0f32, 64.0f32,
+        90.0f32]
+    // Turn onto the boulevard on flat ground and line the wheels up before the stair ramp.
+    let x = match index {
+        0u64 => 38.0f32,
+        1u64 => 54.0f32,
+        2u64 => 62.0f32,
+        _ => lane_x,
     }
     let z = if north {
         north_route[index]
@@ -473,7 +484,7 @@ fn step_bot(mut srv: MatchServer, pid: u64, mut bot: MatchBot) -> netcode.types.
         let mut cmd = idle_bot_input(tick, srv.peer_yaw[pid])
         if seat == 0u64 {
             bot_drive(srv, slot, mut bot, mut cmd)
-        } else if seat == 1u64 && srv.battlefield.slots[slot].cannon_cooldown <= 1u16 {
+        } else if seat == 1u64 && srv.battlefield.slots[slot].cannon_cooldown <= 1u32 {
             bot_tank_gunner(srv, slot, mut cmd)
         }
         return cmd
