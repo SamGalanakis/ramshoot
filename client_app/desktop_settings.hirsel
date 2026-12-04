@@ -95,3 +95,86 @@ fn save_desktop_settings(config: Dir, settings: DesktopSettings) -> Result[(), S
         Error(Unsynced(_)) => Error("Settings were replaced, but the save could not be synced."),
     }
 }
+
+type DesktopSettingsStartup {
+    values: DesktopSettings,
+    notice: String,
+    dir: Dir,
+}
+
+type DesktopSettingsSaver {
+    requests: Sender[DesktopSettings],
+    replies: Receiver[Result[(), String]],
+    worker: Task[()],
+    pending: bool,
+}
+
+fn save_desktop_settings_job(take args: (Dir, Receiver[DesktopSettings], Sender[Result[(),
+    String]])) waits {
+    let (dir, take inbox, take outbox) = take args
+    while let Ok(settings) = channel.receive(inbox) {
+        let saved = save_desktop_settings(dir, settings)
+        if let Error(_) = channel.send(outbox, take saved) {
+            return
+        }
+    }
+}
+
+fn start_desktop_settings_saver(tasks: Tasks, dir: Dir) -> DesktopSettingsSaver {
+    let (take requests, take inbox): (Sender[DesktopSettings], Receiver[DesktopSettings]) =
+        channel.new(1u64)
+    let (take outbox, take replies): (Sender[Result[(), String]], Receiver[Result[(), String]]) =
+        channel.new(1u64)
+    let take worker = task.spawn(tasks, bytes 1048576u64, (dir, take inbox, take outbox),
+        save_desktop_settings_job)
+    DesktopSettingsSaver(requests: take requests, replies: take replies, worker: take worker,
+        pending: false)
+}
+
+fn request_desktop_settings_save(mut saver: DesktopSettingsSaver, values: DesktopSettings) ->
+    String noalloc {
+    if saver.pending {
+        return "Settings save is already in progress."
+    }
+    if let Error(_) = channel.try_send(saver.requests, values) {
+        return "Could not queue the desktop settings save."
+    }
+    saver.pending = true
+    "Saving settings..."
+}
+
+fn desktop_settings_save_notice(mut saver: DesktopSettingsSaver) -> Option[String] {
+    if !saver.pending {
+        return None
+    }
+    match channel.try_receive(saver.replies) {
+        Ok(Ok(())) => {
+            saver.pending = false
+            Some("Settings saved.")
+        },
+        Ok(Error(take error)) => {
+            saver.pending = false
+            Some(take error)
+        },
+        Error(Empty) => None,
+        Error(_) => {
+            saver.pending = false
+            Some("Desktop settings save stopped before completing.")
+        },
+    }
+}
+
+fn close_desktop_settings_saver(take saver: DesktopSettingsSaver) -> Option[String] waits {
+    let DesktopSettingsSaver(requests: take requests, replies: take replies, worker: take worker,
+        pending) = take saver
+    drop(take requests)
+    if let Error(_) = task.join(take worker) {
+        return Some("Desktop settings save stopped before completing.")
+    }
+    if pending {
+        if let Ok(Error(take error)) = channel.try_receive(replies) {
+            return Some(take error)
+        }
+    }
+    None
+}
