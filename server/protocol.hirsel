@@ -227,6 +227,8 @@ pub const REJECT_BAD_PACKET: u8 = 4u8
 
 pub const REJECT_UNSUPPORTED_REVISION: u8 = 5u8
 
+pub const REJECT_PACKET_CAPACITY: u8 = 7u8
+
 pub const REJECT_SOURCE_FULL: u8 = 6u8
 
 // Ch 0 ControlEvent kind tags matching game_rules.event_kind_to_u8 plus live gameplay sync events.
@@ -255,9 +257,9 @@ pub const CH0_EV_SCORE_TOTALS: u8 = 11u8
 pub const CH0_EV_LOADOUT_RESULT: u8 = 12u8
 
 // On accepted Connect responses the reason byte is otherwise unused.
-pub const MATCH_WIRE_REVISION: u16 = 3u16
+pub const MATCH_WIRE_REVISION: u16 = fleet_control.GRANT_REVISION
 
-pub const CONNECT_REQ_FIXED_BYTES: u64 = 23u64
+pub const CONNECT_REQ_FIXED_BYTES: u64 = 55u64
 
 pub const CONNECT_RESP_BYTES: u64 = 55u64
 
@@ -728,6 +730,7 @@ pub type ConnectRequest: send {
     desired_team: u8,
     desired_class: u8,
     ticket: fleet_control.JoinTicket,
+    proof: Inline[u8, 32],
 }
 
 // Admission includes the wire revision, match clock and the initial life baseline.
@@ -802,6 +805,9 @@ pub fn encode_connect_request(mut out: Bytes, req: ConnectRequest) -> Result[u64
     let _ = list.push_within(mut out, req.desired_class)
     push_u16_le(mut out, int.truncate(tlen))
     push_u16_le(mut out, req.revision)
+    for b in req.proof {
+        let _ = list.push_within(mut out, b)
+    }
     for i in 0u64 .. tlen {
         let _ = list.push_within(mut out, ticket_bytes[i])
     }
@@ -829,6 +835,10 @@ pub fn decode_connect_request(src: Bytes) -> Result[ConnectRequest, String] {
     let Ok(take ticket) = std.codec.decode(codec, ticket_slice) else {
         return Error("failed to decode JoinTicket")
     }
+    let mut proof: Inline[u8, 32] = [0u8; 32]
+    for i in 0u64 .. 32u64 {
+        proof[i] = src[23u64 + i]
+    }
     Ok(ConnectRequest(
         revision: read_u16_le(src, 21u64),
         client_nonce: client_nonce,
@@ -836,6 +846,7 @@ pub fn decode_connect_request(src: Bytes) -> Result[ConnectRequest, String] {
         desired_team: desired_team,
         desired_class: desired_class,
         ticket: take ticket,
+        proof: proof,
     ))
 }
 
@@ -962,39 +973,71 @@ pub fn decode_voip_wire(src: Bytes) -> Result[VoipWirePacket, String] noalloc {
     ))
 }
 
-// Derives a 16-byte AEAD session token from the ticket MAC, the ticket's session secret and the
-// handshake nonces, fed directly into `netcode.wire.make_token_crypto_pair`. The MAC and nonces
-// cross UDP in the clear; the secret comes only from the HTTPS mint, so an observer of the
-// handshake cannot derive the token.
-pub fn derive_session_token(
-    ticket_mac: Inline[u8, 32],
-    ticket_secret: Inline[u8, 32],
-    client_nonce: u64,
-    server_nonce: u64,
-) -> Bytes {
-    let mut h = std.sha256.start()
-    let domain = b"ramshoot.udp.session.v1"
-    for i in 0u64 .. list.len(domain) {
-        std.sha256.add_byte(mut h, domain[i])
+pub fn connect_proof(key: Bytes, req: ConnectRequest) -> Inline[u8, 32] {
+    let mut data: Bytes = list.with_capacity(128u64)
+    list.append(mut data, b"ramshoot.v4.client")
+    list.append(mut data, fleet_control.grant_bytes(req.ticket.mac))
+    push_u16_le(mut data, req.revision)
+    push_u64_le(mut data, req.client_nonce)
+    push_u64_le(mut data, req.cookie)
+    list.push(mut data, req.desired_team)
+    list.push(mut data, req.desired_class)
+    std.hmac.sha256(key, data)
+}
+
+fn response_proof(key: Bytes, ticket_mac: Inline[u8, 32], response: Bytes) -> Inline[u8, 32] {
+    let mut data: Bytes = clone(b"ramshoot.v4.server")
+    list.append(mut data, fleet_control.grant_bytes(ticket_mac))
+    list.append(mut data, response)
+    std.hmac.sha256(key, data)
+}
+
+pub fn encode_accept(mut out: Bytes, resp: ConnectResponse, key: Bytes, ticket_mac: Inline[u8,
+    32]) -> Result[u64, String] {
+    let _ = encode_connect_response(mut out, resp)?
+    let tag = response_proof(key, ticket_mac, out)
+    list.append(mut out, fleet_control.grant_bytes(tag))
+    Ok(list.len(out))
+}
+
+pub fn verify_response(wire: Bytes, key: Bytes, ticket_mac: Inline[u8, 32]) -> Result[
+    ConnectResponse, String] {
+    if list.len(wire) == CONNECT_RESP_BYTES {
+        let resp = decode_connect_response(wire)?
+        if resp.accepted {
+            return Error("Unauthenticated acceptance")
+        }
+        return Ok(resp)
     }
-    for i in 0u64 .. 32u64 {
-        std.sha256.add_byte(mut h, ticket_mac[i])
+    if list.len(wire) != CONNECT_RESP_BYTES + 32u64 {
+        return Error("Invalid acceptance length")
     }
-    for i in 0u64 .. 32u64 {
-        std.sha256.add_byte(mut h, ticket_secret[i])
+    let body = list.slice(wire, 0u64, CONNECT_RESP_BYTES)
+    if !std.hmac.equal(fleet_control.grant_bytes(response_proof(key, ticket_mac, body)),
+        list.slice(wire, CONNECT_RESP_BYTES, list.len(wire))) {
+        return Error("Invalid acceptance proof")
     }
-    for s in 0u64 .. 8u64 {
-        std.sha256.add_byte(mut h, int.truncate((client_nonce >> (s * 8u64)) & 255u64))
+    decode_connect_response(body)
+}
+
+pub fn import_traffic_pair(sending: Inline[u8, 32], receiving: Inline[u8, 32]) -> Result[(
+    packet.Sealer, packet.Opener), String] {
+    let Ok(take tx) = secret.seal(fleet_control.grant_bytes(sending), "traffic_import(send)") else {
+        return Error("Send secret unavailable")
     }
-    for s in 0u64 .. 8u64 {
-        std.sha256.add_byte(mut h, int.truncate((server_nonce >> (s * 8u64)) & 255u64))
+    let Ok(take rx) = secret.seal(fleet_control.grant_bytes(receiving),
+        "traffic_import(receive)") else {
+        return Error("Receive secret unavailable")
     }
-    let digest = std.sha256.finish(h)
-    let mut token: Bytes = list.with_capacity(16u64)
-    for i in 0u64 .. 16u64 {
-        let _ = list.push_within(mut token, digest[i])
+    import_designated(take tx, take rx)
+}
+
+pub fn import_designated(take tx: Secret, take rx: Secret) -> Result[(packet.Sealer, packet.Opener),
+    String] {
+    match netcode_session.keys.import_packet_keys(take tx, take rx) {
+        Ok(take pair) => Ok(take pair),
+        Error(_) => Error("Packet resource issue failed"),
     }
-    take token
 }
 
 // Packs a 12-byte `voxel.VoxelCarveCmd` into canonical little-endian wire bytes (zero-alloc).

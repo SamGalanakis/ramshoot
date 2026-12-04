@@ -602,9 +602,12 @@ fn law_lobby_deploy_handshake(network: Net, clock: Clock, tasks: Tasks, random: 
         return Error("Could not start the deploy fixture")
     }
     let mut srv = take opened
-    let fleet_control.TicketGrant(ticket: take ticket, secret) = fleet_control.grant_join_ticket(
-        signing_key, MATCH_ID, 1u64, "alpha", host.wall_ms(clock), 30000u64)
-    let minted = LobbyTicket(ticket: take ticket, secret: secret, address: srv.bound_addr,
+    let issued = fleet_control.grant_join_ticket(signing_key, MATCH_ID, 1u64, "alpha",
+        host.wall_ms(clock), 30000u64, fleet_control.GrantContext(epoch: srv.match_epoch,
+        reservation: 1u64, instance: [22u8; 32], carrier: fleet_control.GRANT_NATIVE))
+    let fleet_control.ClientGrant(ticket: take ticket, traffic: take traffic) =
+        fleet_control.practice_grant(take issued)?
+    let minted = LobbyTicket(ticket: take ticket, traffic: take traffic, address: srv.bound_addr,
         team: game_rules.TEAM_A_U8, class_id: game_rules.CLASS_ASSAULT,
         weapon_id: game_rules.WPN_ASSAULT_RIFLE, tick_hz: int.widen(SOLO_HZ))
     let connection = start_lobby_handshake(network, random, clock, tasks, take minted)?
@@ -653,7 +656,12 @@ fn law_lobby_wire_decodes_two_tickets_and_measures_udp_rtt(network: Net, clock: 
     let player_ids: Inline[String, 2] = ["alpha", "bravo"]
     let signer = b"lobby-client-test-key"
     for id in player_ids {
-        let signed = fleet_control.sign_join_ticket(signer, 1u64, 975u64, id, 10000u64, 30000u64)
+        let (take owner, take seed) = fleet_control.new_grant_recipient(random,
+            fleet_control.GRANT_NATIVE, 1u64, 975u64, id)?
+        let grant = fleet_control.grant_join_ticket(signer, 1u64, 975u64, id, 10000u64, 30000u64,
+            fleet_control.GrantContext(epoch: 11u64, reservation: 1u64,
+            instance: std.sha256.hash(seed), carrier: fleet_control.GRANT_NATIVE))
+        let signed = view grant.ticket
         let mut mac_hex = string.new()
         let mut raw: Bytes = list.with_capacity(32u64)
         for b in signed.mac {
@@ -665,13 +673,21 @@ fn law_lobby_wire_decodes_two_tickets_and_measures_udp_rtt(network: Net, clock: 
         string.push(mut body, id)
         string.push(mut body, "\",\"mac_hex\":\"")
         string.push(mut body, mac_hex)
-        string.push(mut body, "\",\"secret_hex\":\"")
-        string.push(mut body, mac_hex)
+        string.push(mut body,
+            "\",\"epoch\":\"11\",\"reservation\":\"1\",\"revision\":4,\"carrier\":1,\"instance_hex\":\"")
+        let mut instance = string.new()
+        std.hex.encode(mut instance, fleet_control.grant_bytes(signed.context.instance))
+        string.push(mut body, instance)
+        string.push(mut body, "\",\"grant_hex\":\"")
+        let mut envelope = string.new()
+        std.hex.encode(mut envelope, fleet_control.wrap_traffic(seed, grant)?)
+        string.push(mut body, envelope)
         string.push(mut body, "\"}")
-        let ticket = lobby_decode_ticket(lobby_object(body)?)?
+        let ticket = lobby_decode_ticket(lobby_object(body)?, take owner, 12000u64)?
         assert(ticket.ticket.player_id == id && ticket.ticket.squad_id == 975u64 && ticket.team ==
             2u8)
-        assert(fleet_control.verify_join_ticket(signer, clone(ticket.ticket), 1u64, 12000u64))
+        assert(fleet_control.verify_join_ticket(signer, clone(ticket.ticket), 1u64, 11u64,
+            fleet_control.GRANT_NATIVE, 12000u64))
     }
     let opts = UdpOptions(slots: 4u32, slot_bytes: 1536u32, recv_bytes: 4096u32,
         send_bytes: 4096u32)

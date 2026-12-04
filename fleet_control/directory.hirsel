@@ -16,95 +16,239 @@ pub type MatchListing: codec + send {
     accepting: bool,
 }
 
+pub const GRANT_REVISION: u16 = 4u16
+
+pub const GRANT_NATIVE: u8 = 1u8
+
+pub const GRANT_WEBTRANSPORT: u8 = 2u8
+
+pub type GrantContext: codec + send {
+    epoch: u64,
+    reservation: u64,
+    instance: Inline[u8, 32],
+    carrier: u8,
+}
+
 pub type JoinTicket: codec + send {
     match_id: u64,
     squad_id: u64,
     player_id: String,
     issued_ms: u64,
     expires_ms: u64,
+    context: GrantContext,
     mac: Inline[u8, 32],
 }
 
-// A minted ticket and its session secret. The ticket crosses UDP in the clear; the secret is
-// returned only by the HTTPS mint and is mixed into the UDP session keys.
-pub type TicketGrant: send {
-    ticket: JoinTicket,
-    secret: Inline[u8, 32],
+pub type TrafficSecrets: send {
+    c2s: Inline[u8, 32],
+    s2c: Inline[u8, 32],
 }
 
-// The refused listing's match id.
+pub type TicketGrant: send {
+    ticket: JoinTicket,
+    traffic: TrafficSecrets,
+}
+
+pub type LocalTraffic: send {
+    confirmation: Bytes,
+    sending: Secret,
+    receiving: Secret,
+}
+
+pub type ClientGrant: send {
+    ticket: JoinTicket,
+    traffic: LocalTraffic,
+}
+
+// Confirmation keys use a separate domain and bind the ordering of both traffic secrets.
+pub fn confirmation_key(traffic: TrafficSecrets) -> Bytes {
+    let mut input: Bytes = clone(b"ramshoot.v4.confirm")
+    list.append(mut input, grant_bytes(traffic.c2s))
+    list.append(mut input, grant_bytes(traffic.s2c))
+    grant_bytes(std.sha256.hash(input))
+}
+
+fn designate_client_traffic(take traffic: TrafficSecrets) -> Result[LocalTraffic, String] {
+    let confirmation = confirmation_key(traffic)
+    let Ok(take sending) = secret.seal(grant_bytes(traffic.c2s), "traffic_import(send)") else {
+        return Error("Send secret unavailable")
+    }
+    let Ok(take receiving) = secret.seal(grant_bytes(traffic.s2c), "traffic_import(receive)") else {
+        return Error("Receive secret unavailable")
+    }
+    Ok(LocalTraffic(confirmation: take confirmation, sending: take sending,
+        receiving: take receiving))
+}
+
+pub fn practice_grant(take issued: TicketGrant) -> Result[ClientGrant, String] {
+    let TicketGrant(ticket: take ticket, traffic: take traffic) = take issued
+    Ok(ClientGrant(ticket: take ticket, traffic: designate_client_traffic(take traffic)?))
+}
+
 pub type DirectoryError: codec + send = InvalidListing(u64)
 
 pub type DirTables: shareable + send {
     matches: store.Table[u64, MatchListing],
 }
 
-fn compute_ticket_mac(key: Bytes, match_id: u64, squad_id: u64, player_id: String, issued_ms: u64,
-    expires_ms: u64) -> Inline[u8, 32] {
-    let mut h = std.hmac.start(key)
-    let domain = b"ramshoot.ticket.v1"
-    std.hmac.add(mut h, domain, 0u64, list.len(domain))
-    for i in 0u64 .. 8u64 {
-        std.hmac.add_byte(mut h, int.truncate(match_id >> (i * 8u64)))
+pub fn grant_bytes(raw: Inline[u8, 32]) -> Bytes {
+    let mut out: Bytes = list.with_capacity(32u64)
+    for b in raw {
+        list.push(mut out, b)
     }
+    take out
+}
+
+fn grant_u64(mut out: Bytes, n: u64) {
     for i in 0u64 .. 8u64 {
-        std.hmac.add_byte(mut h, int.truncate(squad_id >> (i * 8u64)))
+        list.push(mut out, int.truncate(n >> (8u64 * i)))
     }
-    for i in 0u64 .. 8u64 {
-        std.hmac.add_byte(mut h, int.truncate(issued_ms >> (i * 8u64)))
-    }
-    for i in 0u64 .. 8u64 {
-        std.hmac.add_byte(mut h, int.truncate(expires_ms >> (i * 8u64)))
-    }
-    let pb = string.as_bytes(player_id)
-    std.hmac.add(mut h, pb, 0u64, list.len(pb))
-    std.hmac.finish(h)
+}
+
+fn ticket_context(t: JoinTicket) -> Bytes {
+    let mut out: Bytes = clone(b"ramshoot.v4.ticket.tls13-aes128gcm-sha256.client")
+    grant_u64(mut out, t.match_id)
+    grant_u64(mut out, t.context.epoch)
+    grant_u64(mut out, t.context.reservation)
+    grant_u64(mut out, t.squad_id)
+    grant_u64(mut out, t.issued_ms)
+    grant_u64(mut out, t.expires_ms)
+    list.push(mut out, t.context.carrier)
+    list.append(mut out, grant_bytes(t.context.instance))
+    list.append(mut out, string.as_bytes(t.player_id))
+    take out
+}
+
+fn compute_ticket_mac(key: Bytes, t: JoinTicket) -> Inline[u8, 32] {
+    std.hmac.sha256(key, ticket_context(t))
 }
 
 pub fn sign_join_ticket(key: Bytes, match_id: u64, squad_id: u64, player_id: String, issued_ms: u64,
-    ttl_ms: u64) -> JoinTicket {
-    let expires_ms = int.saturating_add(issued_ms, ttl_ms)
-    let mac = compute_ticket_mac(key, match_id, squad_id, player_id, issued_ms, expires_ms)
-    JoinTicket(match_id: match_id, squad_id: squad_id, player_id: clone(player_id),
-        issued_ms: issued_ms, expires_ms: expires_ms, mac: mac)
+    ttl_ms: u64, context: GrantContext) -> JoinTicket {
+    let mut t = JoinTicket(match_id: match_id, squad_id: squad_id, player_id: clone(player_id),
+        issued_ms: issued_ms, expires_ms: int.saturating_add(issued_ms, ttl_ms), context: context,
+        mac: [0u8; 32])
+    t.mac = compute_ticket_mac(key, t)
+    take t
 }
 
-// Per-ticket session secret: HMAC under the per-boot ticket key over the ticket MAC, in its own
-// domain. It is pseudorandom to anyone without the key, so the server needs no secret table.
-pub fn join_ticket_secret(key: Bytes, ticket: JoinTicket) -> Inline[u8, 32] {
+fn directional_secret(key: Bytes, mac: Inline[u8, 32], label: Bytes) -> Inline[u8, 32] {
     let mut h = std.hmac.start(key)
-    let domain = b"ramshoot.ticket.secret.v1"
-    std.hmac.add(mut h, domain, 0u64, list.len(domain))
-    for i in 0u64 .. 32u64 {
-        std.hmac.add_byte(mut h, ticket.mac[i])
+    std.hmac.add(mut h, label, 0u64, list.len(label))
+    for b in mac {
+        std.hmac.add_byte(mut h, b)
     }
     std.hmac.finish(h)
 }
 
-pub fn grant_join_ticket(key: Bytes, match_id: u64, squad_id: u64, player_id: String,
-    issued_ms: u64, ttl_ms: u64) -> TicketGrant {
-    let ticket = sign_join_ticket(clone(key), match_id, squad_id, player_id, issued_ms, ttl_ms)
-    let secret = join_ticket_secret(key, clone(ticket))
-    TicketGrant(ticket: take ticket, secret: secret)
+pub fn ticket_traffic(key: Bytes, mac: Inline[u8, 32]) -> TrafficSecrets {
+    TrafficSecrets(c2s: directional_secret(key, mac, b"ramshoot.v4.c2s"),
+        s2c: directional_secret(key, mac, b"ramshoot.v4.s2c"))
 }
 
-pub fn verify_join_ticket(key: Bytes, ticket: JoinTicket, expected_match_id: u64, now_ms: u64) ->
-    bool {
-    if ticket.match_id != expected_match_id {
+pub fn grant_join_ticket(key: Bytes, match_id: u64, squad_id: u64, player_id: String,
+    issued_ms: u64, ttl_ms: u64, context: GrantContext) -> TicketGrant {
+    let t = sign_join_ticket(key, match_id, squad_id, player_id, issued_ms, ttl_ms, context)
+    let traffic = ticket_traffic(key, t.mac)
+    TicketGrant(ticket: take t, traffic: take traffic)
+}
+
+pub fn verify_join_ticket(key: Bytes, t: JoinTicket, match_id: u64, epoch: u64, carrier: u8,
+    now_ms: u64) -> bool {
+    if t.match_id != match_id || t.context.epoch != epoch || t.context.carrier != carrier ||
+        (carrier != GRANT_NATIVE && carrier != GRANT_WEBTRANSPORT) || t.context.reservation ==
+        0u64 || now_ms < t.issued_ms || now_ms >= t.expires_ms {
         return false
     }
-    if now_ms < ticket.issued_ms || now_ms > ticket.expires_ms {
-        return false
+    std.hmac.equal(grant_bytes(t.mac), grant_bytes(compute_ticket_mac(key, t)))
+}
+
+// The binding seed is provisioned only in the HTTPS request. A copied response alone
+// cannot unwrap the grant. Every reservation has a distinct ticket MAC and wrapping key.
+pub opaque type GrantRecipient {
+    key: Option[Secret],
+    instance: Inline[u8, 32],
+    carrier: u8,
+    match_id: u64,
+    squad_id: u64,
+    player_id: String,
+}
+
+pub fn new_grant_recipient(rnd: Random, carrier: u8, match_id: u64, squad_id: u64,
+    player_id: String) -> Result[(GrantRecipient, Bytes), String] {
+    if carrier != GRANT_NATIVE && carrier != GRANT_WEBTRANSPORT {
+        return Error("WrongBinding")
     }
-    let expected = compute_ticket_mac(key, ticket.match_id, ticket.squad_id, ticket.player_id,
-        ticket.issued_ms, ticket.expires_ms)
-    let mut a: Bytes = list.with_capacity(32u64)
-    let mut b: Bytes = list.with_capacity(32u64)
+    let mut seed: Bytes = list.with_capacity(32u64)
+    host.random(rnd, mut seed)
+    let instance = std.sha256.hash(seed)
+    let Ok(take key) = secret.seal(clone(seed), "mac") else {
+        return Error("Grant recipient key unavailable")
+    }
+    Ok((GrantRecipient(key: Some(take key), instance: instance, carrier: carrier,
+        match_id: match_id, squad_id: squad_id, player_id: clone(player_id)), take seed))
+}
+
+fn envelope_key(raw: Inline[u8, 32], use: String) -> Result[Secret, String] {
+    match secret.seal(grant_bytes(raw), use) {
+        Ok(take handle) => Ok(take handle),
+        Error(_) => Error("Grant wrapping key unavailable"),
+    }
+}
+
+pub fn wrap_traffic(seed: Bytes, grant: TicketGrant) -> Result[Bytes, String] {
+    if list.len(seed) != 32u64 || std.sha256.hash(seed) != grant.ticket.context.instance {
+        return Error("WrongBinding")
+    }
+    let key = envelope_key(directional_secret(seed, grant.ticket.mac, b"ramshoot.v4.envelope"),
+        "aead(aes256-gcm)")?
+    let mut plain = grant_bytes(grant.traffic.c2s)
+    list.append(mut plain, grant_bytes(grant.traffic.s2c))
+    let mut out: Bytes = list.with_capacity(80u64)
+    match secret.aead_seal(key, Aes256Gcm,
+        Public(b"\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"), ticket_context(grant.ticket),
+        plain, mut out) {
+        Ok(_) => Ok(take out),
+        Error(_) => Error("Grant wrapping failed"),
+    }
+}
+
+pub fn consume_grant(mut recipient: GrantRecipient, t: JoinTicket, sealed: Bytes, now: u64) ->
+    Result[LocalTraffic, String] {
+    if option.is_none(recipient.key) {
+        return Error("Spent")
+    }
+    if recipient.instance != t.context.instance || recipient.match_id != t.match_id ||
+        recipient.carrier != t.context.carrier || recipient.squad_id != t.squad_id ||
+        recipient.player_id != t.player_id || t.context.reservation == 0u64 {
+        return Error("WrongBinding")
+    }
+    if now < t.issued_ms || now >= t.expires_ms {
+        return Error("Expired")
+    }
+    let seed = option.unwrap(replace(mut recipient.key, None))
+    let mut data: Bytes = clone(b"ramshoot.v4.envelope")
+    list.append(mut data, grant_bytes(t.mac))
+    let Ok(raw) = secret.hmac_sha256(seed, data) else {
+        return Error("Grant recipient key unavailable")
+    }
+    let key = envelope_key(raw, "open(aes256-gcm)")?
+    if list.len(sealed) != 80u64 {
+        return Error("Invalid traffic envelope")
+    }
+    let mut plain: Bytes = list.with_capacity(64u64)
+    let Ok(64u64) = secret.aead_open(key, Aes256Gcm,
+        Public(b"\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"), ticket_context(t), sealed,
+        mut plain) else {
+        return Error("Invalid traffic envelope")
+    }
+    let mut c2s: Inline[u8, 32] = [0u8; 32]
+    let mut s2c: Inline[u8, 32] = [0u8; 32]
     for i in 0u64 .. 32u64 {
-        list.push(mut a, ticket.mac[i])
-        list.push(mut b, expected[i])
+        c2s[i] = plain[i]
+        s2c[i] = plain[i + 32u64]
     }
-    std.hmac.equal(a, b)
+    designate_client_traffic(TrafficSecrets(c2s: c2s, s2c: s2c))
 }
 
 pub fn dir_schema(mut d: store.Declare) -> Result[DirTables, store.Error] {

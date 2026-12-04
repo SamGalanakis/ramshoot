@@ -161,7 +161,7 @@ fn law_http_with_policy(network: Net, clk: Clock, rnd: Random, tasks: Tasks, err
     let initial = server.MatchStatus(tick: 410u32, humans: 3u16, bots: 64u16, carves: 0u64,
         tickets_a: 942i32, tickets_b: 878i32)
     start_status_http(network, clk, rnd, tasks, err, std.net.localhost(0u16), opts,
-        "ramshoot.hirsel.ai:27015", initial, key, policy)
+        "ramshoot.hirsel.ai:27015", initial, key, 9u64, policy)
 }
 
 fn law_has(value: String, needle: String) -> bool {
@@ -176,7 +176,7 @@ fn law_number(fields: LobbyFields, name: String) -> u64 {
     result.unwrap(required_field(fields, name, std.json.read_u64))
 }
 
-fn law_verify_ticket(wire: LobbyFields, key: Bytes, squad: u64, player: String) {
+fn law_response_ticket(wire: LobbyFields) -> fleet_control.JoinTicket {
     let mac = law_text(wire, "mac_hex")
     let mut raw: Bytes = list.with_capacity(32u64)
     assert(std.hex.decode(mut raw, string.as_bytes(mac)) && list.len(raw) == 32u64)
@@ -184,14 +184,103 @@ fn law_verify_ticket(wire: LobbyFields, key: Bytes, squad: u64, player: String) 
     for i in 0u64 .. 32u64 {
         mac_bytes[i] = raw[i]
     }
-    let ticket = fleet_control.JoinTicket(match_id: law_number(wire, "match_id"),
+    let mut instance_raw: Bytes = list.with_capacity(32u64)
+    assert(std.hex.decode(mut instance_raw, string.as_bytes(law_text(wire, "instance_hex"))) &&
+        list.len(instance_raw) == 32u64)
+    let mut instance: Inline[u8, 32] = [0u8; 32]
+    for i in 0u64 .. 32u64 {
+        instance[i] = instance_raw[i]
+    }
+    fleet_control.JoinTicket(match_id: law_number(wire, "match_id"),
         squad_id: law_number(wire, "squad_id"), player_id: law_text(wire, "player_id"),
         issued_ms: law_number(wire, "issued_ms"), expires_ms: law_number(wire, "expires_ms"),
-        mac: mac_bytes)
+        context: fleet_control.GrantContext(epoch: result.unwrap(int.parse(law_text(wire,
+        "epoch"))), reservation: result.unwrap(int.parse(law_text(wire, "reservation"))),
+        instance: instance, carrier: int.narrow(law_number(wire, "carrier"))), mac: mac_bytes)
+}
+
+fn law_verify_ticket(wire: LobbyFields, key: Bytes, squad: u64, player: String) {
+    let ticket = law_response_ticket(wire)
     assert(ticket.squad_id == squad && ticket.player_id == player && ticket.expires_ms -
         ticket.issued_ms == 30000u64)
-    assert(fleet_control.verify_join_ticket(key, clone(ticket), 1u64, ticket.issued_ms))
-    assert(!fleet_control.verify_join_ticket(key, clone(ticket), 1u64, ticket.expires_ms + 1u64))
+    assert(fleet_control.verify_join_ticket(key, clone(ticket), 1u64, 9u64,
+        fleet_control.GRANT_NATIVE, ticket.issued_ms))
+    assert(!fleet_control.verify_join_ticket(key, clone(ticket), 1u64, 9u64,
+        fleet_control.GRANT_NATIVE, ticket.expires_ms + 1u64))
+}
+
+@test
+fn law_browser_grant_through_lobby_mint(network: Net, clk: Clock, rnd: Random, tasks: Tasks,
+    err: Stderr) -> Result[(), String] waits {
+    let key = b"browser-grant-mint-fixture"
+    let http = law_http_start(network, clk, rnd, tasks, err, key)?
+    let (take first, take seed) = fleet_control.new_grant_recipient(rnd,
+        fleet_control.GRANT_WEBTRANSPORT, 1u64, 0u64, "browser")?
+    let (take other, _) = fleet_control.new_grant_recipient(rnd, fleet_control.GRANT_WEBTRANSPORT,
+        1u64, 0u64, "browser")?
+    let mut a = take first
+    let mut b = take other
+    let mut body = string.from("{\"match_id\":1,\"player_id\":\"browser\",\"carrier\":2,")
+    json_text(mut body, "recipient_hex", hex_string(seed))
+    string.push(mut body, "}")
+    let mut previous: Option[fleet_control.JoinTicket] = None
+    for attempt in 0u8 .. 2u8 {
+        let response = loopback_http(network, clk, http.addr, "POST", "/api/v1/tickets", body)?
+        assert(response.status == 200u16 && law_has(response.headers, "no-store"))
+        let fields = result.unwrap(lobby_fields(response.body))
+        let ticket = law_response_ticket(fields)
+        assert(ticket.context.epoch == 9u64 && ticket.context.instance == std.sha256.hash(seed))
+        let mut envelope: Bytes = list.with_capacity(80u64)
+        assert(std.hex.decode(mut envelope, string.as_bytes(law_text(fields, "grant_hex"))))
+        let independently_derived = fleet_control.ticket_traffic(key, ticket.mac)
+        if let Some(prior) = previous {
+            let prior_keys = fleet_control.ticket_traffic(key, prior.mac)
+            assert(ticket.context.reservation > prior.context.reservation && prior_keys.c2s !=
+                independently_derived.c2s && prior_keys.s2c != independently_derived.s2c)
+        } else {
+            assert(attempt == 0u8)
+            match fleet_control.consume_grant(mut b, ticket, envelope, ticket.issued_ms) {
+                Error(reason) => assert(reason == "WrongBinding"),
+                Ok(_) => return Error("foreign instance consumed a grant"),
+            }
+            match fleet_control.consume_grant(mut a, ticket, envelope, ticket.expires_ms) {
+                Error(reason) => assert(reason == "Expired"),
+                Ok(_) => return Error("expired grant imported"),
+            }
+            let actual = fleet_control.consume_grant(mut a, ticket, envelope, ticket.issued_ms)?
+            assert(actual.confirmation == fleet_control.confirmation_key(independently_derived))
+            let fleet_control.LocalTraffic(sending: take tx, receiving: take rx, ..) = take actual
+            let (take cs, take co) = server.import_designated(take tx, take rx)?
+            let (take ss, take so) = server.import_traffic_pair(independently_derived.s2c,
+                independently_derived.c2s)?
+            let mut client = take cs
+            let mut match_send = take ss
+            let mut outgoing: Bytes = list.with_capacity(64u64)
+            let mut incoming: Bytes = list.with_capacity(64u64)
+            list.append(mut outgoing, b"1234567")
+            list.append(mut incoming, b"1234567")
+            let _ = result.unwrap(
+                packet.seal_into(mut client, 1u64, b"hello", 0u64, mut outgoing, 0u64, []))
+            let _ = result.unwrap(
+                packet.seal_into(mut match_send, 1u64, b"hello", 0u64, mut incoming, 0u64, []))
+            assert(outgoing != incoming)
+            let mut plain: Bytes = list.with_capacity(32u64)
+            let _ = result.unwrap(
+                packet.open_into(so, 0u64, 1u64, outgoing, 0u64, 7u64, [], mut plain))
+            assert(plain == b"hello")
+            list.clear(mut plain)
+            let _ = result.unwrap(
+                packet.open_into(co, 0u64, 1u64, incoming, 0u64, 7u64, [], mut plain))
+            assert(plain == b"hello")
+        }
+        match fleet_control.consume_grant(mut a, ticket, envelope, ticket.issued_ms) {
+            Error(reason) => assert(reason == "Spent"),
+            Ok(_) => return Error("grant recipient accepted another import"),
+        }
+        previous = Some(take ticket)
+    }
+    stop_status_http(take http)
+    Ok(())
 }
 
 @test
@@ -266,7 +355,7 @@ fn law_poster_and_lobby_list_on_loopback(network: Net, clk: Clock, rnd: Random, 
         return Error("an anonymous lobby request held off the idle timeout")
     }
     let response = loopback_http(network, clk, http.addr, "POST", "/api/v1/tickets",
-        "{\"match_id\":1,\"player_id\":\"quick\"}")?
+        "{\"carrier\":1,\"recipient_hex\":\"1111111111111111111111111111111111111111111111111111111111111111\",\"match_id\":1,\"player_id\":\"quick\"}")?
     assert(response.status == 200u16)
     law_verify_ticket(result.unwrap(lobby_fields(response.body)), key, 0u64, "quick")
     stop_status_http(take http)
@@ -277,7 +366,8 @@ fn law_poster_and_lobby_list_on_loopback(network: Net, clk: Clock, rnd: Random, 
 fn law_ticket_mints_are_rate_limited_per_client_address(network: Net, clk: Clock, rnd: Random,
     tasks: Tasks, err: Stderr) -> Result[(), String] waits {
     let http = law_http_start(network, clk, rnd, tasks, err, b"ramshoot-http-mint-limit-key")?
-    let body = "{\"match_id\":1,\"player_id\":\"farm\"}"
+    let body =
+        "{\"carrier\":1,\"recipient_hex\":\"1111111111111111111111111111111111111111111111111111111111111111\",\"match_id\":1,\"player_id\":\"farm\"}"
     for _ in 0u64 .. 16u64 {
         let minted = loopback_http(network, clk, http.addr, "POST", "/api/v1/tickets", body)?
         if !(minted.status == 200u16) {
@@ -347,7 +437,8 @@ fn law_eight_member_deploy_and_lazy_tickets_on_loopback(network: Net, clk: Clock
             list.push(mut roster, (take player, law_text(fields, "member_token")))
         }
     }
-    let mut mint_tail = string.from(",\"match_id\":1,")
+    let mut mint_tail = string.from(
+        ",\"carrier\":1,\"recipient_hex\":\"1111111111111111111111111111111111111111111111111111111111111111\",\"match_id\":1,")
     json_number(mut mint_tail, "squad_id", id)
     let mint_before = loopback_http(network, clk, http.addr, "POST", "/api/v1/tickets",
         law_member_json("player_id", "lead", leader_token, mint_tail))?
@@ -357,11 +448,13 @@ fn law_eight_member_deploy_and_lazy_tickets_on_loopback(network: Net, clk: Clock
         ",\"ready\":true,\"class_id\":1,\"weapon_id\":1"))?
     assert(ready.status == 200u16 && law_has(ready.body, "\"ready_mask\":2"))
     let deploy_path = law_squad_api_path(invite, "/deploy")
-    let forged = loopback_http(network, clk, http.addr, "POST", deploy_path,
-        law_member_json("leader_id", "lead", roster[1u64].1, ",\"match_id\":1,\"team\":2"))?
+    let forged = loopback_http(network, clk, http.addr, "POST", deploy_path, law_member_json(
+        "leader_id", "lead", roster[1u64].1,
+        ",\"carrier\":1,\"recipient_hex\":\"1111111111111111111111111111111111111111111111111111111111111111\",\"match_id\":1,\"team\":2"))?
     assert(forged.status == 403u16)
-    let deployed = loopback_http(network, clk, http.addr, "POST", deploy_path,
-        law_member_json("leader_id", "lead", leader_token, ",\"match_id\":1,\"team\":2"))?
+    let deployed = loopback_http(network, clk, http.addr, "POST", deploy_path, law_member_json(
+        "leader_id", "lead", leader_token,
+        ",\"carrier\":1,\"recipient_hex\":\"1111111111111111111111111111111111111111111111111111111111111111\",\"match_id\":1,\"team\":2"))?
     assert(deployed.status == 200u16 && law_has(deployed.body, "\"pull_state\":\"pulling\"") &&
         law_has(deployed.body, "\"deploy_order\":{\"epoch\":1"))
     let deploy_fields = result.unwrap(lobby_fields(deployed.body))

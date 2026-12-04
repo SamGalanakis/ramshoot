@@ -145,6 +145,7 @@ fn new_carve_cursor() -> CarveCursor noalloc {
 type PeerAdmission {
     response: ConnectResponse,
     ticket_mac: Inline[u8, 32],
+    proof: Inline[u8, 32],
 }
 
 type SpentTicket {
@@ -171,6 +172,7 @@ pub type MatchServer {
     ticket_key: Bytes,
     max_slots_per_source: u16,
     spent_tickets: List[SpentTicket],
+    ticket_clock_ms: u64,
     server_nonce_seq: u64,
     sock: UdpSocket,
     shard_sockets: List[Option[UdpSocket]],
@@ -295,6 +297,11 @@ fn next_aux_ch0_seq(mut srv: MatchServer) -> u16 noalloc {
 // Binds a real UDP socket and initializes the full SWISS WORKS (A3) + RIVET FIELD authoritative
 // match server with unified physics capsule, Box3D vehicles/rubble, PoseRing, Ch 1 carve pacing,
 // and encrypted VoIP relay buffers.
+pub fn configured_match_epoch(cfg: MatchServerConfig) -> u64 {
+    netcode.wire.siphash24_3words(cfg.cookie_k0, cfg.cookie_k1, cfg.match_id, cfg.seed,
+        0x52414d45504f4348u64)
+}
+
 pub fn new_match_server(
     network: Net,
     clk: Clock,
@@ -433,8 +440,7 @@ pub fn new_match_server(
     list.fill(mut shot_receipts, SERVER_MAX_PLAYERS, empty_shot_receipt_queue())
     Ok(MatchServer(
         match_id: cfg.match_id,
-        match_epoch: netcode.wire.siphash24_3words(cfg.cookie_k0, cfg.cookie_k1, cfg.match_id,
-            cfg.seed, 0x52414d45504f4348u64),
+        match_epoch: configured_match_epoch(cfg),
         map_seed: cfg.seed,
         zone: clone(cfg.zone),
         map_name: SERVER_MAP_DISPLAY_NAME,
@@ -445,6 +451,7 @@ pub fn new_match_server(
         ticket_key: clone(cfg.ticket_key),
         max_slots_per_source: cfg.max_slots_per_source,
         spent_tickets: list.with_capacity(SERVER_SPENT_TICKET_CAPACITY),
+        ticket_clock_ms: 0u64,
         server_nonce_seq: cfg.cookie_k1,
         sock: take sock,
         shard_sockets: take shard_sockets,
@@ -743,7 +750,7 @@ fn ticket_spent(mut srv: MatchServer, mac: Inline[u8, 32], now_ms: u64) -> bool 
     let mut i = 0u64
     let mut spent = false
     while i < list.len(srv.spent_tickets) {
-        if srv.spent_tickets[i].expires_ms < now_ms {
+        if srv.spent_tickets[i].expires_ms <= now_ms {
             let last = list.len(srv.spent_tickets) - 1u64
             srv.spent_tickets[i] = srv.spent_tickets[last]
             list.truncate(mut srv.spent_tickets, last)
@@ -969,7 +976,17 @@ fn handle_connect_req(mut srv: MatchServer, peer: Addr, now_ns: u64, now_ms: u64
         send_connect_reject(mut srv, peer, nonce, REJECT_BAD_PACKET)
         return
     }
-    if !fleet_control.verify_join_ticket(srv.ticket_key, clone(req.ticket), srv.match_id, now_ms) {
+    srv.ticket_clock_ms = order.max(srv.ticket_clock_ms, now_ms)
+    if !fleet_control.verify_join_ticket(srv.ticket_key, req.ticket, srv.match_id, srv.match_epoch,
+        fleet_control.GRANT_NATIVE, srv.ticket_clock_ms) {
+        srv.stats.tickets_rejected += 1u64
+        send_connect_reject(mut srv, peer, req.client_nonce, REJECT_INVALID_TICKET)
+        return
+    }
+    let traffic = fleet_control.ticket_traffic(srv.ticket_key, req.ticket.mac)
+    let key = fleet_control.confirmation_key(traffic)
+    if !std.hmac.equal(fleet_control.grant_bytes(connect_proof(key, req)),
+        fleet_control.grant_bytes(req.proof)) {
         srv.stats.tickets_rejected += 1u64
         send_connect_reject(mut srv, peer, req.client_nonce, REJECT_INVALID_TICKET)
         return
@@ -977,9 +994,11 @@ fn handle_connect_req(mut srv: MatchServer, peer: Addr, now_ns: u64, now_ms: u64
     for slot in 0u64 .. SERVER_MAX_PLAYERS {
         if let Some(admission) = srv.peer_admission[slot] {
             if srv.peers[slot].peer_addr == peer && admission.response.client_nonce ==
-                req.client_nonce && admission.ticket_mac == req.ticket.mac {
+                req.client_nonce && admission.ticket_mac == req.ticket.mac && admission.proof ==
+                req.proof {
                 srv.peer_last_udp_ns[slot] = now_ns
-                if let Ok(_) = encode_connect_response(mut srv.ctrl_tx_buf, admission.response) {
+                if let Ok(_) = encode_accept(mut srv.ctrl_tx_buf, admission.response, key,
+                    req.ticket.mac) {
                     let _ = send_control_datagram(mut srv, peer)
                 }
                 return
@@ -987,7 +1006,7 @@ fn handle_connect_req(mut srv: MatchServer, peer: Addr, now_ns: u64, now_ms: u64
         }
     }
     // A ticket admits once. The lost-response resend above is the only replay it is good for.
-    if ticket_spent(mut srv, req.ticket.mac, now_ms) {
+    if ticket_spent(mut srv, req.ticket.mac, srv.ticket_clock_ms) {
         srv.stats.tickets_rejected += 1u64
         send_connect_reject(mut srv, peer, req.client_nonce, REJECT_INVALID_TICKET)
         return
@@ -1060,15 +1079,10 @@ fn handle_connect_req(mut srv: MatchServer, peer: Addr, now_ns: u64, now_ms: u64
     let conn_id: u16 = client_id + 1u16
     srv.server_nonce_seq = int.wrapping_add(srv.server_nonce_seq, 0x9e3779b97f4a7c15u64)
     let server_nonce = srv.server_nonce_seq
-    let secret = fleet_control.join_ticket_secret(srv.ticket_key, clone(req.ticket))
-    let token = derive_session_token(req.ticket.mac, secret, req.client_nonce, server_nonce)
-    let Ok((take _cs, take _co, take s_sealer, take s_opener)) =
-        netcode.wire.make_token_crypto_pair(token) else {
-        send_connect_reject(mut srv, peer, req.client_nonce, REJECT_BAD_PACKET)
+    let Ok((take s_sealer, take s_opener)) = import_traffic_pair(traffic.s2c, traffic.c2s) else {
+        send_connect_reject(mut srv, peer, req.client_nonce, REJECT_PACKET_CAPACITY)
         return
     }
-    let _ = take _cs
-    let _ = take _co
     if let Some(bot_id) = evict {
         remove_bot(mut srv, int.widen(bot_id))
     }
@@ -1121,13 +1135,14 @@ fn handle_connect_req(mut srv: MatchServer, peer: Addr, now_ns: u64, now_ms: u64
         team: srv.rules.combatants.team[slot],
         class_id: srv.rules.combatants.class_id[slot],
     )
-    srv.peer_admission[slot] = Some(PeerAdmission(response: resp, ticket_mac: req.ticket.mac))
+    srv.peer_admission[slot] = Some(
+        PeerAdmission(response: resp, ticket_mac: req.ticket.mac, proof: req.proof))
     list.push(mut srv.spent_tickets,
         SpentTicket(mac: req.ticket.mac, expires_ms: req.ticket.expires_ms))
     // Only an admission or an opened session packet holds off the idle timeout. Challenges and
     // refused connects are unauthenticated and must not keep an empty server awake.
     srv.last_human_udp_ns = now_ns
-    if let Ok(_) = encode_connect_response(mut srv.ctrl_tx_buf, resp) {
+    if let Ok(_) = encode_accept(mut srv.ctrl_tx_buf, resp, key, req.ticket.mac) {
         let _ = send_control_datagram(mut srv, peer)
     }
 }

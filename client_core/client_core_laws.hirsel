@@ -6,6 +6,11 @@
 // - Law 3: weapon predictor fire cadence, recoil, ADS FOV, tactical/empty reload timing and
 //   Ch 0 kill feedback (hit marker + killfeed) in the HUD model.
 // - Law 4: two live ClientSessions against `server.MatchServer` over real loopback UDP.
+fn law_grant_context(epoch: u64, id: u8) -> fleet_control.GrantContext {
+    fleet_control.GrantContext(epoch: epoch, reservation: int.widen(id), instance: [id; 32],
+        carrier: fleet_control.GRANT_NATIVE)
+}
+
 fn require(cond: bool, msg: String) -> Result[(), String] {
     if cond {
         Ok(())
@@ -408,7 +413,8 @@ fn law_3_weapon_predictor_and_hud_feedback() -> Result[(), String] {
 fn connect_session(network: Net, clk: Clock, mut srv: server.MatchServer,
     take grant: fleet_control.TicketGrant, nonce: u64, team: u8, class_id: u8, now_ms: u64) ->
     Result[ClientSession, String] waits {
-    let mut pc = begin_connection(network, srv.bound_addr, take grant, nonce, team, class_id)?
+    let mut pc = begin_connection(network, srv.bound_addr, fleet_control.practice_grant(
+        take grant)?, nonce, team, class_id)?
     let mut done = false
     for _ in 0u32 .. 8u32 {
         let _ = server.server_poll_udp(mut srv, clk, now_ms, 50000000u64, 4u64)
@@ -479,11 +485,11 @@ fn law_4_live_udp_client_sessions_against_match_server(clk: Clock, network: Net,
     let mut srv = take srv_r
     let key = b"ramshoot-client-core-law-ticket-key"
     let t0 = fleet_control.grant_join_ticket(key, match_id, 1u64, "eng-alpha", now_ms,
-        fleet_control.DIRECTORY_TICKET_TTL_MS)
+        fleet_control.DIRECTORY_TICKET_TTL_MS, law_grant_context(srv.match_epoch, 1u8))
     let mut s0 = connect_session(network, clk, mut srv, take t0, 0xE001u64, game_rules.TEAM_A_U8,
         game_rules.CLASS_ENGINEER, now_ms)?
     let t1 = fleet_control.grant_join_ticket(key, match_id, 2u64, "recon-bravo", now_ms,
-        fleet_control.DIRECTORY_TICKET_TTL_MS)
+        fleet_control.DIRECTORY_TICKET_TTL_MS, law_grant_context(srv.match_epoch, 2u8))
     let mut s1 = connect_session(network, clk, mut srv, take t1, 0xE002u64, game_rules.TEAM_B_U8,
         game_rules.CLASS_RECON, now_ms)?
     require(s0.client_id != s1.client_id, "server must assign distinct client ids")?
@@ -707,9 +713,9 @@ fn law_5_udp_capsule_tank_collapse_squad_voice_and_conquest(clk: Clock, network:
     let key = b"ramshoot-client-core-law-ticket-key"
     let squad_id = 11u64
     let ticket_a = fleet_control.grant_join_ticket(key, match_id, squad_id, "tank", now_ms,
-        fleet_control.DIRECTORY_TICKET_TTL_MS)
+        fleet_control.DIRECTORY_TICKET_TTL_MS, law_grant_context(srv.match_epoch, 3u8))
     let ticket_b = fleet_control.grant_join_ticket(key, match_id, squad_id, "bridge", now_ms,
-        fleet_control.DIRECTORY_TICKET_TTL_MS)
+        fleet_control.DIRECTORY_TICKET_TTL_MS, law_grant_context(srv.match_epoch, 4u8))
     let mut a = connect_session(network, clk, mut srv, take ticket_a, 140011u64,
         game_rules.TEAM_A_U8, game_rules.CLASS_ENGINEER, now_ms)?
     let mut b = connect_session(network, clk, mut srv, take ticket_b, 140012u64,
@@ -1029,9 +1035,11 @@ fn law_udp_challenge_connect_and_deploy_recover_from_loss(clk: Clock, network: N
         cookie_k1: 23042u64, ticket_key: clone(key), enable_fow: false,
         max_slots_per_source: 254u16)
     let mut srv = result.unwrap(server.new_match_server(network, clk, tasks, cfg))
-    let ticket = fleet_control.grant_join_ticket(key, match_id, 5u64, "retry", now_ms, 30000u64)
-    let mut pc = begin_deploy_connection(network, srv.bound_addr, take ticket, 277u64,
-        game_rules.TEAM_A_U8, game_rules.CLASS_ASSAULT)?
+    let ticket = fleet_control.grant_join_ticket(key, match_id, 5u64, "retry", now_ms, 30000u64,
+        law_grant_context(srv.match_epoch, 5u8))
+    let mut pc = begin_deploy_connection(network, srv.bound_addr,
+        fleet_control.practice_grant(take ticket)?, 277u64, game_rules.TEAM_A_U8,
+        game_rules.CLASS_ASSAULT)?
     let _ = server.server_poll_udp(mut srv, clk, now_ms, 50000000u64, 4u64)
     require(result.unwrap(
         receive_datagrams(mut pc.sock, mut pc.rx_buf, mut pc.rx_pkts, clk, 50000000u64)) == 1u64,
@@ -1045,6 +1053,32 @@ fn law_udp_challenge_connect_and_deploy_recover_from_loss(clk: Clock, network: N
     require(result.unwrap(
         receive_datagrams(mut pc.sock, mut pc.rx_buf, mut pc.rx_pkts, clk, 50000000u64)) == 1u64 &&
         srv.stats.handshakes_completed == 1u64, "fixture must drop the accepted Connect response")?
+    let UdpPacket(at: start, len: received, ..) = pc.rx_pkts[0u64]
+    copy_packet(pc.rx_buf, start, received, mut pc.pkt)
+    let accepted = server.verify_response(pc.pkt, pc.traffic.confirmation, pc.ticket.mac)?
+    let mut meta: List[UdpTx] = list.with_capacity(1u64)
+    let mut response: Bytes = list.with_capacity(128u64)
+    for variant in 0u8 .. 3u8 {
+        if variant == 0u8 {
+            let _ = server.encode_connect_response(mut response, accepted)?
+        } else if variant == 1u8 {
+            let original = fleet_control.ticket_traffic(key, pc.ticket.mac)
+            let reflected = fleet_control.TrafficSecrets(c2s: original.s2c, s2c: original.c2s)
+            let _ = server.encode_accept(mut response, accepted,
+                fleet_control.confirmation_key(reflected), pc.ticket.mac)?
+        } else {
+            let mut foreign = accepted
+            foreign.match_epoch ^= 1u64
+            let _ = server.encode_accept(mut response, foreign, pc.traffic.confirmation,
+                pc.ticket.mac)?
+        }
+        send_datagram(mut srv.sock, srv.peers[int.widen(accepted.client_id)].peer_addr, response,
+            mut meta)?
+        match pending_poll(mut pc, clk, 50000000u64)? {
+            AwaitConnect => {},
+            _ => return Error("unsigned, reversed-direction or foreign-epoch acceptance installed"),
+        }
+    }
     std.clock.sleep_ns(clk, HANDSHAKE_RETRY_NS)
     let _ = pending_poll(mut pc, clk, 0u64)?
     let _ = server.server_poll_udp(mut srv, clk, now_ms, 50000000u64, 4u64)

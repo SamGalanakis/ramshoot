@@ -31,7 +31,7 @@ type LobbyOp: send =
 
 type LobbyTicket: send {
     ticket: fleet_control.JoinTicket,
-    secret: Inline[u8, 32],
+    traffic: fleet_control.TrafficSecrets,
     team: u8,
     class_id: u8,
     weapon_id: u8,
@@ -46,6 +46,8 @@ type LobbyReply: send =
 type LobbyCall: send {
     op: LobbyOp,
     can_join: bool,
+    instance: Inline[u8, 32],
+    carrier: u8,
     source: Ip,
     reply: Sender[Result[LobbyReply, fleet_control.SquadError]],
 }
@@ -58,13 +60,15 @@ type LobbyJob: send {
     key: Bytes,
     match_id: u64,
     squad_idle_ms: u64,
+    epoch: u64,
 }
 
 fn lobby_ticket(key: Bytes, match_id: u64, squad_id: u64, player: String, now_ms: u64, team: u8,
-    class_id: u8, weapon_id: u8) -> LobbyTicket {
-    let fleet_control.TicketGrant(ticket: take ticket, secret) = fleet_control.grant_join_ticket(
-        key, match_id, squad_id, player, now_ms, fleet_control.DIRECTORY_TICKET_TTL_MS)
-    LobbyTicket(ticket: take ticket, secret: secret, team: team, class_id: class_id,
+    class_id: u8, weapon_id: u8, context: fleet_control.GrantContext) -> LobbyTicket {
+    let fleet_control.TicketGrant(ticket: take ticket, traffic: take traffic) =
+        fleet_control.grant_join_ticket(key, match_id, squad_id, player, now_ms,
+        fleet_control.DIRECTORY_TICKET_TTL_MS, context)
+    LobbyTicket(ticket: take ticket, traffic: take traffic, team: team, class_id: class_id,
         weapon_id: weapon_id)
 }
 
@@ -76,6 +80,7 @@ type LobbyTransaction {
     now_ms: u64,
     source: Ip,
     due_ms: u64,
+    context: fleet_control.GrantContext,
 }
 
 fn lobby_transaction(mut tx: store.Tx, input: LobbyTransaction) -> Result[LobbyReply,
@@ -125,7 +130,7 @@ fn lobby_transaction(mut tx: store.Tx, input: LobbyTransaction) -> Result[LobbyR
                         fleet_control.DeployReq(leader: take member, match_id: target, team: team))?
                     let leader = rec0.members[i]
                     let ticket = lobby_ticket(key, target, r.squad_id, leader.player_id, now_ms,
-                        team, leader.class_id, leader.weapon_id)
+                        team, leader.class_id, leader.weapon_id, input.context)
                     Ok(Snapshot(take r, Some(take ticket)))
                 },
                 Leave => {
@@ -145,8 +150,8 @@ fn lobby_transaction(mut tx: store.Tx, input: LobbyTransaction) -> Result[LobbyR
         },
         Mint(squad_id, take player, take token, team, class_id) => {
             if squad_id == 0u64 {
-                return Ok(Ticket(
-                    lobby_ticket(key, match_id, 0u64, player, now_ms, team, class_id, class_id)))
+                return Ok(Ticket(lobby_ticket(key, match_id, 0u64, player, now_ms, team, class_id,
+                    class_id, input.context)))
             }
             let (rec, i) = fleet_control.authorize_member(tx, h, fleet_control.MemberAccess(
                 squad_id: squad_id, player_id: take player, token: take token))?
@@ -156,7 +161,7 @@ fn lobby_transaction(mut tx: store.Tx, input: LobbyTransaction) -> Result[LobbyR
             refresh_lease(mut tx, input.tables, squad_id, input.due_ms)?
             let member = rec.members[i]
             Ok(Ticket(lobby_ticket(key, match_id, squad_id, member.player_id, now_ms,
-                rec.assigned_team, member.class_id, member.weapon_id)))
+                rec.assigned_team, member.class_id, member.weapon_id, input.context)))
         },
     }
 }
@@ -201,7 +206,7 @@ fn admit_source(mut sources: List[RateSource], policy: RatePolicy, ip: Ip, now_m
 
 fn serve_lobby(take job: LobbyJob) waits {
     let LobbyJob(inbox: take inbox, clock, random, ready: take ready, key: take key, match_id,
-        squad_idle_ms) = take job
+        squad_idle_ms, epoch) = take job
     let opening = store.writer_opening(Memory, 67108864u64, store.default_settings())
     let Ok(take opened) = store.memory(clock, random, opening) else {
         let _ = channel.try_send(ready, Error("could not create the lobby store"))
@@ -218,6 +223,7 @@ fn serve_lobby(take job: LobbyJob) waits {
     let mut create_sources: List[RateSource] = list.new()
     let mut join_sources: List[RateSource] = list.new()
     let mut lookup_sources: List[RateSource] = list.new()
+    let mut reservation = 0u64
     let mut next_due: Option[u64] = None
     loop {
         let deadline = match next_due {
@@ -241,7 +247,8 @@ fn serve_lobby(take job: LobbyJob) waits {
             Error(Empty) => continue,
             Error(_) => return,
         }
-        let LobbyCall(op: take op, can_join, source, reply: take reply) = take call
+        let LobbyCall(op: take op, can_join, instance, carrier, source, reply: take reply) =
+            take call
         let needs_match = match op {
             Mint(..) => true,
             Edit(_, _, _, Deploy(..)) => true,
@@ -270,10 +277,17 @@ fn serve_lobby(take job: LobbyJob) waits {
             Error(SquadFull)
         } else if needs_match && !admit_source(mut mint_sources, MINT_RATE, source, now, true) {
             Ok(RateLimited)
+        } else if needs_match && reservation == 0xffffffffffffffffu64 {
+            Error(Storage)
         } else {
+            if needs_match {
+                reservation += 1u64
+            }
+            let context = fleet_control.GrantContext(epoch: epoch, reservation: reservation,
+                instance: instance, carrier: carrier)
             let input = LobbyTransaction(tables: store.copy_env(tables), op: take op,
                 key: clone(key), match_id: match_id, now_ms: host.wall_ms(clock), source: source,
-                due_ms: due_ms)
+                due_ms: due_ms, context: context)
             match store.run(mut store_db, Some(10000000u64), take input, lobby_transaction) {
                 Ok(Committed(done)) => Ok(clone(done.value)),
                 Ok(Aborted(aborted)) => Error(clone(aborted.value)),
@@ -294,15 +308,15 @@ fn serve_lobby(take job: LobbyJob) waits {
     }
 }
 
-fn start_lobby(clk: Clock, rnd: Random, tasks: Tasks, key: Bytes, match_id: u64,
-    squad_idle_ms: u64) -> Result[(Sender[LobbyCall], Task[()]), String] waits {
+fn start_lobby(clk: Clock, rnd: Random, tasks: Tasks, key: Bytes, match_id: u64, squad_idle_ms: u64,
+    epoch: u64) -> Result[(Sender[LobbyCall], Task[()]), String] waits {
     let (take calls, take inbox): (Sender[LobbyCall], Receiver[LobbyCall]) = channel.new(
         LOBBY_QUEUE)
     let (take ready, take started): (Sender[Result[(), String]], Receiver[Result[(), String]]) =
         channel.new(1u64)
     let worker = task.spawn(tasks, bytes 134217728u64, LobbyJob(inbox: take inbox, clock: clk,
         random: rnd, ready: take ready, key: clone(key), match_id: match_id,
-        squad_idle_ms: squad_idle_ms), serve_lobby)
+        squad_idle_ms: squad_idle_ms, epoch: epoch), serve_lobby)
     match channel.receive(started) {
         Ok(Ok(())) => Ok((take calls, take worker)),
         Ok(Error(take error)) => {
@@ -553,7 +567,13 @@ fn append_endpoint(mut out: String, identity: StatusIdentity) {
     json_number(mut out, "tick_hz", int.widen(identity.tick_hz))
 }
 
-fn append_ticket(mut out: String, entry: LobbyTicket, identity: StatusIdentity) {
+fn grant_decimal(n: u64) -> String {
+    let mut value = string.new()
+    string.push_u64(mut value, n)
+    take value
+}
+
+fn append_ticket(mut out: String, entry: LobbyTicket, identity: StatusIdentity, sealed: Bytes) {
     let t = view entry.ticket
     string.push(mut out, "{")
     json_number(mut out, "match_id", t.match_id)
@@ -572,11 +592,17 @@ fn append_ticket(mut out: String, entry: LobbyTicket, identity: StatusIdentity) 
     }
     json_text(mut out, "mac_hex", hex_string(raw))
     string.push(mut out, ",")
-    let mut secret: Bytes = list.with_capacity(32u64)
-    for byte in entry.secret {
-        list.push(mut secret, byte)
-    }
-    json_text(mut out, "secret_hex", hex_string(secret))
+    json_text(mut out, "grant_hex", hex_string(sealed))
+    string.push(mut out, ",")
+    json_text(mut out, "instance_hex", hex_string(fleet_control.grant_bytes(t.context.instance)))
+    string.push(mut out, ",")
+    json_text(mut out, "epoch", grant_decimal(t.context.epoch))
+    string.push(mut out, ",")
+    json_text(mut out, "reservation", grant_decimal(t.context.reservation))
+    string.push(mut out, ",")
+    json_number(mut out, "carrier", int.widen(t.context.carrier))
+    string.push(mut out, ",")
+    json_number(mut out, "revision", int.widen(fleet_control.GRANT_REVISION))
     string.push(mut out, ",")
     json_number(mut out, "team", int.widen(entry.team))
     string.push(mut out, ",")
@@ -589,7 +615,7 @@ fn append_ticket(mut out: String, entry: LobbyTicket, identity: StatusIdentity) 
 }
 
 fn append_squad(mut out: String, rec: fleet_control.SquadRecord, token: Option[Bytes],
-    leader_ticket: Option[LobbyTicket], identity: StatusIdentity) {
+    leader_ticket: Option[LobbyTicket], identity: StatusIdentity, sealed: Bytes) {
     string.push(mut out, "{")
     json_number(mut out, "version", rec.version)
     string.push(mut out, ",")
@@ -651,13 +677,14 @@ fn append_squad(mut out: String, rec: fleet_control.SquadRecord, token: Option[B
     }
     if let Some(ticket) = leader_ticket {
         string.push(mut out, ",\"ticket\":")
-        append_ticket(mut out, ticket, identity)
+        append_ticket(mut out, ticket, identity, sealed)
     }
     string.push(mut out, "}")
 }
 
 fn send_lobby_op(req: std.http.Request, state: StatusState, take op: LobbyOp, take token: Option[
-    Bytes], since: Option[u64]) -> Result[std.http.Outcome, std.http.HandlerError] waits {
+    Bytes], since: Option[u64], seed: Bytes, carrier: u8) -> Result[std.http.Outcome,
+    std.http.HandlerError] waits {
     let (take tx, take rx): (Sender[Result[LobbyReply, fleet_control.SquadError]], Receiver[Result[
         LobbyReply, fleet_control.SquadError]]) = channel.new(1u64)
     let Some(source) = status_client_ip(req, state.trust_fly_client_ip) else {
@@ -665,24 +692,36 @@ fn send_lobby_op(req: std.http.Request, state: StatusState, take op: LobbyOp, ta
     }
     let live = latest.read(state.snapshot)
     if let Error(_) = channel.try_send(state.lobby, LobbyCall(op: take op, can_join: live.humans <
-        254u16, source: source, reply: take tx)) {
+        254u16, instance: std.sha256.hash(seed), carrier: carrier, source: source,
+        reply: take tx)) {
         return lobby_error(Storage)
     }
     let Ok(take response) = channel.receive_until(rx,
         At(state.clock, std.http.handler_deadline(req))) else {
         return lobby_error(Storage)
     }
+    let sealed: Bytes = match response {
+        Ok(Ticket(t)) | Ok(Snapshot(_, Some(t))) => {
+            let grant = fleet_control.TicketGrant(ticket: clone(t.ticket),
+                traffic: clone(t.traffic))
+            let Ok(take envelope) = fleet_control.wrap_traffic(seed, grant) else {
+                return lobby_error(Storage)
+            }
+            take envelope
+        },
+        _ => [],
+    }
     let mut json = string.new()
     match take response {
         Error(error) => return lobby_error(error),
         Ok(Left) => string.push(mut json, "{\"ok\":true}"),
         Ok(RateLimited) => return json_reply(429u16, "{\"error\":\"RateLimited\"}"),
-        Ok(Ticket(take ticket)) => append_ticket(mut json, ticket, state.identity),
+        Ok(Ticket(take ticket)) => append_ticket(mut json, ticket, state.identity, sealed),
         Ok(Snapshot(take record, take leader_ticket)) => {
             if since == Some(record.version) {
                 return json_reply(304u16, "")
             }
-            append_squad(mut json, record, token, leader_ticket, state.identity)
+            append_squad(mut json, record, token, leader_ticket, state.identity, sealed)
         },
     }
     json_reply(200u16, take json)
@@ -717,7 +756,7 @@ fn lobby_route(req: std.http.Request, _scratch: Region, mut body: std.http.Respo
         } else {
             None
         }
-        return send_lobby_op(req, state, Read(clone(parts[3u64])), None, since)
+        return send_lobby_op(req, state, Read(clone(parts[3u64])), None, since, [], 0u8)
     }
     let Ok(take fields) = read_lobby_body(req, mut body) else {
         return lobby_error(InvalidArg)
@@ -745,7 +784,26 @@ fn lobby_route(req: std.http.Request, _scratch: Region, mut body: std.http.Respo
         Error(NotFound)
     }
     match take parsed {
-        Ok((take op, take token)) => send_lobby_op(req, state, take op, take token, None),
+        Ok((take op, take token)) => {
+            let (take seed, carrier) = match op {
+                Mint(..) | Edit(_, _, _, Deploy(..)) => {
+                    let Ok(hex) = required_field(fields, "recipient_hex", read_json_string) else {
+                        return lobby_error(InvalidArg)
+                    }
+                    let Ok(carrier) = required_field(fields, "carrier", std.json.read_u64) else {
+                        return lobby_error(InvalidArg)
+                    }
+                    let mut raw: Bytes = list.with_capacity(32u64)
+                    if string.byte_len(hex) != 64u64 || !std.hex.decode(mut raw,
+                        string.as_bytes(hex)) || (carrier != 1u64 && carrier != 2u64) {
+                        return lobby_error(InvalidArg)
+                    }
+                    (take raw, (int.narrow(carrier) : u8))
+                },
+                _ => ([], 0u8),
+            }
+            send_lobby_op(req, state, take op, take token, None, seed, carrier)
+        },
         Error(error) => lobby_error(error),
     }
 }

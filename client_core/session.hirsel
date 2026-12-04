@@ -28,7 +28,7 @@ pub type PendingConnection {
     desired_team: u8,
     desired_class: u8,
     ticket: fleet_control.JoinTicket,
-    secret: Inline[u8, 32],
+    traffic: fleet_control.LocalTraffic,
     cookie: u64,
     started_ns: Option[u64],
     retry_ns: u64,
@@ -151,7 +151,7 @@ fn copy_packet(src: Bytes, at: u64, len: u64, mut out: Bytes) {
 }
 
 pub fn begin_deploy_connection(network: Net, server_addr: Addr,
-    take grant: fleet_control.TicketGrant, client_nonce: u64, desired_team: u8,
+    take grant: fleet_control.ClientGrant, client_nonce: u64, desired_team: u8,
     desired_class: u8) -> Result[PendingConnection, String] waits {
     if desired_class >= game_rules.CLASS_COUNT {
         return Error("deploy connection requires a valid class")
@@ -161,10 +161,10 @@ pub fn begin_deploy_connection(network: Net, server_addr: Addr,
 }
 
 // Opens a client socket and sends the padded PKT_CHALLENGE_REQ.
-pub fn begin_connection(network: Net, server_addr: Addr, take grant: fleet_control.TicketGrant,
+pub fn begin_connection(network: Net, server_addr: Addr, take grant: fleet_control.ClientGrant,
     client_nonce: u64, desired_team: u8, desired_class: u8) -> Result[PendingConnection,
     String] waits {
-    let fleet_control.TicketGrant(ticket: take ticket, secret) = take grant
+    let fleet_control.ClientGrant(ticket: take ticket, traffic: take traffic) = take grant
     let opts = UdpOptions(slots: CLIENT_UDP_SLOTS, slot_bytes: CLIENT_UDP_SLOT_BYTES,
         recv_bytes: CLIENT_UDP_KERNEL_BUFFER_BYTES, send_bytes: CLIENT_UDP_KERNEL_BUFFER_BYTES)
     let v6 = match server_addr.ip {
@@ -184,7 +184,7 @@ pub fn begin_connection(network: Net, server_addr: Addr, take grant: fleet_contr
         desired_team: desired_team,
         desired_class: desired_class,
         ticket: take ticket,
-        secret: secret,
+        traffic: take traffic,
         cookie: 0u64,
         started_ns: None,
         retry_ns: 0u64,
@@ -261,9 +261,10 @@ pub fn pending_poll(mut pc: PendingConnection, clk: Clock, timeout_ns: u64) -> R
                     continue
                 }
                 pc.cookie = cookie
-                let req = server.ConnectRequest(revision: server.MATCH_WIRE_REVISION,
+                let mut req = server.ConnectRequest(revision: server.MATCH_WIRE_REVISION,
                     client_nonce: pc.client_nonce, cookie: cookie, desired_team: pc.desired_team,
-                    desired_class: pc.desired_class, ticket: clone(pc.ticket))
+                    desired_class: pc.desired_class, ticket: clone(pc.ticket), proof: [0u8; 32])
+                req.proof = server.connect_proof(pc.traffic.confirmation, req)
                 let _ = server.encode_connect_request(mut pc.tx_buf, take req)?
                 send_datagram(mut pc.sock, pc.server_addr, pc.tx_buf, mut pc.tx_meta)?
                 pc.retry_ns = host.mono_ns(clk) + HANDSHAKE_RETRY_NS
@@ -273,8 +274,12 @@ pub fn pending_poll(mut pc: PendingConnection, clk: Clock, timeout_ns: u64) -> R
                 if ptype != netcode.types.PKT_CONNECT_RESP {
                     continue
                 }
-                let resp = server.decode_connect_response(pc.pkt)?
-                if resp.client_nonce != pc.client_nonce {
+                let Ok(resp) = server.verify_response(pc.pkt, pc.traffic.confirmation,
+                    pc.ticket.mac) else {
+                    continue
+                }
+                if resp.client_nonce != pc.client_nonce || (resp.accepted && resp.match_epoch !=
+                    pc.ticket.context.epoch) {
                     continue
                 }
                 pc.response = resp
@@ -305,22 +310,15 @@ pub fn finish_connection(take pc: PendingConnection) -> Result[ClientSession, St
         let _ = take pc
         return Error("finish_connection before ConnectResponse accepted")
     }
-    let PendingConnection(sock: take sock, server_addr, response, received_ns, ticket: take ticket,
-        secret, client_nonce, tx_meta: take tx_meta, rx_buf: take rx_buf, rx_pkts: take rx_pkts,
+    let PendingConnection(sock: take sock, server_addr, response, received_ns,
+        traffic: take traffic, tx_meta: take tx_meta, rx_buf: take rx_buf, rx_pkts: take rx_pkts,
         pkt: take pkt, ..) = take pc
     let tick_hz = response.tick_hz
     if (tick_hz != 60u32 && tick_hz != 120u32) || response.life_sequence == 0u32 {
         return Error("match admission returned an unsupported clock or invalid life")
     }
-    let token = server.derive_session_token(ticket.mac, secret, client_nonce, response.server_nonce)
-    let _ = take ticket
-    let Ok((take c_sealer, take c_opener, take s_sealer, take s_opener)) =
-        netcode.wire.make_token_crypto_pair(token) else {
-        let _ = take sock
-        return Error("make_token_crypto_pair failed")
-    }
-    let _ = take s_sealer
-    let _ = take s_opener
+    let fleet_control.LocalTraffic(sending: take tx, receiving: take rx, ..) = take traffic
+    let (take c_sealer, take c_opener) = server.import_designated(take tx, take rx)?
     let cfg = server.ramshoot_net_config(tick_hz)
     let mut net = netcode.transport.new_net_client(cfg, response.client_id, response.conn_id)
     net.client_tick = response.server_tick
