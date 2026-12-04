@@ -1543,7 +1543,7 @@ fn replay_snapshot(mut c: TestUdpClient, mut srv: MatchServer, pkt: Bytes, now_n
             require(encode_voxel_carve_cmd(cmd) == encode_voxel_carve_cmd(
                 srv.carve_journal[sink.applied]),
                 "late client received a different carve from the authoritative journal")?
-            sink.removed += int.widen(voxel.apply_carve_cmd(mut replica.world, cmd))
+            sink.removed += int.widen(conquest_map.apply_map_carve(mut replica.world, cmd))
             sink.applied += 1u64
         }
         sink.expected_block += 1u16
@@ -1628,8 +1628,8 @@ fn exercise_late_join(mut srv: MatchServer, network: Net, clk: Clock, match_id: 
         require(poll_observer_inputs(mut srv, clk, now_ms, 2u64) == 2u64,
             "both observer inputs did not arrive")?
         let rep = server_step_and_send_tick(mut srv, clk)
-        require(rep.bound_zero_ok && rep.snapshots_built == 2u32,
-            "an observer did not get its bounded snapshot")?
+        require(rep.bound_zero_ok, "the late-join tick refused its zero-byte bound")?
+        require(rep.snapshots_built == 2u32, "an observer did not get its bounded snapshot")?
         let pkt = recv_one_udp(mut observer.sock, clk, 100000000u64, mut rx_buf, mut rx_pkts)?
         replay_snapshot(mut observer, mut srv, pkt, host.mono_ns(clk), tick, mut replica, mut sink,
             mut open_plain, empty_extra)?
@@ -2630,4 +2630,143 @@ fn law_server_buffered_jump_takes_off_on_the_landing_tick(clk: Clock, network: N
         close_match_server(take srv)
     }
     Ok(())
+}
+
+@test
+fn law_map_floor_kill_plane_and_supported_spawns(clk: Clock, network: Net, tasks: Tasks) -> Result[
+    (), String] waits {
+    for seed in [0x14051a01u64, 0x14051b02u64, 0x14051c03u64] {
+        let cfg = default_test_server_cfg(14051u64, seed, false)
+        let mut srv = result.unwrap(new_match_server(network, clk, tasks, cfg))
+        let checked = exercise_map_integrity(mut srv, clk)
+        close_match_server(take srv)
+        checked?
+    }
+    Ok(())
+}
+
+// Every column must keep its indestructible base voxel, both teams must admit onto support,
+// a cratered apron must still redeploy onto the exposed floor, and leaving the map must resolve
+// through the ordinary death path (one death, one ticket, one respawn cooldown).
+fn exercise_map_integrity(mut srv: MatchServer, clk: Clock) -> Result[(), String] waits {
+    for z in 0i32 .. conquest_map.MAP_SIZE_Z {
+        for x in 0i32 .. conquest_map.MAP_SIZE_X {
+            require(voxel.world_is_solid(srv.map.world, x, 0i32, z),
+                "the generated map floor has a hole")?
+        }
+    }
+    let _ = result.unwrap(fill_bots(mut srv, 32u16))
+    let mut team_a: u32 = 0u32
+    let mut team_b: u32 = 0u32
+    for pid in 0u64 .. SERVER_MAX_PLAYERS {
+        let Some(_) = srv.bots[pid] else {
+            continue
+        }
+        require(srv.rules.combatants.life_state[pid] == game_rules.LIFE_ALIVE,
+            "initial admission did not start the bot alive")?
+        let p = bot_position(srv, pid)
+        require(spawn_supported(srv.map.world, p),
+            "initial admission placed a bot without support under its feet")?
+        if srv.rules.combatants.team[pid] == game_rules.TEAM_A_U8 {
+            team_a += 1u32
+        } else {
+            team_b += 1u32
+        }
+    }
+    require(team_a >= 4u32 && team_b >= 4u32,
+        "initial admission must place more than one spawn per team")?
+    // Blow every HQ apron down to the floor and aim one blast straight at the base layer.
+    for team in [game_rules.TEAM_A_U8, game_rules.TEAM_B_U8] {
+        for i in 0u64 .. conquest_map.HQ_SPAWNS_PER_TEAM {
+            let pad = if team == game_rules.TEAM_A_U8 {
+                srv.map.layout.team_a_spawns[i].pos
+            } else {
+                srv.map.layout.team_b_spawns[i].pos
+            }
+            let blast = math3d.vec3.new(pad.x, 2.0f32, pad.z)
+            let edit = conquest_map.apply_weapon_explosion(mut srv.map.world, mut srv.destruction,
+                srv.map.mats, game_rules.WPN_C4_CHARGE, blast)
+            require(edit.carved, "the HQ blast did not carve")?
+            record_explosion(mut srv, edit, NoImpactRubble)
+        }
+    }
+    let floor_edit = conquest_map.apply_weapon_explosion(mut srv.map.world, mut srv.destruction,
+        srv.map.mats, game_rules.WPN_C4_CHARGE, math3d.vec3.new(128.0f32, 0.0f32, 64.0f32))
+    require(floor_edit.carved, "a floor-aimed blast should still carve above the floor")?
+    record_explosion(mut srv, floor_edit, NoImpactRubble)
+    let step = server_step_and_send_tick(mut srv, clk)
+    require(step.bound_zero_ok, "the crater collapse exceeded the frame allocation bound")?
+    for z in 0i32 .. conquest_map.MAP_SIZE_Z {
+        for x in 0i32 .. conquest_map.MAP_SIZE_X {
+            require(voxel.world_is_solid(srv.map.world, x, 0i32, z),
+                "destruction opened the indestructible floor")?
+        }
+    }
+    for team in [game_rules.TEAM_A_U8, game_rules.TEAM_B_U8] {
+        for i in 0u64 .. conquest_map.HQ_SPAWNS_PER_TEAM {
+            let Some(p) = hq_spawn(srv, team, i) else {
+                return Error("a cratered HQ pad produced no supported spawn")
+            }
+            require(spawn_supported(srv.map.world, p), "a cratered HQ spawn was not supported")?
+            require(float.eq(p.y, conquest_map.VOXEL_SIZE_M),
+                "a cratered HQ spawn must stand on the exposed floor")?
+            for j in 0u64 .. i {
+                let Some(q) = hq_spawn(srv, team, j) else {
+                    return Error("a cratered HQ pad produced no supported spawn")
+                }
+                require(!(float.eq(p.x, q.x) && float.eq(p.z, q.z)),
+                    "cratered HQ spawns must stay distinct")?
+            }
+        }
+    }
+    // The authoritative redeploy path must place both teams on the new floor.
+    for team in [game_rules.TEAM_A_U8, game_rules.TEAM_B_U8] {
+        let mut chosen: u64 = SERVER_MAX_PLAYERS
+        for pid in 0u64 .. SERVER_MAX_PLAYERS {
+            if let Some(bot) = srv.bots[pid] {
+                if bot.role == BOT_ROLE_INFANTRY && srv.rules.combatants.team[pid] == team {
+                    chosen = pid
+                    break
+                }
+            }
+        }
+        require(chosen < SERVER_MAX_PLAYERS, "no infantry bot to redeploy")?
+        game_rules.finalize_death(mut srv.rules, chosen)
+        srv.rules.combatants.respawn_cooldown_ticks[chosen] = 0u16
+        let req = LoadoutRequest(class_id: srv.rules.combatants.class_id[chosen],
+            primary_weapon_id: srv.rules.weapons.primary_id[chosen], spawn_kind: SPAWN_HQ,
+            spawn_target_id: 0u16, flags: 0u8)
+        let status = apply_loadout(mut srv, chosen, req)
+        require(status == LOADOUT_ACCEPTED,
+            "the authoritative HQ redeploy was refused on a cratered pad")?
+        let p = bot_position(srv, chosen)
+        require(srv.rules.combatants.life_state[chosen] == game_rules.LIFE_ALIVE && spawn_supported(
+            srv.map.world, p), "the authoritative redeploy placed the player without support")?
+        require(float.eq(p.y, conquest_map.VOXEL_SIZE_M),
+            "the authoritative redeploy must land on the exposed floor")?
+    }
+    let mut victim: u64 = SERVER_MAX_PLAYERS
+    for pid in 0u64 .. SERVER_MAX_PLAYERS {
+        if let Some(bot) = srv.bots[pid] {
+            if bot.role == BOT_ROLE_INFANTRY && srv.rules.combatants.deaths[pid] == 0u32 &&
+                srv.rules.combatants.life_state[pid] == game_rules.LIFE_ALIVE {
+                victim = pid
+                break
+            }
+        }
+    }
+    require(victim < SERVER_MAX_PLAYERS, "no live infantry bot for the kill plane")?
+    let tickets = srv.rules.conquest.tickets_a + srv.rules.conquest.tickets_b
+    let p = bot_position(srv, victim)
+    game_rules.set_player_position(mut srv.rules, victim, p.x, -3.0f32, p.z)
+    let fell = server_step_and_send_tick(mut srv, clk)
+    require(fell.bound_zero_ok, "the fall exceeded the frame allocation bound")?
+    require(srv.rules.combatants.life_state[victim] == game_rules.LIFE_DEAD,
+        "falling below the map did not kill the player")?
+    require(srv.rules.combatants.deaths[victim] == 1u32,
+        "falling below the map must record exactly one death")?
+    require(srv.rules.combatants.respawn_cooldown_ticks[victim] > 0u16,
+        "falling below the map must start the respawn cooldown")?
+    require(srv.rules.conquest.tickets_a + srv.rules.conquest.tickets_b == tickets - 1i32,
+        "falling below the map must drain exactly one ticket")
 }

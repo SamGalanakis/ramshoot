@@ -850,6 +850,53 @@ fn assign_player_to_team_squad(mut srv: MatchServer, slot: u64, team: u8) {
     }
 }
 
+// A spawn point is usable when a solid voxel sits directly under the feet and the capsule is
+// clear. Spawning mid-air over a crater is what let players fall through destroyed aprons.
+fn spawn_supported(world: voxel.World, p: math3d.Vec3) -> bool noalloc {
+    let vx = conquest_map.meters_to_voxel_floor(p.x)
+    let vy = conquest_map.meters_to_voxel_floor(p.y - 0.02f32)
+    let vz = conquest_map.meters_to_voxel_floor(p.z)
+    if !voxel.world_is_solid(world, vx, vy, vz) {
+        return false
+    }
+    let min = math3d.vec3.new(p.x - 0.3f32, p.y + 0.01f32, p.z - 0.3f32)
+    let max = math3d.vec3.new(p.x + 0.3f32, p.y + 1.8f32, p.z + 0.3f32)
+    !physics.voxel_collide.box_has_solid(world, conquest_map.VOXEL_SIZE_M,
+        math3d.Aabb(min: min, max: max))
+}
+
+// Nearest supported point on the requested column. A cratered pad falls through to the exposed
+// indestructible floor, so a destroyed spawn still places the player on support.
+fn supported_spawn(world: voxel.World, p: math3d.Vec3) -> Option[math3d.Vec3] {
+    for depth in 0i32 ..= conquest_map.GROUND_TOP_Y - 1i32 {
+        let y = p.y - float.from_int(depth) * conquest_map.VOXEL_SIZE_M
+        let q = math3d.vec3.new(p.x, y, p.z)
+        if spawn_supported(world, q) {
+            return Some(q)
+        }
+    }
+    None
+}
+
+// Prefer a surviving apron at any of the team's pads; only then drop into the crater floors.
+fn hq_spawn(srv: MatchServer, team: u8, first: u64) -> Option[math3d.Vec3] {
+    for depth in 0i32 ..= conquest_map.GROUND_TOP_Y - 1i32 {
+        for offset in 0u64 .. conquest_map.HQ_SPAWNS_PER_TEAM {
+            let i = (first + offset) % conquest_map.HQ_SPAWNS_PER_TEAM
+            let mut p = if team == game_rules.TEAM_A_U8 {
+                srv.map.layout.team_a_spawns[i].pos
+            } else {
+                srv.map.layout.team_b_spawns[i].pos
+            }
+            p.y = p.y - float.from_int(depth) * conquest_map.VOXEL_SIZE_M
+            if spawn_supported(srv.map.world, p) {
+                return Some(p)
+            }
+        }
+    }
+    None
+}
+
 fn place_admitted_player(mut srv: MatchServer, slot: u64, team_u8: u8, class_req: u8,
     lobby_squad: Option[u64]) {
     let class_u8 = if class_req < game_rules.CLASS_COUNT {
@@ -858,21 +905,26 @@ fn place_admitted_player(mut srv: MatchServer, slot: u64, team_u8: u8, class_req
         int.truncate(slot % 4u64)
     }
     let cs = game_rules.class_spec(class_u8)
-    let sp = if team_u8 == game_rules.TEAM_A_U8 {
-        srv.map.layout.team_a_spawns[slot % conquest_map.HQ_SPAWNS_PER_TEAM]
-    } else {
-        srv.map.layout.team_b_spawns[slot % conquest_map.HQ_SPAWNS_PER_TEAM]
+    let supported = hq_spawn(srv, team_u8, slot)
+    // No supported point means the map itself is broken: refuse to place a player in mid-air.
+    let pos = match supported {
+        Some(p) => p,
+        None => srv.map.layout.team_a_spawns[0].pos,
     }
     srv.rules.combatants.team[slot] = team_u8
     srv.rules.combatants.class_id[slot] = class_u8
-    srv.rules.combatants.px[slot] = sp.pos.x
-    srv.rules.combatants.py[slot] = sp.pos.y
-    srv.rules.combatants.pz[slot] = sp.pos.z
+    srv.rules.combatants.px[slot] = pos.x
+    srv.rules.combatants.py[slot] = pos.y
+    srv.rules.combatants.pz[slot] = pos.z
     srv.rules.combatants.move_speed_mps[slot] = 0.0f32
     srv.rules.combatants.stance[slot] = game_rules.STANCE_STAND
     srv.rules.combatants.hp[slot] = game_rules.MAX_HP
     srv.rules.combatants.armor[slot] = cs.armor_rating
-    srv.rules.combatants.life_state[slot] = game_rules.LIFE_ALIVE
+    srv.rules.combatants.life_state[slot] = if option.is_some(supported) {
+        game_rules.LIFE_ALIVE
+    } else {
+        game_rules.LIFE_DEAD
+    }
     srv.rules.combatants.bleeding[slot] = 0u8
     srv.rules.combatants.downed_ticks[slot] = 0u16
     srv.rules.combatants.respawn_cooldown_ticks[slot] = 0u16
@@ -904,11 +956,11 @@ fn place_admitted_player(mut srv: MatchServer, slot: u64, team_u8: u8, class_req
     } else {
         49152u16
     }
-    srv.peer_chars[slot] = default_player_capsule(sp.pos, capsule_yaw(init_yaw))
+    srv.peer_chars[slot] = default_player_capsule(pos, capsule_yaw(init_yaw))
     srv.peer_jump[slot] = JUMP_LATCH_EMPTY
-    srv.peer_last_px[slot] = sp.pos.x
-    srv.peer_last_py[slot] = sp.pos.y
-    srv.peer_last_pz[slot] = sp.pos.z
+    srv.peer_last_px[slot] = pos.x
+    srv.peer_last_py[slot] = pos.y
+    srv.peer_last_pz[slot] = pos.z
     srv.peer_vel_x[slot] = 0.0f32
     srv.peer_vel_y[slot] = 0.0f32
     srv.peer_vel_z[slot] = 0.0f32
@@ -1421,17 +1473,24 @@ fn apply_loadout(mut srv: MatchServer, slot: u64, req: LoadoutRequest) -> u8 {
             _ => LOADOUT_SPAWN_DENIED,
         }
     }
-    let pos = math3d.vec3.new(x, y, z)
-    let min = math3d.vec3.new(x - 0.3f32, y + 0.01f32, z - 0.3f32)
-    let max = math3d.vec3.new(x + 0.3f32, y + 1.8f32, z + 0.3f32)
-    if physics.voxel_collide.box_has_solid(srv.map.world, conquest_map.VOXEL_SIZE_M,
-        math3d.Aabb(min: min, max: max)) {
-        return LOADOUT_SPAWN_BLOCKED
+    let requested = math3d.vec3.new(x, y, z)
+    let pos = if req.spawn_kind == SPAWN_HQ {
+        let Some(pad) = hq_spawn(srv, srv.rules.combatants.team[slot], slot) else {
+            return LOADOUT_SPAWN_BLOCKED
+        }
+        pad
+    } else {
+        let Some(supported) = supported_spawn(srv.map.world, requested) else {
+            return LOADOUT_SPAWN_BLOCKED
+        }
+        supported
     }
     let _ = vehicles.exit_seat(mut srv.battlefield, int.truncate(slot))
     srv.rules.combatants.life_state[slot] = game_rules.LIFE_DEAD
     srv.rules.combatants.class_id[slot] = req.class_id
     let _ = game_rules.spawn_player(mut srv.rules, slot, target)
+    // `spawn_player` restores the target's nominal point; keep the supported column instead.
+    game_rules.set_player_position(mut srv.rules, slot, pos.x, pos.y, pos.z)
     reset_dated_life(mut srv, slot)
     let primary = game_rules.weapon_spec(req.primary_weapon_id)
     srv.rules.weapons.primary_id[slot] = req.primary_weapon_id
@@ -1439,9 +1498,9 @@ fn apply_loadout(mut srv: MatchServer, slot: u64, req: LoadoutRequest) -> u8 {
     srv.rules.weapons.primary_reserve[slot] = primary.reserve_max
     srv.peer_chars[slot] = default_player_capsule(pos, capsule_yaw(srv.peer_yaw[slot]))
     srv.peer_jump[slot] = JUMP_LATCH_EMPTY
-    srv.peer_last_px[slot] = x
-    srv.peer_last_py[slot] = y
-    srv.peer_last_pz[slot] = z
+    srv.peer_last_px[slot] = pos.x
+    srv.peer_last_py[slot] = pos.y
+    srv.peer_last_pz[slot] = pos.z
     srv.peer_vel_x[slot] = 0.0f32
     srv.peer_vel_y[slot] = 0.0f32
     srv.peer_vel_z[slot] = 0.0f32
@@ -2562,6 +2621,27 @@ fn finish_gameplay(mut srv: MatchServer, sim_now_ns: u64) -> HotTickReport {
             srv.peer_vel_z[pid] = vv.z
             srv.rules.combatants.move_speed_mps[pid] = float.sqrt(vv.x * vv.x + vv.z * vv.z)
         }
+    }
+    // Leaving the playable volume is an ordinary death: one death, one ticket, one respawn
+    // cooldown. The floor guard means nothing should fall here except through a map defect.
+    for pid in 0u64 .. SERVER_MAX_PLAYERS {
+        if !player_present(srv, pid) {
+            continue
+        }
+        if srv.rules.combatants.life_state[pid] == game_rules.LIFE_DEAD || float.ge(
+            srv.rules.combatants.py[pid], -2.0f32) {
+            continue
+        }
+        if occupied {
+            let (seat, _) = player_seat(srv.battlefield, int.truncate(pid), occupied)
+            if seat != vehicles.NO_SLOT {
+                let _ = vehicles.exit_seat(mut srv.battlefield, int.truncate(pid))
+            }
+        }
+        game_rules.finalize_death(mut srv.rules, pid)
+        srv.peer_vel_x[pid] = 0.0f32
+        srv.peer_vel_y[pid] = 0.0f32
+        srv.peer_vel_z[pid] = 0.0f32
     }
     vehicles.record_combat_frame(mut srv.combat_bridge, srv.battlefield, srv.rules)
     for pid in 0u64 .. SERVER_MAX_PLAYERS {

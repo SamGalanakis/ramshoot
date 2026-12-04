@@ -176,7 +176,7 @@ fn disconnected_cluster_fixture() -> voxel.World {
         let z = 1i32 + 4i32 * (i / 17i32)
         let _ = voxel.world_set_voxel(mut world, x, 17i32, z, MAT_CONCRETE)
     }
-    let _ = voxel.world_set_voxel(mut world, 0i32, 0i32, 0i32, MAT_GROUND)
+    let _ = voxel.world_set_voxel(mut world, 0i32, 1i32, 0i32, MAT_GROUND)
     take world
 }
 
@@ -198,14 +198,14 @@ fn law_collapse_publishes_all_clusters_beyond_thirty_two() -> Result[(), String]
         d.collapse_spawns[32u64].approx_bricks == 8u16 && d.collapse_spawns[33u64].material_id ==
         MAT_CONCRETE, "collapse must deliver all 34 cluster descriptors")?
     for i in 0u64 .. list.len(d.out_carves) {
-        let _ = voxel.apply_carve_cmd(mut replica, d.out_carves[i])
+        let _ = apply_map_carve(mut replica, d.out_carves[i])
     }
     for i in 0u64 .. voxel.world_chunk_count(world) {
         require(world.chunks[i].occ_l0 == replica.chunks[i].occ_l0 && world.chunks[i].materials ==
             replica.chunks[i].materials,
             "carve commands did not reproduce exact collapsed occupancy and material")?
     }
-    require(voxel.world_is_solid(world, 0i32, 0i32, 0i32), "collapse cleared the anchored cell")
+    require(voxel.world_is_solid(world, 0i32, 1i32, 0i32), "collapse cleared the anchored cell")
 }
 
 @test
@@ -217,7 +217,7 @@ fn law_collapse_resumes_inside_a_cluster_before_an_intervening_edit() -> Result[
     let mut d = new_destruction_state(world, mats)
     let mut reference = new_destruction_state(uninterrupted, mats)
     let _ = step_destruction(mut uninterrupted, mut reference, DEFAULT_COLLAPSE_STEP_BUDGET)
-    let command = voxel.make_sphere_carve_cmd(0i16, 0i16, 0i16, 1u8, 41u16)
+    let command = voxel.make_sphere_carve_cmd(0i16, 1i16, 0i16, 1u8, 41u16)
     let split = bound bytes 0 {
         // 272 filter entries, nine merge passes, eight hashes and three component clears.
         let first = step_destruction(mut world, mut d, 2731u64)
@@ -231,7 +231,7 @@ fn law_collapse_resumes_inside_a_cluster_before_an_intervening_edit() -> Result[
         first.debris_clusters == 1u32 && list.len(d.collapse_spawns) == 1u64,
         "first call must stop inside the first cluster after clearing three cells")?
     require(deferred.deferred && deferred.cmd == command && !deferred.carved && d.total_edits ==
-        0u64 && voxel.world_is_solid(world, 0i32, 0i32, 0i32),
+        0u64 && voxel.world_is_solid(world, 0i32, 1i32, 0i32),
         "intervening edit must return its original command without touching terrain")?
     require(same_collapse_spawn(d.collapse_spawns[0u64], reference.collapse_spawns[0u64]),
         "the first descriptor must represent the same cluster as uninterrupted collapse")?
@@ -263,7 +263,7 @@ fn law_collapse_resumes_inside_a_cluster_before_an_intervening_edit() -> Result[
     }
     let applied = apply_terrain_edit(mut world, mut d, mats, deferred.cmd)
     require(!applied.deferred && applied.carved && applied.voxels_removed == 1u32 &&
-        !voxel.world_is_solid(world, 0i32, 0i32, 0i32), "the retained edit must apply once")?
+        !voxel.world_is_solid(world, 0i32, 1i32, 0i32), "the retained edit must apply once")?
     let _ = voxel.apply_carve_cmd(mut replica, applied.cmd)
     for i in 0u64 .. voxel.world_chunk_count(world) {
         require(world.chunks[i].occ_l0 == replica.chunks[i].occ_l0 && world.chunks[i].materials ==
@@ -312,10 +312,10 @@ fn law_collapse_refuses_an_edit_after_occurrence_exhaustion() -> Result[(), Stri
     // Voxel exercises the counter limit through its private solver state. Here the caller
     // receives that terminal status and has an edit aimed at the remaining anchor.
     d.collapse_occurrence_exhausted = true
-    let edit = voxel.make_sphere_carve_cmd(0i16, 0i16, 0i16, 1u8, 41u16)
+    let edit = voxel.make_sphere_carve_cmd(0i16, 1i16, 0i16, 1u8, 41u16)
     let out = apply_terrain_edit(mut world, mut d, mats, edit)
     require(out.refused && !out.deferred && !out.carved && out.cmd == edit && d.total_edits ==
-        0u64 && d.dirty_count == 0u8 && voxel.world_is_solid(world, 0i32, 0i32, 0i32),
+        0u64 && d.dirty_count == 0u8 && voxel.world_is_solid(world, 0i32, 1i32, 0i32),
         "occurrence exhaustion must refuse the edit without changing the anchored cell")
 }
 
@@ -382,6 +382,131 @@ fn law_practice_collapse_is_invariant_across_capacity_and_budget() -> Result[(),
         require(same_cells(replica, world), "replay must reproduce the drained cells")?
         require(nodes >= DEFAULT_COLLAPSE_MAX_NODES || final_nodes > nodes,
             "the undersized pool must have been rebuilt")?
+    }
+    Ok(())
+}
+
+fn column_top(world: voxel.World, x: i32, z: i32) -> i32 {
+    let mut y = MAP_SIZE_Y - 1i32
+    while y >= 0i32 {
+        if voxel.world_is_solid(world, x, y, z) {
+            return y
+        }
+        y -= 1i32
+    }
+    -1i32
+}
+
+// Law: the canal has usable exits. Both banks carry towpath flights that rise from the bed to
+// the bank in one-voxel risers (0.5 m, at or below the 0.50 m character step-up), with a
+// two-voxel tread and 2 m of headroom, for every map seed.
+@test
+fn law_canal_towpath_stairs_are_walkable() -> Result[(), String] {
+    for seed in [0x14002b001u64, 0x14051c03u64] {
+        let g = generate_riverfront_map(seed)
+        for i in 0u64 .. CANAL_STAIR_COUNT {
+            for off in 0i32 .. CANAL_STAIR_WIDTH {
+                let x = canal_stair_x(i) + off
+                let mut z = RIVER_Z_MIN + 14i32
+                let mut prev = column_top(g.world, x, z)
+                require(prev == RIVER_BED_TOP_Y - 1i32,
+                    "the canal bed must sit one voxel above the floor")?
+                while z > RIVER_Z_MIN {
+                    z -= 1i32
+                    let top = column_top(g.world, x, z)
+                    let rise = top - prev
+                    require(rise == 0i32 || rise == 1i32,
+                        "a north canal riser is steeper than one voxel")?
+                    require(!voxel.world_is_solid(g.world, x, top + 1i32, z) &&
+                        !voxel.world_is_solid(g.world, x, top + 2i32, z) && !voxel.world_is_solid(
+                        g.world, x, top + 3i32, z), "a north canal tread lacks headroom")?
+                    prev = top
+                }
+                require(prev == GROUND_TOP_Y - 1i32, "the north flight did not reach the bank")?
+                z = RIVER_Z_MAX - 14i32
+                prev = column_top(g.world, x, z)
+                require(prev == RIVER_BED_TOP_Y - 1i32,
+                    "the canal bed must sit one voxel above the floor")?
+                while z < RIVER_Z_MAX - 1i32 {
+                    z += 1i32
+                    let top = column_top(g.world, x, z)
+                    let rise = top - prev
+                    require(rise == 0i32 || rise == 1i32,
+                        "a south canal riser is steeper than one voxel")?
+                    require(!voxel.world_is_solid(g.world, x, top + 1i32, z) &&
+                        !voxel.world_is_solid(g.world, x, top + 2i32, z) && !voxel.world_is_solid(
+                        g.world, x, top + 3i32, z), "a south canal tread lacks headroom")?
+                    prev = top
+                }
+                require(prev == GROUND_TOP_Y - 1i32, "the south flight did not reach the bank")?
+            }
+        }
+    }
+    Ok(())
+}
+
+// The floor rule is one boundary for every command kind. The part at or above voxel layer 1
+// carves exactly as the voxel package would, layer 0 keeps whatever it held (except an explicit
+// solid fill), and a command aimed entirely below the floor carves nothing.
+@test
+fn law_map_floor_survives_every_carve_command() -> Result[(), String] {
+    let base = generate_riverfront_map(0x14051d04u64)
+    let mats = conquest_material_table()
+    let commands: Inline[voxel.VoxelCarveCmd, 7] = [
+        voxel.make_sphere_carve_cmd(40i16, 0i16, 40i16, 3u8, 1u16),
+        voxel.make_sphere_carve_cmd(48i16, -2i16, 40i16, 3u8, 2u16),
+        voxel.make_sphere_carve_cmd(56i16, -5i16, 40i16, 2u8, 3u16),
+        voxel.make_box_carve_cmd(64i16, -2i16, 40i16, 4u8, 4u8, 4u8, 4u16),
+        voxel.make_box_carve_cmd(72i16, -4i16, 40i16, 4u8, 3u8, 4u8, 5u16),
+        voxel.make_voxel_set_cmd(80i16, 0i16, 40i16, voxel.MAT_AIR, 6u16),
+        voxel.make_voxel_set_cmd(88i16, 0i16, 40i16, MAT_CONCRETE, 7u16),
+    ]
+    for i in 0u64 .. 7u64 {
+        let cmd = commands[i]
+        let cx: i32 = int.widen(cmd.x)
+        let cy: i32 = int.widen(cmd.y)
+        let cz: i32 = int.widen(cmd.z)
+        let erasing = cmd.op != voxel.CMD_VOXEL_SET || cmd.param == voxel.MAT_AIR
+        let below_only = if cmd.op == voxel.CMD_SPHERE_CARVE {
+            cy + int.widen(cmd.param) < 1i32
+        } else if cmd.op == voxel.CMD_BOX_CARVE {
+            cy + int.widen(cmd.flags & 0xFFu16) <= 1i32
+        } else {
+            cy <= 0i32
+        }
+        let mut native: voxel.World = clone(base.world)
+        let native_removed = voxel.apply_carve_cmd(mut native, cmd)
+        let mut clipped: voxel.World = clone(base.world)
+        let mut state = new_destruction_state(clipped, mats)
+        let edit = apply_terrain_edit(mut clipped, mut state, mats, cmd)
+        require(edit.cmd == cmd && !edit.deferred, "the floor law needs a direct edit")?
+        if erasing && below_only {
+            require(!edit.carved && edit.voxels_removed == 0u32,
+                "a command entirely below the floor must not carve")?
+        }
+        if erasing && !below_only {
+            require(edit.carved && edit.voxels_removed > 0u32,
+                "a command that reaches above the floor must carve above it")?
+            require(edit.voxels_removed <= native_removed,
+                "clipping can only withhold voxels from an erasing command")?
+        }
+        for y in 0i32 .. 17i32 {
+            for z in cz - 9i32 .. cz + 13i32 {
+                for x in cx - 9i32 .. cx + 13i32 {
+                    if y == 0i32 && erasing {
+                        require(voxel.world_is_solid(base.world, x, y, z),
+                            "the floor law must test columns that start solid")?
+                    }
+                    let want = if y == 0i32 && erasing {
+                        voxel.world_material(base.world, x, y, z)
+                    } else {
+                        voxel.world_material(native, x, y, z)
+                    }
+                    require(voxel.world_material(clipped, x, y, z) == want,
+                        "the floor carve boundary changed a voxel it must keep")?
+                }
+            }
+        }
     }
     Ok(())
 }

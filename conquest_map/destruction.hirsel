@@ -392,6 +392,60 @@ fn direct_edit_bounds(cmd: voxel.VoxelCarveCmd) -> CellBox noalloc {
         y1: clamp_i32(hi.1, 0i32, MAP_SIZE_Y), z1: clamp_i32(hi.2, 0i32, MAP_SIZE_Z))
 }
 
+// The map floor (voxel layer y = 0) is indestructible. It anchors the A2 support forest, so a
+// crater can never open a hole into the void. Every carve path -- authoritative edits, deferred
+// replay, movement shards and client replicas -- applies this function, so all four agree on the
+// withheld voxels. Collapse commands only clear bricks that already detached; the anchored base
+// brick cannot detach.
+pub fn apply_map_carve(mut w: voxel.World, cmd: voxel.VoxelCarveCmd) -> u32 {
+    let x: i32 = int.widen(cmd.x)
+    let y: i32 = int.widen(cmd.y)
+    let z: i32 = int.widen(cmd.z)
+    if cmd.op == voxel.CMD_VOXEL_SET {
+        // Clearing the base layer is a hole; building on top of it is harmless.
+        if y <= 0i32 && cmd.param == voxel.MAT_AIR {
+            return 0u32
+        }
+        return voxel.apply_carve_cmd(mut w, cmd)
+    }
+    if cmd.op == voxel.CMD_BOX_CARVE {
+        let sy: i32 = int.widen(cmd.flags & 0xFFu16)
+        if y <= 0i32 {
+            if y + sy <= 1i32 {
+                return 0u32
+            }
+            let sx: i32 = int.widen(cmd.param)
+            let sz: i32 = int.widen((cmd.flags >> 8u16) & 0xFFu16)
+            return voxel.carve_box(mut w, x, 1i32, z, x + sx, y + sy, z + sz)
+        }
+        return voxel.apply_carve_cmd(mut w, cmd)
+    }
+    if cmd.op != voxel.CMD_SPHERE_CARVE {
+        return voxel.apply_carve_cmd(mut w, cmd)
+    }
+    let r: i32 = int.widen(cmd.param)
+    if y > r {
+        return voxel.apply_carve_cmd(mut w, cmd)
+    }
+    // Clip only the spherical cap below the playable surface; the rest keeps the exact sphere.
+    let mut removed = 0u32
+    for cy in order.max(1i32, y - r) ..= order.min(MAP_SIZE_Y - 1i32, y + r) {
+        let dy = cy - y
+        for cx in order.max(0i32, x - r) ..= order.min(MAP_SIZE_X - 1i32, x + r) {
+            let dx = cx - x
+            let remain = r * r - dy * dy - dx * dx
+            if remain >= 0i32 {
+                let squared: f32 = float.from_int(remain)
+                let half: Result[i32, FloatError] = float.to_int(float.sqrt(squared))
+                let dz = result.unwrap(half)
+                removed += voxel.carve_box(mut w, cx, cy, z - dz, cx + 1i32, cy + 1i32, z + dz +
+                    1i32)
+            }
+        }
+    }
+    removed
+}
+
 // The one admission path for direct terrain edits (explosions, shells and bullet chips): applies
 // the 12-byte command, refreshes A3 air_vis, marks touched chunks dirty, notifies the A2 support
 // solver, clears chip counts of removed cells and records the bounds for the rigid-body world.
@@ -410,7 +464,7 @@ pub fn apply_terrain_edit(
             voxels_removed: 0u32, dirty_chunks_added: 0u8, cmd: cmd)
     }
     let b = direct_edit_bounds(cmd)
-    let removed = voxel.apply_carve_cmd(mut w, cmd)
+    let removed = apply_map_carve(mut w, cmd)
     d.total_edits += 1u64
     if removed == 0u32 || b.x0 >= b.x1 || b.y0 >= b.y1 || b.z0 >= b.z1 {
         return no_edit(cmd)
