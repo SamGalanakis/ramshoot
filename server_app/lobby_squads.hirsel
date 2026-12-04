@@ -1,0 +1,85 @@
+const LIVE_SQUADS_PER_IP: u64 = 2u64
+
+type SquadLease: codec + send {
+    creator: String,
+    due_ms: u64,
+}
+
+type LobbyTables: shareable + send {
+    squads: fleet_control.SquadTables,
+    leases: store.Table[u64, SquadLease],
+    creators: store.Index[String, u64, SquadLease, ()],
+    due: store.Index[u64, u64, SquadLease, ()],
+}
+
+fn lease_creator(_id: u64, lease: SquadLease) -> Result[List[String], Capacity] {
+    Ok([clone(lease.creator)])
+}
+
+fn lease_due(_id: u64, lease: SquadLease) -> Result[List[u64], Capacity] {
+    Ok([lease.due_ms])
+}
+
+fn lobby_schema(mut d: store.Declare) -> Result[LobbyTables, store.Error] {
+    let squads = fleet_control.squad_schema(mut d)?
+    let mut leases = store.declare_table(mut d, "lobby.squad_leases", std.codec.key_u64(),
+        (std.codec.of() : std.codec.Codec[SquadLease]))?
+    let creators = store.index(mut d, mut leases, "creator", Many, code.describe(lease_creator),
+        std.codec.key_string())?
+    let due = store.index(mut d, mut leases, "due", Many, code.describe(lease_due),
+        std.codec.key_u64())?
+    Ok(LobbyTables(squads: take squads, leases: store.finish(mut d, take leases)?,
+        creators: take creators, due: take due))
+}
+
+fn creator_has_room(tx: store.Tx, tables: LobbyTables, creator: String) -> Result[bool,
+    fleet_control.SquadError] {
+    let mut rows = store.entries(tx, tables.creators, Included(clone(creator)),
+        Included(clone(creator))) ?=> fleet_control.storage_error
+    for _ in 0u64 .. LIVE_SQUADS_PER_IP {
+        if store.next_entry(mut rows) ?=> fleet_control.storage_error == None {
+            return Ok(true)
+        }
+    }
+    Ok(false)
+}
+
+fn refresh_lease(mut tx: store.Tx, tables: LobbyTables, id: u64, due: u64) -> Result[(),
+    fleet_control.SquadError] {
+    let Some(take old) = store.fetch(tx, tables.leases, id) ?=> fleet_control.storage_error else {
+        return Error(Storage)
+    }
+    let mut lease = take old
+    lease.due_ms = due
+    store.put(mut tx, tables.leases, id, take lease) ?=> fleet_control.storage_error
+    Ok(())
+}
+
+// Collect a bounded batch before mutating the expiry index. Return its next deadline,
+// including an already due deadline when another batch is needed.
+fn reap_idle_squads(mut tx: store.Tx, input: (LobbyTables, u64)) -> Result[Option[u64],
+    fleet_control.SquadError] {
+    let tables = view input.0
+    let mut expired: List[u64] = list.new()
+    let mut next: Option[u64] = None
+    {
+        let mut rows = store.entries(tx, tables.due, Unbounded,
+            Unbounded) ?=> fleet_control.storage_error
+        while let Some((due, id, _)) = store.next_entry(mut rows) ?=> fleet_control.storage_error {
+            if due > input.1 || list.len(expired) == 16u64 {
+                next = Some(due)
+                break
+            }
+            list.push(mut expired, id)
+        }
+    }
+    for id in expired {
+        let Some(rec) = store.fetch(tx, tables.squads.squads,
+            id) ?=> fleet_control.storage_error else {
+            return Error(Storage)
+        }
+        fleet_control.delete_squad(mut tx, tables.squads, rec)?
+        let _ = store.delete(mut tx, tables.leases, id) ?=> fleet_control.storage_error
+    }
+    Ok(next)
+}

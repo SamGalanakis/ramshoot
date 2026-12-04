@@ -18,6 +18,13 @@ type StatusIdentity: shareable + send {
     brand: List[BrandAsset],
 }
 
+type LobbyPolicy {
+    trust_fly_client_ip: fn(Ip) -> bool,
+    squad_idle_ms: u64,
+}
+
+const SQUAD_IDLE_MS: u64 = 1800000u64
+
 type StatusState: send {
     snapshot: Latest[server.MatchStatus],
     identity: Arc[StatusIdentity],
@@ -320,7 +327,7 @@ fn serve_status(take job: StatusJob) waits {
 
 fn start_status_http(network: Net, clk: Clock, rnd: Random, tasks: Tasks, err: Stderr, addr: Addr,
     opts: Options, take endpoint: String, initial: server.MatchStatus, key: Bytes,
-    trust_fly_client_ip: fn(Ip) -> bool) -> Result[StatusHttp, String] waits {
+    policy: LobbyPolicy) -> Result[StatusHttp, String] waits {
     let mut builder: std.router.Builder[StatusState] = std.router.builder()
     result.unwrap(std.router.add(mut builder, "GET", "/readyz", std.router.raw(ready_route)))
     result.unwrap(std.router.add(mut builder, "GET", "/healthz", std.router.raw(health_route)))
@@ -346,7 +353,8 @@ fn start_status_http(network: Net, clk: Clock, rnd: Random, tasks: Tasks, err: S
         STATUS_CONNECTIONS)) else {
         return Error("could not bind the status HTTP listener")
     }
-    let (take calls, take worker) = start_lobby(clk, rnd, tasks, key, opts.match_id)?
+    let (take calls, take worker) = start_lobby(clk, rnd, tasks, key, opts.match_id,
+        policy.squad_idle_ms)?
     let snapshot = latest.new(arc.new(initial))
     let identity = arc.new(StatusIdentity(site_region: clone(opts.site_region),
         endpoint: take endpoint, udp_ipv4: clone(opts.udp_ipv4), tick_hz: opts.tick_hz,
@@ -360,8 +368,8 @@ fn start_status_http(network: Net, clk: Clock, rnd: Random, tasks: Tasks, err: S
     let state = StatusState(snapshot: latest.handle(snapshot), identity: take identity,
         activity: take activity_tx, lobby: take calls, arena: take arena,
         arena_handshake: latest.new(arc.new(ArenaHandshake(reservation: None))),
-        arena_origin: take arena_origin, trust_fly_client_ip: trust_fly_client_ip, clock: clk,
-        random: rnd)
+        arena_origin: take arena_origin, trust_fly_client_ip: policy.trust_fly_client_ip,
+        clock: clk, random: rnd)
     let job = task.spawn(tasks, bytes 201326592u64, StatusJob(listener: take listener, clock: clk,
         tasks: tasks, errors: err, routes: take routes, state: take state), serve_status)
     Ok(StatusHttp(addr: local_addr, snapshot: take snapshot, activity: take activity_rx,

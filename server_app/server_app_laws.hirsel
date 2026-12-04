@@ -148,12 +148,18 @@ fn law_loopback_proxy(ip: Ip) -> bool {
 
 fn law_http_with_proxy(network: Net, clk: Clock, rnd: Random, tasks: Tasks, err: Stderr, key: Bytes,
     proxy: fn(Ip) -> bool) -> Result[StatusHttp, String] waits {
+    law_http_with_policy(network, clk, rnd, tasks, err, key,
+        LobbyPolicy(trust_fly_client_ip: proxy, squad_idle_ms: SQUAD_IDLE_MS))
+}
+
+fn law_http_with_policy(network: Net, clk: Clock, rnd: Random, tasks: Tasks, err: Stderr,
+    key: Bytes, policy: LobbyPolicy) -> Result[StatusHttp, String] waits {
     let opts = result.unwrap(parse_options(["--region", "ams", "--release-base-url",
         "https://downloads.example.test/ramshoot/latest/"]))
     let initial = server.MatchStatus(tick: 410u32, humans: 3u16, bots: 64u16, carves: 0u64,
         tickets_a: 942i32, tickets_b: 878i32)
     start_status_http(network, clk, rnd, tasks, err, std.net.localhost(0u16), opts,
-        "ramshoot.hirsel.ai:27015", initial, key, proxy)
+        "ramshoot.hirsel.ai:27015", initial, key, policy)
 }
 
 fn law_has(value: String, needle: String) -> bool {
@@ -472,6 +478,75 @@ fn law_squad_join_code_budget(network: Net, clk: Clock, rnd: Random, tasks: Task
     let other = law_proxy_op(network, clk, http.addr, "192.0.2.2", "POST", "/api/v1/squads/join",
         valid)?
     assert(other.status == 200u16)
+    stop_status_http(take http)
+    Ok(())
+}
+
+@test
+fn law_live_squad_limit_follows_creator(network: Net, clk: Clock, rnd: Random, tasks: Tasks,
+    err: Stderr) -> Result[(), String] waits {
+    let http = law_http_with_proxy(network, clk, rnd, tasks, err, b"live-limit",
+        law_loopback_proxy)?
+    let first = law_proxy_op(network, clk, http.addr, "192.0.2.1", "POST", "/api/v1/squads",
+        LAW_SQUAD_CREATE)?
+    assert(first.status == 200u16)
+    let fields = result.unwrap(lobby_fields(first.body))
+    let second = law_proxy_op(network, clk, http.addr, "192.0.2.1", "POST", "/api/v1/squads",
+        LAW_SQUAD_CREATE)?
+    assert(second.status == 200u16)
+    let third = law_proxy_op(network, clk, http.addr, "192.0.2.1", "POST", "/api/v1/squads",
+        LAW_SQUAD_CREATE)?
+    assert(third.status == 429u16)
+    let other = law_proxy_op(network, clk, http.addr, "192.0.2.2", "POST", "/api/v1/squads",
+        LAW_SQUAD_CREATE)?
+    assert(other.status == 200u16)
+    let left = law_proxy_op(network, clk, http.addr, "192.0.2.2", "POST",
+        law_squad_api_path(law_text(fields, "invite_code"), "/leave"),
+        law_member_json("player_id", "lead", law_text(fields, "member_token"), ""))?
+    assert(left.status == 200u16)
+    let replacement = law_proxy_op(network, clk, http.addr, "192.0.2.1", "POST", "/api/v1/squads",
+        LAW_SQUAD_CREATE)?
+    assert(replacement.status == 200u16)
+    stop_status_http(take http)
+    Ok(())
+}
+
+@test
+fn law_idle_squad_retires_record_invite_and_capacity(network: Net, clk: Clock, rnd: Random,
+    tasks: Tasks, err: Stderr) -> Result[(), String] waits {
+    let idle = 3000u64
+    let http = law_http_with_policy(network, clk, rnd, tasks, err, b"idle",
+        LobbyPolicy(trust_fly_client_ip: law_loopback_proxy, squad_idle_ms: idle))?
+    let first = law_proxy_op(network, clk, http.addr, "192.0.2.1", "POST", "/api/v1/squads",
+        LAW_SQUAD_CREATE)?
+    let abandoned = result.unwrap(lobby_fields(first.body))
+    let code = law_text(abandoned, "invite_code")
+    let mut id = string.new()
+    string.push_u64(mut id, law_number(abandoned, "squad_id"))
+    let other = law_proxy_op(network, clk, http.addr, "192.0.2.1", "POST", "/api/v1/squads",
+        LAW_SQUAD_CREATE)?
+    let active = result.unwrap(lobby_fields(other.body))
+    let start = host.mono_ns(clk)
+    host.sleep_until(clk, start + idle * 500000u64)
+    let read = law_proxy_op(network, clk, http.addr, "192.0.2.2", "GET",
+        law_squad_api_path(code, ""), "")?
+    assert(read.status == 200u16)
+    let active_path = law_squad_api_path(law_text(active, "invite_code"), "")
+    let refresh = law_proxy_op(network, clk, http.addr, "192.0.2.2", "POST",
+        law_squad_api_path(law_text(active, "invite_code"), "/ready"),
+        law_member_json("player_id", "lead", law_text(active, "member_token"), ",\"ready\":true"))?
+    assert(refresh.status == 200u16)
+    host.sleep_until(clk, start + idle * 1000000u64)
+    for reference in [take id, take code] {
+        let gone = law_proxy_op(network, clk, http.addr, "192.0.2.1", "GET",
+            law_squad_api_path(reference, ""), "")?
+        assert(gone.status == 404u16)
+    }
+    let live = law_proxy_op(network, clk, http.addr, "192.0.2.1", "GET", active_path, "")?
+    assert(live.status == 200u16)
+    let replacement = law_proxy_op(network, clk, http.addr, "192.0.2.1", "POST", "/api/v1/squads",
+        LAW_SQUAD_CREATE)?
+    assert(replacement.status == 200u16)
     stop_status_http(take http)
     Ok(())
 }

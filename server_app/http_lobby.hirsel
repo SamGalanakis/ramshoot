@@ -57,6 +57,7 @@ type LobbyJob: send {
     ready: Sender[Result[(), String]],
     key: Bytes,
     match_id: u64,
+    squad_idle_ms: u64,
 }
 
 fn lobby_ticket(key: Bytes, match_id: u64, squad_id: u64, player: String, now_ms: u64, team: u8,
@@ -67,24 +68,48 @@ fn lobby_ticket(key: Bytes, match_id: u64, squad_id: u64, player: String, now_ms
         weapon_id: weapon_id)
 }
 
-fn lobby_transaction(mut tx: store.Tx, input: (fleet_control.SquadTables, LobbyOp, Bytes, u64,
-    u64)) -> Result[LobbyReply, fleet_control.SquadError] {
-    let h = view input.0
-    let owned_op: LobbyOp = clone(input.1)
-    let key = view input.2
-    let match_id = input.3
-    let now_ms = input.4
+type LobbyTransaction {
+    tables: LobbyTables,
+    op: LobbyOp,
+    key: Bytes,
+    match_id: u64,
+    now_ms: u64,
+    source: Ip,
+    due_ms: u64,
+}
+
+fn lobby_transaction(mut tx: store.Tx, input: LobbyTransaction) -> Result[LobbyReply,
+    fleet_control.SquadError] {
+    let h = view input.tables.squads
+    let owned_op: LobbyOp = clone(input.op)
+    let key = view input.key
+    let match_id = input.match_id
+    let now_ms = input.now_ms
     let caller = store.Caller(issuer: 0u8, subject: [])
     match take owned_op {
-        Create(take req) => Ok(
-            Snapshot(fleet_control.create_squad(mut tx, h, caller, take req)?, None)),
-        JoinCode(take req) => Ok(
-            Snapshot(fleet_control.join_squad_by_code(mut tx, h, caller, take req)?, None)),
+        Create(take req) => {
+            let mut creator = string.new()
+            net.push_ip(mut creator, input.source)
+            if !creator_has_room(tx, input.tables, creator)? {
+                return Ok(RateLimited)
+            }
+            let rec = fleet_control.create_squad(mut tx, h, caller, take req)?
+            store.put(mut tx, input.tables.leases, rec.squad_id,
+                SquadLease(creator: take creator, due_ms: input.due_ms)) ?=> fleet_control.storage_error
+            Ok(Snapshot(take rec, None))
+        },
+        JoinCode(take req) => {
+            let rec = fleet_control.join_squad_by_code(mut tx, h, caller, take req)?
+            refresh_lease(mut tx, input.tables, rec.squad_id, input.due_ms)?
+            Ok(Snapshot(take rec, None))
+        },
         Read(ref) => Ok(Snapshot(fleet_control.squad_by_ref(tx, h, ref, now_ms)?, None)),
         Edit(ref, take player, take token, edit) => {
             let rec = fleet_control.squad_by_ref(tx, h, ref, now_ms)?
             let member = fleet_control.MemberAccess(squad_id: rec.squad_id, player_id: take player,
                 token: take token)
+            // The Store rolls this refresh back with an unauthorized or otherwise failed edit.
+            refresh_lease(mut tx, input.tables, rec.squad_id, input.due_ms)?
             match edit {
                 Ready(ready) => Ok(Snapshot(fleet_control.set_ready(mut tx, h, caller,
                     fleet_control.SetReadyReq(member: take member, ready: ready))?, None)),
@@ -105,6 +130,10 @@ fn lobby_transaction(mut tx: store.Tx, input: (fleet_control.SquadTables, LobbyO
                 },
                 Leave => {
                     fleet_control.leave_squad(mut tx, h, caller, take member)?
+                    if list.len(rec.members) == 1u64 {
+                        let _ = store.delete(mut tx, input.tables.leases,
+                            rec.squad_id) ?=> fleet_control.storage_error
+                    }
                     Ok(Left)
                 },
                 Kick(take player_id) => {
@@ -124,6 +153,7 @@ fn lobby_transaction(mut tx: store.Tx, input: (fleet_control.SquadTables, LobbyO
             if rec.assigned_match != Some(match_id) {
                 return Error(NotDeployed)
             }
+            refresh_lease(mut tx, input.tables, squad_id, input.due_ms)?
             let member = rec.members[i]
             Ok(Ticket(lobby_ticket(key, match_id, squad_id, member.player_id, now_ms,
                 rec.assigned_team, member.class_id, member.weapon_id)))
@@ -170,16 +200,15 @@ fn admit_source(mut sources: List[RateSource], policy: RatePolicy, ip: Ip, now_m
 }
 
 fn serve_lobby(take job: LobbyJob) waits {
-    let LobbyJob(inbox: take inbox, clock, random, ready: take ready, key: take key, match_id) =
-        take job
+    let LobbyJob(inbox: take inbox, clock, random, ready: take ready, key: take key, match_id,
+        squad_idle_ms) = take job
     let opening = store.writer_opening(Memory, 67108864u64, store.default_settings())
     let Ok(take opened) = store.memory(clock, random, opening) else {
         let _ = channel.try_send(ready, Error("could not create the lobby store"))
         return
     }
     let mut store_db = take opened
-    let Ok(tables) = store.bind_declaration(mut store_db, Migrate,
-        fleet_control.squad_schema) else {
+    let Ok(tables) = store.bind_declaration(mut store_db, Migrate, lobby_schema) else {
         let _ = channel.try_send(ready, Error("could not install the lobby store schema"))
         return
     }
@@ -189,14 +218,35 @@ fn serve_lobby(take job: LobbyJob) waits {
     let mut create_sources: List[RateSource] = list.new()
     let mut join_sources: List[RateSource] = list.new()
     let mut lookup_sources: List[RateSource] = list.new()
-    while let Ok(take call) = channel.receive(inbox) {
+    let mut next_due: Option[u64] = None
+    loop {
+        let deadline = match next_due {
+            Some(ms) => At(clock, ms * 1000000u64),
+            None => Never,
+        }
+        let received = channel.receive_until(inbox, deadline)
+        let now = host.mono_ns(clock) / 1000000u64
+        while let Some(due) = next_due {
+            if due > now {
+                break
+            }
+            let Ok(Committed(done)) = store.run(mut store_db, Some(10000000u64),
+                (store.copy_env(tables), now), reap_idle_squads) else {
+                return
+            }
+            next_due = done.value
+        }
+        let call = match take received {
+            Ok(take call) => take call,
+            Error(Empty) => continue,
+            Error(_) => return,
+        }
         let LobbyCall(op: take op, can_join, source, reply: take reply) = take call
         let needs_match = match op {
             Mint(..) => true,
             Edit(_, _, _, Deploy(..)) => true,
             _ => false
         }
-        let now = host.mono_ns(clock) / 1000000u64
         // Reads and member edits also resolve invite codes. Charge misses so normal polling
         // of a known squad does not spend the lookup budget.
         let lookup = match op {
@@ -209,6 +259,11 @@ fn serve_lobby(take job: LobbyJob) waits {
             JoinCode(_) => admit_source(mut join_sources, INVITE_RATE, source, now, true),
             _ => !lookup || admit_source(mut lookup_sources, INVITE_RATE, source, now, false),
         }
+        let is_create = match op {
+            Create(_) => true,
+            _ => false
+        }
+        let due_ms = now + squad_idle_ms
         let answer: Result[LobbyReply, fleet_control.SquadError] = if !admitted {
             Ok(RateLimited)
         } else if needs_match && !can_join {
@@ -216,11 +271,18 @@ fn serve_lobby(take job: LobbyJob) waits {
         } else if needs_match && !admit_source(mut mint_sources, MINT_RATE, source, now, true) {
             Ok(RateLimited)
         } else {
-            match store.run(mut store_db, Some(10000000u64), (store.copy_env(tables), take op,
-                clone(key), match_id, host.wall_ms(clock)), lobby_transaction) {
+            let input = LobbyTransaction(tables: store.copy_env(tables), op: take op,
+                key: clone(key), match_id: match_id, now_ms: host.wall_ms(clock), source: source,
+                due_ms: due_ms)
+            match store.run(mut store_db, Some(10000000u64), take input, lobby_transaction) {
                 Ok(Committed(done)) => Ok(clone(done.value)),
                 Ok(Aborted(aborted)) => Error(clone(aborted.value)),
                 _ => Error(Storage),
+            }
+        }
+        if is_create && next_due == None {
+            if let Ok(Snapshot(..)) = answer {
+                next_due = Some(due_ms)
             }
         }
         if lookup {
@@ -232,14 +294,15 @@ fn serve_lobby(take job: LobbyJob) waits {
     }
 }
 
-fn start_lobby(clk: Clock, rnd: Random, tasks: Tasks, key: Bytes, match_id: u64) -> Result[(Sender[
-    LobbyCall], Task[()]), String] waits {
+fn start_lobby(clk: Clock, rnd: Random, tasks: Tasks, key: Bytes, match_id: u64,
+    squad_idle_ms: u64) -> Result[(Sender[LobbyCall], Task[()]), String] waits {
     let (take calls, take inbox): (Sender[LobbyCall], Receiver[LobbyCall]) = channel.new(
         LOBBY_QUEUE)
     let (take ready, take started): (Sender[Result[(), String]], Receiver[Result[(), String]]) =
         channel.new(1u64)
     let worker = task.spawn(tasks, bytes 134217728u64, LobbyJob(inbox: take inbox, clock: clk,
-        random: rnd, ready: take ready, key: clone(key), match_id: match_id), serve_lobby)
+        random: rnd, ready: take ready, key: clone(key), match_id: match_id,
+        squad_idle_ms: squad_idle_ms), serve_lobby)
     match channel.receive(started) {
         Ok(Ok(())) => Ok((take calls, take worker)),
         Ok(Error(take error)) => {
