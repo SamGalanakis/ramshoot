@@ -560,7 +560,9 @@ type DesktopInput {
     ui: ui_im.InputState,
     keys: LobbyTabKeys,
     escape_down: bool,
-    ignore_pointer: bool,
+    blocked_mouse_buttons: i64,
+    held_keys: Inline[bool, 128],
+    blocked_keys: Inline[bool, 128],
     focus_lost: bool,
     logical_pointer: math3d.Vec2,
 }
@@ -569,16 +571,28 @@ fn new_desktop_input() -> DesktopInput {
     let mut ui = ui_im.empty_input()
     ui.text_input = list.with_capacity(24u64)
     DesktopInput(game: new_input(), ui: take ui, keys: empty_lobby_keys(), escape_down: false,
-        ignore_pointer: false, focus_lost: false, logical_pointer: hidden_pointer())
+        blocked_mouse_buttons: 0i64, held_keys: [false; 128], blocked_keys: [false; 128],
+        focus_lost: false, logical_pointer: hidden_pointer())
 }
 
 fn desktop_key(mut input: DesktopInput, backend: u32, code: u32, down: bool, locked: bool) noalloc {
     let key = input_keycode(backend, code)
+    let index: u64 = int.widen(key)
+    let mut blocked = false
+    if index < 128u64 {
+        blocked = input.blocked_keys[index]
+        input.held_keys[index] = down
+        if !down {
+            input.blocked_keys[index] = false
+        }
+    }
     if key == 1u32 {
         input.ui.key_escape = input.ui.key_escape || (down && !input.escape_down)
         input.escape_down = down
     } else if locked {
-        input_key(mut input.game, key, down)
+        if !blocked {
+            input_key(mut input.game, key, down)
+        }
     } else if down {
         let metal = backend == gfx.BACKEND_METAL
         input.keys.tab_quick = input.keys.tab_quick || key == 2u32
@@ -613,6 +627,33 @@ fn hidden_pointer() -> math3d.Vec2 noalloc {
     math3d.Vec2(x: -1.0f32, y: -1.0f32)
 }
 
+fn reset_desktop_game_capture(mut input: DesktopInput) noalloc {
+    reset_game_buttons(mut input.game)
+    input.blocked_keys = input.held_keys
+}
+
+fn desktop_game_mouse_button(mut input: DesktopInput, backend: u32, code: u32, down: bool) noalloc {
+    let first = if backend == gfx.BACKEND_METAL {
+        0u32
+    } else {
+        272u32
+    }
+    if code < first || code >= first + 2u32 {
+        return
+    }
+    let mask = if code == first {
+        1i64
+    } else {
+        2i64
+    }
+    if !down {
+        input.blocked_mouse_buttons &= ~mask
+    }
+    if input.blocked_mouse_buttons & mask == 0i64 {
+        input_mouse_button(mut input.game, backend, code, down)
+    }
+}
+
 fn reset_desktop_pointer(mut input: DesktopInput) noalloc {
     input.logical_pointer = hidden_pointer()
     input.ui.pointer_down = false
@@ -637,15 +678,16 @@ fn poll_desktop(mut gpu: Gpu, mut input: DesktopInput, locked: bool) -> Result[(
         if kind == gfx.EVENT_CLOSE {
             input.game.closed = true
         } else if kind == gfx.EVENT_KEY_DOWN || kind == gfx.EVENT_KEY_UP {
-            desktop_key(mut input, backend, ev.code, kind == gfx.EVENT_KEY_DOWN, locked)
+            desktop_key(mut input, backend, ev.code, kind == gfx.EVENT_KEY_DOWN, locked &&
+                !input.focus_lost)
         } else if kind == gfx.EVENT_FOCUS && ev.value == 0u32 {
-            reset_game_buttons(mut input.game)
+            reset_desktop_game_capture(mut input)
             input.escape_down = false
             input.focus_lost = true
             reset_desktop_pointer(mut input)
         } else if kind == gfx.EVENT_MOUSE_BUTTON && locked {
-            if !input.ignore_pointer && !input.focus_lost {
-                input_mouse_button(mut input.game, backend, ev.code, ev.value != 0u32)
+            if !input.focus_lost {
+                desktop_game_mouse_button(mut input, backend, ev.code, ev.value != 0u32)
             }
         } else if !locked && !input.focus_lost {
             if kind == gfx.EVENT_MOUSE_POS {
@@ -667,7 +709,7 @@ fn poll_desktop(mut gpu: Gpu, mut input: DesktopInput, locked: bool) -> Result[(
     }
     if locked && !input.focus_lost {
         input_mouse(mut input.game, poll.mouse)
-        input.ignore_pointer = input.ignore_pointer && poll.mouse.buttons_mask & 3i64 != 0i64
+        input.blocked_mouse_buttons &= poll.mouse.buttons_mask
     } else if !locked {
         input.ui.scroll_delta.y = -(float.from_int(poll.mouse.wheel_y_fp16) : f32) / 65536.0f32
     }
@@ -1033,9 +1075,13 @@ fn run_desktop_lobby(mut lobby: DesktopLobby, worker: LobbyNetwork, mut gpu: Gpu
         let desired = lobby_pointer_locked(lobby.flow.screen)
         if desired != locked {
             reset_desktop_pointer(mut input)
-            reset_game_buttons(mut input.game)
+            reset_desktop_game_capture(mut input)
             let raw = gfx_result(gfx.drain_raw_mouse(mut gpu.ctx))?
-            input.ignore_pointer = desired && raw.buttons_mask & 3i64 != 0i64
+            input.blocked_mouse_buttons = if desired {
+                raw.buttons_mask & 3i64
+            } else {
+                0i64
+            }
             if let Error(_) = gfx.set_cursor_locked(mut gpu.ctx, desired) {
                 lobby.flow.screen = Pause(lobby.flow.model.volumes)
                 lobby.flow.model.notice = "POINTER LOCK UNAVAILABLE"
@@ -1057,7 +1103,7 @@ fn run_desktop_lobby(mut lobby: DesktopLobby, worker: LobbyNetwork, mut gpu: Gpu
             lobby.flow.screen = Pause(lobby.flow.model.volumes)
             let _ = gfx.set_cursor_locked(mut gpu.ctx, false)
             reset_desktop_pointer(mut input)
-            reset_game_buttons(mut input.game)
+            reset_desktop_game_capture(mut input)
             input.ui.key_escape = false
             locked = false
         }
@@ -1067,7 +1113,7 @@ fn run_desktop_lobby(mut lobby: DesktopLobby, worker: LobbyNetwork, mut gpu: Gpu
         if locked && !lobby_pointer_locked(lobby.flow.screen) {
             let _ = gfx.set_cursor_locked(mut gpu.ctx, false)
             reset_desktop_pointer(mut input)
-            reset_game_buttons(mut input.game)
+            reset_desktop_game_capture(mut input)
             locked = false
         }
         let mode = lobby_audio_mode(lobby.flow.screen)

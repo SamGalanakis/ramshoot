@@ -850,3 +850,43 @@ fn law_shared_aim_samples_accepted_phase_and_pre_kick_recoil() -> Result[(), Str
     require(!blocked.fired && option.is_none(blocked.aim_before_kick),
         "a cadence refusal must not report a fired aim sample")
 }
+
+@test
+fn law_desktop_capture_requires_fresh_buttons() -> Result[(), String] {
+    let mut input = new_desktop_input()
+    let backend = gfx.BACKEND_VULKAN
+    desktop_key(mut input, backend, 17u32, true, false)
+    desktop_key(mut input, backend, 57u32, true, false)
+    reset_desktop_game_capture(mut input)
+    input.blocked_mouse_buttons = 1i64
+    desktop_key(mut input, backend, 17u32, true, true)
+    desktop_key(mut input, backend, 57u32, true, true)
+    desktop_game_mouse_button(mut input, backend, 272u32, true)
+    desktop_game_mouse_button(mut input, backend, 273u32, true)
+    let recaptured = consume_input_command(mut input.game, false)
+    require(recaptured.move_y == 0i8 && recaptured.buttons == netcode.types.BTN_ADS,
+        "recapture must suppress held inputs and accept a fresh independent button")?
+    desktop_key(mut input, backend, 17u32, false, true)
+    desktop_key(mut input, backend, 57u32, false, true)
+    desktop_game_mouse_button(mut input, backend, 272u32, false)
+    desktop_key(mut input, backend, 17u32, true, true)
+    desktop_key(mut input, backend, 57u32, true, true)
+    desktop_game_mouse_button(mut input, backend, 272u32, true)
+    let pressed = consume_input_command(mut input.game, false)
+    require(pressed.move_y == 127i8 && pressed.buttons & netcode.types.BTN_FIRE != 0u16 &&
+        pressed.buttons & netcode.types.BTN_JUMP != 0u16,
+        "fresh movement, jump and fire must reach the next command")?
+    desktop_key(mut input, backend, 57u32, true, true)
+    let repeated = consume_input_command(mut input.game, false)
+    require(repeated.buttons & netcode.types.BTN_JUMP == 0u16,
+        "a held jump and key repeat must leave the later tick clear")?
+    reset_desktop_game_capture(mut input)
+    let lost = consume_input_command(mut input.game, false)
+    require(lost.move_y == 0i8 && lost.buttons == 0u16,
+        "the capture boundary must clear movement, levels and pending taps")?
+    desktop_key(mut input, gfx.BACKEND_METAL, 6u32, true, true)
+    desktop_key(mut input, gfx.BACKEND_METAL, 11u32, true, true)
+    let posture = consume_input_command(mut input.game, false)
+    require(posture.buttons & netcode.types.BTN_PRONE != 0u16 && posture.buttons &
+        server.BTN_BANDAGE != 0u16, "the native prone and bandage keys must arrive in the command")
+}
