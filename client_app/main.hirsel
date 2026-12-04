@@ -4,8 +4,6 @@ const MAP_SEED: u64 = 0x52414d53484f4f54u64
 
 const SOLO_HZ: u32 = 60u32
 
-const REMOTE_HZ: u32 = 120u32
-
 const HANDSHAKE_TIMEOUT_NS: u64 = 5000000000u64
 
 const SNAPSHOT_TIMEOUT_MS: u64 = 5000u64
@@ -180,7 +178,7 @@ fn prepare_match_connection(network: Net, clk: Clock, rnd: Random, tasks: Tasks,
     let key = fleet_control.directory_signing_key()
     let mut local: Option[server.MatchServer] = None
     let mut practice_worker: Option[Task[Result[(), String]]] = None
-    let mut hz = if let Some(rate) = practice_hz {
+    let hz = if let Some(rate) = practice_hz {
         rate
     } else {
         SOLO_HZ
@@ -194,15 +192,12 @@ fn prepare_match_connection(network: Net, clk: Clock, rnd: Random, tasks: Tasks,
             let worker = start_lobby_network(network, clk, tasks, System, LIVE_LOBBY_URL)
             let minted = request_direct_lobby_ticket(worker, clk, player_name(rnd))
             stop_lobby_network(take worker)
-            let LobbyTicket(ticket: take sealed, address, team: chosen_team, class_id, tick_hz,
-                ..) = minted?
-            hz = int.narrow(tick_hz)
+            let LobbyTicket(ticket: take sealed, address, team: chosen_team, class_id, ..) = minted?
             team = chosen_team
             class = class_id
             ticket = take sealed
             address
         } else {
-            hz = REMOTE_HZ
             direct_address(network, clk, direct)?
         }
     } else {
@@ -226,7 +221,7 @@ fn prepare_match_connection(network: Net, clk: Clock, rnd: Random, tasks: Tasks,
         }
     }
     Ok((SessionConnect(endpoint: endpoint, ticket: take ticket, nonce: nonce, team: team,
-        class_id: class, tick_hz: hz, choose_deploy: false), take practice_worker, take local))
+        class_id: class, choose_deploy: false), take practice_worker, take local))
 }
 
 fn open_match_with_clock(network: Net, clk: Clock, rnd: Random, tasks: Tasks, options: Options,
@@ -234,8 +229,8 @@ fn open_match_with_clock(network: Net, clk: Clock, rnd: Random, tasks: Tasks, op
     let (take connect, take practice_worker, take opened) = prepare_match_connection(network, clk,
         rnd, tasks, options, practice_hz)?
     let mut local = take opened
-    let SessionConnect(endpoint, ticket: take ticket, nonce, team, class_id: class, tick_hz: hz,
-        ..) = take connect
+    let SessionConnect(endpoint, ticket: take ticket, nonce, team, class_id: class, ..) =
+        take connect
     let mut pending = client_core.begin_connection(network, endpoint, take ticket, nonce, team,
         class)?
     let deadline = host.mono_ns(clk) + HANDSHAKE_TIMEOUT_NS
@@ -245,7 +240,7 @@ fn open_match_with_clock(network: Net, clk: Clock, rnd: Random, tasks: Tasks, op
         }
         match client_core.pending_poll(mut pending, clk, 50000000u64)? {
             Connected => {
-                let take session = client_core.finish_connection(take pending, hz)?
+                let take session = client_core.finish_connection(take pending)?
                 if let Some(mut srv) = local {
                     if let Error(_) = server.fill_bots(mut srv, options.bots) {
                         return Error("could not populate the requested bots")
@@ -254,7 +249,7 @@ fn open_match_with_clock(network: Net, clk: Clock, rnd: Random, tasks: Tasks, op
                 return Ok(Match(solo: take local, practice_worker: take practice_worker,
                     session: take session, camera: new_desktop_camera()))
             },
-            Rejected(_) => return Error("server rejected the client handshake"),
+            Rejected(reason) => return Error(server.connect_rejection_message(reason)),
             _ => {},
         }
     }
@@ -351,10 +346,18 @@ fn prepare_audio(playback: Foreign[miniaudio.Audio], opus: Foreign[opus_dnn.Opus
     (Some(take bridge), take notice)
 }
 
-fn camera_angles(input: InputState) -> (f32, f32) noalloc {
-    let yaw: f32 = float.from_int(input.yaw)
-    let pitch: f32 = float.from_int(input.pitch)
-    (yaw * (math3d.TAU / 65536.0f32), pitch * (math3d.FRAC_PI_2 / 32768.0f32))
+fn view_aim(frame: client_core.PredictedFrame, hz: u32, seed: u64, yaw_q16: u16, pitch_q16: i16) ->
+    (f32, f32) noalloc {
+    if frame.vehicle_id != 0u16 {
+        let yaw: f32 = float.from_int(yaw_q16)
+        let pitch: f32 = float.from_int(pitch_q16)
+        return (yaw * (math3d.TAU / 65536.0f32), pitch * (math3d.FRAC_PI_2 / 32768.0f32))
+    }
+    let sample = server.FireSample(tick_fraction: 255u8, raw_yaw_q16: yaw_q16,
+        raw_pitch_q16: pitch_q16)
+    let aim = client_core.frame_aim_sample(frame, hz, seed, order.max(frame.tick, 1u32) - 1u32,
+        sample, server.weapon_aim_state(frame.weapon))
+    (aim.yaw_rad, aim.pitch_rad)
 }
 
 fn match_optic(game: Match, settings: DesktopSettings) -> client_core.DesktopOptic noalloc {
@@ -366,7 +369,10 @@ fn match_optic(game: Match, settings: DesktopSettings) -> client_core.DesktopOpt
 fn camera_for(mut game: Match, input: InputState, gpu: Gpu, now: u64) ->
     client_render.CameraParams noalloc {
     let eye = camera_eye(mut game.camera, game.session, now)
-    let (yaw, pitch) = camera_angles(input)
+    let life = game.session.aim_baseline.life
+    let seed = server.aim_life_seed(game.session.match_epoch, game.session.client_id, life)
+    let (yaw, pitch) = view_aim(game.session.predictor.current, game.session.tick_hz, seed,
+        int.narrow(input.yaw), int.narrow(input.pitch))
     let w: f32 = float.from_int(gpu.targets.width)
     let h: f32 = float.from_int(gpu.targets.height)
     client_render.CameraParams(pos_m: eye, yaw_rad: yaw, pitch_rad: pitch,
@@ -492,8 +498,7 @@ fn render_match_frame(mut gpu: Gpu, mut pool: client_render.ChunkPagePool,
     gpu.encoder.local_body = Some(body)
     gpu.encoder.scene_time = float.narrow(iv.server_est_tick) / (float.from_int(hz) : f32)
     gpu.encoder.draw_viewmodel = locked
-    // Both GPU camera passes add the stance offset and predicted recoil. Supply a base
-    // height that lands at the interpolated eye after that offset.
+    // Both GPU camera passes add the stance offset to the supplied base height.
     let mut base_cam = cam
     base_cam.pos_m.y -= server.stance_eye_height_m(body.stance) - server.PLAYER_EYE_HEIGHT_M
     gfx_result(gpu_encode(mut gpu, pool, base_cam, iv, prediction.weapon, map, draw))?
@@ -655,7 +660,8 @@ fn live_optic(game: LiveMatch, settings: DesktopSettings) -> client_core.Desktop
 
 fn live_camera(mut game: LiveMatch, input: InputState, gpu: Gpu, now: u64) ->
     client_render.CameraParams noalloc {
-    let (yaw, pitch) = camera_angles(input)
+    let (yaw, pitch) = view_aim(game.picture.own, game.picture.tick_hz, game.picture.life_seed,
+        int.narrow(input.yaw), int.narrow(input.pitch))
     let eye = camera_eye_at(mut game.camera, game.replica.map.world, game.picture.own,
         game.picture.vm.stance, now)
     let w: f32 = float.from_int(gpu.targets.width)
@@ -873,11 +879,14 @@ fn desktop_pointer_sample(mut input: DesktopInput, backend: u32, sample: gfx.Poi
             input.blocked_mouse_buttons &= ~mask
         }
         if active && input.blocked_mouse_buttons & mask == 0i64 {
-            if mask == 1i64 && down && input.game.buttons & netcode.types.BTN_FIRE == 0u16 &&
-                option.is_none(input.game.fire_press) {
-                input.game.fire_press = Some(NativeFirePress(time_ns: sample.time_ns,
-                    epoch: sample.epoch, yaw_q16: int.narrow(input.game.yaw),
-                    pitch_q16: int.narrow(input.game.pitch)))
+            if mask == 1i64 && down && input.game.buttons & netcode.types.BTN_FIRE == 0u16 {
+                if input.game.fires.count == NATIVE_FIRE_CAPACITY {
+                    reset_desktop_game_capture(mut input)
+                    return
+                }
+                enqueue_native_fire(mut input.game.fires, Some(NativeFirePress(
+                    time_ns: sample.time_ns, epoch: sample.epoch,
+                    yaw_q16: int.narrow(input.game.yaw), pitch_q16: int.narrow(input.game.pitch))))
             }
             input_mouse_button(mut input.game, backend, sample.code, down)
         }
@@ -907,18 +916,18 @@ fn desktop_pointer_cut(mut input: DesktopInput, poll: gfx.PointerPoll, backend: 
 fn queue_live_controls(mut game: LiveMatch, mut input: DesktopInput, locked: bool) -> Result[(),
     String] {
     let cmd = DesktopCommand(levels: input_levels(input.game), taps: input.game.taps,
-        fire: input.game.fire_press, capture: input.capture_sequence, active: locked &&
+        fires: input.game.fires, capture: input.capture_sequence, active: locked &&
         input.game_captured)
     let prior = game.last_controls
     if cmd.levels == prior.levels && cmd.capture == prior.capture && cmd.active == prior.active &&
-        cmd.taps == 0u16 {
+        cmd.taps == 0u16 && cmd.fires.count == 0u64 {
         return Ok(())
     }
     if let Error(_) = channel.try_send(game.session.requests, Controls(cmd)) {
         return Error("Desktop input queue lost its baseline. Join again.")
     }
     input.game.taps = 0u16
-    input.game.fire_press = None
+    input.game.fires = empty_native_fire_queue()
     game.last_controls = cmd
     Ok(())
 }
@@ -941,7 +950,7 @@ fn clear_desktop_ui_events(mut input: DesktopInput) {
 }
 
 fn preview_desktop_pointer(input: DesktopInput, poll: gfx.PointerPoll, cull_margin: f32) -> Option[(
-    f32, f32)] noalloc {
+    u16, i16)] noalloc {
     if poll.epoch != input.pointer_epoch || poll.dropped_total != input.pointer_dropped ||
         poll.flags & GAME_POINTER_FLAGS != GAME_POINTER_FLAGS {
         return None
@@ -961,11 +970,11 @@ fn preview_desktop_pointer(input: DesktopInput, poll: gfx.PointerPoll, cull_marg
     if float.gt(float.abs(yaw) + float.abs(pitch), cull_margin) {
         return None
     }
-    Some(camera_angles(look))
+    Some((int.narrow(look.yaw), int.narrow(look.pitch)))
 }
 
 fn prefetch_desktop_pointer(mut ctx: gfx.Context, mut input: DesktopInput, cull_margin: f32) ->
-    Result[Option[(f32, f32)], String] waits {
+    Result[Option[(u16, i16)], String] waits {
     let pointer = gfx_result(
         gfx.poll_pointer_samples(mut ctx, mut input.pointer_samples, mut input.pointer_meta))?
     input.prefetched_pointer = Some(pointer)
@@ -1057,15 +1066,12 @@ fn new_desktop_lobby(take flow: LobbyFlow, take game: Option[LiveMatch]) -> Desk
 
 fn start_lobby_handshake(network: Net, rnd: Random, clk: Clock, tasks: Tasks,
     take ticket: LobbyTicket) -> Result[LobbyHandshake, String] {
-    let LobbyTicket(ticket: take sealed, address, team, class_id, weapon_id, tick_hz) = take ticket
-    if tick_hz != 60u64 && tick_hz != 120u64 {
-        return Error("Unsupported server tick rate")
-    }
+    let LobbyTicket(ticket: take sealed, address, team, class_id, weapon_id, ..) = take ticket
     let mut entropy: Bytes = list.with_capacity(8u64)
     host.random(rnd, mut entropy)
     let session = start_desktop_session(network, clk, tasks, SessionConnect(endpoint: address,
         ticket: take sealed, nonce: list.word_be(entropy, 0u64), team: team, class_id: class_id,
-        tick_hz: int.narrow(tick_hz), choose_deploy: true))
+        choose_deploy: true))
     let mut choice = initial_deploy_choice()
     choice.class_id = class_id
     choice.weapon_id = weapon_id
@@ -1429,10 +1435,19 @@ fn run_desktop_lobby(mut lobby: DesktopLobby, worker: LobbyNetwork, mut gpu: Gpu
                     view lobby.overlay.ctx.draw_list
                 }
                 let camera = live_camera(mut game, input.game, gpu, now)
+                let frame = game.picture.own
+                let hz = game.picture.tick_hz
+                let seed = game.picture.life_seed
                 render_live_match(mut gpu, mut game, mut pool, draw, locked, clk, camera, now,
                     scoped fn(mut ctx: gfx.Context) -> Result[Option[(f32, f32)], String] waits {
                     if locked && input.game_captured {
-                        prefetch_desktop_pointer(mut ctx, mut input, camera.cull_widen_rad)
+                        let peek = prefetch_desktop_pointer(mut ctx, mut input,
+                            camera.cull_widen_rad)?
+                        if let Some((yaw, pitch)) = peek {
+                            Ok(Some(view_aim(frame, hz, seed, yaw, pitch)))
+                        } else {
+                            Ok(None)
+                        }
                     } else {
                         Ok(None)
                     }

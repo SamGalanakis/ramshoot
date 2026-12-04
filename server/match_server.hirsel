@@ -133,6 +133,7 @@ type PeerAdmission {
 
 pub type MatchServer {
     match_id: u64,
+    match_epoch: u64,
     map_seed: u64,
     zone: String,
     map_name: String,
@@ -171,6 +172,9 @@ pub type MatchServer {
     bots: Inline[Option[MatchBot], 254],
     peer_yaw: Inline[u16, 254],
     peer_pitch: Inline[i16, 254],
+    peer_fire_action: Inline[DatedFireAction, 254],
+    peer_press_history: List[Inline[InputFire, 64]],
+    shot_receipts: List[ShotReceiptQueue],
     peer_vel_x: Inline[f32, 254],
     peer_vel_y: Inline[f32, 254],
     peer_vel_z: Inline[f32, 254],
@@ -384,8 +388,14 @@ pub fn new_match_server(
     let rx_slots_u64: u64 = int.widen(SERVER_UDP_SLOTS)
     let rx_slot_bytes_u64: u64 = int.widen(SERVER_UDP_SLOT_BYTES)
     let rx_cap: u64 = rx_slots_u64 * rx_slot_bytes_u64
+    let mut press_history: List[Inline[InputFire, 64]] = list.with_capacity(SERVER_MAX_PLAYERS)
+    list.fill(mut press_history, SERVER_MAX_PLAYERS, [empty_input_fire(); 64])
+    let mut shot_receipts: List[ShotReceiptQueue] = list.with_capacity(SERVER_MAX_PLAYERS)
+    list.fill(mut shot_receipts, SERVER_MAX_PLAYERS, empty_shot_receipt_queue())
     Ok(MatchServer(
         match_id: cfg.match_id,
+        match_epoch: netcode.wire.siphash24_3words(cfg.cookie_k0, cfg.cookie_k1, cfg.match_id,
+            cfg.seed, 0x52414d45504f4348u64),
         map_seed: cfg.seed,
         zone: clone(cfg.zone),
         map_name: SERVER_MAP_DISPLAY_NAME,
@@ -432,6 +442,10 @@ pub fn new_match_server(
         bots: [None; 254],
         peer_yaw: [0u16; 254],
         peer_pitch: [0i16; 254],
+        peer_fire_action: [DatedFireAction(input_sequence: 0u32, tick: 0u32, tick_fraction: 0u8,
+            raw_yaw_q16: 0u16, raw_pitch_q16: 0i16); 254],
+        peer_press_history: take press_history,
+        shot_receipts: take shot_receipts,
         peer_vel_x: [0.0f32; 254],
         peer_vel_y: [0.0f32; 254],
         peer_vel_z: [0.0f32; 254],
@@ -749,7 +763,8 @@ fn place_admitted_player(mut srv: MatchServer, slot: u64, team_u8: u8, class_req
     srv.rules.combatants.captures[slot] = 0u32
     srv.rules.combatants.assists[slot] = 0u32
     srv.rules.combatants.score[slot] = 0u32
-    game_rules.clear_damage_attribution(mut srv.rules, slot)
+    game_rules.begin_combatant_life(mut srv.rules, slot)
+    reset_dated_life(mut srv, slot)
     srv.voip_recv_talkers[slot] = [game_rules.INVALID_PLAYER_ID; 6]
     srv.voip_recv_ticks[slot] = [0u32; 6]
     if let Some(sid) = lobby_squad {
@@ -821,6 +836,9 @@ fn handle_challenge_req(mut srv: MatchServer, peer: Addr, now_ns: u64) waits {
 
 fn send_connect_reject(mut srv: MatchServer, peer: Addr, client_nonce: u64, reason: u8) waits {
     let resp = ConnectResponse(
+        match_epoch: 0u64,
+        tick_hz: 0u32,
+        life_sequence: 0u32,
         accepted: false,
         reject_reason: reason,
         client_nonce: client_nonce,
@@ -844,18 +862,23 @@ pub fn enable_direct_playtest(mut srv: MatchServer) {
 }
 
 fn handle_connect_req(mut srv: MatchServer, peer: Addr, now_ns: u64, now_ms: u64) waits {
-    let Ok(take req) = decode_connect_request(srv.rx_pkt_scratch) else {
+    if list.len(srv.rx_pkt_scratch) < 17u64 {
         return
     }
-    if !netcode.wire.verify_challenge_cookie(
-        srv.cookie_k0,
-        srv.cookie_k1,
-        now_ns,
-        peer,
-        req.cookie,
-    ) {
+    let nonce = read_u64_le(srv.rx_pkt_scratch, 1u64)
+    let cookie = read_u64_le(srv.rx_pkt_scratch, 9u64)
+    if !netcode.wire.verify_challenge_cookie(srv.cookie_k0, srv.cookie_k1, now_ns, peer, cookie) {
         srv.stats.cookies_rejected += 1u64
-        send_connect_reject(mut srv, peer, req.client_nonce, REJECT_BAD_COOKIE)
+        send_connect_reject(mut srv, peer, nonce, REJECT_BAD_COOKIE)
+        return
+    }
+    if list.len(srv.rx_pkt_scratch) < CONNECT_REQ_FIXED_BYTES || read_u16_le(srv.rx_pkt_scratch,
+        21u64) != MATCH_WIRE_REVISION {
+        send_connect_reject(mut srv, peer, nonce, REJECT_UNSUPPORTED_REVISION)
+        return
+    }
+    let Ok(take req) = decode_connect_request(srv.rx_pkt_scratch) else {
+        send_connect_reject(mut srv, peer, nonce, REJECT_BAD_PACKET)
         return
     }
     let signed = fleet_control.verify_join_ticket(srv.ticket_key, clone(req.ticket), srv.match_id,
@@ -978,8 +1001,11 @@ fn handle_connect_req(mut srv: MatchServer, peer: Addr, now_ns: u64, now_ms: u64
     srv.active_players += 1u16
     srv.stats.handshakes_completed += 1u64
     let resp = ConnectResponse(
+        match_epoch: srv.match_epoch,
+        tick_hz: srv.tick_hz,
+        life_sequence: srv.rules.combatants.life_sequence[slot],
         accepted: true,
-        reject_reason: CONNECT_NUMBERED_LOADOUTS,
+        reject_reason: REJECT_NONE,
         client_nonce: req.client_nonce,
         server_nonce: server_nonce,
         client_id: client_id,
@@ -1203,6 +1229,7 @@ fn apply_loadout(mut srv: MatchServer, slot: u64, req: LoadoutRequest) -> u8 {
     srv.rules.combatants.life_state[slot] = game_rules.LIFE_DEAD
     srv.rules.combatants.class_id[slot] = req.class_id
     let _ = game_rules.spawn_player(mut srv.rules, slot, target)
+    reset_dated_life(mut srv, slot)
     let primary = game_rules.weapon_spec(req.primary_weapon_id)
     srv.rules.weapons.primary_id[slot] = req.primary_weapon_id
     srv.rules.weapons.primary_mag[slot] = primary.mag_size
@@ -1219,11 +1246,7 @@ fn apply_loadout(mut srv: MatchServer, slot: u64, req: LoadoutRequest) -> u8 {
 }
 
 fn handle_loadout(mut srv: MatchServer, slot: u64) {
-    let Some((req, request_id)) = decode_numbered_loadout_request(srv.open_plain) else {
-        return
-    }
-    if request_id == 0u16 {
-        let _ = apply_loadout(mut srv, slot, req)
+    let Some((req, request_id)) = decode_loadout_request(srv.open_plain) else {
         return
     }
     let mut outcome = LoadoutResult(request_id, status: LOADOUT_INVALID, spawn_kind: req.spawn_kind,
@@ -1305,11 +1328,17 @@ fn handle_sealed_client_packet(mut srv: MatchServer, peer: Addr, now_ns: u64) wa
 // Read the validated input bundle once. Replication feedback is applied in arrival order by
 // the viewer's encoder against the same snapshot tick it refers to.
 fn ingest_peer_input(mut srv: MatchServer, slot: u64, addr: Addr, now_ns: u64, seq: u32) {
-    let mut reader = bitpack.reader(srv.open_plain)
-    let Ok(ack) = netcode.wire.read_ack_header(mut reader, seq) else {
+    let Some((length, input_aim)) = read_input_aim(srv.open_plain) else {
         return
     }
-    let Ok(bundle) = netcode.wire.read_input_bundle(mut reader, SERVER_MAX_ENTITIES) else {
+    if input_aim.life != srv.rules.combatants.life_sequence[slot] {
+        return
+    }
+    list.truncate(mut srv.open_plain, length)
+    let Ok((ack, bundle)) = read_netcode_input(srv.open_plain, seq) else {
+        return
+    }
+    if !valid_press_samples(bundle, input_aim) {
         return
     }
     srv.peers[slot].peer_addr = addr
@@ -1323,6 +1352,8 @@ fn ingest_peer_input(mut srv: MatchServer, slot: u64, addr: Addr, now_ns: u64, s
     }
     if let Ok(_) = netcode.input.ingest_bundle(mut srv.peers[slot].input_ring, srv.server_tick,
         bundle) {
+        store_dated_presses(mut srv, slot, input_aim)
+        acknowledge_shot_receipt(mut srv.shot_receipts[slot], input_aim.receipt_ack)
         srv.stats.inputs_ingested += 1u64
         if srv.carve_cursors[slot].sent_bits != 0u32 {
             acknowledge_carves(mut srv.carve_cursors[slot], ack)
@@ -1901,12 +1932,17 @@ fn prepare_movement(mut srv: MatchServer) {
         srv.movement[pid] = None
         srv.peer_fired_this_tick[pid] = false
         let pid16: u16 = int.truncate(pid)
+        let mut press: Option[FireSample] = None
         let cmd = if srv.peers[pid].active {
             let cons = netcode.input.consume_server_tick(mut srv.peers[pid].input_ring, tick)
             netcode.clock.record_queue_depth(mut srv.peers[pid].queue_mon, cons.queue_depth_ticks)
             if !cons.starved {
                 srv.peer_ack_input_tick[pid] = cons.cmd.tick
                 srv.peer_interp_offset[pid] = cons.interp_tick_offset
+                if cons.cmd.buttons & BTN_FIRE_PRESS != 0u16 {
+                    let at = (int.widen(cons.cmd.tick) : u64) & 63u64
+                    press = Some(srv.peer_press_history[pid][at].sample)
+                }
             }
             cons.cmd
         } else if let Some(state) = srv.bots[pid] {
@@ -1923,6 +1959,13 @@ fn prepare_movement(mut srv: MatchServer) {
         srv.peer_cur_buttons[pid] = cmd.buttons
         srv.peer_yaw[pid] = cmd.yaw_q16
         srv.peer_pitch[pid] = cmd.pitch_q16
+        let sampled = match press {
+            Some(sample) => sample,
+            None => command_fire_sample(cmd, 255u8),
+        }
+        srv.peer_fire_action[pid] = DatedFireAction(input_sequence: cmd.tick,
+            tick: int.wrapping_sub(tick, 1u32), tick_fraction: sampled.tick_fraction,
+            raw_yaw_q16: sampled.raw_yaw_q16, raw_pitch_q16: sampled.raw_pitch_q16)
         // Detect any external position override (e.g. respawn or test placement) and sync capsule.
         let cur_px = srv.rules.combatants.px[pid]
         let cur_py = srv.rules.combatants.py[pid]
@@ -1992,11 +2035,20 @@ fn prepare_movement(mut srv: MatchServer) {
             } else {
                 game_rules.SWITCH_NONE
             }
+            let weapon = weapon_for_command(option.unwrap(columns.get(srv.rules.weapons, pid)),
+                cmd.weapon_slot)
+            let fire_held = cmd.buttons & netcode.types.BTN_FIRE != 0u16
+            let fire = if srv.peers[pid].active {
+                srv.shot_receipts[pid].count < SHOT_RECEIPT_CAPACITY && (option.is_some(press) ||
+                    (fire_held && automatic_weapon(weapon)))
+            } else {
+                fire_held
+            }
             game_rules.set_weapon_cmd(
                 mut srv.rules,
                 pid,
                 game_rules.WeaponCmd(
-                    fire: (cmd.buttons & netcode.types.BTN_FIRE) != 0u16,
+                    fire: fire,
                     reload: (cmd.buttons & netcode.types.BTN_RELOAD) != 0u16,
                     ads: (cmd.buttons & netcode.types.BTN_ADS) != 0u16,
                     switch_slot: sw_slot,
@@ -2082,8 +2134,7 @@ fn finish_gameplay(mut srv: MatchServer, sim_now_ns: u64) -> HotTickReport {
     let carve_refusal_start = srv.stats.carve_admission_refusals
     replay_deferred_explosions(mut srv)
     for pid in 0u64 .. SERVER_MAX_PLAYERS {
-        if !player_present(srv, pid) || srv.rules.combatants.life_state[pid] !=
-            game_rules.LIFE_ALIVE {
+        if !player_present(srv, pid) {
             continue
         }
         let pid16: u16 = int.truncate(pid)
@@ -2094,8 +2145,9 @@ fn finish_gameplay(mut srv: MatchServer, sim_now_ns: u64) -> HotTickReport {
                 Tank => true,
                 _ => false,
             }
-            if is_tank && vseat == 1u64 && (srv.peer_cur_buttons[pid] & netcode.types.BTN_FIRE) !=
-                0u16 {
+            if is_tank && vseat == 1u64 && srv.rules.combatants.life_state[pid] ==
+                game_rules.LIFE_ALIVE && srv.peer_cur_buttons[pid] & (netcode.types.BTN_FIRE |
+                BTN_FIRE_PRESS) != 0u16 {
                 let rewind = player_rewind_tick(srv, pid)
                 let res = vehicles.fire_tank_cannon(
                     mut srv.battlefield,
@@ -2134,24 +2186,22 @@ fn finish_gameplay(mut srv: MatchServer, sim_now_ns: u64) -> HotTickReport {
             continue
         }
         srv.peer_fired_this_tick[pid] = true
-        let wpn_id = fire.weapon_id
+        let launch = accepted_shot_launch(srv, pid, fire)
+        let wpn_id = launch.weapon_id
         let spec = game_rules.weapon_spec(wpn_id)
-        let ox = srv.rules.combatants.px[pid]
-        let oy = srv.rules.combatants.py[pid] + stance_eye_height_m(
-            srv.rules.combatants.stance[pid])
-        let oz = srv.rules.combatants.pz[pid]
-        let (dx, dy, dz) = yaw_pitch_to_look(srv.peer_yaw[pid], srv.peer_pitch[pid])
+        let mut impact: Option[ShotImpact] = None
         if spec.carve.op != game_rules.CARVE_OP_NONE {
             let max_r = if wpn_id == game_rules.WPN_C4_CHARGE {
                 12.0f32
             } else {
                 MAX_RAYCAST_DIST_M
             }
-            let ray = math3d.Ray(origin: math3d.vec3.new(ox, oy, oz),
-                dir: math3d.vec3.new(dx, dy, dz))
+            let ray = math3d.Ray(origin: launch.origin_m, dir: launch.direction)
             let hit = physics.voxel_collide.raycast_voxels(srv.map.world, conquest_map.VOXEL_SIZE_M,
                 ray, max_r)
             if hit.hit {
+                impact = Some(ShotImpact(tick: tick, kind: SHOT_IMPACT_VOXEL,
+                    target: int.widen(hit.material_id), point_m: hit.point))
                 let center = conquest_map.voxel_to_meters(hit.vx, hit.vy, hit.vz)
                 let hit_pos = math3d.vec3.add(center, math3d.vec3.splat(0.25f32))
                 let outcome = conquest_map.apply_weapon_explosion(
@@ -2180,16 +2230,18 @@ fn finish_gameplay(mut srv: MatchServer, sim_now_ns: u64) -> HotTickReport {
                 srv.map.world,
                 pid16,
                 wpn_id,
-                math3d.vec3.new(ox, oy, oz),
-                math3d.vec3.new(dx, dy, dz),
+                launch.origin_m,
+                launch.direction,
                 rewind_tick,
             )
             match shot.hit {
                 ShotPlayer(vid16) => {
+                    impact = Some(ShotImpact(tick: tick, kind: SHOT_IMPACT_PLAYER, target: vid16,
+                        point_m: shot.hit_point_m))
                     let vid64: u64 = int.widen(vid16)
                     let bearing = if vid64 < SERVER_MAX_PLAYERS {
-                        physics.math.b3_atan2(oz - srv.rules.combatants.pz[vid64], ox -
-                            srv.rules.combatants.px[vid64])
+                        physics.math.b3_atan2(launch.origin_m.z - srv.rules.combatants.pz[vid64],
+                            launch.origin_m.x - srv.rules.combatants.px[vid64])
                     } else {
                         0.0f32
                     }
@@ -2198,11 +2250,21 @@ fn finish_gameplay(mut srv: MatchServer, sim_now_ns: u64) -> HotTickReport {
                         false, bearing)
                 },
                 ShotVehicle(vslot_hit) => {
+                    impact = Some(ShotImpact(tick: tick, kind: SHOT_IMPACT_VEHICLE,
+                        target: SERVER_VEHICLE_ENTITY_BASE + int.narrow(vslot_hit),
+                        point_m: shot.hit_point_m))
                     emit_hit_damage_event(mut srv, pid16, int.truncate(vslot_hit), wpn_id,
                         shot.damage, false, true, 0.0f32)
                 },
+                ShotVoxel(material) => {
+                    impact = Some(ShotImpact(tick: tick, kind: SHOT_IMPACT_VOXEL,
+                        target: int.widen(material), point_m: shot.hit_point_m))
+                },
                 _ => {},
             }
+        }
+        if srv.peers[pid].active {
+            queue_shot_receipt(mut srv.shot_receipts[pid], ShotReceipt(launch, impact))
         }
     }
     // 5. Advance structural collapse, record voxel changes and spawn Box3D rubble.
@@ -2633,7 +2695,7 @@ fn finish_gameplay(mut srv: MatchServer, sim_now_ns: u64) -> HotTickReport {
             },
             vehicle_id: vid,
             seat_idx: if vid == 0u16 {
-                pack_own_weapon_identity(game_rules.active_weapon_id(srv.rules.weapons, pid))
+                0u8
             } else {
                 seat_idx
             },
@@ -2659,7 +2721,12 @@ fn finish_gameplay(mut srv: MatchServer, sim_now_ns: u64) -> HotTickReport {
         srv.snapshot.viewers[pid] = Some(ViewerFrame(session: srv.peer_session[pid],
             addr: srv.peers[pid].peer_addr, ack_tracker: srv.peers[pid].ack_tracker,
             queue_mon: srv.peers[pid].queue_mon, controls: srv.peers[pid].ch0_queue,
-            control_count: srv.peers[pid].ch0_count, carve: carve, own: own))
+            control_count: srv.peers[pid].ch0_count, carve: carve, own: own, aim: AimBaseline(
+            life: srv.rules.combatants.life_sequence[pid], raw_yaw_q16: srv.peer_yaw[pid],
+            raw_pitch_q16: srv.peer_pitch[pid],
+            weapon_id: game_rules.active_weapon_id(srv.rules.weapons, pid),
+            state: weapon_aim_state(option.unwrap(columns.get(srv.rules.weapons, pid)))),
+            receipt: pending_shot_receipt(srv.shot_receipts[pid])))
     }
     HotTickReport(
         server_tick: tick,

@@ -1,0 +1,243 @@
+pub type FireSample: cross {
+    tick_fraction: u8,
+    raw_yaw_q16: u16,
+    raw_pitch_q16: i16,
+}
+
+pub type InputFire: cross {
+    tick: u32,
+    sample: FireSample,
+}
+
+pub type InputAim: cross {
+    life: u32,
+    receipt_ack: u32,
+    count: u64,
+    presses: Inline[InputFire, 16],
+}
+
+pub type AimBaseline: cross {
+    life: u32,
+    raw_yaw_q16: u16,
+    raw_pitch_q16: i16,
+    weapon_id: u8,
+    state: game_rules.AimWeaponState,
+}
+
+pub type ShotReceipt: cross {
+    launch: DatedShotLaunch,
+    impact: Option[ShotImpact],
+}
+
+pub type ShotImpact: cross {
+    tick: u32,
+    kind: u8,
+    target: u16,
+    point_m: math3d.Vec3,
+}
+
+pub const SHOT_IMPACT_VOXEL: u8 = 1u8
+
+pub const SHOT_IMPACT_PLAYER: u8 = 2u8
+
+pub const SHOT_IMPACT_VEHICLE: u8 = 3u8
+
+const SNAPSHOT_AIM_BYTES: u64 = 26u64
+
+const SHOT_LAUNCH_BYTES: u64 = 38u64
+
+const SHOT_IMPACT_BYTES: u64 = 19u64
+
+const INPUT_AIM_BYTES: u64 = 9u64
+
+const INPUT_PRESS_BYTES: u64 = 9u64
+
+pub fn empty_input_fire() -> InputFire noalloc {
+    InputFire(tick: 0u32,
+        sample: FireSample(tick_fraction: 0u8, raw_yaw_q16: 0u16, raw_pitch_q16: 0i16))
+}
+
+pub fn empty_aim_baseline(life: u32, weapon_id: u8) -> AimBaseline noalloc {
+    AimBaseline(life: life, raw_yaw_q16: 0u16, raw_pitch_q16: 0i16, weapon_id: weapon_id,
+        state: game_rules.AimWeaponState(ads_phase: 0.0f32, burst_index: 0u32,
+        recoil_pitch_deg: 0.0f32, recoil_yaw_deg: 0.0f32))
+}
+
+pub fn command_fire_sample(cmd: netcode.types.InputCmd, fraction: u8) -> FireSample noalloc {
+    FireSample(tick_fraction: fraction, raw_yaw_q16: cmd.yaw_q16, raw_pitch_q16: cmd.pitch_q16)
+}
+
+// The trailer follows netcode's byte-padded payload. Every redundant press carries its command
+// tick so a later packet can recover the same sample without rebinding it to a newer look.
+pub fn seal_dated_input(mut cli: netcode.transport.NetClient, mut sealer: packet.Sealer, seq: u32,
+    life: u32, receipt_ack: u32, presses: Inline[InputFire, 64]) -> bool {
+    let (ncount, nids) = netcode.baseline.collect_nacks(cli.baselines)
+    let bundle = netcode.input.build_input_bundle(cli.input_ring, 0u8, 0u8, ncount, nids)
+    let mut count = 0u8
+    for i in 0u64 .. int.widen(bundle.cmd_count) {
+        let cmd = bundle.cmds[i]
+        if cmd.buttons & BTN_FIRE_PRESS == 0u16 {
+            continue
+        }
+        let press = presses[(int.widen(cmd.tick) : u64) & 63u64]
+        if press.tick != cmd.tick {
+            return false
+        }
+        push_u32_le(mut cli.scratch.plain, press.tick)
+        push_u16_le(mut cli.scratch.plain, press.sample.raw_yaw_q16)
+        push_u16_le(mut cli.scratch.plain, int.truncate(press.sample.raw_pitch_q16))
+        let _ = list.push_within(mut cli.scratch.plain, press.sample.tick_fraction)
+        count += 1u8
+    }
+    push_u32_le(mut cli.scratch.plain, life)
+    push_u32_le(mut cli.scratch.plain, receipt_ack)
+    let _ = list.push_within(mut cli.scratch.plain, count)
+    match netcode.transport.client_seal_input(mut cli, mut sealer, seq) {
+        Ok(_) => true,
+        Error(_) => false,
+    }
+}
+
+fn read_input_aim(src: Bytes) -> Option[(u64, InputAim)] noalloc {
+    let n = list.len(src)
+    if n <= INPUT_AIM_BYTES {
+        return None
+    }
+    let count: u64 = int.widen(src[n - 1u64])
+    let footer = n - INPUT_AIM_BYTES
+    if count > 16u64 || footer <= count * INPUT_PRESS_BYTES {
+        return None
+    }
+    let start = footer - count * INPUT_PRESS_BYTES
+    let mut presses: Inline[InputFire, 16] = [empty_input_fire(); 16]
+    for i in 0u64 .. count {
+        let at = start + i * INPUT_PRESS_BYTES
+        presses[i] = InputFire(tick: read_u32_le(src, at), sample: FireSample(
+            tick_fraction: src[at + 8u64], raw_yaw_q16: read_u16_le(src, at + 4u64),
+            raw_pitch_q16: int.truncate(read_u16_le(src, at + 6u64))))
+    }
+    Some((start, InputAim(life: read_u32_le(src, footer), receipt_ack: read_u32_le(src, footer +
+        4u64), count: count, presses: presses)))
+}
+
+fn push_wire_position(mut out: Bytes, point: math3d.Vec3) noalloc {
+    push_u32_le(mut out, float.to_bits32(point.x))
+    push_u32_le(mut out, float.to_bits32(point.y))
+    push_u32_le(mut out, float.to_bits32(point.z))
+}
+
+fn read_wire_position(src: Bytes, at: u64) -> math3d.Vec3 noalloc {
+    math3d.vec3.new(float.from_bits32(read_u32_le(src, at)), float.from_bits32(read_u32_le(src, at +
+        4u64)), float.from_bits32(read_u32_le(src, at + 8u64)))
+}
+
+fn snapshot_aim_bytes(receipt: Option[ShotReceipt]) -> u64 noalloc {
+    if let Some(shot) = receipt {
+        SNAPSHOT_AIM_BYTES + SHOT_LAUNCH_BYTES + if option.is_some(shot.impact) {
+            SHOT_IMPACT_BYTES
+        } else {
+            0u64
+        }
+    } else {
+        SNAPSHOT_AIM_BYTES
+    }
+}
+
+fn append_snapshot_aim(mut out: Bytes, aim: AimBaseline, receipt: Option[ShotReceipt]) noalloc {
+    let mut flags = 0u8
+    if let Some(shot) = receipt {
+        let launch = shot.launch
+        push_u32_le(mut out, launch.identity.shot_sequence)
+        push_u32_le(mut out, launch.input_sequence)
+        push_u32_le(mut out, launch.tick)
+        let _ = list.push_within(mut out, launch.tick_fraction)
+        let _ = list.push_within(mut out, launch.weapon_id)
+        push_wire_position(mut out, launch.origin_m)
+        push_wire_position(mut out, launch.direction)
+        flags = 1u8
+        if let Some(impact) = shot.impact {
+            push_u32_le(mut out, impact.tick)
+            let _ = list.push_within(mut out, impact.kind)
+            push_u16_le(mut out, impact.target)
+            push_wire_position(mut out, impact.point_m)
+            flags = 2u8
+        }
+    }
+    push_u32_le(mut out, aim.life)
+    push_u16_le(mut out, aim.raw_yaw_q16)
+    push_u16_le(mut out, int.truncate(aim.raw_pitch_q16))
+    let _ = list.push_within(mut out, aim.weapon_id)
+    push_u32_le(mut out, float.to_bits32(aim.state.ads_phase))
+    push_u32_le(mut out, aim.state.burst_index)
+    push_u32_le(mut out, float.to_bits32(aim.state.recoil_pitch_deg))
+    push_u32_le(mut out, float.to_bits32(aim.state.recoil_yaw_deg))
+    let _ = list.push_within(mut out, flags)
+}
+
+// The authenticated connection supplies the match epoch and recipient. Each snapshot supplies
+// the recipient's current life. These fields are common to its baseline and optional receipt.
+pub fn read_snapshot_aim(src: Bytes, epoch: u64, soldier: u16) -> Option[(u64, AimBaseline, Option[
+    ShotReceipt])] noalloc {
+    let n = list.len(src)
+    if n <= SNAPSHOT_AIM_BYTES {
+        return None
+    }
+    let flags = src[n - 1u64]
+    if flags > 2u8 {
+        return None
+    }
+    let footer = n - SNAPSHOT_AIM_BYTES
+    let launch_bytes = if flags == 0u8 {
+        0u64
+    } else {
+        SHOT_LAUNCH_BYTES
+    }
+    let impact_bytes = if flags == 2u8 {
+        SHOT_IMPACT_BYTES
+    } else {
+        0u64
+    }
+    if footer <= launch_bytes + impact_bytes {
+        return None
+    }
+    let at = footer - launch_bytes - impact_bytes
+    let aim = AimBaseline(life: read_u32_le(src, footer), raw_yaw_q16: read_u16_le(src, footer +
+        4u64), raw_pitch_q16: int.truncate(read_u16_le(src, footer + 6u64)), weapon_id: src[footer +
+        8u64], state: game_rules.AimWeaponState(
+        ads_phase: float.from_bits32(read_u32_le(src, footer + 9u64)),
+        burst_index: read_u32_le(src, footer + 13u64),
+        recoil_pitch_deg: float.from_bits32(read_u32_le(src, footer + 17u64)),
+        recoil_yaw_deg: float.from_bits32(read_u32_le(src, footer + 21u64))))
+    if flags == 0u8 {
+        return Some((at, aim, None))
+    }
+    let sequence = read_u32_le(src, at)
+    if sequence == 0u32 {
+        return None
+    }
+    let launch = DatedShotLaunch(identity: ShotIdentity(match_epoch: epoch, soldier_id: soldier,
+        life_sequence: aim.life, shot_sequence: sequence), input_sequence: read_u32_le(src, at +
+        4u64), tick: read_u32_le(src, at + 8u64), tick_fraction: src[at + 12u64],
+        weapon_id: src[at + 13u64], origin_m: read_wire_position(src, at + 14u64),
+        direction: read_wire_position(src, at + 26u64))
+    let impact = if flags == 2u8 {
+        let p = at + SHOT_LAUNCH_BYTES
+        let kind = src[p + 4u64]
+        if kind < SHOT_IMPACT_VOXEL || kind > SHOT_IMPACT_VEHICLE {
+            return None
+        }
+        Some(ShotImpact(tick: read_u32_le(src, p), kind: kind, target: read_u16_le(src, p + 5u64),
+            point_m: read_wire_position(src, p + 7u64)))
+    } else {
+        None
+    }
+    Some((at, aim, Some(ShotReceipt(launch: launch, impact: impact))))
+}
+
+fn read_netcode_input(plain: Bytes, seq: u32) -> Result[(netcode.types.AckHeader,
+    netcode.types.InputBundle), netcode.types.WireError] noalloc {
+    let mut reader = bitpack.reader(plain)
+    let ack = netcode.wire.read_ack_header(mut reader, seq)?
+    let bundle = netcode.wire.read_input_bundle(mut reader, SERVER_MAX_ENTITIES)?
+    Ok((ack, bundle))
+}

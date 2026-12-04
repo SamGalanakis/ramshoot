@@ -178,6 +178,7 @@ pub type PredictedFrame {
     seat_idx: u8,
     life_state: u8,
     weapon: game_rules.WeaponStateRow,
+    pre_kick_aim: Option[game_rules.AimWeaponState],
 }
 
 pub type InputHistory {
@@ -192,7 +193,7 @@ pub fn empty_predicted_frame() -> PredictedFrame {
     cap.active = true
     PredictedFrame(tick: 0u32, cmd: netcode.types.empty_input_cmd(0u32), capsule: cap,
         vehicle_id: 0u16, seat_idx: 0u8, life_state: game_rules.LIFE_ALIVE,
-        weapon: empty_weapon_row())
+        weapon: empty_weapon_row(), pre_kick_aim: None)
 }
 
 pub fn new_input_history() -> InputHistory {
@@ -286,13 +287,16 @@ fn simulate_frame(prev: PredictedFrame, cmd: netcode.types.InputCmd, world: voxe
     let mut next = prev
     next.tick = cmd.tick
     next.cmd = cmd
+    next.pre_kick_aim = None
     if prev.vehicle_id == 0u16 && prev.life_state == game_rules.LIFE_ALIVE {
         next.capsule = server.step_player_capsule(prev.capsule, server.character_input_from_cmd(
             cmd), world, bodies, gravity, dt)
         let vel = next.capsule.velocity
         let move_speed = float.sqrt(vel.x * vel.x + vel.z * vel.z)
-        next.weapon = weapon_predictor_step(mut wp, prev.weapon, cmd, move_speed,
+        let (weapon, aim) = weapon_predictor_step(mut wp, prev.weapon, cmd, move_speed,
             server.character_stance_to_u8(next.capsule.stance), dt)
+        next.weapon = weapon
+        next.pre_kick_aim = aim
     }
     next
 }
@@ -326,8 +330,8 @@ pub fn authoritative_position(own: netcode.types.OwnPlayerState) -> physics.math
 }
 
 // Overwrites the authoritative parts of `f` (pose, velocity, stance, ground state, seat, ammo).
-pub fn apply_authoritative(f: PredictedFrame, own: netcode.types.OwnPlayerState) ->
-    PredictedFrame noalloc {
+pub fn apply_authoritative(f: PredictedFrame, own: netcode.types.OwnPlayerState,
+    aim: server.AimBaseline) -> PredictedFrame noalloc {
     let mut out = f
     out.vehicle_id = own.vehicle_id
     out.seat_idx = if own.vehicle_id != 0u16 {
@@ -353,15 +357,16 @@ pub fn apply_authoritative(f: PredictedFrame, own: netcode.types.OwnPlayerState)
         out.capsule.velocity = physics.math.v3(cms_to_mps(own.vel_x_cms), cms_to_mps(own.vel_y_cms),
             cms_to_mps(own.vel_z_cms))
     }
-    out.weapon = reconcile_weapon_row(out.weapon, own)
+    out.cmd.yaw_q16 = aim.raw_yaw_q16
+    out.cmd.pitch_q16 = aim.raw_pitch_q16
+    out.pre_kick_aim = None
+    out.weapon = reconcile_weapon_row(out.weapon, own, aim)
     out
 }
 
-fn reconcile_weapon_row(row: game_rules.WeaponStateRow, own: netcode.types.OwnPlayerState) ->
-    game_rules.WeaponStateRow noalloc {
-    let Some(weapon_id) = server.own_weapon_identity(own) else {
-        return row
-    }
+fn reconcile_weapon_row(row: game_rules.WeaponStateRow, own: netcode.types.OwnPlayerState,
+    aim: server.AimBaseline) -> game_rules.WeaponStateRow noalloc {
+    let weapon_id = aim.weapon_id
     let slot = if weapon_id == row.primary_id {
         game_rules.SLOT_PRIMARY
     } else if weapon_id == row.secondary_id {
@@ -381,6 +386,10 @@ fn reconcile_weapon_row(row: game_rules.WeaponStateRow, own: netcode.types.OwnPl
         corrected.switch_cooldown_ticks = 0u16
     }
     corrected = weapon_row_with_active_mag(corrected, own.ammo)
+    corrected.ads_blend = aim.state.ads_phase
+    corrected.burst_shot_index = aim.state.burst_index
+    corrected.recoil_pitch = aim.state.recoil_pitch_deg
+    corrected.recoil_yaw = aim.state.recoil_yaw_deg
     let cooldown: u16 = int.widen(own.fire_cooldown_ticks)
     corrected.fire_cooldown_ticks = if cooldown == 63u16 && slot == row.active_slot {
         order.max(cooldown, row.fire_cooldown_ticks)
@@ -388,12 +397,6 @@ fn reconcile_weapon_row(row: game_rules.WeaponStateRow, own: netcode.types.OwnPl
         cooldown
     }
     corrected
-}
-
-/// View recoil in radians, applied to the camera angles after sampling input.
-pub fn predicted_view_recoil(row: game_rules.WeaponStateRow) -> (f32, f32) noalloc {
-    let radians_per_degree = math3d.PI / 180.0f32
-    (row.recoil_yaw * radians_per_degree, row.recoil_pitch * radians_per_degree)
 }
 
 fn dist3(a: physics.math.Vec3, b: physics.math.Vec3) -> f32 noalloc {
@@ -405,10 +408,11 @@ fn dist3(a: physics.math.Vec3, b: physics.math.Vec3) -> f32 noalloc {
 
 // Seeds the predictor from the first authoritative state (replaying any in-flight inputs cleanly).
 pub fn predictor_seed(mut p: MovementPredictor, own: netcode.types.OwnPlayerState,
-    local_tick: u32) {
-    let mut f = apply_authoritative(p.current, own)
+    aim: server.AimBaseline, local_tick: u32) {
+    let mut base = p.current
+    base.cmd = netcode.types.empty_input_cmd(local_tick)
+    let mut f = apply_authoritative(base, own, aim)
     f.tick = local_tick
-    f.cmd = netcode.types.empty_input_cmd(local_tick)
     history_invalidate_all(mut p.history)
     history_record(mut p.history, f)
     p.current = f
@@ -416,11 +420,11 @@ pub fn predictor_seed(mut p: MovementPredictor, own: netcode.types.OwnPlayerStat
 }
 
 fn predictor_seed_with_replay(mut p: MovementPredictor, world: voxel.World,
-    own: netcode.types.OwnPlayerState, local_tick: u32) {
+    own: netcode.types.OwnPlayerState, aim: server.AimBaseline, local_tick: u32) {
     let ack = own.ack_input_tick
     if ack > 0u32 && local_tick >= ack && (local_tick - ack) <= MAX_REPLAY_TICKS {
         if let Some(ack_rec) = history_get(p.history, ack) {
-            let mut seeded = apply_authoritative(ack_rec, own)
+            let mut seeded = apply_authoritative(ack_rec, own, aim)
             seeded.tick = ack
             history_record(mut p.history, seeded)
             let mut prev = seeded
@@ -440,24 +444,27 @@ fn predictor_seed_with_replay(mut p: MovementPredictor, world: voxel.World,
             return
         }
     }
-    predictor_seed(mut p, own, local_tick)
+    predictor_seed(mut p, own, aim, local_tick)
 }
 
 // Reconciles against an authoritative snapshot. Divergence past `RECONCILE_EPSILON_M` (or an ammo
 // or seat mismatch) snaps the ack frame and replays every recorded input ack+1 ..= `local_tick`.
 // Allocation-free; the session runs it inside `bound bytes 0`.
 pub fn reconcile_with_snapshot(mut p: MovementPredictor, world: voxel.World,
-    own: netcode.types.OwnPlayerState, local_tick: u32) -> ReconcileOutcome {
+    own: netcode.types.OwnPlayerState, aim: server.AimBaseline, local_tick: u32) ->
+    ReconcileOutcome {
     p.stats.checks += 1u64
     if !p.seeded {
-        predictor_seed_with_replay(mut p, world, own, local_tick)
+        predictor_seed_with_replay(mut p, world, own, aim, local_tick)
         return Seeded
     }
     let ack = own.ack_input_tick
     let Some(predicted) = history_get(p.history, ack) else {
-        let mut f = apply_authoritative(p.current, own)
-        // No acknowledged weapon row to correct or replay from. Keep the local full row.
-        f.weapon = p.current.weapon
+        let mut f = apply_authoritative(p.current, own, aim)
+        // An older baseline without its history cannot correct the current weapon row.
+        if ack < p.current.tick {
+            f.weapon = p.current.weapon
+        }
         f.tick = p.current.tick
         p.current = f
         history_record(mut p.history, f)
@@ -468,9 +475,9 @@ pub fn reconcile_with_snapshot(mut p: MovementPredictor, world: voxel.World,
         predicted.seat_idx == own.seat_idx)
     if own.vehicle_id != 0u16 && seat_ok {
         // Vehicle motion and orientation come from authoritative Box3D snapshots.
-        let vehicle_frame = apply_authoritative(predicted, own)
+        let vehicle_frame = apply_authoritative(predicted, own, aim)
         history_record(mut p.history, vehicle_frame)
-        p.current = apply_authoritative(p.current, own)
+        p.current = apply_authoritative(p.current, own, aim)
         p.stats.in_sync += 1u64
         p.stats.last_error_m = 0.0f32
         p.stats.last_post_error_m = 0.0f32
@@ -484,7 +491,7 @@ pub fn reconcile_with_snapshot(mut p: MovementPredictor, world: voxel.World,
     }
     let (_, life, _, _, _, _, _, _) = server.unpack_own_stance_flags(own.stance_flags)
     let life_ok = predicted.life_state == life
-    let corrected_weapon = reconcile_weapon_row(predicted.weapon, own)
+    let corrected_weapon = reconcile_weapon_row(predicted.weapon, own, aim)
     let ammo_ok = corrected_weapon.active_slot == predicted.weapon.active_slot &&
         weapon_row_active_mag(corrected_weapon) == weapon_row_active_mag(predicted.weapon) &&
         corrected_weapon.fire_cooldown_ticks == predicted.weapon.fire_cooldown_ticks
@@ -494,7 +501,13 @@ pub fn reconcile_with_snapshot(mut p: MovementPredictor, world: voxel.World,
         OnGround => grounded,
         _ => !grounded,
     })
-    if seat_ok && life_ok && stance_ok && !float.gt(err, RECONCILE_EPSILON_M) && ammo_ok {
+    let state = server.weapon_aim_state(predicted.weapon)
+    let aim_ok = predicted.cmd.yaw_q16 == aim.raw_yaw_q16 && predicted.cmd.pitch_q16 ==
+        aim.raw_pitch_q16 && state.burst_index == aim.state.burst_index && float.to_bits32(
+        state.ads_phase) == float.to_bits32(aim.state.ads_phase) && float.to_bits32(
+        state.recoil_pitch_deg) == float.to_bits32(aim.state.recoil_pitch_deg) && float.to_bits32(
+        state.recoil_yaw_deg) == float.to_bits32(aim.state.recoil_yaw_deg)
+    if seat_ok && life_ok && stance_ok && !float.gt(err, RECONCILE_EPSILON_M) && ammo_ok && aim_ok {
         p.stats.in_sync += 1u64
         p.stats.last_post_error_m = err
         return InSync
@@ -502,7 +515,7 @@ pub fn reconcile_with_snapshot(mut p: MovementPredictor, world: voxel.World,
     if !ammo_ok {
         p.stats.ammo_corrections += 1u64
     }
-    let corrected = apply_authoritative(predicted, own)
+    let corrected = apply_authoritative(predicted, own, aim)
     p.stats.last_post_error_m = dist3(corrected.capsule.position, auth_pos)
     history_record(mut p.history, corrected)
     let mut prev = corrected
@@ -532,9 +545,10 @@ pub fn reconcile_with_snapshot(mut p: MovementPredictor, world: voxel.World,
 
 // `reconcile_with_snapshot` wrapped in `bound bytes 0`; a refusal is counted and reported.
 pub fn reconcile_bounded(mut p: MovementPredictor, world: voxel.World,
-    own: netcode.types.OwnPlayerState, local_tick: u32) -> Result[ReconcileOutcome, ()] {
+    own: netcode.types.OwnPlayerState, aim: server.AimBaseline, local_tick: u32) -> Result[
+    ReconcileOutcome, ()] {
     let res = bound bytes 0 {
-        reconcile_with_snapshot(mut p, world, own, local_tick)
+        reconcile_with_snapshot(mut p, world, own, aim, local_tick)
     }
     match res {
         Ok(o) => Ok(o),
@@ -560,4 +574,16 @@ pub fn clip_presentation_eye(world: voxel.World, eye: math3d.Vec3, offset: math3
         1.0f32
     }
     math3d.vec3.add(eye, math3d.vec3.scale(offset, fraction))
+}
+
+pub fn frame_aim_sample(frame: PredictedFrame, tick_hz: u32, seed: u64, tick: u32,
+    sample: server.FireSample, state: game_rules.AimWeaponState) -> game_rules.AimSample noalloc {
+    let velocity = frame.capsule.velocity
+    game_rules.aim_sample(game_rules.AimInput(tick: tick, tick_fraction: sample.tick_fraction,
+        tick_hz: tick_hz, raw_yaw_q16: sample.raw_yaw_q16, raw_pitch_q16: sample.raw_pitch_q16,
+        weapon_id: weapon_row_active_id(frame.weapon),
+        stance: server.character_stance_to_u8(frame.capsule.stance),
+        move_speed_mps: float.sqrt(velocity.x * velocity.x + velocity.z * velocity.z),
+        ads_phase: state.ads_phase, life_seed: seed, burst_index: state.burst_index,
+        recoil_pitch_deg: state.recoil_pitch_deg, recoil_yaw_deg: state.recoil_yaw_deg))
 }

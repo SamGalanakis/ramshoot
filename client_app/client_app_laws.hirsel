@@ -613,7 +613,7 @@ fn law_desktop_movement_projects_right_and_forward_at_cardinal_headings() -> Res
     let mut input = new_input()
     for heading in 0i64 .. 4i64 {
         input.yaw = heading * 16384i64
-        let (yaw, _) = camera_angles(input)
+        let yaw = (float.from_int(input.yaw) : f32) * (math3d.TAU / 65536.0f32)
         let (sy, cy) = std.float.sin_cos_f32(yaw)
         for key in [32u32, 30u32, 17u32] {
             input_key(mut input, key, true)
@@ -936,14 +936,13 @@ fn law_desktop_pointer_drain_splits_aim_at_press_and_clears_on_discontinuity() -
     let Some((yaw, pitch)) = preview_desktop_pointer(input, poll, 0.20f32) else {
         return Error("the in-margin pointer motion must reach late latch")
     }
-    require(float.eq(yaw, 3.0f32 * (math3d.TAU / 65536.0f32)) && float.eq(pitch, 6.0f32 *
-        (math3d.FRAC_PI_2 / 32768.0f32)) && input.game.yaw == 0i64 && input.game.taps == 0u16 &&
-        option.is_none(input.game.fire_press),
+    require(yaw == 3u16 && pitch == 6i16 && input.game.yaw == 0i64 && input.game.taps == 0u16 &&
+        input.game.fires.count == 0u64,
         "late latch must preview look without changing gameplay or consuming the fire edge")?
     require(option.is_none(preview_desktop_pointer(input, poll, 0.00001f32)),
         "late latch must refuse motion beyond the current cull margin")?
     desktop_pointer_cut(mut input, poll, backend, true, 0i64)
-    let Some(press) = input.game.fire_press else {
+    let Some(press) = input.game.fires.presses[0u64] else {
         return Error("the native stream lost a complete click")
     }
     require(press.time_ns == 11u64 && press.epoch == 1u64 && press.yaw_q16 == 1u16 &&
@@ -958,21 +957,44 @@ fn law_desktop_pointer_drain_splits_aim_at_press_and_clears_on_discontinuity() -
     require(option.is_none(preview_desktop_pointer(input, changed, 0.20f32)),
         "late latch must refuse an overflowed pointer batch")?
     desktop_pointer_cut(mut input, changed, backend, true, 1i64)
-    require(option.is_none(input.game.fire_press) && input.game.yaw == 3i64,
+    require(input.game.fires.count == 0u64 && input.game.yaw == 3i64,
         "a dropped sample must refuse the remaining batch without applying motion")?
     desktop_pointer_sample(mut input, backend, law_pointer_button(272u32, 1u32, 2u64, 20u64), true,
         2u64)
-    require(option.is_none(input.game.fire_press), "an already-held button fired on recapture")?
+    require(input.game.fires.count == 0u64, "an already-held button fired on recapture")?
     desktop_pointer_sample(mut input, backend, law_pointer_button(272u32, 0u32, 2u64, 21u64), true,
         2u64)
     desktop_pointer_sample(mut input, backend, law_pointer_button(272u32, 1u32, 2u64, 22u64), true,
         2u64)
-    require(option.is_some(input.game.fire_press), "a fresh press was lost after recapture")?
+    require(input.game.fires.count == 1u64, "a fresh press was lost after recapture")?
+    desktop_pointer_sample(mut input, backend, law_pointer_button(272u32, 0u32, 2u64, 23u64), true,
+        2u64)
+    desktop_pointer_sample(mut input, backend, law_pointer_motion(2u64, 29u64, 4096i64, -4096i64),
+        true, 2u64)
+    desktop_pointer_sample(mut input, backend, law_pointer_button(272u32, 1u32, 2u64, 30u64), true,
+        2u64)
+    desktop_pointer_sample(mut input, backend, law_pointer_button(272u32, 0u32, 2u64, 31u64), true,
+        2u64)
+    let mut pending = DesktopCommand(levels: input_levels(input.game), taps: input.game.taps,
+        fires: input.game.fires, capture: input.capture_sequence, active: true)
+    let map = conquest_map.generate_riverfront_map(MAP_SEED)
+    let hud = client_core.new_hud_model(0u16, game_rules.TEAM_A_U8, game_rules.CLASS_ASSAULT,
+        SOLO_HZ, map.layout)
+    let (_, first) = desktop_tick_command(mut pending, hud.vm, 20u64, 30u64, 31u64)
+    let (_, second) = desktop_tick_command(mut pending, hud.vm, 30u64, 40u64, 41u64)
+    let Some(a) = first else {
+        return Error("first complete press was lost")
+    }
+    let Some(b) = second else {
+        return Error("second complete press was lost")
+    }
+    require(a.raw_yaw_q16 == 3u16 && b.raw_yaw_q16 > a.raw_yaw_q16 && b.tick_fraction == 0u8,
+        "two complete presses must retain independent angles and respect the half-open boundary")?
     changed.epoch = 3u64
     changed.count = 0u64
     changed.flags = 0u32
     desktop_pointer_cut(mut input, changed, backend, true, 1i64)
-    require(option.is_none(input.game.fire_press) && input_command(input.game).buttons == 0u16,
+    require(input.game.fires.count == 0u64 && input_command(input.game).buttons == 0u16,
         "capture loss must discard unconsumed edges and release held levels")
 }
 
@@ -1047,12 +1069,12 @@ fn next_pacing_picture(session: DesktopSession, clk: Clock, deadline: u64) -> Re
 fn queue_pacing_input(session: DesktopSession, mut input: DesktopInput, active: bool) -> Result[(),
     String] {
     let command = DesktopCommand(levels: input_levels(input.game), taps: input.game.taps,
-        fire: input.game.fire_press, capture: input.capture_sequence, active: active)
+        fires: input.game.fires, capture: input.capture_sequence, active: active)
     if let Error(_) = channel.try_send(session.requests, Controls(command)) {
         return Error("desktop worker refused a scripted input")
     }
     input.game.taps = 0u16
-    input.game.fire_press = None
+    input.game.fires = empty_native_fire_queue()
     Ok(())
 }
 
@@ -1080,6 +1102,87 @@ fn write_pacing_audit(out: Stdout, label: String, hz: u32, stalled: bool, ticks:
     let _ = stdout.write(out, line)
 }
 
+type PacingProxy: send {
+    socket: UdpSocket,
+    clock: Clock,
+    server_addr: Addr,
+    arm: Receiver[bool],
+    proof: Sender[bool],
+}
+
+fn relay_pacing_packets(take job: PacingProxy) -> Result[(), String] waits {
+    let PacingProxy(socket: take socket, clock, server_addr, arm: take arm, proof: take proof) =
+        take job
+    let mut sock = take socket
+    let mut client: Option[Addr] = None
+    let mut rx: Bytes = list.with_capacity(16u64 * 1536u64)
+    let mut packets: List[UdpPacket] = list.with_capacity(16u64)
+    let mut held: Bytes = list.with_capacity(server.SERVER_MAX_DATAGRAM_BYTES)
+    let mut tx: List[UdpTx] = list.with_capacity(1u64)
+    let mut reorder = 0u8
+    let mut drop_snapshot = false
+    loop {
+        if let Ok(true) = channel.try_receive(arm) {
+            reorder = 1u8
+            drop_snapshot = true
+        }
+        list.clear(mut rx)
+        list.clear(mut packets)
+        let until = At(clock, host.mono_ns(clock) + 2000000u64)
+        let Ok(_) = host.udp_recv(mut sock, mut rx, mut packets, until) else {
+            continue
+        }
+        for UdpPacket(peer, at, len, truncated, ..) in packets {
+            if truncated || len == 0u64 {
+                continue
+            }
+            let upstream = peer != server_addr
+            let destination = if upstream {
+                client = Some(peer)
+                server_addr
+            } else if let Some(addr) = client {
+                addr
+            } else {
+                continue
+            }
+            let kind = rx[at]
+            if !upstream && drop_snapshot && kind == netcode.types.PKT_SNAPSHOT {
+                drop_snapshot = false
+                if reorder == 0u8 {
+                    let _ = channel.try_send(proof, true)
+                }
+                continue
+            }
+            if upstream && reorder == 1u8 && kind == netcode.types.PKT_INPUT {
+                list.clear(mut held)
+                for i in at .. at + len {
+                    assert(list.push_within(mut held, rx[i]))
+                }
+                reorder = 2u8
+                continue
+            }
+            list.clear(mut tx)
+            assert(list.push_within(mut tx,
+                UdpTx(to: destination, at: at, len: len, ecn: 0u8, dscp: 0u8)))
+            let send_by = At(clock, host.mono_ns(clock) + 20000000u64)
+            if let Error(_) = host.udp_send(mut sock, rx, tx, send_by) {
+                return Error("pacing UDP relay failed to forward a datagram")
+            }
+            if upstream && reorder == 2u8 && kind == netcode.types.PKT_INPUT {
+                tx[0u64] = UdpTx(to: destination, at: 0u64, len: list.len(held), ecn: 0u8,
+                    dscp: 0u8)
+                if let Error(_) = host.udp_send(mut sock, held, tx, send_by) {
+                    return Error("pacing UDP relay failed to forward the delayed input")
+                }
+                reorder = 0u8
+                if !drop_snapshot {
+                    let _ = channel.try_send(proof, true)
+                }
+            }
+        }
+    }
+}
+
 fn desktop_pacing_case(network: Net, clk: Clock, rnd: Random, tasks: Tasks, out: Stdout, hz: u32,
     stalled: bool, skew_ns: i64) -> Result[(), String] waits {
     let (take announced, take endpoint): (Sender[Addr], Receiver[Addr]) = channel.new(1u64)
@@ -1096,14 +1199,31 @@ fn desktop_pacing_case(network: Net, clk: Clock, rnd: Random, tasks: Tasks, out:
     let Ok(addr) = channel.receive(endpoint) else {
         return Error("audited practice did not publish a listening address")
     }
+    let (take arm, take impair): (Sender[bool], Receiver[bool]) = channel.new(1u64)
+    let (take proof, take observed): (Sender[bool], Receiver[bool]) = channel.new(1u64)
+    let mut proxy: Option[Task[Result[(), String]]] = None
+    let peer = if stalled && skew_ns == 0i64 {
+        let options = UdpOptions(slots: 16u32, slot_bytes: 1536u32, recv_bytes: 32768u32,
+            send_bytes: 32768u32)
+        let Ok((take socket, local)) = host.udp_bind(network, Addr(ip: net.LOCALHOST_V4,
+            port: 0u16), options) else {
+            return Error("could not bind the pacing UDP relay")
+        }
+        proxy = Some(task.spawn(tasks, bytes 1048576u64, PacingProxy(socket: take socket,
+            clock: clk, server_addr: addr, arm: take impair, proof: take proof),
+            relay_pacing_packets))
+        local
+    } else {
+        addr
+    }
     let mut entropy: Bytes = list.with_capacity(8u64)
     host.random(rnd, mut entropy)
     let nonce: u64 = list.word_be(entropy, 0u64)
     let ticket = fleet_control.sign_join_ticket(take key, MATCH_ID, nonce, "pacing law",
         host.wall_ms(clk), fleet_control.DIRECTORY_TICKET_TTL_MS)
-    let session = start_desktop_session(network, clk, tasks, SessionConnect(endpoint: addr,
+    let session = start_desktop_session(network, clk, tasks, SessionConnect(endpoint: peer,
         ticket: take ticket, nonce: nonce, team: game_rules.TEAM_A_U8,
-        class_id: game_rules.CLASS_ENGINEER, tick_hz: hz, choose_deploy: false))
+        class_id: game_rules.CLASS_ENGINEER, choose_deploy: false))
     let settle = host.mono_ns(clk) + HANDSHAKE_TIMEOUT_NS
     let Ok(_) = channel.receive_until(session.pictures, At(clk, settle)) else {
         return Error("desktop session did not finish signed UDP admission")
@@ -1148,14 +1268,21 @@ fn desktop_pacing_case(network: Net, clk: Clock, rnd: Random, tasks: Tasks, out:
     desktop_pointer_cut(mut input,
         gfx.PointerPoll(count: 4u64, dropped_total: 0u64, epoch: 1u64, flags: GAME_POINTER_FLAGS),
         backend, true, 2i64)
-    let Some(press) = input.game.fire_press else {
+    let Some(press) = input.game.fires.presses[0u64] else {
         return Error("ordered native stream did not preserve the semi-auto press")
     }
     require(press.yaw_q16 == 1u16 && press.pitch_q16 == 3i16 && input_levels(input.game).yaw_q16 ==
         3u16, "the fire receipt must date the pre-turn view independently of final look")?
+    if option.is_some(proxy) {
+        if let Error(_) = channel.try_send(arm, true) {
+            return Error("could not arm UDP loss and reordering")
+        }
+    }
     queue_pacing_input(session, mut input, true)?
+    let mut early_shots: List[server.ShotReceipt] = list.new()
     if !stalled {
-        let _ = next_pacing_picture(session, clk, settle)?
+        let early = next_pacing_picture(session, clk, settle)?
+        early_shots = clone(early.shot_receipts)
     }
     host.sleep_until(clk, started + 108000000u64)
     reset_desktop_game_capture(mut input)
@@ -1189,6 +1316,34 @@ fn desktop_pacing_case(network: Net, clk: Clock, rnd: Random, tasks: Tasks, out:
     require(during.clock_est.newest_tick >= at_stall_end.tick - 1u32 && during.ack_tick >=
         at_stall_end.ack - 1u32,
         "the independent client must drain authenticated snapshots through the stall")?
+    require(during.shot_receipts_seen == before.shot_receipts_seen + 1u64 && list.len(early_shots) +
+        list.len(during.shot_receipts) == 1u64,
+        "an authenticated launch receipt must survive the missing pictures exactly once")?
+    let receipt = if list.len(early_shots) == 0u64 {
+        during.shot_receipts[0u64].launch
+    } else {
+        early_shots[0u64].launch
+    }
+    let Some((sequence, predicted)) = during.predicted_shot_axis else {
+        return Error("desktop predictor did not date the shot")
+    }
+    let direction = receipt.direction
+    let receipt_yaw = std.float.atan2_f32(direction.z, direction.x)
+    let receipt_pitch = std.float.atan2_f32(direction.y, float.sqrt(direction.x * direction.x +
+        direction.z * direction.z))
+    let yaw_delta = predicted.yaw_rad - receipt_yaw
+    let yaw_amount = float.abs(yaw_delta)
+    let yaw_error = if float.gt(yaw_amount, math3d.PI) {
+        float.abs(yaw_amount - math3d.TAU)
+    } else {
+        yaw_amount
+    }
+    require(receipt.identity.soldier_id == during.client_id && receipt.identity.life_sequence ==
+        1u32 && receipt.identity.shot_sequence == 1u32 && receipt.input_sequence == sequence &&
+        receipt.tick + 1u32 == sequence && receipt.weapon_id == game_rules.WPN_SIDEARM && float.le(
+        yaw_error, math3d.TAU / 65536.0f32) && float.le(float.abs(predicted.pitch_rad -
+        receipt_pitch), math3d.TAU / 131072.0f32),
+        "server launch identity, date or direction differs from the predicted fire-time aim")?
     require(shots == 1u64 && baseline.sidearm_mag == at_stall_end.sidearm_mag + 1u16 && float.gt(
         dx * dx + dz * dz, 0.0025f32),
         "the server must accept one semi-auto tap and advance authoritative movement")?
@@ -1206,10 +1361,18 @@ fn desktop_pacing_case(network: Net, clk: Clock, rnd: Random, tasks: Tasks, out:
     require(ticks_in_second + 1u32 >= hz && ticks_in_second <= hz + 1u32 && acks_in_second + 1u32 >=
         hz && acks_in_second <= hz + 1u32,
         "the server must publish and acknowledge ticks at match rate over one second")?
+    require(after.shot_receipts_seen == during.shot_receipts_seen && list.len(
+        after.shot_receipts) == 0u64, "receipt retransmission must deduplicate")?
     require(audit.starved == baseline.starved && shots == 1u64 && audit.sidearm_mag ==
         at_stall_end.sidearm_mag && after.ack_tick >= audit.ack - 1u32,
         "the desktop must neither starve commands nor repeat the consumed press")?
     close_desktop_session(take session)
+    if let Some(take relay) = take proxy {
+        let Ok(true) = channel.try_receive(observed) else {
+            return Error("stall fixture did not drop a snapshot and reverse two inputs")
+        }
+        let _ = std.task.cancel_join(take relay)
+    }
     let _ = std.task.cancel_join(take worker)
     Ok(())
 }
