@@ -605,25 +605,70 @@ fn law_lobby_wire_decodes_two_tickets_and_measures_udp_rtt(network: Net, clock: 
 }
 
 @test
-fn law_playback_keeps_48k_through_a_100ms_render_stall() -> Result[(), String] {
-    let block = client_audio.AUDIO_BLOCK_FRAMES
-    let mut written = client_audio.playback_refill_frames(0u64, 0u64, 0u64)
-    let mut consumed = 0u64
-    let mut underruns = 0u64
-    for frame in 1u64 .. 121u64 {
-        // Each 60 Hz render interval drains 800 frames. Skip five pumps in a row,
-        // so the device consumes six intervals without a render callback.
-        let demand = client_audio.AUDIO_SAMPLE_RATE / 60u64
-        let actual = order.min(demand, written - (consumed - underruns))
-        consumed += demand
-        underruns += demand - actual
-        if frame <= 20u64 || frame >= 26u64 {
-            let refill = client_audio.playback_refill_frames(written, consumed, underruns)
-            written += (refill / block) * block
-        }
-        assert(written - (consumed - underruns) <= client_audio.AUDIO_RING_FRAMES)
+fn law_playback_keeps_48k_through_a_100ms_render_stall(audio: Foreign[miniaudio.Audio],
+    opus: Foreign[opus_dnn.Opus], clock: Clock, out: Stdout) -> Result[(), String] waits {
+    let mut bridge = open_audio(audio, opus, true)?
+    let map = conquest_map.generate_riverfront_map(MAP_SEED)
+    let hud = client_core.new_hud_model(0u16, game_rules.TEAM_A_U8, game_rules.CLASS_ASSAULT,
+        SOLO_HZ, map.layout)
+    let predictor = client_core.new_movement_predictor(SOLO_HZ, game_rules.CLASS_ASSAULT)
+    let iv = client_core.new_interp_view()
+    let mut events = client_core.new_audio_event_ring()
+    let mut voip = client_core.new_voip_hook_state(0u16)
+    let camera = client_render.CameraParams(pos_m: math3d.vec3.new(12.0f32, 4.0f32, 20.0f32),
+        yaw_rad: 0.0f32, pitch_rad: 0.0f32, fov_y_deg: 70.0f32, aspect: 16.0f32 / 9.0f32,
+        z_near: 0.1f32, z_far: 256.0f32, cull_widen_rad: 0.20f32)
+    let volumes = default_mixer_volumes()
+    // The captured-flag chime is the only signal. Prime real playback with the match pump.
+    events.slots[0u64] = Some(EvFlagState(true, true, 2u16))
+    events.count = 1u64
+    tick_match_audio(mut bridge, map, 0u16, predictor.current, hud.vm, iv, mut events, mut voip,
+        camera, MatchMusic, volumes, host.mono_ns(clock), 600u64)?
+    require(events.count == 0u64, "match pump did not deliver the flag event")?
+    let primed = bridge.frames_played
+    start_primed_bridge(mut bridge)?
+    let Ok(before) = client_audio.engine_stats(bridge.engine) else {
+        return Error("could not read playback before the presenter stall")
     }
-    assert(consumed == 2u64 * client_audio.AUDIO_SAMPLE_RATE && underruns == 0u64)
+    let started = host.mono_ns(clock)
+    // Withhold the presenter and its pump for 100 ms. Only the device callback can advance audio.
+    host.sleep_until(clock, started + 100000000u64)
+    let resumed = host.mono_ns(clock)
+    let Ok(during) = client_audio.engine_stats(bridge.engine) else {
+        return Error("could not read playback after the presenter stall")
+    }
+    let frames = during.callback_frames_total - before.callback_frames_total
+    let expected = (resumed - started) * 48000u64 / 1000000000u64
+    require(frames + 960u64 >= expected && frames <= expected + 960u64,
+        "null device did not consume about 48 kHz while presentation was held")?
+    require(during.playback_underruns == 0u64 && during.playback_overruns == 0u64,
+        "the device ran out of primed audio during the presenter stall")?
+    tick_match_audio(mut bridge, map, 0u16, predictor.current, hud.vm, iv, mut events, mut voip,
+        camera, MatchMusic, volumes, resumed, 600u64)?
+    require(bridge.frames_played > primed, "the resumed match pump did not refill the device")?
+    let Ok(()) = client_audio.engine_stop(mut bridge.engine) else {
+        return Error("could not stop the null playback device")
+    }
+    let mut consumed = client_audio.alloc_zero_bytes(client_audio.AUDIO_RING_FRAMES * 8u64)
+    let Ok(observed) = client_audio.engine_pull_null_consumed(mut bridge.engine,
+        mut consumed) else {
+        return Error("could not read PCM consumed by the device callback")
+    }
+    close_audio_bridge(take bridge)
+    require(observed >= 3840u64, "the null device captured fewer than four 20 ms blocks")?
+    for block in 0u64 .. 4u64 {
+        let start = block * 7680u64
+        let rms = client_audio.stereo_rms(list.slice(consumed, start, start + 7680u64), 960u64)
+        require(float.gt(rms, 0.001), "the flag chime went silent during the presenter stall")?
+    }
+    let mut line = string.from("NULL_PLAYBACK_STALL callback_frames=")
+    string.push_u64(mut line, frames)
+    string.push(mut line, " underruns=")
+    string.push_u64(mut line, during.playback_underruns)
+    string.push(mut line, " captured_frames=")
+    string.push_u64(mut line, observed)
+    string.push(mut line, "\n")
+    let _ = stdout.write(out, line)
     Ok(())
 }
 
