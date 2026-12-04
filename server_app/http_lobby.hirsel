@@ -45,7 +45,6 @@ type LobbyReply: send =
 
 type LobbyCall: send {
     op: LobbyOp,
-    can_join: bool,
     instance: Inline[u8, 32],
     carrier: u8,
     source: Ip,
@@ -60,8 +59,66 @@ type LobbyJob: send {
     key: Bytes,
     match_id: u64,
     squad_idle_ms: u64,
-    epoch: u64,
+    seats: Sender[server.SeatRequest],
 }
+
+// How long a mint waits for the owning match to set a seat aside. The match answers between
+// ticks, so a miss means it is stalled; the caller retries.
+const SEAT_WAIT_MS: u64 = 500u64
+
+// Asks the owning match to set a seat aside until `expires_ms`. None when the match did not answer
+// in time.
+fn reserve_seat(seats: Sender[server.SeatRequest], clock: Clock, source: Option[Ip], claim: u64,
+    expires_ms: u64) -> Option[server.SeatGrant] waits {
+    let (take reply, take answer): (Sender[server.SeatGrant], Receiver[server.SeatGrant]) =
+        channel.new(1u64)
+    let request = server.Reserve(
+        server.SeatReserve(source: source, claim: claim, expires_ms: expires_ms, reply: take reply))
+    if let Error(_) = channel.try_send(seats, take request) {
+        return None
+    }
+    let deadline = At(clock, host.mono_ns(clock) + SEAT_WAIT_MS * 1000000u64)
+    match channel.receive_until(answer, deadline) {
+        Ok(take grant) => Some(take grant),
+        Error(_) => None,
+    }
+}
+
+// Names the join a mint is for: the squad member, or the anonymous player at this address.
+fn seat_claim(op: LobbyOp, source: Ip) -> u64 {
+    let mut input = string.from("ramshoot.seat.claim")
+    match op {
+        Mint(squad_id, player, ..) => {
+            string.push_u64(mut input, squad_id)
+            string.push(mut input, "/")
+            if squad_id == 0u64 {
+                net.push_ip(mut input, source)
+                string.push(mut input, "/")
+            }
+            string.push(mut input, player)
+        },
+        Edit(ref, player, ..) => {
+            string.push(mut input, "deploy/")
+            string.push(mut input, ref)
+            string.push(mut input, "/")
+            string.push(mut input, player)
+        },
+        _ => return 0u64,
+    }
+    let digest = grant_digest(std.sha256.hash(string.as_bytes(input)))
+    order.max(digest, 1u64)
+}
+
+fn grant_digest(raw: Inline[u8, 32]) -> u64 {
+    let mut n = 0u64
+    for i in 0u64 .. 8u64 {
+        n = (n << 8u64) | int.widen(raw[i])
+    }
+    n
+}
+
+// What a call holds when its transaction runs: the seat it was given, or the answer it already has.
+type SeatStep = Seated(u64, u64) | Answered(Result[LobbyReply, fleet_control.SquadError])
 
 fn lobby_ticket(key: Bytes, match_id: u64, squad_id: u64, player: String, now_ms: u64, team: u8,
     class_id: u8, weapon_id: u8, context: fleet_control.GrantContext) -> LobbyTicket {
@@ -206,7 +263,7 @@ fn admit_source(mut sources: List[RateSource], policy: RatePolicy, ip: Ip, now_m
 
 fn serve_lobby(take job: LobbyJob) waits {
     let LobbyJob(inbox: take inbox, clock, random, ready: take ready, key: take key, match_id,
-        squad_idle_ms, epoch) = take job
+        squad_idle_ms, seats: take seats) = take job
     let opening = store.writer_opening(Memory, 67108864u64, store.default_settings())
     let Ok(take opened) = store.memory(clock, random, opening) else {
         let _ = channel.try_send(ready, Error("could not create the lobby store"))
@@ -223,7 +280,6 @@ fn serve_lobby(take job: LobbyJob) waits {
     let mut create_sources: List[RateSource] = list.new()
     let mut join_sources: List[RateSource] = list.new()
     let mut lookup_sources: List[RateSource] = list.new()
-    let mut reservation = 0u64
     let mut next_due: Option[u64] = None
     loop {
         let deadline = match next_due {
@@ -247,8 +303,7 @@ fn serve_lobby(take job: LobbyJob) waits {
             Error(Empty) => continue,
             Error(_) => return,
         }
-        let LobbyCall(op: take op, can_join, instance, carrier, source, reply: take reply) =
-            take call
+        let LobbyCall(op: take op, instance, carrier, source, reply: take reply) = take call
         let needs_match = match op {
             Mint(..) => true,
             Edit(_, _, _, Deploy(..)) => true,
@@ -271,28 +326,51 @@ fn serve_lobby(take job: LobbyJob) waits {
             _ => false
         }
         let due_ms = now + squad_idle_ms
-        let answer: Result[LobbyReply, fleet_control.SquadError] = if !admitted {
-            Ok(RateLimited)
-        } else if needs_match && !can_join {
-            Error(SquadFull)
-        } else if needs_match && !admit_source(mut mint_sources, MINT_RATE, source, now, true) {
-            Ok(RateLimited)
-        } else if needs_match && reservation == 0xffffffffffffffffu64 {
-            Error(Storage)
+        let issued_ms = host.wall_ms(clock)
+        // A mint first takes a seat hold from the match, so its ticket can only admit into that
+        // seat. A transaction that then fails hands the hold back.
+        let step = if !admitted {
+            Answered(Ok(RateLimited))
+        } else if !needs_match {
+            Seated(0u64, 0u64)
+        } else if !admit_source(mut mint_sources, MINT_RATE, source, now, true) {
+            Answered(Ok(RateLimited))
         } else {
-            if needs_match {
-                reservation += 1u64
+            let anonymous = match op {
+                Mint(0u64, ..) => Some(source),
+                _ => None,
             }
-            let context = fleet_control.GrantContext(epoch: epoch, reservation: reservation,
-                instance: instance, carrier: carrier)
-            let input = LobbyTransaction(tables: store.copy_env(tables), op: take op,
-                key: clone(key), match_id: match_id, now_ms: host.wall_ms(clock), source: source,
-                due_ms: due_ms, context: context)
-            match store.run(mut store_db, Some(10000000u64), take input, lobby_transaction) {
-                Ok(Committed(done)) => Ok(clone(done.value)),
-                Ok(Aborted(aborted)) => Error(clone(aborted.value)),
-                _ => Error(Storage),
+            match reserve_seat(seats, clock, anonymous, seat_claim(op, source), issued_ms +
+                fleet_control.DIRECTORY_TICKET_TTL_MS) {
+                Some(Held(held)) => Seated(held.epoch, held.reservation),
+                Some(SeatsFull) => Answered(Error(SquadFull)),
+                Some(SourceHoldsFull) => Answered(Ok(RateLimited)),
+                None => Answered(Error(Storage)),
             }
+        }
+        let answer: Result[LobbyReply, fleet_control.SquadError] = match take step {
+            Answered(take answered) => take answered,
+            Seated(epoch, reservation) => {
+                let context = fleet_control.GrantContext(epoch: epoch, reservation: reservation,
+                    instance: instance, carrier: carrier)
+                let input = LobbyTransaction(tables: store.copy_env(tables), op: take op,
+                    key: clone(key), match_id: match_id, now_ms: issued_ms, source: source,
+                    due_ms: due_ms, context: context)
+                let outcome: Result[LobbyReply, fleet_control.SquadError] = match store.run(
+                    mut store_db, Some(10000000u64), take input, lobby_transaction) {
+                    Ok(Committed(done)) => Ok(clone(done.value)),
+                    Ok(Aborted(aborted)) => Error(clone(aborted.value)),
+                    _ => Error(Storage),
+                }
+                let kept = match outcome {
+                    Ok(Ticket(_)) | Ok(Snapshot(_, Some(_))) => true,
+                    _ => false,
+                }
+                if reservation != 0u64 && !kept {
+                    let _ = channel.try_send(seats, server.Release(reservation))
+                }
+                outcome
+            },
         }
         if is_create && next_due == None {
             if let Ok(Snapshot(..)) = answer {
@@ -309,14 +387,14 @@ fn serve_lobby(take job: LobbyJob) waits {
 }
 
 fn start_lobby(clk: Clock, rnd: Random, tasks: Tasks, key: Bytes, match_id: u64, squad_idle_ms: u64,
-    epoch: u64) -> Result[(Sender[LobbyCall], Task[()]), String] waits {
+    take seats: Sender[server.SeatRequest]) -> Result[(Sender[LobbyCall], Task[()]), String] waits {
     let (take calls, take inbox): (Sender[LobbyCall], Receiver[LobbyCall]) = channel.new(
         LOBBY_QUEUE)
     let (take ready, take started): (Sender[Result[(), String]], Receiver[Result[(), String]]) =
         channel.new(1u64)
     let worker = task.spawn(tasks, bytes 134217728u64, LobbyJob(inbox: take inbox, clock: clk,
         random: rnd, ready: take ready, key: clone(key), match_id: match_id,
-        squad_idle_ms: squad_idle_ms, epoch: epoch), serve_lobby)
+        squad_idle_ms: squad_idle_ms, seats: take seats), serve_lobby)
     match channel.receive(started) {
         Ok(Ok(())) => Ok((take calls, take worker)),
         Ok(Error(take error)) => {
@@ -690,10 +768,8 @@ fn send_lobby_op(req: std.http.Request, state: StatusState, take op: LobbyOp, ta
     let Some(source) = status_client_ip(req, state.trust_fly_client_ip) else {
         return json_reply(400u16, "{\"error\":\"invalid_client_ip\"}")
     }
-    let live = latest.read(state.snapshot)
-    if let Error(_) = channel.try_send(state.lobby, LobbyCall(op: take op, can_join: live.humans <
-        254u16, instance: std.sha256.hash(seed), carrier: carrier, source: source,
-        reply: take tx)) {
+    if let Error(_) = channel.try_send(state.lobby, LobbyCall(op: take op,
+        instance: std.sha256.hash(seed), carrier: carrier, source: source, reply: take tx)) {
         return lobby_error(Storage)
     }
     let Ok(take response) = channel.receive_until(rx,

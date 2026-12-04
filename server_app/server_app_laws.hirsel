@@ -139,8 +139,23 @@ fn loopback_http(network: Net, clk: Clock, addr: Addr, method: String, path: Str
         body: result.unwrap(string.from_utf8(take body))))
 }
 
+// The status HTTP service with its lobby minting against a real match hosted on its own task.
+type LawLobby {
+    addr: Addr,
+    epoch: u64,
+    udp: Addr,
+    http: StatusHttp,
+    hosted: HostedMatch,
+}
+
+fn law_stop(take lobby: LawLobby) waits {
+    let LawLobby(http: take http, hosted: take hosted, ..) = take lobby
+    stop_status_http(take http)
+    stop_hosted_match(take hosted)
+}
+
 fn law_http_start(network: Net, clk: Clock, rnd: Random, tasks: Tasks, err: Stderr, key: Bytes) ->
-    Result[StatusHttp, String] waits {
+    Result[LawLobby, String] waits {
     law_http_with_proxy(network, clk, rnd, tasks, err, key, direct_peer)
 }
 
@@ -149,19 +164,39 @@ fn law_loopback_proxy(ip: Ip) -> bool {
 }
 
 fn law_http_with_proxy(network: Net, clk: Clock, rnd: Random, tasks: Tasks, err: Stderr, key: Bytes,
-    proxy: fn(Ip) -> bool) -> Result[StatusHttp, String] waits {
+    proxy: fn(Ip) -> bool) -> Result[LawLobby, String] waits {
     law_http_with_policy(network, clk, rnd, tasks, err, key,
         LobbyPolicy(trust_fly_client_ip: proxy, squad_idle_ms: SQUAD_IDLE_MS))
 }
 
 fn law_http_with_policy(network: Net, clk: Clock, rnd: Random, tasks: Tasks, err: Stderr,
-    key: Bytes, policy: LobbyPolicy) -> Result[StatusHttp, String] waits {
+    key: Bytes, policy: LobbyPolicy) -> Result[LawLobby, String] waits {
+    let full = server.SeatPolicy(humans: int.narrow(server.SERVER_MAX_PLAYERS),
+        population: int.narrow(server.SERVER_MAX_PLAYERS))
+    law_hosted_lobby(network, clk, rnd, tasks, err, key, policy, full, 0u16)
+}
+
+fn law_hosted_lobby(network: Net, clk: Clock, rnd: Random, tasks: Tasks, err: Stderr, key: Bytes,
+    policy: LobbyPolicy, seats: server.SeatPolicy, bots: u16) -> Result[LawLobby, String] waits {
+    let config = server.MatchServerConfig(match_id: 1u64, seed: 7u64, zone: "ams", tick_hz: 60u32,
+        shards: 1u64, bind_addr: std.net.localhost(0u16), udp_buffer_bytes: 262144u32,
+        cookie_k0: 11u64, cookie_k1: 13u64, ticket_key: clone(key), enable_fow: false,
+        max_slots_per_source: server.DEFAULT_MAX_SLOTS_PER_SOURCE)
+    let hosted = start_hosted_match(network, clk, tasks, take config, seats, bots)?
     let opts = result.unwrap(parse_options(["--region", "ams", "--release-base-url",
         "https://downloads.example.test/ramshoot/latest/"]))
-    let initial = server.MatchStatus(tick: 410u32, humans: 3u16, bots: 64u16, carves: 0u64,
-        tickets_a: 942i32, tickets_b: 878i32)
-    start_status_http(network, clk, rnd, tasks, err, std.net.localhost(0u16), opts,
-        "ramshoot.hirsel.ai:27015", initial, key, 9u64, policy)
+    let initial = server.MatchStatus(tick: 410u32, humans: 3u16, held: 0u16, bots: 64u16,
+        carves: 0u64, tickets_a: 942i32, tickets_b: 878i32)
+    let seat_calls = channel.sender(hosted.seats)
+    match start_status_http(network, clk, rnd, tasks, err, std.net.localhost(0u16), opts,
+        "ramshoot.hirsel.ai:27015", initial, key, take seat_calls, policy) {
+        Ok(take http) => Ok(LawLobby(addr: http.addr, epoch: hosted.epoch, udp: hosted.udp,
+            http: take http, hosted: take hosted)),
+        Error(take error) => {
+            stop_hosted_match(take hosted)
+            Error(take error)
+        },
+    }
 }
 
 fn law_has(value: String, needle: String) -> bool {
@@ -199,13 +234,13 @@ fn law_response_ticket(wire: LobbyFields) -> fleet_control.JoinTicket {
         instance: instance, carrier: int.narrow(law_number(wire, "carrier"))), mac: mac_bytes)
 }
 
-fn law_verify_ticket(wire: LobbyFields, key: Bytes, squad: u64, player: String) {
+fn law_verify_ticket(wire: LobbyFields, key: Bytes, epoch: u64, squad: u64, player: String) {
     let ticket = law_response_ticket(wire)
     assert(ticket.squad_id == squad && ticket.player_id == player && ticket.expires_ms -
         ticket.issued_ms == 30000u64)
-    assert(fleet_control.verify_join_ticket(key, clone(ticket), 1u64, 9u64,
+    assert(fleet_control.verify_join_ticket(key, clone(ticket), 1u64, epoch,
         fleet_control.GRANT_NATIVE, ticket.issued_ms))
-    assert(!fleet_control.verify_join_ticket(key, clone(ticket), 1u64, 9u64,
+    assert(!fleet_control.verify_join_ticket(key, clone(ticket), 1u64, epoch,
         fleet_control.GRANT_NATIVE, ticket.expires_ms + 1u64))
 }
 
@@ -229,7 +264,8 @@ fn law_browser_grant_through_lobby_mint(network: Net, clk: Clock, rnd: Random, t
         assert(response.status == 200u16 && law_has(response.headers, "no-store"))
         let fields = result.unwrap(lobby_fields(response.body))
         let ticket = law_response_ticket(fields)
-        assert(ticket.context.epoch == 9u64 && ticket.context.instance == std.sha256.hash(seed))
+        assert(
+            ticket.context.epoch == http.epoch && ticket.context.instance == std.sha256.hash(seed))
         let mut envelope: Bytes = list.with_capacity(80u64)
         assert(std.hex.decode(mut envelope, string.as_bytes(law_text(fields, "grant_hex"))))
         let independently_derived = fleet_control.ticket_traffic(key, ticket.mac)
@@ -279,7 +315,7 @@ fn law_browser_grant_through_lobby_mint(network: Net, clk: Clock, rnd: Random, t
         }
         previous = Some(take ticket)
     }
-    stop_status_http(take http)
+    law_stop(take http)
     Ok(())
 }
 
@@ -312,7 +348,7 @@ fn law_browser_assets_on_loopback(network: Net, clk: Clock, rnd: Random, tasks: 
     }
     let missing = loopback_http(network, clk, http.addr, "GET", "/icons/missing.png", "")?
     assert(missing.status == 404u16)
-    stop_status_http(take http)
+    law_stop(take http)
     Ok(())
 }
 
@@ -325,7 +361,7 @@ fn law_poster_and_lobby_list_on_loopback(network: Net, clk: Clock, rnd: Random, 
     assert(ready.status == 200u16 && law_has(ready.headers,
         "Strict-Transport-Security: max-age=31536000") && law_has(ready.headers,
         "X-Content-Type-Options: nosniff"))
-    if let Ok(()) = channel.try_receive(http.activity) {
+    if let Ok(()) = channel.try_receive(http.http.activity) {
         return Error("readiness extended idle")
     }
     let health = loopback_http(network, clk, http.addr, "GET", "/healthz", "")?
@@ -343,7 +379,7 @@ fn law_poster_and_lobby_list_on_loopback(network: Net, clk: Clock, rnd: Random, 
     let live = result.unwrap(lobby_fields(status.body))
     assert(status.status == 200u16 && law_text(live, "region") == "ams" && law_number(live,
         "humans") == 3u64 && law_number(live, "tickets_a") == 942u64)
-    if let Ok(()) = channel.try_receive(http.activity) {
+    if let Ok(()) = channel.try_receive(http.http.activity) {
         return Error("health, poster or status extended idle")
     }
     let servers = loopback_http(network, clk, http.addr, "GET", "/api/v1/servers", "")?
@@ -351,14 +387,14 @@ fn law_poster_and_lobby_list_on_loopback(network: Net, clk: Clock, rnd: Random, 
         servers.body, "\"region\":\"ams\"") && law_has(servers.body, "\"players\":67") && law_has(
         servers.body, "\"bots\":64") && law_has(servers.body, "\"tick_hz\":120") && law_has(
         servers.body, "\"accepting\":true"))
-    if let Ok(()) = channel.try_receive(http.activity) {
+    if let Ok(()) = channel.try_receive(http.http.activity) {
         return Error("an anonymous lobby request held off the idle timeout")
     }
     let response = loopback_http(network, clk, http.addr, "POST", "/api/v1/tickets",
         "{\"carrier\":1,\"recipient_hex\":\"1111111111111111111111111111111111111111111111111111111111111111\",\"match_id\":1,\"player_id\":\"quick\"}")?
     assert(response.status == 200u16)
-    law_verify_ticket(result.unwrap(lobby_fields(response.body)), key, 0u64, "quick")
-    stop_status_http(take http)
+    law_verify_ticket(result.unwrap(lobby_fields(response.body)), key, http.epoch, 0u64, "quick")
+    law_stop(take http)
     Ok(())
 }
 
@@ -384,7 +420,7 @@ fn law_ticket_mints_are_rate_limited_per_client_address(network: Net, clk: Clock
     if !(spoofed.status == 429u16) {
         return Error("a forged Fly-Client-IP reset the mint limit")
     }
-    stop_status_http(take http)
+    law_stop(take http)
     Ok(())
 }
 
@@ -459,7 +495,7 @@ fn law_eight_member_deploy_and_lazy_tickets_on_loopback(network: Net, clk: Clock
         law_has(deployed.body, "\"deploy_order\":{\"epoch\":1"))
     let deploy_fields = result.unwrap(lobby_fields(deployed.body))
     let immediate = option.unwrap(map.get(deploy_fields, "ticket"))
-    law_verify_ticket(result.unwrap(lobby_fields(immediate)), key, id, "lead")
+    law_verify_ticket(result.unwrap(lobby_fields(immediate)), key, http.epoch, id, "lead")
     let read = loopback_http(network, clk, http.addr, "GET", law_squad_api_path(invite, ""), "")?
     assert(read.status == 200u16 && !law_has(read.body, "\"member_token\"") && !law_has(read.body,
         "\"mac_hex\""))
@@ -474,7 +510,7 @@ fn law_eight_member_deploy_and_lazy_tickets_on_loopback(network: Net, clk: Clock
         assert(response.status == 200u16)
         let minted = result.unwrap(lobby_fields(response.body))
         assert(law_number(minted, "team") == 2u64)
-        law_verify_ticket(minted, key, id, player)
+        law_verify_ticket(minted, key, http.epoch, id, player)
     }
     let leaving = loopback_http(network, clk, http.addr, "POST",
         law_squad_api_path(invite, "/leave"),
@@ -494,7 +530,7 @@ fn law_eight_member_deploy_and_lazy_tickets_on_loopback(network: Net, clk: Clock
     let mint_after_kick = loopback_http(network, clk, http.addr, "POST", "/api/v1/tickets",
         law_member_json("player_id", "mate2", roster[2u64].1, mint_tail))?
     assert(mint_after_kick.status == 403u16)
-    stop_status_http(take http)
+    law_stop(take http)
     Ok(())
 }
 
@@ -533,7 +569,7 @@ fn law_squad_create_burst_survives_leave(network: Net, clk: Clock, rnd: Random, 
     let other = law_proxy_op(network, clk, http.addr, "192.0.2.2", "POST", "/api/v1/squads",
         LAW_SQUAD_CREATE)?
     assert(other.status == 200u16)
-    stop_status_http(take http)
+    law_stop(take http)
     Ok(())
 }
 
@@ -573,7 +609,7 @@ fn law_squad_join_code_budget(network: Net, clk: Clock, rnd: Random, tasks: Task
     let other = law_proxy_op(network, clk, http.addr, "192.0.2.2", "POST", "/api/v1/squads/join",
         valid)?
     assert(other.status == 200u16)
-    stop_status_http(take http)
+    law_stop(take http)
     Ok(())
 }
 
@@ -602,7 +638,7 @@ fn law_live_squad_limit_follows_creator(network: Net, clk: Clock, rnd: Random, t
     let replacement = law_proxy_op(network, clk, http.addr, "192.0.2.1", "POST", "/api/v1/squads",
         LAW_SQUAD_CREATE)?
     assert(replacement.status == 200u16)
-    stop_status_http(take http)
+    law_stop(take http)
     Ok(())
 }
 
@@ -642,6 +678,100 @@ fn law_idle_squad_retires_record_invite_and_capacity(network: Net, clk: Clock, r
     let replacement = law_proxy_op(network, clk, http.addr, "192.0.2.1", "POST", "/api/v1/squads",
         LAW_SQUAD_CREATE)?
     assert(replacement.status == 200u16)
-    stop_status_http(take http)
+    law_stop(take http)
+    Ok(())
+}
+
+type LawMintJob: send {
+    network: Net,
+    clock: Clock,
+    addr: Addr,
+    source: String,
+    body: String,
+}
+
+// Mints until the lobby answers with anything but a full queue.
+fn law_mint_until_answered(take job: LawMintJob) -> (u16, String) waits {
+    let LawMintJob(network, clock, addr, source: take source, body: take body) = take job
+    for _ in 0u64 .. 400u64 {
+        let Ok(take reply) = law_proxy_op(network, clock, addr, source, "POST", "/api/v1/tickets",
+            body) else {
+            continue
+        }
+        let LawHttpReply(status, body: take answered, ..) = take reply
+        if status != 503u16 {
+            return (status, take answered)
+        }
+    }
+    (503u16, "")
+}
+
+fn law_mint_body(player: String, squad: Option[u64]) -> String {
+    let mut body = string.from(
+        "{\"carrier\":1,\"recipient_hex\":\"1111111111111111111111111111111111111111111111111111111111111111\",\"match_id\":1,")
+    if let Some(id) = squad {
+        json_number(mut body, "squad_id", id)
+        string.push(mut body, ",")
+        json_text(mut body, "member_token", "00000000000000000000000000000000")
+        string.push(mut body, ",")
+    }
+    json_text(mut body, "player_id", player)
+    string.push(mut body, "}")
+    take body
+}
+
+// Thirty-one players racing for a 30-seat match from thirty-one addresses get exactly thirty
+// tickets, each bound to its own seat hold, and one visible full answer. Mints that fail their
+// authorization first hand their holds back instead of shrinking the match.
+@test
+fn law_thirty_one_public_joins_race_for_thirty_seats(network: Net, clk: Clock, rnd: Random,
+    tasks: Tasks, err: Stderr) -> Result[(), String] waits {
+    let key = b"seat-race-fixture"
+    let http = law_hosted_lobby(network, clk, rnd, tasks, err, key,
+        LobbyPolicy(trust_fly_client_ip: law_loopback_proxy, squad_idle_ms: SQUAD_IDLE_MS),
+        server.SeatPolicy(humans: 30u16, population: 30u16), 30u16)?
+    for _ in 0u64 .. 3u64 {
+        let refused = law_proxy_op(network, clk, http.addr, "198.51.100.1", "POST",
+            "/api/v1/tickets", law_mint_body("ghost", Some(77u64)))?
+        if refused.status != 404u16 {
+            return Error("a mint for an unknown squad was answered")
+        }
+    }
+    let mut racers: List[Task[(u16, String)]] = list.new()
+    for i in 0u64 .. 31u64 {
+        let mut source = string.from("198.51.100.")
+        string.push_u64(mut source, 10u64 + i)
+        let mut player = string.from("racer")
+        string.push_u64(mut player, i)
+        list.push(mut racers, task.spawn(tasks, bytes 2097152u64, LawMintJob(network: network,
+            clock: clk, addr: http.addr, source: take source, body: law_mint_body(player, None)),
+            law_mint_until_answered))
+    }
+    let mut seated = 0u64
+    let mut full = 0u64
+    let mut reservations: List[u64] = list.new()
+    while let Some(take racer) = list.pop(mut racers) {
+        let Ok((status, take body)) = std.task.join(take racer) else {
+            return Error("a racer stopped")
+        }
+        if status == 200u16 {
+            let ticket = law_response_ticket(result.unwrap(lobby_fields(body)))
+            if !fleet_control.verify_join_ticket(key, clone(ticket), 1u64, http.epoch,
+                fleet_control.GRANT_NATIVE, ticket.issued_ms) || list.contains(reservations,
+                ticket.context.reservation) {
+                return Error("a seat ticket was not bound to its own hold")
+            }
+            list.push(mut reservations, ticket.context.reservation)
+            seated += 1u64
+        } else if status == 409u16 && law_has(body, "SquadFull") {
+            full += 1u64
+        } else {
+            return Error("a racer got neither a seat nor a full answer")
+        }
+    }
+    law_stop(take http)
+    if seated != 30u64 || full != 1u64 {
+        return Error("the race did not seat exactly thirty")
+    }
     Ok(())
 }

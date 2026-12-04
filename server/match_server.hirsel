@@ -171,6 +171,8 @@ pub type MatchServer {
     bound_addr: Addr,
     ticket_key: Bytes,
     max_slots_per_source: u16,
+    seats: Option[SeatBook],
+    peer_reservation: Inline[u64, 254],
     spent_tickets: List[SpentTicket],
     ticket_clock_ms: u64,
     server_nonce_seq: u64,
@@ -450,6 +452,8 @@ pub fn new_match_server(
         bound_addr: bound_addr,
         ticket_key: clone(cfg.ticket_key),
         max_slots_per_source: cfg.max_slots_per_source,
+        seats: None,
+        peer_reservation: [0u64; 254],
         spent_tickets: list.with_capacity(SERVER_SPENT_TICKET_CAPACITY),
         ticket_clock_ms: 0u64,
         server_nonce_seq: cfg.cookie_k1,
@@ -565,17 +569,16 @@ pub fn server_max_pending_ch1(srv: MatchServer) -> u64 noalloc {
 
 // Builds a live `fleet_control.MatchListing` heartbeat payload for the `Directory` Place.
 pub fn build_directory_heartbeat(srv: MatchServer, now_ms: u64) -> fleet_control.MatchListing {
-    let max_p: u16 = int.truncate(SERVER_MAX_PLAYERS)
     fleet_control.MatchListing(
         match_id: srv.match_id,
         zone: clone(srv.zone),
         map_name: clone(srv.map_name),
         endpoint: format_addr_endpoint(srv.bound_addr),
         players: srv.active_players,
-        max_players: max_p,
+        max_players: human_ceiling(srv),
         tick_hz: int.truncate(srv.tick_hz),
         heartbeat_ms: now_ms,
-        accepting: srv.active_players - srv.bot_count < max_p,
+        accepting: seat_open(srv),
     )
 }
 
@@ -598,7 +601,7 @@ fn remove_bot(mut srv: MatchServer, slot: u64) {
 
 pub fn fill_bots(mut srv: MatchServer, count: u16) -> Result[(), NetError] {
     let humans = srv.active_players - srv.bot_count
-    if count >= 254u16 || humans + count > 254u16 {
+    if count >= 254u16 || humans + count > population_ceiling(srv) {
         return Error(Refused)
     }
     if count > 0u16 {
@@ -639,6 +642,8 @@ pub fn fill_bots(mut srv: MatchServer, count: u16) -> Result[(), NetError] {
 pub type MatchStatus: cross {
     tick: u32,
     humans: u16,
+    // Unexpired seat holds not yet admitted. They are promised, not joined.
+    held: u16,
     bots: u16,
     carves: u64,
     tickets_a: i32,
@@ -647,7 +652,7 @@ pub type MatchStatus: cross {
 
 pub fn match_status(srv: MatchServer) -> MatchStatus noalloc {
     MatchStatus(tick: srv.server_tick, humans: srv.active_players - srv.bot_count,
-        bots: srv.bot_count, carves: srv.stats.carves_recorded,
+        held: held_seats(srv), bots: srv.bot_count, carves: srv.stats.carves_recorded,
         tickets_a: srv.rules.conquest.tickets_a, tickets_b: srv.rules.conquest.tickets_b)
 }
 
@@ -903,11 +908,11 @@ fn place_admitted_player(mut srv: MatchServer, slot: u64, team_u8: u8, class_req
 }
 
 fn handle_ping(mut srv: MatchServer, peer: Addr) waits {
+    let accepting = seat_open(srv)
     let encoded = bound bytes 0 {
         if let Some(ts) = decode_ping_request(srv.rx_pkt_scratch) {
-            encode_ping_response(mut srv.ctrl_tx_buf, PingResponse(accepting: srv.active_players -
-                srv.bot_count < 254u16, echo_ts_us: ts, players: srv.active_players,
-                tick_hz: int.narrow(srv.tick_hz)))
+            encode_ping_response(mut srv.ctrl_tx_buf, PingResponse(accepting: accepting,
+                echo_ts_us: ts, players: srv.active_players, tick_hz: int.narrow(srv.tick_hz)))
         } else {
             false
         }
@@ -1019,6 +1024,17 @@ fn handle_connect_req(mut srv: MatchServer, peer: Addr, now_ns: u64, now_ms: u64
         send_connect_reject(mut srv, peer, req.client_nonce, REJECT_SOURCE_FULL)
         return
     }
+    // A hosted match admits only into a seat it set aside for this ticket.
+    let reservation = req.ticket.context.reservation
+    let unheld = match srv.seats {
+        Some(book) => option.is_none(find_hold(book, reservation, srv.ticket_clock_ms)),
+        None => false,
+    }
+    if unheld {
+        srv.stats.tickets_rejected += 1u64
+        send_connect_reject(mut srv, peer, req.client_nonce, REJECT_INVALID_TICKET)
+        return
+    }
     let mut team = choose_admission_team(srv, req.desired_team, None)
     let mut lobby_squad: Option[u64] = None
     let mut evict: Option[u16] = None
@@ -1050,7 +1066,12 @@ fn handle_connect_req(mut srv: MatchServer, peer: Addr, now_ns: u64, now_ms: u64
             game_rules.TEAM_B_U8
         }
     }
-    let mut free = find_free_slot(srv)
+    // At the population ceiling a bot gives up its place, as it does when every slot is taken.
+    let mut free = if srv.active_players < population_ceiling(srv) {
+        find_free_slot(srv)
+    } else {
+        None
+    }
     if option.is_none(free) {
         if option.is_none(evict) {
             if let Some(sid) = lobby_squad {
@@ -1086,6 +1107,12 @@ fn handle_connect_req(mut srv: MatchServer, peer: Addr, now_ns: u64, now_ms: u64
     if let Some(bot_id) = evict {
         remove_bot(mut srv, int.widen(bot_id))
     }
+    if let Some(take held) = replace(mut srv.seats, None) {
+        let mut book = take held
+        drop_hold(mut book, reservation)
+        srv.seats = Some(take book)
+    }
+    srv.peer_reservation[slot] = reservation
     if let Some(sid) = lobby_squad {
         srv.lobby_squad_map[sid] = lobby_id
         srv.lobby_players[slot] = clone(req.ticket.player_id)
@@ -1296,6 +1323,7 @@ fn release_peer(mut srv: MatchServer, slot: u64) waits {
         }
     }
     srv.lobby_players[slot] = ""
+    srv.peer_reservation[slot] = 0u64
     srv.peers[slot].active = false
     srv.peer_admission[slot] = None
     srv.peer_loadout[slot] = None

@@ -217,6 +217,15 @@ fn run_server(opts: Options, network: Net, clk: Clock, rnd: Random, tasks: Tasks
         server.close_match_server(take srv)
         return Error("could not populate the requested bots")
     }
+    // The lobby mints only against seats this match sets aside.
+    let full = server.SeatPolicy(humans: int.narrow(server.SERVER_MAX_PLAYERS),
+        population: int.narrow(server.SERVER_MAX_PLAYERS))
+    if let Error(_) = server.enable_seats(mut srv, full) {
+        server.close_match_server(take srv)
+        return Error("could not enable seat holds")
+    }
+    let (take seat_calls, take seat_inbox): (Sender[server.SeatRequest], Receiver[
+        server.SeatRequest]) = channel.new(SEAT_QUEUE)
     let heartbeat = server.build_directory_heartbeat(srv, host.wall_ms(clk))
     let http = if let Some(addr) = opts.http_bind {
         let endpoint: String = match opts.public_endpoint {
@@ -230,7 +239,7 @@ fn run_server(opts: Options, network: Net, clk: Clock, rnd: Random, tasks: Tasks
             direct_peer
         }
         match start_status_http(network, clk, rnd, tasks, err, addr, opts, take endpoint,
-            server.match_status(srv), key, srv.match_epoch,
+            server.match_status(srv), key, take seat_calls,
             LobbyPolicy(trust_fly_client_ip: trust_proxy, squad_idle_ms: SQUAD_IDLE_MS)) {
             Ok(take http) => Some(take http),
             Error(message) => {
@@ -252,7 +261,7 @@ fn run_server(opts: Options, network: Net, clk: Clock, rnd: Random, tasks: Tasks
     string.push_u64(mut line, opts.match_id)
     string.push(mut line, "\n")
     let _ = stdout.write(out, line)
-    let result = run_ticks(mut srv, clk, out, opts, http)
+    let result = run_ticks(mut srv, clk, out, opts, http, seat_inbox)
     server.close_match_server(take srv)
     if let Some(take service) = take http {
         stop_status_http(take service)
@@ -261,7 +270,7 @@ fn run_server(opts: Options, network: Net, clk: Clock, rnd: Random, tasks: Tasks
 }
 
 fn run_ticks(mut srv: server.MatchServer, clk: Clock, out: Stdout, opts: Options, http: Option[
-    StatusHttp]) -> Result[server.MatchStatus, String] waits {
+    StatusHttp], seats: Receiver[server.SeatRequest]) -> Result[server.MatchStatus, String] waits {
     let hz: u64 = int.widen(opts.tick_hz)
     let mut samples: List[u64] = list.with_capacity(hz)
     let mut max_bytes = 0u64
@@ -271,15 +280,7 @@ fn run_ticks(mut srv: server.MatchServer, clk: Clock, out: Stdout, opts: Options
     let mut tick = 0u64
     loop {
         tick += 1u64
-        let deadline = tick_deadline(start, tick, hz)
-        let mut now = host.mono_ns(clk)
-        while now < deadline {
-            let _ = server.server_poll_udp(mut srv, clk, host.wall_ms(clk), deadline - now, 1u64)
-            now = host.mono_ns(clk)
-        }
-        let _ = server.server_poll_udp(mut srv, clk, host.wall_ms(clk), 0u64, 1u64)
-        let _ = server.server_step_fow(mut srv, host.wall_ms(clk))
-        let rep = server.server_step_and_send_tick(mut srv, clk)
+        let (rep, now) = host_tick(mut srv, seats, clk, tick_deadline(start, tick, hz))
         if !rep.bound_zero_ok {
             return Error("match tick refused its allocation bound")
         }

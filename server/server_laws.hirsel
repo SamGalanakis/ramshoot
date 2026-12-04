@@ -2161,3 +2161,182 @@ fn observe_dated_udp(mut srv: MatchServer, clk: Clock, network: Net, match_id: u
     require(late.receipt_ack == 0u32 && late.life == 1u32,
         "late admission did not establish its own life and empty receipt stream")
 }
+
+fn law_seat_ticket(srv: MatchServer, player: String, issued_ms: u64, reservation: u64) ->
+    fleet_control.JoinTicket {
+    fleet_control.sign_join_ticket(law_ticket_key(), srv.match_id, 0u64, player, issued_ms,
+        fleet_control.DIRECTORY_TICKET_TTL_MS, fleet_control.GrantContext(epoch: srv.match_epoch,
+        reservation: reservation, instance: [7u8; 32], carrier: fleet_control.GRANT_NATIVE))
+}
+
+fn law_reserve(seats: Sender[SeatRequest], claim: u64, expires_ms: u64) -> Receiver[SeatGrant] {
+    let (take reply, take answer): (Sender[SeatGrant], Receiver[SeatGrant]) = channel.new(1u64)
+    let sent = channel.try_send(seats, Reserve(SeatReserve(source: Some(net.LOCALHOST_V4),
+        claim: claim, expires_ms: expires_ms, reply: take reply)))
+    assert(match sent {
+        Ok(()) => true,
+        Error(_) => false,
+    })
+    take answer
+}
+
+fn law_held(answer: Receiver[SeatGrant]) -> Option[u64] {
+    match channel.try_receive(answer) {
+        Ok(Held(held)) => Some(held.reservation),
+        _ => None,
+    }
+}
+
+fn law_seat_full(answer: Receiver[SeatGrant]) -> bool {
+    match channel.try_receive(answer) {
+        Ok(SeatsFull) => true,
+        _ => false,
+    }
+}
+
+// A hosted 30-seat match sets aside at most 30 seats however the requests race, admits only a
+// ticket whose hold is live, turns each hold into exactly one seat, and keeps humans plus bots at
+// 30 by sending a bot away for every held human. A released seat can be held again, but the old
+// ticket never returns.
+@test
+fn law_seat_holds_bound_thirty_humans_and_bots_yield(clk: Clock, network: Net, tasks: Tasks) ->
+    Result[(), String] waits {
+    let now_ms = 50000u64
+    let Ok(take opened) = new_match_server(network, clk, tasks,
+        default_test_server_cfg(14060u64, 0x14060a01u64, false)) else {
+        return Error("failed to bind MatchServer on 127.0.0.1:0")
+    }
+    let mut srv = take opened
+    if let Error(_) = fill_bots(mut srv, 40u16) {
+        return Error("could not fill bots")
+    }
+    if let Error(_) = enable_seats(mut srv, SeatPolicy(humans: 30u16, population: 30u16)) {
+        return Error("could not enable seats")
+    }
+    require(srv.bot_count == 30u16 && srv.active_players == 30u16,
+        "bots beyond the population ceiling stayed")?
+    let (take seats, take inbox): (Sender[SeatRequest], Receiver[SeatRequest]) = channel.new(64u64)
+    // Thirty-one joins race for thirty seats; the first hold lapses before its ticket is used.
+    let lapsing_answer = law_reserve(seats, 1u64, now_ms + 5u64)
+    let mut answers: List[Receiver[SeatGrant]] = list.new()
+    for i in 0u64 .. 30u64 {
+        list.push(mut answers, law_reserve(seats, 100u64 + i, now_ms + 30000u64))
+    }
+    serve_seat_requests(mut srv, inbox, now_ms)
+    let Some(lapsed) = law_held(lapsing_answer) else {
+        return Error("the first hold was refused")
+    }
+    let mut held: List[u64] = list.new()
+    for i in 0u64 .. 29u64 {
+        let Some(reservation) = law_held(answers[i]) else {
+            return Error("a hold inside the ceiling was refused")
+        }
+        require(reservation != 0u64 && reservation != lapsed && !list.contains(held, reservation),
+            "two holds share a reservation")?
+        list.push(mut held, reservation)
+    }
+    require(law_seat_full(answers[29]), "a 31st seat was set aside")?
+    require(!seat_open(srv) && match_status(srv).held == 30u16, "the holds were not counted")?
+    let later = now_ms + 10u64
+    let unheld = law_seat_ticket(srv, "unheld", now_ms, 9999u64)
+    require(handshake_refusal(handshake_one_client(network, clk, mut srv, take unheld, 9001u64,
+        game_rules.TEAM_A_U8, game_rules.CLASS_ASSAULT, later)) == "ConnectResponse rejected: 2",
+        "a ticket without a hold was admitted")?
+    let late = law_seat_ticket(srv, "late", now_ms, lapsed)
+    require(handshake_refusal(handshake_one_client(network, clk, mut srv, take late, 9002u64,
+        game_rules.TEAM_A_U8, game_rules.CLASS_ASSAULT, later)) == "ConnectResponse rejected: 2",
+        "a ticket whose hold lapsed was admitted")?
+    // The lapsed hold frees its seat for the 31st join's retry.
+    let retry = law_reserve(seats, 130u64, later + 30000u64)
+    serve_seat_requests(mut srv, inbox, later)
+    let Some(retried) = law_held(retry) else {
+        return Error("the retry did not get the lapsed seat")
+    }
+    list.push(mut held, retried)
+    for i in 0u64 .. 30u64 {
+        let ticket = law_seat_ticket(srv, make_player_id(i), now_ms, held[i])
+        let client = handshake_one_client(network, clk, mut srv, take ticket, 9100u64 + i,
+            game_rules.TEAM_A_U8, game_rules.CLASS_ASSAULT, later)?
+        let _ = take client
+        require(srv.active_players == 30u16 && srv.active_players - srv.bot_count == int.truncate(
+            i + 1u64), "a held human did not displace a bot")?
+    }
+    let full = build_directory_heartbeat(srv, later)
+    require(srv.bot_count == 0u16 && match_status(srv).held == 0u16 && !full.accepting &&
+        full.max_players == 30u16, "the full match still advertised a seat")?
+    // A converted hold seats nobody else, even under a freshly signed ticket.
+    let again = law_seat_ticket(srv, "again", now_ms, held[0])
+    require(handshake_refusal(handshake_one_client(network, clk, mut srv, take again, 9200u64,
+        game_rules.TEAM_A_U8, game_rules.CLASS_ASSAULT, later)) == "ConnectResponse rejected: 2",
+        "one hold seated two players")?
+    require(law_seat_full(law_reserve_served(mut srv, seats, inbox, 131u64, later)),
+        "a 31st human was promised a seat")?
+    // Released seats can be held again; the old ticket stays spent.
+    expire_idle_peers(mut srv, host.mono_ns(clk) + 1000000000000u64, 1u64)
+    require(srv.active_players == 0u16, "idle peers kept their seats")?
+    let old = law_seat_ticket(srv, make_player_id(0u64), now_ms, held[0])
+    require(handshake_refusal(handshake_one_client(network, clk, mut srv, take old, 9300u64,
+        game_rules.TEAM_A_U8, game_rules.CLASS_ASSAULT, later)) == "ConnectResponse rejected: 2",
+        "a released player's old ticket was admitted again")?
+    let Some(rejoin) = law_held(law_reserve_served(mut srv, seats, inbox, 132u64, later)) else {
+        return Error("a released seat could not be held again")
+    }
+    let back = law_seat_ticket(srv, make_player_id(0u64), later, rejoin)
+    let client = handshake_one_client(network, clk, mut srv, take back, 9301u64,
+        game_rules.TEAM_A_U8, game_rules.CLASS_ASSAULT, later)?
+    let _ = take client
+    require(srv.active_players - srv.bot_count == 1u16, "the rejoin was not seated")?
+    close_match_server(take srv)
+    Ok(())
+}
+
+fn law_reserve_served(mut srv: MatchServer, seats: Sender[SeatRequest], inbox: Receiver[
+    SeatRequest], claim: u64, now_ms: u64) -> Receiver[SeatGrant] {
+    let answer = law_reserve(seats, claim, now_ms + 30000u64)
+    serve_seat_requests(mut srv, inbox, now_ms)
+    take answer
+}
+
+// One anonymous address can hold no more seats than it may occupy, so a burst of anonymous mints
+// cannot lock a room. Its retried join replaces its hold instead of adding one, and squad joins,
+// which name no address, are not charged to it.
+@test
+fn law_anonymous_address_holds_no_more_seats_than_it_may_occupy(clk: Clock, network: Net,
+    tasks: Tasks) -> Result[(), String] waits {
+    let now_ms = 50000u64
+    let mut cfg = default_test_server_cfg(14061u64, 0x14061a01u64, false)
+    cfg.max_slots_per_source = 8u16
+    let Ok(take opened) = new_match_server(network, clk, tasks, take cfg) else {
+        return Error("failed to bind MatchServer on 127.0.0.1:0")
+    }
+    let mut srv = take opened
+    if let Error(_) = enable_seats(mut srv, SeatPolicy(humans: 30u16, population: 30u16)) {
+        return Error("could not enable seats")
+    }
+    let (take seats, take inbox): (Sender[SeatRequest], Receiver[SeatRequest]) = channel.new(64u64)
+    for i in 0u64 .. 8u64 {
+        require(
+            option.is_some(law_held(law_reserve_served(mut srv, seats, inbox, 200u64 + i, now_ms))),
+            "an address was refused a hold inside its limit")?
+    }
+    require(option.is_some(law_held(law_reserve_served(mut srv, seats, inbox, 200u64, now_ms))),
+        "a retried join was refused")?
+    let (take reply, take answer): (Sender[SeatGrant], Receiver[SeatGrant]) = channel.new(1u64)
+    let _ = channel.try_send(seats, Reserve(SeatReserve(source: Some(net.LOCALHOST_V4),
+        claim: 300u64, expires_ms: now_ms + 30000u64, reply: take reply)))
+    serve_seat_requests(mut srv, inbox, now_ms)
+    let capped = match channel.try_receive(answer) {
+        Ok(SourceHoldsFull) => true,
+        _ => false,
+    }
+    require(capped && match_status(srv).held == 8u16,
+        "one address held more seats than it may occupy")?
+    let (take squad_reply, take squad_answer): (Sender[SeatGrant], Receiver[SeatGrant]) =
+        channel.new(1u64)
+    let _ = channel.try_send(seats, Reserve(SeatReserve(source: None, claim: 301u64,
+        expires_ms: now_ms + 30000u64, reply: take squad_reply)))
+    serve_seat_requests(mut srv, inbox, now_ms)
+    require(option.is_some(law_held(squad_answer)), "a squad join was charged to an address")?
+    close_match_server(take srv)
+    Ok(())
+}
