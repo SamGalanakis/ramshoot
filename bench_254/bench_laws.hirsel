@@ -10,18 +10,83 @@ fn require(cond: bool, msg: String) -> Result[(), String] {
 @test
 fn law_bench_zero_alloc_mtu_and_sharded_parity(clock: Clock, tasks: Tasks) -> Result[(),
     String] waits {
-    let single = run_single_unit_bench(clock, 60u32, 20u32)
-    let sharded = run_sharded_units_bench(clock, tasks, 60u32, 20u32, 4u32)
-    require(single.alloc_failures == 0u32, "1-unit bench had bound bytes 0 refusal")?
-    require(sharded.alloc_failures == 0u32, "4-shard bench had bound bytes 0 refusal")?
-    require(single.pkt_max_bytes <= 1200u32, "1-unit packet exceeded 1,200 B MTU")?
-    require(sharded.pkt_max_bytes <= 1200u32, "4-shard packet exceeded 1,200 B MTU")?
-    require(single.avg_duel_ents == 16u32, "P3 duel set must pack 16 enemies/tick")?
-    require(single.max_entity_age <= 30u32 && sharded.max_entity_age <= 30u32,
-        "priority accumulator violated <= 30-tick zero-starvation bound")?
-    require(single.packet_checksum == sharded.packet_checksum,
-        "4-shard physics+encoder units diverged from 1-unit baseline packet checksum")?
-    require(single.total_shots == sharded.total_shots && single.total_hits == sharded.total_hits &&
-        single.total_carves == sharded.total_carves,
-        "sharded simulation counters diverged from 1-unit baseline")
+    let ticks = 20u32
+    for hz in [60u32, 120u32] {
+        let single = run_single_unit_bench(clock, hz, ticks, true)
+        check_bench_work(single, ticks)?
+        check_decoded_bench_packets(single.ordered_packets, hz, ticks)?
+        for workers in [4u32, 8u32] {
+            let sharded = run_sharded_units_bench(clock, tasks, hz, ticks, workers, true)
+            check_bench_work(sharded, ticks)?
+            require(single.ordered_packets == sharded.ordered_packets,
+                "sharded tick/viewer plaintext differs from the serial benchmark")?
+            require(single.state_digest == sharded.state_digest,
+                "sharded character merge or subsequent simulation diverged")?
+        }
+    }
+    Ok(())
+}
+
+fn check_bench_work(s: BenchSummary, ticks: u32) -> Result[(), String] {
+    require(s.alloc_failures == 0u32, "bench phase had a bound bytes 0 refusal")?
+    require(s.packets_built == (int.widen(ticks) : u64) * 254u64,
+        "bench did not build one snapshot per viewer per tick")?
+    require(s.pkt_min_bytes > 0u32 && s.pkt_max_bytes <= 1200u32,
+        "bench packet escaped the 1,200 B MTU")?
+    require(s.avg_duel_ents == 16u32, "P3 duel set must pack 16 enemies/tick")?
+    require(s.max_entity_age <= 30u32, "priority accumulator violated the starvation bound")
+}
+
+fn check_decoded_bench_packets(packets: Bytes, hz: u32, ticks: u32) -> Result[(), String] {
+    // Sample both sides of shard boundaries and the last viewer through every ACK epoch.
+    let viewers = [0u64, 31u64, 32u64, 63u64, 64u64, 126u64, 127u64, 253u64]
+    let cfg = sim.default_net_config(hz)
+    let mut clients: List[netcode.transport.NetClient] = list.with_capacity(8u64)
+    for viewer in viewers {
+        list.push(mut clients,
+            netcode.transport.new_net_client(cfg, int.narrow(viewer), int.narrow(viewer + 1u64)))
+    }
+    let mut offset = 0u64
+    for tick in 1u32 ..= ticks {
+        let mut sample = 0u64
+        let now_ns = (int.widen(tick) : u64) * (1000000000u64 / (int.widen(hz) : u64))
+        for viewer in 0u64 .. 254u64 {
+            require(offset + 2u64 <= list.len(packets), "missing framed bench packet")?
+            let frame_len: u16 = list.word_le(packets, offset)
+            let n: u64 = int.widen(frame_len)
+            offset += 2u64
+            require(n > 0u64 && offset + n <= list.len(packets), "invalid bench packet frame")?
+            if sample < 8u64 && viewer == viewers[sample] {
+                let west = viewer % 2u64 == 0u64
+                let Ok((snap, _)) = netcode.transport.client_handle_snapshot_payload(
+                    mut clients[sample], tick, now_ns, list.slice(packets, offset, offset + n), fn(
+                    own: netcode.types.OwnPlayerState, _inputs: netcode.input.ClientInputRing) ->
+                    () {
+                    assert(own.ack_input_tick == tick)
+                    if tick == 1u32 {
+                        assert((own.pos_x_mm < 32000i32) == west)
+                    }
+                }) else {
+                    return Error("stock client refused a bench snapshot")
+                }
+                require(snap.server_tick == tick, "bench snapshot reported the wrong tick")?
+                if tick == 1u32 {
+                    let mut saw_enemy = false
+                    for peer in 0u64 .. 254u64 {
+                        let entity = clients[sample].baselines.entities[peer]
+                        if entity.latest_tick == 1u32 {
+                            require(peer != viewer && (entity.latest_state.pos_x_mm < 32000i32) ==
+                                (peer % 2u64 == 0u64),
+                                "decoded remote entity has the wrong spawn side")?
+                            saw_enemy = saw_enemy || peer % 2u64 != viewer % 2u64
+                        }
+                    }
+                    require(saw_enemy, "the opening bench snapshot dropped every enemy entity")?
+                }
+                sample += 1u64
+            }
+            offset += n
+        }
+    }
+    require(offset == list.len(packets), "unexpected extra framed bench packets")
 }
