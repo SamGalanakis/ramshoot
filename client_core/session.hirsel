@@ -28,6 +28,7 @@ pub type PendingConnection {
     desired_team: u8,
     desired_class: u8,
     ticket: fleet_control.JoinTicket,
+    secret: Inline[u8, 32],
     cookie: u64,
     started_ns: Option[u64],
     retry_ns: u64,
@@ -146,19 +147,20 @@ fn copy_packet(src: Bytes, at: u64, len: u64, mut out: Bytes) {
 }
 
 pub fn begin_deploy_connection(network: Net, server_addr: Addr,
-    take ticket: fleet_control.JoinTicket, client_nonce: u64, desired_team: u8,
+    take grant: fleet_control.TicketGrant, client_nonce: u64, desired_team: u8,
     desired_class: u8) -> Result[PendingConnection, String] waits {
     if desired_class >= game_rules.CLASS_COUNT {
         return Error("deploy connection requires a valid class")
     }
-    begin_connection(network, server_addr, take ticket, client_nonce, desired_team, desired_class |
+    begin_connection(network, server_addr, take grant, client_nonce, desired_team, desired_class |
         server.CONNECT_DEPLOY_SELECT)
 }
 
 // Opens a client socket and sends the padded PKT_CHALLENGE_REQ.
-pub fn begin_connection(network: Net, server_addr: Addr, take ticket: fleet_control.JoinTicket,
+pub fn begin_connection(network: Net, server_addr: Addr, take grant: fleet_control.TicketGrant,
     client_nonce: u64, desired_team: u8, desired_class: u8) -> Result[PendingConnection,
     String] waits {
+    let fleet_control.TicketGrant(ticket: take ticket, secret) = take grant
     let opts = UdpOptions(slots: CLIENT_UDP_SLOTS, slot_bytes: CLIENT_UDP_SLOT_BYTES,
         recv_bytes: CLIENT_UDP_KERNEL_BUFFER_BYTES, send_bytes: CLIENT_UDP_KERNEL_BUFFER_BYTES)
     let v6 = match server_addr.ip {
@@ -178,6 +180,7 @@ pub fn begin_connection(network: Net, server_addr: Addr, take ticket: fleet_cont
         desired_team: desired_team,
         desired_class: desired_class,
         ticket: take ticket,
+        secret: secret,
         cookie: 0u64,
         started_ns: None,
         retry_ns: 0u64,
@@ -299,13 +302,13 @@ pub fn finish_connection(take pc: PendingConnection) -> Result[ClientSession, St
         return Error("finish_connection before ConnectResponse accepted")
     }
     let PendingConnection(sock: take sock, server_addr, response, received_ns, ticket: take ticket,
-        client_nonce, tx_meta: take tx_meta, rx_buf: take rx_buf, rx_pkts: take rx_pkts,
+        secret, client_nonce, tx_meta: take tx_meta, rx_buf: take rx_buf, rx_pkts: take rx_pkts,
         pkt: take pkt, ..) = take pc
     let tick_hz = response.tick_hz
     if (tick_hz != 60u32 && tick_hz != 120u32) || response.life_sequence == 0u32 {
         return Error("match admission returned an unsupported clock or invalid life")
     }
-    let token = server.derive_session_token(ticket.mac, client_nonce, response.server_nonce)
+    let token = server.derive_session_token(ticket.mac, secret, client_nonce, response.server_nonce)
     let _ = take ticket
     let Ok((take c_sealer, take c_opener, take s_sealer, take s_opener)) =
         netcode.wire.make_token_crypto_pair(token) else {

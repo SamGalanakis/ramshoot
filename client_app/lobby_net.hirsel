@@ -47,6 +47,8 @@ pub type LobbyCredentials: send {
 
 pub type LobbyTicket: send {
     ticket: fleet_control.JoinTicket,
+    // The session secret the mint returns over HTTPS. It never crosses UDP.
+    secret: Inline[u8, 32],
     address: Addr,
     team: u8,
     class_id: u8,
@@ -209,6 +211,16 @@ fn lobby_decode_ticket(fields: LobbyJson) -> Result[LobbyTicket, String] {
     for i in 0u64 .. 32u64 {
         mac[i] = raw[i]
     }
+    let secret_hex = lobby_text(fields, "secret_hex")?
+    let mut secret_raw: Bytes = list.with_capacity(32u64)
+    if string.byte_len(secret_hex) != 64u64 || !std.hex.decode(mut secret_raw,
+        string.as_bytes(secret_hex)) {
+        return Error("Invalid join ticket secret")
+    }
+    let mut secret: Inline[u8, 32] = [0u8; 32]
+    for i in 0u64 .. 32u64 {
+        secret[i] = secret_raw[i]
+    }
     let issued = lobby_number(fields, "issued_ms")?
     let expires = lobby_number(fields, "expires_ms")?
     let team = lobby_number(fields, "team")?
@@ -219,8 +231,9 @@ fn lobby_decode_ticket(fields: LobbyJson) -> Result[LobbyTicket, String] {
     let ticket = fleet_control.JoinTicket(match_id: lobby_number(fields, "match_id")?,
         squad_id: lobby_number(fields, "squad_id")?, player_id: lobby_text(fields, "player_id")?,
         issued_ms: issued, expires_ms: expires, mac: mac)
-    Ok(LobbyTicket(ticket: take ticket, address: lobby_address(fields)?, team: int.narrow(team),
-        class_id: class, weapon_id: weapon, tick_hz: lobby_number(fields, "tick_hz")?))
+    Ok(LobbyTicket(ticket: take ticket, secret: secret, address: lobby_address(fields)?,
+        team: int.narrow(team), class_id: class, weapon_id: weapon,
+        tick_hz: lobby_number(fields, "tick_hz")?))
 }
 
 fn lobby_code(raw: String) -> Result[String, String] {
