@@ -171,13 +171,9 @@ fn open_match(network: Net, clk: Clock, rnd: Random, tasks: Tasks, options: Opti
     open_match_with_clock(network, clk, rnd, tasks, options, None)
 }
 
-fn open_timed_match(network: Net, clk: Clock, rnd: Random, tasks: Tasks, options: Options) ->
-    Result[Match, String] waits {
-    open_match_with_clock(network, clk, rnd, tasks, options, Some(SOLO_HZ))
-}
-
-fn open_match_with_clock(network: Net, clk: Clock, rnd: Random, tasks: Tasks, options: Options,
-    practice_hz: Option[u32]) -> Result[Match, String] waits {
+fn prepare_match_connection(network: Net, clk: Clock, rnd: Random, tasks: Tasks, options: Options,
+    practice_hz: Option[u32]) -> Result[(SessionConnect, Option[Task[Result[(), String]]], Option[
+    server.MatchServer]), String] waits {
     let mut entropy: Bytes = list.with_capacity(24u64)
     host.random(rnd, mut entropy)
     let nonce: u64 = list.word_be(entropy, 16u64)
@@ -229,6 +225,17 @@ fn open_match_with_clock(network: Net, clk: Clock, rnd: Random, tasks: Tasks, op
             addr
         }
     }
+    Ok((SessionConnect(endpoint: endpoint, ticket: take ticket, nonce: nonce, team: team,
+        class_id: class, tick_hz: hz, choose_deploy: false), take practice_worker, take local))
+}
+
+fn open_match_with_clock(network: Net, clk: Clock, rnd: Random, tasks: Tasks, options: Options,
+    practice_hz: Option[u32]) -> Result[Match, String] waits {
+    let (take connect, take practice_worker, take opened) = prepare_match_connection(network, clk,
+        rnd, tasks, options, practice_hz)?
+    let mut local = take opened
+    let SessionConnect(endpoint, ticket: take ticket, nonce, team, class_id: class, tick_hz: hz,
+        ..) = take connect
     let mut pending = client_core.begin_connection(network, endpoint, take ticket, nonce, team,
         class)?
     let deadline = host.mono_ns(clk) + HANDSHAKE_TIMEOUT_NS
@@ -404,12 +411,18 @@ fn update_pages(mut pool: client_render.ChunkPagePool, mut replica: client_core.
 
 fn render_game_hud(mut hud: client_hud.HudRenderer, mut session: client_core.ClientSession,
     input: InputState, gpu: Gpu) -> Result[(), String] {
-    session.hud.vm.scoreboard_open = input.scoreboard
+    render_match_hud(mut hud, session.hud.vm, session.replica.map.layout, input, gpu)
+}
+
+fn render_match_hud(mut hud: client_hud.HudRenderer, vm: client_core.HudViewModel,
+    map: conquest_map.ConquestMapLayout, input: InputState, gpu: Gpu) -> Result[(), String] {
+    let mut model = vm
+    model.scoreboard_open = input.scoreboard
     hud.show_telemetry = input.telemetry
     let w: f32 = float.from_int(gpu.targets.width)
     let h: f32 = float.from_int(gpu.targets.height)
     let rendered = bound bytes 0 {
-        client_hud.render_hud_frame(mut hud, session.hud.vm, session.replica.map.layout, w, h)
+        client_hud.render_hud_frame(mut hud, model, map, w, h)
     }
     if let Error(_) = rendered {
         return Error("POSTER HUD refused its allocation bound")
@@ -428,29 +441,41 @@ fn prepare_scene_map(mut gpu: Gpu, layout: conquest_map.ConquestMapLayout) -> Re
 fn render_match(mut gpu: Gpu, mut game: Match, mut pool: client_render.ChunkPagePool,
     input: InputState, draw: ui_im.DrawList, locked: bool, clk: Clock,
     cam: client_render.CameraParams, begin_ns: u64) -> Result[(), String] waits {
+    present_match(mut gpu, mut pool, mut game.session.replica, game.session.predictor.current,
+        game.session.hud.vm, game.session.iv, game.session.client_id, game.session.tick_hz, input,
+        draw, locked, clk, cam, begin_ns)
+}
+
+fn present_match(mut gpu: Gpu, mut pool: client_render.ChunkPagePool,
+    mut replica: client_core.VoxelReplica, prediction: client_core.PredictedFrame,
+    vm: client_core.HudViewModel, iv: client_core.InterpView, client_id: u16, hz: u32,
+    input: InputState, draw: ui_im.DrawList, locked: bool, clk: Clock,
+    cam: client_render.CameraParams, begin_ns: u64) -> Result[(), String] waits {
     match (bound bytes 0 {
-        render_match_frame(mut gpu, mut game, mut pool, input, draw, locked, clk, cam, begin_ns)
+        render_match_frame(mut gpu, mut pool, mut replica, prediction, vm, iv, client_id, hz, input,
+            draw, locked, clk, cam, begin_ns)
     }) {
         Ok(result) => result,
         Error(_) => Error("Match rendering exceeded its zero-byte budget"),
     }
 }
 
-fn render_match_frame(mut gpu: Gpu, mut game: Match, mut pool: client_render.ChunkPagePool,
+fn render_match_frame(mut gpu: Gpu, mut pool: client_render.ChunkPagePool,
+    mut replica: client_core.VoxelReplica, prediction: client_core.PredictedFrame,
+    vm: client_core.HudViewModel, iv: client_core.InterpView, client_id: u16, hz: u32,
     input: InputState, draw: ui_im.DrawList, locked: bool, clk: Clock,
     cam: client_render.CameraParams, begin_ns: u64) -> Result[(), String] waits {
-    update_pages(mut pool, mut game.session.replica, clk)?
+    update_pages(mut pool, mut replica, clk)?
     gfx_result(gpu_upload_pages(mut gpu, mut pool))?
-    let map = game.session.replica.map.layout
-    let prediction = view game.session.predictor.current
+    let map = replica.map.layout
     let mut body = client_core.empty_remote_render()
-    body.entity_id = game.session.client_id
+    body.entity_id = client_id
     body.x = prediction.capsule.position.x
     body.y = prediction.capsule.position.y
     body.z = prediction.capsule.position.z
     body.yaw_q16 = prediction.cmd.yaw_q16
     body.pitch_q16 = prediction.cmd.pitch_q16
-    body.health = game.session.hud.vm.health
+    body.health = vm.health
     gpu.scene.speed_mps = math3d.vec3.length(
         math3d.vec3.new(prediction.capsule.velocity.x, 0.0f32, prediction.capsule.velocity.z))
     gpu.scene.equipment_action = if prediction.cmd.buttons & netcode.types.BTN_FIRE != 0u16 {
@@ -459,19 +484,17 @@ fn render_match_frame(mut gpu: Gpu, mut game: Match, mut pool: client_render.Chu
         0.0f32
     }
     body.life_state = prediction.life_state
-    body.stance = game.session.hud.vm.stance
-    body.class_id = game.session.hud.vm.class_id
-    body.team = game.session.hud.vm.local_team
+    body.stance = vm.stance
+    body.class_id = vm.class_id
+    body.team = vm.local_team
     gpu.encoder.local_body = Some(body)
-    gpu.encoder.scene_time = float.narrow(game.session.iv.server_est_tick) / (float.from_int(
-        game.session.tick_hz) : f32)
+    gpu.encoder.scene_time = float.narrow(iv.server_est_tick) / (float.from_int(hz) : f32)
     gpu.encoder.draw_viewmodel = locked
     // Both GPU camera passes add the stance offset and predicted recoil. Supply a base
     // height that lands at the interpolated eye after that offset.
     let mut base_cam = cam
     base_cam.pos_m.y -= server.stance_eye_height_m(body.stance) - server.PLAYER_EYE_HEIGHT_M
-    gfx_result(gpu_encode(mut gpu, pool, base_cam, game.session.iv,
-        game.session.predictor.current.weapon, map, draw))?
+    gfx_result(gpu_encode(mut gpu, pool, base_cam, iv, prediction.weapon, map, draw))?
     let (yaw, pitch) = camera_angles(input)
     gfx_result(gpu_submit(mut gpu, clk, yaw, pitch, base_cam.pos_m, begin_ns))
 }
@@ -488,33 +511,196 @@ fn advance_presented_match(mut game: Match, mut gpu: Gpu, clk: Clock,
     Ok(())
 }
 
-fn run_match(mut game: Match, mut gpu: Gpu, mut audio: Option[AudioBridge],
+type LiveMatch {
+    session: DesktopSession,
+    practice_worker: Option[Task[Result[(), String]]],
+    picture: SessionPicture,
+    replica: client_core.VoxelReplica,
+    pending_chunks: List[bool],
+    camera: DesktopCamera,
+    last_controls: DesktopCommand,
+}
+
+fn new_live_match(take session: DesktopSession, take practice_worker: Option[Task[Result[(),
+    String]]], take picture: SessionPicture) -> LiveMatch {
+    let replica = client_core.new_voxel_replica(picture.map_seed)
+    let mut pending_chunks: List[bool] = list.with_capacity(
+        voxel.world_chunk_count(replica.map.world))
+    for _ in 0u64 .. voxel.world_chunk_count(replica.map.world) {
+        list.push(mut pending_chunks, false)
+    }
+    let _ = channel.try_send(session.demand, true)
+    LiveMatch(session: take session, practice_worker: take practice_worker, picture: take picture,
+        replica: take replica, pending_chunks: take pending_chunks, camera: new_desktop_camera(),
+        last_controls: neutral_desktop_command())
+}
+
+fn open_live_match(network: Net, clk: Clock, rnd: Random, tasks: Tasks, options: Options,
+    practice_hz: u32) -> Result[LiveMatch, String] waits {
+    let (take connect, take practice_worker, _) = prepare_match_connection(network, clk, rnd, tasks,
+        options, Some(practice_hz))?
+    let session = start_desktop_session(network, clk, tasks, take connect)
+    match channel.receive(session.pictures) {
+        Ok(take picture) => Ok(new_live_match(take session, take practice_worker, take picture)),
+        Error(_) => Error(desktop_session_error(take session)),
+    }
+}
+
+fn desktop_session_error(take game: DesktopSession) -> String waits {
+    let DesktopSession(worker: take worker, ..) = take game
+    match take worker {
+        Some(take running) => match task.join(take running) {
+            Ok(Error(take error)) => take error,
+            _ => "Desktop session stopped. Join again.",
+        },
+        None => "Desktop session stopped. Join again.",
+    }
+}
+
+fn close_live_match(take game: LiveMatch) waits {
+    let LiveMatch(session: take session, practice_worker: take practice_worker, ..) = take game
+    close_desktop_session(take session)
+    if let Some(take running) = take practice_worker {
+        let _ = std.task.cancel_join(take running)
+    }
+}
+
+fn mark_live_chunk(world: voxel.World, mut dirty: List[bool], coord: voxel.ChunkCoord) {
+    if let Some(slot) = voxel.world_chunk_slot(world, coord) {
+        dirty[slot] = true
+    }
+}
+
+fn apply_live_terrain(mut game: LiveMatch, take patches: List[TerrainChange]) {
+    for take patch in take patches {
+        let TerrainChange(coord, chunk: take chunk) = take patch
+        let slot = voxel.world_set_chunk(mut game.replica.map.world, coord, take chunk)
+        if slot == list.len(game.pending_chunks) {
+            list.push(mut game.pending_chunks, true)
+        } else {
+            game.pending_chunks[slot] = true
+        }
+        let neighbor_steps: Inline[(i32, i32, i32), 6] = [(1i32, 0i32, 0i32), (-1i32, 0i32, 0i32), (
+            0i32, 1i32, 0i32), (0i32, -1i32, 0i32), (0i32, 0i32, 1i32), (0i32, 0i32, -1i32)]
+        for (x, y, z) in neighbor_steps {
+            mark_live_chunk(game.replica.map.world, mut game.pending_chunks,
+                voxel.ChunkCoord(x: coord.x + x, y: coord.y + y, z: coord.z + z))
+        }
+    }
+}
+
+fn refresh_live_match(mut game: LiveMatch, mut gpu: Gpu) -> Result[(), String] waits {
+    if let Some(take worker) = replace(mut game.practice_worker, None) {
+        match task.try_join(take worker) {
+            Ok(Ok(Error(take error))) => return Error(take error),
+            Ok(_) => return Error("loopback match server stopped"),
+            Error(take running) => {
+                game.practice_worker = Some(take running)
+            },
+        }
+    }
+    match channel.try_receive(game.session.pictures) {
+        Ok(take incoming) => {
+            let mut picture = take incoming
+            let patches = replace(mut picture.terrain, list.new())
+            apply_live_terrain(mut game, take patches)
+            if let Error(_) = bound bytes 0 {
+                fx_observe_events(mut gpu.fx, mut gpu.scene, picture.audio, 0u64,
+                    picture.iv.server_est_tick, picture.tick_hz, picture.own.cmd, picture.vm.stance,
+                    picture.input_tick)
+            } {
+                return Error("visual event journal exceeded its allocation bound")
+            }
+            while let Some(frame) = client_core.voip_pop_inbound(mut picture.voip) {
+                let _ = client_core.voip_ingest_inbound(mut game.picture.voip, frame,
+                    picture.input_tick)
+            }
+            picture.voip = game.picture.voip
+            if game.camera.reset_sequence != picture.camera.reset_sequence {
+                game.camera = picture.camera
+            } else {
+                game.camera.correction = picture.camera.correction
+                game.camera.correction_ns = picture.camera.correction_ns
+            }
+            game.picture = take picture
+            let _ = channel.try_send(game.session.demand, true)
+            Ok(())
+        },
+        Error(Empty) => Ok(()),
+        Error(Closed) => {
+            if let Some(take worker) = replace(mut game.session.worker, None) {
+                if let Ok(Error(take message)) = task.join(take worker) {
+                    return Error(take message)
+                }
+            }
+            Error("Desktop session stopped. Join again.")
+        },
+    }
+}
+
+fn live_optic(game: LiveMatch, settings: DesktopSettings) -> client_core.DesktopOptic noalloc {
+    let weapon = game.picture.own.weapon
+    client_core.desktop_optic(client_core.weapon_row_active_id(weapon), weapon.ads_blend,
+        settings.hip_fov_y_deg, settings.ads_ratio)
+}
+
+fn live_camera(mut game: LiveMatch, input: InputState, gpu: Gpu, now: u64) ->
+    client_render.CameraParams noalloc {
+    let (yaw, pitch) = camera_angles(input)
+    let eye = camera_eye_at(mut game.camera, game.replica.map.world, game.picture.own,
+        game.picture.vm.stance, now)
+    let w: f32 = float.from_int(gpu.targets.width)
+    let h: f32 = float.from_int(gpu.targets.height)
+    client_render.CameraParams(pos_m: eye, yaw_rad: yaw, pitch_rad: pitch,
+        fov_y_deg: live_optic(game, input.settings).fov_y_deg, aspect: w / h, z_near: 0.1f32,
+        z_far: 256.0f32, cull_widen_rad: 0.20f32)
+}
+
+fn live_audio(mut bridge: AudioBridge, mut game: LiveMatch, camera: client_render.CameraParams,
+    mode: BridgeMusic, volumes: MixerVolumes, now: u64) -> Result[(), String] {
+    tick_match_audio(mut bridge, game.replica.map, game.picture.client_id, game.picture.own,
+        game.picture.vm, game.picture.iv, mut game.picture.audio, mut game.picture.voip, camera,
+        mode, volumes, now, 600u64)
+}
+
+fn render_live_match(mut gpu: Gpu, mut game: LiveMatch, mut pool: client_render.ChunkPagePool,
+    input: InputState, draw: ui_im.DrawList, locked: bool, clk: Clock,
+    cam: client_render.CameraParams, begin_ns: u64) -> Result[(), String] waits {
+    for i in 0u64 .. list.len(game.pending_chunks) {
+        if int.widen(client_core.replica_dirty_count(game.replica)) ==
+            conquest_map.MAX_DIRTY_CHUNKS {
+            break
+        }
+        if game.pending_chunks[i] {
+            let _ = conquest_map.mark_chunk_dirty(mut game.replica.dirty,
+                game.replica.map.world.coords[i])
+            game.pending_chunks[i] = false
+        }
+    }
+    present_match(mut gpu, mut pool, mut game.replica, game.picture.own, game.picture.vm,
+        game.picture.iv, game.picture.client_id, game.picture.tick_hz, input, draw, locked, clk,
+        cam, begin_ns)
+}
+
+fn run_match(mut game: LiveMatch, mut gpu: Gpu, mut audio: Option[AudioBridge],
     mut pool: client_render.ChunkPagePool, clk: Clock, out: Stdout, limit: Option[u64],
     settings: DesktopSettings) -> Result[u64, String] waits {
-    seed_pages(mut pool, game.session.replica.map)?
+    seed_pages(mut pool, game.replica.map)?
     gfx_result(gpu_upload_pages(mut gpu, mut pool))?
-    prepare_scene_map(mut gpu, game.session.replica.map.layout)?
+    prepare_scene_map(mut gpu, game.replica.map.layout)?
     let mut hud = client_hud.new_hud_renderer()
     let mut input = new_input()
     input.settings = settings
-    gpu.scene.tick_hz = game.session.tick_hz
-    gpu.scene.timing = client_render.new_held_reload_timing(game.session.tick_hz)
+    gpu.scene.tick_hz = game.picture.tick_hz
+    gpu.scene.timing = client_render.new_held_reload_timing(game.picture.tick_hz)
     let mut submitted = 0u64
-    let mut next_tick = host.mono_ns(clk)
     loop {
-        input.optic_gain = match_optic(game, input.settings).gain
+        refresh_live_match(mut game, mut gpu)?
         let now = host.mono_ns(clk)
-        let mut ticks = 0u64
-        while next_tick <= now && ticks < 32u64 {
-            let cmd = consume_input_command(mut input, game.session.hud.vm.revive_prompt)
-            advance_presented_match(mut game, mut gpu, clk, cmd)?
-            next_tick += client_core.session_next_tick_dt_ns(game.session)
-            ticks += 1u64
-        }
         let sound = if let Some(mut bridge) = audio {
-            let camera = camera_for(mut game, input, gpu, now)
-            match tick_audio_bridge(mut bridge, mut game.session, camera, MatchMusic,
-                default_mixer_volumes(), now, 600u64) {
+            let camera = live_camera(mut game, input, gpu, now)
+            match live_audio(mut bridge, mut game, camera, MatchMusic, default_mixer_volumes(),
+                now) {
                 Ok(()) => start_primed_bridge(mut bridge),
                 Error(_) => Error("MUTED (PLAYBACK ERROR)"),
             }
@@ -526,20 +712,17 @@ fn run_match(mut game: Match, mut gpu: Gpu, mut audio: Option[AudioBridge],
             let _ = stdout.write(out, message)
             let _ = stdout.write(out, "\n")
         }
-        let begin_ns = host.mono_ns(clk)
         if gfx_result(gpu_begin(mut gpu))? {
-            let camera = camera_for(mut game, input, gpu, now)
-            render_game_hud(mut hud, mut game.session, input, gpu)?
-            render_match(mut gpu, mut game, mut pool, input, hud.ctx.draw_list, true, clk, camera,
-                begin_ns)?
+            let camera = live_camera(mut game, input, gpu, now)
+            render_match_hud(mut hud, game.picture.vm, game.replica.map.layout, input, gpu)?
+            render_live_match(mut gpu, mut game, mut pool, input, hud.ctx.draw_list, true, clk,
+                camera, now)?
             submitted += 1u64
             if limit == Some(submitted) {
                 break
             }
         }
-        if gpu.headless || next_tick > host.mono_ns(clk) {
-            host.sleep_until(clk, next_tick)
-        }
+        std.clock.sleep_ns(clk, 2000000u64)
     }
     Ok(submitted)
 }
@@ -556,6 +739,7 @@ type DesktopInput {
     held_mouse_buttons: i64,
     blocked_mouse_buttons: i64,
     pointer_epoch: u64,
+    capture_sequence: u64,
     pointer_dropped: u64,
     pointer_samples: Bytes,
     pointer_meta: List[u64],
@@ -563,6 +747,7 @@ type DesktopInput {
     held_keys: Inline[bool, 128],
     blocked_keys: Inline[bool, 128],
     focus_lost: bool,
+    game_captured: bool,
     logical_pointer: math3d.Vec2,
 }
 
@@ -575,10 +760,11 @@ fn new_desktop_input() -> DesktopInput {
     }
     DesktopInput(game: new_input(), ui: take ui, keys: empty_lobby_keys(), escape_down: false,
         held_mouse_buttons: 0i64, blocked_mouse_buttons: 0i64, pointer_epoch: 0u64,
-        pointer_dropped: 0u64, pointer_samples: client_audio.alloc_zero_bytes(POINTER_CAPACITY *
-        gfx.POINTER_SAMPLE_BYTES), pointer_meta: take pointer_meta,
-        events: client_audio.alloc_zero_bytes(POINTER_CAPACITY * 16u64), held_keys: [false; 128],
-        blocked_keys: [false; 128], focus_lost: false, logical_pointer: hidden_pointer())
+        capture_sequence: 0u64, pointer_dropped: 0u64,
+        pointer_samples: client_audio.alloc_zero_bytes(POINTER_CAPACITY * gfx.POINTER_SAMPLE_BYTES),
+        pointer_meta: take pointer_meta, events: client_audio.alloc_zero_bytes(POINTER_CAPACITY *
+        16u64), held_keys: [false; 128], blocked_keys: [false; 128], focus_lost: false,
+        game_captured: false, logical_pointer: hidden_pointer())
 }
 
 fn desktop_key(mut input: DesktopInput, backend: u32, code: u32, down: bool, locked: bool) noalloc {
@@ -635,6 +821,8 @@ fn hidden_pointer() -> math3d.Vec2 noalloc {
 
 fn reset_desktop_game_capture(mut input: DesktopInput) noalloc {
     reset_game_buttons(mut input.game)
+    input.capture_sequence += 1u64
+    input.game_captured = false
     input.blocked_keys = input.held_keys
     input.blocked_mouse_buttons = input.held_mouse_buttons
 }
@@ -704,6 +892,25 @@ fn desktop_pointer_cut(mut input: DesktopInput, poll: gfx.PointerPoll, backend: 
     }
 }
 
+fn queue_live_controls(mut game: LiveMatch, mut input: DesktopInput, locked: bool) -> Result[(),
+    String] {
+    let cmd = DesktopCommand(levels: input_levels(input.game), taps: input.game.taps,
+        fire: input.game.fire_press, capture: input.capture_sequence, active: locked &&
+        input.game_captured)
+    let prior = game.last_controls
+    if cmd.levels == prior.levels && cmd.capture == prior.capture && cmd.active == prior.active &&
+        cmd.taps == 0u16 {
+        return Ok(())
+    }
+    if let Error(_) = channel.try_send(game.session.requests, Controls(cmd)) {
+        return Error("Desktop input queue lost its baseline. Join again.")
+    }
+    input.game.taps = 0u16
+    input.game.fire_press = None
+    game.last_controls = cmd
+    Ok(())
+}
+
 fn reset_desktop_pointer(mut input: DesktopInput) noalloc {
     input.logical_pointer = hidden_pointer()
     input.ui.pointer_down = false
@@ -762,9 +969,10 @@ fn poll_desktop(mut gpu: Gpu, mut input: DesktopInput, locked: bool) -> Result[(
             }
         }
     }
-    if locked && (!capturing || input.ui.key_escape) {
+    if locked && ((input.game_captured && !capturing) || input.ui.key_escape) {
         reset_desktop_game_capture(mut input)
     }
+    input.game_captured = capturing && !input.focus_lost && !input.ui.key_escape
     if !locked {
         input.ui.scroll_delta.y -= (float.from_int(poll.mouse.wheel_y_fp16) : f32) / 65536.0f32
     }
@@ -772,9 +980,7 @@ fn poll_desktop(mut gpu: Gpu, mut input: DesktopInput, locked: bool) -> Result[(
 }
 
 type LobbyHandshake {
-    pending: client_core.PendingConnection,
-    expires_ns: u64,
-    tick_hz: u32,
+    session: DesktopSession,
     choice: DeployChoice,
 }
 
@@ -788,91 +994,72 @@ type DesktopLobby {
     flow: LobbyFlow,
     overlay: LobbyOverlay,
     handshake: Option[LobbyHandshake],
-    game: Option[Match],
+    game: Option[LiveMatch],
     deploying: Option[PendingDeploy],
     respawn_at: u64,
     round_ended: bool,
     previous_life: u8,
-    next_tick: u64,
 }
 
-fn new_desktop_lobby(take flow: LobbyFlow, take game: Option[Match]) -> DesktopLobby {
+fn new_desktop_lobby(take flow: LobbyFlow, take game: Option[LiveMatch]) -> DesktopLobby {
     DesktopLobby(flow: take flow, overlay: new_lobby_overlay(), handshake: None, game: take game,
-        deploying: None, respawn_at: 0u64, round_ended: false, previous_life: game_rules.LIFE_DEAD,
-        next_tick: 0u64)
+        deploying: None, respawn_at: 0u64, round_ended: false, previous_life: game_rules.LIFE_DEAD)
 }
 
-fn start_lobby_handshake(network: Net, rnd: Random, take ticket: LobbyTicket, now: u64) -> Result[
-    LobbyHandshake, String] waits {
+fn start_lobby_handshake(network: Net, rnd: Random, clk: Clock, tasks: Tasks,
+    take ticket: LobbyTicket) -> Result[LobbyHandshake, String] {
     let LobbyTicket(ticket: take sealed, address, team, class_id, weapon_id, tick_hz) = take ticket
     if tick_hz != 60u64 && tick_hz != 120u64 {
         return Error("Unsupported server tick rate")
     }
     let mut entropy: Bytes = list.with_capacity(8u64)
     host.random(rnd, mut entropy)
-    let pending = client_core.begin_deploy_connection(network, address, take sealed,
-        list.word_be(entropy, 0u64), team, class_id)?
+    let session = start_desktop_session(network, clk, tasks, SessionConnect(endpoint: address,
+        ticket: take sealed, nonce: list.word_be(entropy, 0u64), team: team, class_id: class_id,
+        tick_hz: int.narrow(tick_hz), choose_deploy: true))
     let mut choice = initial_deploy_choice()
     choice.class_id = class_id
     choice.weapon_id = weapon_id
-    Ok(LobbyHandshake(pending: take pending, expires_ns: now + HANDSHAKE_TIMEOUT_NS,
-        tick_hz: int.narrow(tick_hz), choice: choice))
+    Ok(LobbyHandshake(session: take session, choice: choice))
 }
 
-fn lobby_handshake_ready(mut handshake: LobbyHandshake, clk: Clock, now: u64) -> Result[bool,
-    String] waits {
-    match client_core.pending_poll(mut handshake.pending, clk, 0u64)? {
-        Connected => Ok(true),
-        Rejected(_) => Error("Server rejected the join ticket"),
-        _ => if now >= handshake.expires_ns {
-            Error("UDP connection timed out")
-        } else {
-            Ok(false)
-        },
-    }
-}
-
-fn prepare_lobby_match(mut gpu: Gpu, mut pool: client_render.ChunkPagePool,
-    session: client_core.ClientSession) -> Result[(), String] waits {
+fn prepare_lobby_match(mut gpu: Gpu, mut pool: client_render.ChunkPagePool, game: LiveMatch) ->
+    Result[(), String] waits {
     gfx_result(gfx.wait_idle(mut gpu.ctx))?
     pool = client_render.new_chunk_page_pool(client_render.DEFAULT_PAGE_CAPACITY,
         client_render.MAX_CHUNKS_TRACKED)
-    seed_pages(mut pool, session.replica.map)?
+    seed_pages(mut pool, game.replica.map)?
     gpu.has_initial_occupancy = false
     gfx_result(gpu_upload_pages(mut gpu, mut pool))?
-    prepare_scene_map(mut gpu, session.replica.map.layout)?
+    prepare_scene_map(mut gpu, game.replica.map.layout)?
     gpu.fx = new_effects()
     gpu.scene = client_render.new_scene_buffers()
-    gpu.scene.tick_hz = session.tick_hz
-    gpu.scene.timing = client_render.new_held_reload_timing(session.tick_hz)
+    gpu.scene.tick_hz = game.picture.tick_hz
+    gpu.scene.timing = client_render.new_held_reload_timing(game.picture.tick_hz)
     Ok(())
 }
 
 fn poll_lobby_handshake(mut lobby: DesktopLobby, mut gpu: Gpu,
-    mut pool: client_render.ChunkPagePool, clk: Clock, now: u64) -> Result[(), String] waits {
-    let Some(take opened) = replace(mut lobby.handshake, None) else {
+    mut pool: client_render.ChunkPagePool) -> Result[(), String] waits {
+    let Some(take handshake) = replace(mut lobby.handshake, None) else {
         return Ok(())
     }
-    let mut pending = take opened
-    match lobby_handshake_ready(mut pending, clk, now) {
-        Ok(false) => {
-            lobby.handshake = Some(take pending)
+    match channel.try_receive(handshake.session.pictures) {
+        Ok(take picture) => {
+            let LobbyHandshake(session: take session, choice) = take handshake
+            let game = new_live_match(take session, None, take picture)
+            prepare_lobby_match(mut gpu, mut pool, game)?
+            lobby_deploy_targets(mut lobby.flow.model, game.picture.vm, game.picture.iv)
+            lobby.game = Some(take game)
+            lobby_flow_connected(mut lobby.flow, choice)
         },
-        Ok(true) => {
-            let LobbyHandshake(pending: take handshake, tick_hz, choice, ..) = take pending
-            match client_core.finish_connection(take handshake, tick_hz) {
-                Ok(take session) => {
-                    prepare_lobby_match(mut gpu, mut pool, session)?
-                    lobby.next_tick = host.mono_ns(clk)
-                    lobby_deploy_targets(mut lobby.flow.model, session.hud.vm, session.iv)
-                    lobby.game = Some(Match(solo: None, practice_worker: None,
-                        session: take session, camera: new_desktop_camera()))
-                    lobby_flow_connected(mut lobby.flow, choice)
-                },
-                Error(take message) => lobby_flow_connection_failed(mut lobby.flow, take message),
-            }
+        Error(Empty) => {
+            lobby.handshake = Some(take handshake)
         },
-        Error(take message) => lobby_flow_connection_failed(mut lobby.flow, take message),
+        Error(Closed) => {
+            let LobbyHandshake(session: take session, ..) = take handshake
+            lobby_flow_connection_failed(mut lobby.flow, desktop_session_error(take session))
+        },
     }
     Ok(())
 }
@@ -886,31 +1073,8 @@ fn close_lobby_match(mut lobby: DesktopLobby) waits {
     lobby.flow.model.deploying = false
     lobby.flow.model.deploy_wait = 0u64
     if let Some(take game) = replace(mut lobby.game, None) {
-        close_match(take game)
+        close_live_match(take game)
     }
-}
-
-fn recover_stalled_match(mut lobby: DesktopLobby, now: u64) waits {
-    let age = if let Some(game) = lobby.game {
-        if let None = game.solo {
-            client_core.session_snapshot_age_ms(game.session, now)
-        } else {
-            0u64
-        }
-    } else {
-        0u64
-    }
-    if age < SNAPSHOT_TIMEOUT_MS {
-        return
-    }
-    close_lobby_match(mut lobby)
-    lobby.flow.target_match = 0u64
-    lobby.flow.next_refresh_ns = now
-    let mut notice = string.with_capacity(64u64)
-    string.push(mut notice, "SERVER TIMEOUT (")
-    string.push_u64(mut notice, age)
-    string.push(mut notice, " MS). JOIN AGAIN.")
-    lobby_flow_connection_failed(mut lobby.flow, take notice)
 }
 
 fn lobby_host_action(mut lobby: DesktopLobby, mut gpu: Gpu, mut pool: client_render.ChunkPagePool,
@@ -934,15 +1098,14 @@ fn lobby_host_action(mut lobby: DesktopLobby, mut gpu: Gpu, mut pool: client_ren
         StartPractice => {
             let options = Options(lobby: false, remote: None, bots: 8u16, frames: None,
                 headless: false, null_audio: false, capture_dir: None)
-            match open_timed_match(network, clk, rnd, tasks, options) {
+            match open_live_match(network, clk, rnd, tasks, options, SOLO_HZ) {
                 Ok(take game) => {
                     let mut choice = initial_deploy_choice()
                     choice.class_id = game_rules.CLASS_ENGINEER
                     choice.weapon_id = game_rules.class_spec(choice.class_id).primary_weapon
                     close_lobby_match(mut lobby)
-                    prepare_lobby_match(mut gpu, mut pool, game.session)?
+                    prepare_lobby_match(mut gpu, mut pool, game)?
                     lobby.game = Some(take game)
-                    lobby.next_tick = host.mono_ns(clk)
                     lobby.flow.last_deploy = choice
                     lobby_flow_deployed(mut lobby.flow)
                 },
@@ -958,7 +1121,7 @@ fn lobby_host_action(mut lobby: DesktopLobby, mut gpu: Gpu, mut pool: client_ren
             let _ = stdout.write(out, line)
         },
         ConnectWithTicket(take ticket) => {
-            match start_lobby_handshake(network, rnd, take ticket, now) {
+            match start_lobby_handshake(network, rnd, clk, tasks, take ticket) {
                 Ok(take pending) => {
                     lobby.handshake = Some(take pending)
                 },
@@ -971,31 +1134,38 @@ fn lobby_host_action(mut lobby: DesktopLobby, mut gpu: Gpu, mut pool: client_ren
     Ok(())
 }
 
-fn request_desktop_loadout(mut lobby: DesktopLobby, request: server.LoadoutRequest,
-    now: u64) waits {
-    if let None = lobby.deploying {
-        if let Some(mut game) = lobby.game {
-            match client_core.session_send_loadout(mut game.session, request) {
-                Ok(()) => {
-                    let deadline = now + DEPLOY_TIMEOUT_NS
-                    lobby.flow.last_deploy = DeployChoice(spawn_kind: request.spawn_kind,
-                        spawn_target: request.spawn_target_id, class_id: request.class_id,
-                        weapon_id: request.primary_weapon_id, redeploy: false)
-                    lobby.deploying = if request.flags == server.LOADOUT_VOLUNTARY_REDEPLOY &&
-                        game.session.hud.vm.life_state == game_rules.LIFE_ALIVE {
-                        Some(AwaitRedeployDeath(deadline))
-                    } else {
-                        Some(AwaitSpawn(game.session.deploy_seq, deadline))
-                    }
-                    lobby.flow.model.deploying = true
-                    lobby.flow.model.notice = ""
-                },
-                Error(take message) => {
-                    lobby.flow.model.notice = take message
-                },
-            }
-        }
+fn request_desktop_loadout(mut lobby: DesktopLobby, request: server.LoadoutRequest, now: u64) {
+    if let Some(_) = lobby.deploying {
+        return
     }
+    let pending = if let Some(game) = lobby.game {
+        if let Error(_) = channel.try_send(game.session.requests, Loadout(request)) {
+            lobby.flow.model.notice = "Could not queue the deploy request."
+            return
+        }
+        Some((game.picture.vm.life_state, game.picture.deploy_seq))
+    } else {
+        None
+    }
+    if let Some((life, sequence)) = pending {
+        begin_desktop_deploy(mut lobby, request, life, sequence, now)
+    }
+}
+
+fn begin_desktop_deploy(mut lobby: DesktopLobby, request: server.LoadoutRequest, life: u8,
+    sequence: u8, now: u64) {
+    let deadline = now + DEPLOY_TIMEOUT_NS
+    lobby.flow.last_deploy = DeployChoice(spawn_kind: request.spawn_kind,
+        spawn_target: request.spawn_target_id, class_id: request.class_id,
+        weapon_id: request.primary_weapon_id, redeploy: false)
+    lobby.deploying = if request.flags == server.LOADOUT_VOLUNTARY_REDEPLOY && life ==
+        game_rules.LIFE_ALIVE {
+        Some(AwaitRedeployDeath(deadline))
+    } else {
+        Some(AwaitSpawn(sequence, deadline))
+    }
+    lobby.flow.model.deploying = true
+    lobby.flow.model.notice = ""
 }
 
 fn show_respawn(mut lobby: DesktopLobby, now: u64, notice: String) {
@@ -1060,38 +1230,15 @@ fn update_deploy_state(mut lobby: DesktopLobby, life: u8, seq: u8, ended: bool, 
     lobby.flow.model.deploy_wait = (remaining + 999999999u64) / 1000000000u64
 }
 
-fn tick_lobby_match(mut lobby: DesktopLobby, mut gpu: Gpu, mut input: InputState, clk: Clock,
-    now: u64) -> Result[(), String] waits {
+fn tick_lobby_match(mut lobby: DesktopLobby, mut gpu: Gpu, now: u64) -> Result[(), String] waits {
     let state = if let Some(mut game) = lobby.game {
-        let tick_ns = client_core.session_next_tick_dt_ns(game.session)
-        let tick_budget = if let None = game.solo {
-            lobby.next_tick = order.max(lobby.next_tick, now - order.min(now, 7u64 * tick_ns))
-            8u64
-        } else {
-            32u64
-        }
-        let mut ticks = 0u64
-        while lobby.next_tick <= now && ticks < tick_budget {
-            let cmd = if lobby_pointer_locked(lobby.flow.screen) {
-                consume_input_command(mut input, game.session.hud.vm.revive_prompt)
-            } else {
-                let mut neutral = input_command(input)
-                neutral.move_x = 0i8
-                neutral.move_y = 0i8
-                neutral.buttons = 0u16
-                neutral.weapon_slot = game.session.hud.vm.active_slot
-                neutral
-            }
-            advance_presented_match(mut game, mut gpu, clk, cmd)?
-            lobby.next_tick += tick_ns
-            ticks += 1u64
-        }
-        lobby_deploy_targets(mut lobby.flow.model, game.session.hud.vm, game.session.iv)
-        if game.session.clock_est.valid {
-            let vm = view game.session.hud.vm
-            let ended = game.session.clock_est.newest_tick >= game_rules.DEFAULT_ROUND_TICKS ||
+        refresh_live_match(mut game, mut gpu)?
+        lobby_deploy_targets(mut lobby.flow.model, game.picture.vm, game.picture.iv)
+        if game.picture.clock_est.valid {
+            let vm = view game.picture.vm
+            let ended = game.picture.clock_est.newest_tick >= game_rules.DEFAULT_ROUND_TICKS ||
                 vm.tickets_a <= 0i32 || vm.tickets_b <= 0i32
-            Some((vm.life_state, game.session.deploy_seq, ended))
+            Some((vm.life_state, game.picture.deploy_seq, ended))
         } else {
             None
         }
@@ -1119,10 +1266,10 @@ fn run_desktop_lobby(mut lobby: DesktopLobby, worker: LobbyNetwork, mut gpu: Gpu
     tasks: Tasks, out: Stdout, limit: Option[u64], mut saver: DesktopSettingsSaver) -> Result[u64,
     String] waits {
     let mut layout = if let Some(game) = lobby.game {
-        seed_pages(mut pool, game.session.replica.map)?
-        gpu.scene.tick_hz = game.session.tick_hz
-        gpu.scene.timing = client_render.new_held_reload_timing(game.session.tick_hz)
-        game.session.replica.map.layout
+        seed_pages(mut pool, game.replica.map)?
+        gpu.scene.tick_hz = game.picture.tick_hz
+        gpu.scene.timing = client_render.new_held_reload_timing(game.picture.tick_hz)
+        game.replica.map.layout
     } else {
         let map = conquest_map.generate_riverfront_map(MAP_SEED)
         seed_pages(mut pool, map)?
@@ -1130,7 +1277,6 @@ fn run_desktop_lobby(mut lobby: DesktopLobby, worker: LobbyNetwork, mut gpu: Gpu
     }
     gfx_result(gpu_upload_pages(mut gpu, mut pool))?
     prepare_scene_map(mut gpu, layout)?
-    lobby.next_tick = host.mono_ns(clk)
     let mut input = new_desktop_input()
     input.game.settings = lobby.flow.model.desktop_settings
     let mut hud = client_hud.new_hud_renderer()
@@ -1157,7 +1303,7 @@ fn run_desktop_lobby(mut lobby: DesktopLobby, worker: LobbyNetwork, mut gpu: Gpu
             }
         }
         input.game.optic_gain = if let Some(game) = lobby.game {
-            match_optic(game, input.game.settings).gain
+            live_optic(game, input.game.settings).gain
         } else {
             1.0f32
         }
@@ -1174,20 +1320,32 @@ fn run_desktop_lobby(mut lobby: DesktopLobby, worker: LobbyNetwork, mut gpu: Gpu
             locked = false
         }
         let now = host.mono_ns(clk)
-        tick_lobby_match(mut lobby, mut gpu, mut input.game, clk, now)?
-        recover_stalled_match(mut lobby, host.mono_ns(clk))
+        if let Error(take message) = tick_lobby_match(mut lobby, mut gpu, now) {
+            close_lobby_match(mut lobby)
+            lobby.flow.target_match = 0u64
+            lobby.flow.next_refresh_ns = now
+            lobby_flow_connection_failed(mut lobby.flow, take message)
+        }
         if locked && !lobby_pointer_locked(lobby.flow.screen) {
             let _ = gfx.set_cursor_locked(mut gpu.ctx, false)
             reset_desktop_pointer(mut input)
             reset_desktop_game_capture(mut input)
             locked = false
         }
+        let queued = if let Some(mut game) = lobby.game {
+            queue_live_controls(mut game, mut input, locked)
+        } else {
+            Ok(())
+        }
+        if let Error(take message) = take queued {
+            close_lobby_match(mut lobby)
+            lobby_flow_connection_failed(mut lobby.flow, take message)
+        }
         let mode = lobby_audio_mode(lobby.flow.screen)
         let sound = if let Some(mut bridge) = audio {
             let result = if let Some(mut game) = lobby.game {
-                let camera = camera_for(mut game, input.game, gpu, now)
-                tick_audio_bridge(mut bridge, mut game.session, camera, mode,
-                    lobby.flow.model.volumes, now, 600u64)
+                let camera = live_camera(mut game, input.game, gpu, now)
+                live_audio(mut bridge, mut game, camera, mode, lobby.flow.model.volumes, now)
             } else {
                 tick_menu_audio_bridge(mut bridge, mode, lobby.flow.model.volumes, now)
             }
@@ -1213,16 +1371,17 @@ fn run_desktop_lobby(mut lobby: DesktopLobby, worker: LobbyNetwork, mut gpu: Gpu
                 float.from_int(gpu.targets.height))
             clear_desktop_ui_events(mut input)
             if let Some(mut game) = lobby.game {
-                layout = game.session.replica.map.layout
+                layout = game.replica.map.layout
                 let draw = if locked {
-                    render_game_hud(mut hud, mut game.session, input.game, gpu)?
+                    render_match_hud(mut hud, game.picture.vm, game.replica.map.layout, input.game,
+                        gpu)?
                     view hud.ctx.draw_list
                 } else {
                     view lobby.overlay.ctx.draw_list
                 }
-                let camera = camera_for(mut game, input.game, gpu, now)
-                render_match(mut gpu, mut game, mut pool, input.game, draw, locked, clk, camera,
-                    now)?
+                let camera = live_camera(mut game, input.game, gpu, now)
+                render_live_match(mut gpu, mut game, mut pool, input.game, draw, locked, clk,
+                    camera, now)?
             } else {
                 gpu.encoder.local_body = None
                 gpu.encoder.draw_viewmodel = false
@@ -1245,7 +1404,7 @@ fn run_desktop_lobby(mut lobby: DesktopLobby, worker: LobbyNetwork, mut gpu: Gpu
             lobby.overlay), action, now)
         lobby_host_action(mut lobby, mut gpu, mut pool, mut input.game, mut saver, take host_action,
             network, rnd, clk, tasks, out, now)?
-        poll_lobby_handshake(mut lobby, mut gpu, mut pool, clk, now)?
+        poll_lobby_handshake(mut lobby, mut gpu, mut pool)?
     }
     Ok(submitted)
 }
@@ -1261,17 +1420,17 @@ fn run_client_mode(options: Options, mut gpu: Gpu, mut audio: Option[AudioBridge
     audio_notice: String, out: Stdout, config: DesktopSettingsStartup) -> Result[u64,
     String] waits {
     if options.headless {
-        let mut game = open_timed_match(network, clk, rnd, tasks, options)?
+        let mut game = open_live_match(network, clk, rnd, tasks, options, SOLO_HZ)?
         let result = run_match(mut game, mut gpu, mut audio, mut pool, clk, out, options.frames,
             config.values)
-        close_match(take game)
+        close_live_match(take game)
         return result
     }
     let _ = gfx.set_cursor_locked(mut gpu.ctx, false)
     let game = if options.lobby {
         None
     } else {
-        Some(open_timed_match(network, clk, rnd, tasks, options)?)
+        Some(open_live_match(network, clk, rnd, tasks, options, SOLO_HZ)?)
     }
     let mut flow = new_lobby_flow(player_name(rnd))
     flow.model.audio_notice = clone(audio_notice)

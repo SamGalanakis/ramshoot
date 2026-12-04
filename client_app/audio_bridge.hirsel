@@ -174,9 +174,8 @@ fn drain_bridge_events(mut engine: client_audio.AudioEngine, mut events: client_
     heat
 }
 
-fn bridge_reload(mut bridge: AudioBridge, session: client_core.ClientSession, pos: math3d.Vec3,
-    gain: f32) {
-    let vm = view session.hud.vm
+fn bridge_reload(mut bridge: AudioBridge, map: conquest_map.GeneratedMap,
+    vm: client_core.HudViewModel, pos: math3d.Vec3, gain: f32) {
     if vm.reloading && float.gt(gain, 0.0f32) {
         let stages: Inline[client_audio.ReloadStage, 4] = [MagRelease, MagOut, MagIn, BoltRack]
         for stage in stages {
@@ -184,8 +183,7 @@ fn bridge_reload(mut bridge: AudioBridge, session: client_core.ClientSession, po
                 vm.reload_tactical, stage) {
                 let cue = bridge_cue(Reload(client_audio.weapon_sound(vm.weapon_id), stage), pos,
                     true, gain, false)
-                let _ = client_audio.engine_queue_cue(mut bridge.engine, session.replica.map.world,
-                    session.replica.map.mats, cue)
+                let _ = client_audio.engine_queue_cue(mut bridge.engine, map.world, map.mats, cue)
             }
         }
     }
@@ -353,15 +351,17 @@ pub fn tick_menu_audio_bridge(mut bridge: AudioBridge, mode: BridgeMusic, volume
     }
 }
 
-fn bridge_match_tick(mut bridge: AudioBridge, mut session: client_core.ClientSession,
+fn bridge_match_tick(mut bridge: AudioBridge, map: conquest_map.GeneratedMap, client_id: u16,
+    own: client_core.PredictedFrame, vm: client_core.HudViewModel, iv: client_core.InterpView,
+    mut events: client_core.AudioEventRing, mut voip: client_core.VoipHookState,
     cam: client_render.CameraParams, mode: BridgeMusic, volumes: MixerVolumes, now: u64,
     seconds_left: u64, refill: u64) -> Result[(), String] {
-    let world = view session.replica.map.world
-    let mats = view session.replica.map.mats
+    let world = view map.world
+    let mats = view map.mats
     let (sy, cy) = std.float.sin_cos_f32(cam.yaw_rad)
     let (sp, cp) = std.float.sin_cos_f32(cam.pitch_rad)
     let dir = math3d.vec3.new(cy * cp, sp, sy * cp)
-    let vel = session.predictor.current.capsule.velocity
+    let vel = own.capsule.velocity
     if let Error(_) = client_audio.engine_update_listener(mut bridge.engine, world, cam.pos_m, dir,
         math3d.vec3.new(vel.x, vel.y, vel.z)) {
         return Error("Could not update the HDR listener")
@@ -370,31 +370,31 @@ fn bridge_match_tick(mut bridge: AudioBridge, mut session: client_core.ClientSes
         PausedMusic => 0.5f32,
         _ => 1.0f32
     })
-    let heat = drain_bridge_events(mut bridge.engine, mut session.audio, world, mats,
-        session.client_id, cam.pos_m, gain)
+    let heat = drain_bridge_events(mut bridge.engine, mut events, world, mats, client_id, cam.pos_m,
+        gain)
     bridge.combat_heat = std.float.clamp_f32(bridge.combat_heat + heat, 0.0f32, 1.0f32)
-    bridge_reload(mut bridge, session, cam.pos_m, gain)
+    bridge_reload(mut bridge, map, vm, cam.pos_m, gain)
     if !bridge_can_mix(bridge, refill) {
         return Ok(())
     }
-    bridge_vehicle_sources(mut bridge, session.iv, now)
+    bridge_vehicle_sources(mut bridge, iv, now)
     if let Error(_) = client_audio.engine_update_vehicles(mut bridge.engine, world, mats,
         bridge.vehicles) {
         return Error("Could not update vehicle audio")
     }
-    for i in 0u64 .. int.widen(session.iv.count) {
-        let e = session.iv.entities[i]
+    for i in 0u64 .. int.widen(iv.count) {
+        let e = iv.entities[i]
         client_audio.voip_set_speaker_position(mut bridge.voip, e.entity_id,
             math3d.vec3.new(e.x, e.y, e.z))
     }
-    bridge_select_music(mut bridge, mode, session.hud.vm, seconds_left)
+    bridge_select_music(mut bridge, mode, vm, seconds_left)
     let mut remaining = refill
     while bridge_can_mix(bridge, remaining) {
         if bridge.block_offset == client_audio.AUDIO_BLOCK_FRAMES {
             client_audio.clear_pcm_bytes(mut bridge.stereo)
             client_audio.clear_pcm_bytes(mut bridge.radio)
-            let _ = client_audio.voip_drain_and_mix(mut bridge.voip, mut session.voip,
-                mut bridge.engine, world, mats, mut bridge.stereo, mut bridge.radio)?
+            let _ = client_audio.voip_drain_and_mix(mut bridge.voip, mut voip, mut bridge.engine,
+                world, mats, mut bridge.stereo, mut bridge.radio)?
             mix_bridge_block(mut bridge, volumes)?
         }
         let written = write_bridge_block(mut bridge)?
@@ -409,9 +409,20 @@ fn bridge_match_tick(mut bridge: AudioBridge, mut session: client_core.ClientSes
 pub fn tick_audio_bridge(mut bridge: AudioBridge, mut session: client_core.ClientSession,
     cam: client_render.CameraParams, mode: BridgeMusic, volumes: MixerVolumes, now: u64,
     seconds_left: u64) -> Result[(), String] {
+    tick_match_audio(mut bridge, session.replica.map, session.client_id, session.predictor.current,
+        session.hud.vm, session.iv, mut session.audio, mut session.voip, cam, mode, volumes, now,
+        seconds_left)
+}
+
+fn tick_match_audio(mut bridge: AudioBridge, map: conquest_map.GeneratedMap, client_id: u16,
+    own: client_core.PredictedFrame, vm: client_core.HudViewModel, iv: client_core.InterpView,
+    mut events: client_core.AudioEventRing, mut voip: client_core.VoipHookState,
+    cam: client_render.CameraParams, mode: BridgeMusic, volumes: MixerVolumes, now: u64,
+    seconds_left: u64) -> Result[(), String] {
     let refill = bridge_refill(mut bridge)?
     let work = bound bytes 0 {
-        bridge_match_tick(mut bridge, mut session, cam, mode, volumes, now, seconds_left, refill)
+        bridge_match_tick(mut bridge, map, client_id, own, vm, iv, mut events, mut voip, cam, mode,
+            volumes, now, seconds_left, refill)
     }
     match take work {
         Ok(take result) => take result,

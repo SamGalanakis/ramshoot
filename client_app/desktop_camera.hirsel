@@ -7,6 +7,7 @@ type DesktopCamera {
     eye_updated_ns: Option[u64],
     correction: math3d.Vec3,
     correction_ns: u64,
+    reset_sequence: u64,
 }
 
 type CameraCheckpoint: cross {
@@ -22,7 +23,7 @@ type CameraCheckpoint: cross {
 
 fn new_desktop_camera() -> DesktopCamera noalloc {
     DesktopCamera(eye_height_m: server.PLAYER_EYE_HEIGHT_M, eye_updated_ns: None,
-        correction: math3d.vec3.zero(), correction_ns: 0u64)
+        correction: math3d.vec3.zero(), correction_ns: 0u64, reset_sequence: 0u64)
 }
 
 fn camera_checkpoint(session: client_core.ClientSession) -> CameraCheckpoint noalloc {
@@ -46,7 +47,9 @@ fn camera_reconcile(mut camera: DesktopCamera, before: CameraCheckpoint, after: 
     if !before.seeded || before.deploy_seq != after.deploy_seq || before.life != after.life ||
         before.vehicle_id != after.vehicle_id || before.seat_idx != after.seat_idx ||
         before.hard_resets != after.hard_resets {
+        let next = camera.reset_sequence + 1u64
         camera = new_desktop_camera()
+        camera.reset_sequence = next
         return
     }
     if before.reconciliations == after.reconciliations {
@@ -55,7 +58,9 @@ fn camera_reconcile(mut camera: DesktopCamera, before: CameraCheckpoint, after: 
     let correction = math3d.vec3.add(camera_correction_at(camera, now), gap)
     if float.gt(math3d.vec3.length(gap), 1.0f32) || float.gt(math3d.vec3.length(correction),
         1.0f32) {
+        let next = camera.reset_sequence + 1u64
         camera = new_desktop_camera()
+        camera.reset_sequence = next
         return
     }
     camera.correction = correction
@@ -64,7 +69,13 @@ fn camera_reconcile(mut camera: DesktopCamera, before: CameraCheckpoint, after: 
 
 fn camera_eye(mut camera: DesktopCamera, session: client_core.ClientSession, now: u64) ->
     math3d.Vec3 noalloc {
-    let target = server.stance_eye_height_m(session.hud.vm.stance)
+    camera_eye_at(mut camera, session.replica.map.world, session.predictor.current,
+        session.hud.vm.stance, now)
+}
+
+fn camera_eye_at(mut camera: DesktopCamera, world: voxel.World, own: client_core.PredictedFrame,
+    stance: u8, now: u64) -> math3d.Vec3 noalloc {
+    let target = server.stance_eye_height_m(stance)
     if let Some(previous) = camera.eye_updated_ns {
         let elapsed_s = (float.from_int(now - order.min(now, previous)) : f32) * 0.000000001f32
         let max_step = EYE_SPEED_M_PER_S * elapsed_s
@@ -74,9 +85,9 @@ fn camera_eye(mut camera: DesktopCamera, session: client_core.ClientSession, now
         camera.eye_height_m = target
     }
     camera.eye_updated_ns = Some(now)
-    let position = session.predictor.current.capsule.position
+    let position = own.capsule.position
     let stance_eye = math3d.vec3.new(position.x, position.y + target, position.z)
     let offset = camera_correction_at(camera, now)
     let eye_offset = math3d.vec3.new(offset.x, offset.y + camera.eye_height_m - target, offset.z)
-    client_core.clip_presentation_eye(session.replica.map.world, stance_eye, eye_offset)
+    client_core.clip_presentation_eye(world, stance_eye, eye_offset)
 }

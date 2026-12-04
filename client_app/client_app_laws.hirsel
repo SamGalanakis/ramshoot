@@ -223,21 +223,23 @@ fn law_headless_live_udp_solo_60_frames(graphics: Foreign[gfx.Gfx], playback: Fo
     }
     server.close_match_server(take srv)
     let expired = game.session.clock_est.newest_recv_ns + 5000000000u64
+    require(option.is_none(snapshot_timeout_notice(
+        client_core.session_snapshot_age_ms(game.session, expired - 1000000u64))),
+        "a short stall must keep the match open")?
+    let Some(notice) = snapshot_timeout_notice(
+        client_core.session_snapshot_age_ms(game.session, expired)) else {
+        return Error("a stale remote match must report timeout")
+    }
     let mut flow = new_lobby_flow("test player")
     flow.screen = Playing
     flow.return_tab = Servers
-    let mut lobby = new_desktop_lobby(take flow, Some(take game))
-    recover_stalled_match(mut lobby, expired - 1000000u64)
-    require(lobby_pointer_locked(lobby.flow.screen), "a short stall must keep the match open")?
-    recover_stalled_match(mut lobby, expired)
-    let Lobby(Servers) = lobby.flow.screen else {
+    lobby_flow_connection_failed(mut flow, take notice)
+    let Lobby(Servers) = flow.screen else {
         return Error("a stale remote match must return to the server list")
     }
-    let None = view lobby.game else {
-        return Error("a stale remote session must close before a player can rejoin")
-    }
-    require(lobby.flow.model.notice == "SERVER TIMEOUT (5000 MS). JOIN AGAIN.",
+    require(flow.model.notice == "SERVER TIMEOUT (5000 MS). JOIN AGAIN.",
         "the lobby must show the snapshot age and a way to rejoin")?
+    close_match(take game)
     Ok(())
 }
 
@@ -961,4 +963,248 @@ fn law_desktop_pointer_drain_splits_aim_at_press_and_clears_on_discontinuity() -
     desktop_pointer_cut(mut input, changed, backend, true, 1i64)
     require(option.is_none(input.game.fire_press) && input_command(input.game).buttons == 0u16,
         "capture loss must discard unconsumed edges and release held levels")
+}
+
+type PracticeTickAudit {
+    at_ns: u64,
+    tick: u32,
+    ack: u32,
+    starved: u64,
+    fired: bool,
+    sidearm_mag: u16,
+    x: f32,
+    z: f32,
+}
+
+type AuditedPracticeJob: send {
+    network: Net,
+    clock: Clock,
+    tasks: Tasks,
+    config: server.MatchServerConfig,
+    ready: Sender[Addr],
+    ticks: Sender[PracticeTickAudit],
+}
+
+fn audited_practice(take job: AuditedPracticeJob) -> Result[(), String] waits {
+    let AuditedPracticeJob(network, clock, tasks, config: take config, ready: take ready,
+        ticks: take ticks) = take job
+    let hz = config.tick_hz
+    let Ok(take opened) = server.new_match_server(network, clock, tasks, take config) else {
+        return Error("audited practice could not open its UDP server")
+    }
+    let mut srv = take opened
+    if let Error(_) = channel.send(ready, srv.bound_addr) {
+        return Error("audited practice socket was not received")
+    }
+    let result = run_practice_ticks(mut srv, clock, hz, scoped fn(s: server.MatchServer) {
+        if s.active_players == 1u16 {
+            let at = s.peer_chars[0u64].position
+            let _ = channel.try_send(ticks, PracticeTickAudit(at_ns: host.mono_ns(clock),
+                tick: s.snapshot.tick, ack: s.peer_ack_input_tick[0u64],
+                starved: s.peers[0u64].input_ring.total_starved,
+                fired: s.peer_fired_this_tick[0u64],
+                sidearm_mag: s.rules.weapons.secondary_mag[0u64], x: at.x, z: at.z))
+        }
+    })
+    server.close_match_server(take srv)
+    result
+}
+
+fn next_audit(ticks: Receiver[PracticeTickAudit], clk: Clock, deadline: u64) -> Result[
+    PracticeTickAudit, String] waits {
+    match channel.receive_until(ticks, At(clk, deadline)) {
+        Ok(value) => Ok(value),
+        Error(_) => Error("server did not publish an audited tick"),
+    }
+}
+
+fn next_pacing_picture(session: DesktopSession, clk: Clock, deadline: u64) -> Result[SessionPicture,
+    String] waits {
+    if let Error(_) = channel.try_send(session.demand, true) {
+        return Error("desktop worker did not accept picture demand")
+    }
+    match channel.receive_until(session.pictures, At(clk, deadline)) {
+        Ok(take picture) => Ok(take picture),
+        Error(_) => Error("desktop worker did not publish a picture"),
+    }
+}
+
+fn queue_pacing_input(session: DesktopSession, mut input: DesktopInput, active: bool) -> Result[(),
+    String] {
+    let command = DesktopCommand(levels: input_levels(input.game), taps: input.game.taps,
+        fire: input.game.fire_press, capture: input.capture_sequence, active: active)
+    if let Error(_) = channel.try_send(session.requests, Controls(command)) {
+        return Error("desktop worker refused a scripted input")
+    }
+    input.game.taps = 0u16
+    input.game.fire_press = None
+    Ok(())
+}
+
+fn write_pacing_audit(out: Stdout, label: String, hz: u32, stalled: bool, ticks: u32, acks: u32,
+    sent: u64, shots: u64, starved: u64) waits {
+    let mut line = string.with_capacity(128u64)
+    string.push_u64(mut line, int.widen(hz))
+    string.push(mut line, if stalled {
+        " Hz stalled "
+    } else {
+        " Hz open "
+    })
+    string.push(mut line, label)
+    string.push(mut line, " ticks=")
+    string.push_u64(mut line, int.widen(ticks))
+    string.push(mut line, " acks=")
+    string.push_u64(mut line, int.widen(acks))
+    string.push(mut line, " sent=")
+    string.push_u64(mut line, sent)
+    string.push(mut line, " shots=")
+    string.push_u64(mut line, shots)
+    string.push(mut line, " starved=")
+    string.push_u64(mut line, starved)
+    string.push(mut line, "\n")
+    let _ = stdout.write(out, line)
+}
+
+fn desktop_pacing_case(network: Net, clk: Clock, rnd: Random, tasks: Tasks, out: Stdout, hz: u32,
+    stalled: bool) -> Result[(), String] waits {
+    let (take announced, take endpoint): (Sender[Addr], Receiver[Addr]) = channel.new(1u64)
+    let (take telemetry, take ticks): (Sender[PracticeTickAudit], Receiver[PracticeTickAudit]) =
+        channel.new(256u64)
+    let key = fleet_control.directory_signing_key()
+    let config = server.MatchServerConfig(match_id: MATCH_ID, seed: MAP_SEED, zone: "solo",
+        tick_hz: hz, shards: 1u64, bind_addr: Addr(ip: net.LOCALHOST_V4, port: 0u16),
+        udp_buffer_bytes: server.DEFAULT_UDP_KERNEL_BUFFER_BYTES, cookie_k0: 123u64,
+        cookie_k1: 456u64, ticket_key: clone(key), enable_fow: true)
+    let worker = task.spawn(tasks, bytes 268435456u64, AuditedPracticeJob(network: network,
+        clock: clk, tasks: tasks, config: take config, ready: take announced,
+        ticks: take telemetry), audited_practice)
+    let Ok(addr) = channel.receive(endpoint) else {
+        return Error("audited practice did not publish a listening address")
+    }
+    let mut entropy: Bytes = list.with_capacity(8u64)
+    host.random(rnd, mut entropy)
+    let nonce: u64 = list.word_be(entropy, 0u64)
+    let ticket = fleet_control.sign_join_ticket(take key, MATCH_ID, nonce, "pacing law",
+        host.wall_ms(clk), fleet_control.DIRECTORY_TICKET_TTL_MS)
+    let session = start_desktop_session(network, clk, tasks, SessionConnect(endpoint: addr,
+        ticket: take ticket, nonce: nonce, team: game_rules.TEAM_A_U8,
+        class_id: game_rules.CLASS_ENGINEER, tick_hz: hz, choose_deploy: false))
+    let settle = host.mono_ns(clk) + HANDSHAKE_TIMEOUT_NS
+    let Ok(_) = channel.receive_until(session.pictures, At(clk, settle)) else {
+        return Error("desktop session did not finish signed UDP admission")
+    }
+    let mut audit = next_audit(ticks, clk, settle)?
+    // Wait for the accepted session's first command, then allow its PI controller to settle.
+    while audit.ack == 0u32 {
+        audit = next_audit(ticks, clk, settle)?
+    }
+    let mut input = new_desktop_input()
+    let backend = gfx.BACKEND_VULKAN
+    desktop_pointer_sample(mut input, backend, law_pointer_button(273u32, 0u32, 1u64, audit.at_ns),
+        true, 1u64)
+    desktop_key(mut input, backend, 3u32, true, true)
+    queue_pacing_input(session, mut input, true)?
+    let warm = audit.tick + hz
+    while audit.tick < warm {
+        audit = next_audit(ticks, clk, settle)?
+    }
+    let before = next_pacing_picture(session, clk, settle)?
+    let baseline = audit
+    require(before.clock_est.valid && before.ack_tick >= baseline.ack,
+        "an authenticated picture must carry the server's admission-era input acknowledgement")?
+    desktop_pointer_sample(mut input, backend,
+        law_pointer_button(273u32, 1u32, 1u64, baseline.at_ns), true, 1u64)
+    desktop_key(mut input, backend, 17u32, true, true)
+    queue_pacing_input(session, mut input, true)?
+    let started = baseline.at_ns
+    if !stalled {
+        let _ = next_pacing_picture(session, clk, settle)?
+    }
+    let fired_at = started + 53000000u64
+    host.sleep_until(clk, fired_at)
+    list.clear(mut input.pointer_samples)
+    append_law_pointer(mut input.pointer_samples,
+        law_pointer_motion(1u64, fired_at - 1000u64, 4096i64, -4096i64))
+    append_law_pointer(mut input.pointer_samples, law_pointer_button(272u32, 1u32, 1u64, fired_at))
+    append_law_pointer(mut input.pointer_samples,
+        law_pointer_motion(1u64, fired_at, 4096i64, -4096i64))
+    append_law_pointer(mut input.pointer_samples, law_pointer_button(272u32, 0u32, 1u64, fired_at +
+        1000u64))
+    desktop_pointer_cut(mut input,
+        gfx.PointerPoll(count: 4u64, dropped_total: 0u64, epoch: 1u64, flags: GAME_POINTER_FLAGS),
+        backend, true, 2i64)
+    let Some(press) = input.game.fire_press else {
+        return Error("ordered native stream did not preserve the semi-auto press")
+    }
+    require(press.yaw_q16 == 1u16 && press.pitch_q16 == 3i16 && input_levels(input.game).yaw_q16 ==
+        3u16, "the fire receipt must date the pre-turn view independently of final look")?
+    queue_pacing_input(session, mut input, true)?
+    if !stalled {
+        let _ = next_pacing_picture(session, clk, settle)?
+    }
+    host.sleep_until(clk, started + 108000000u64)
+    reset_desktop_game_capture(mut input)
+    queue_pacing_input(session, mut input, false)?
+    host.sleep_until(clk, started + 129000000u64)
+    desktop_pointer_sample(mut input, backend,
+        law_pointer_button(273u32, 1u32, 2u64, host.mono_ns(clk)), true, 2u64)
+    desktop_key(mut input, backend, 17u32, true, true)
+    require(input_levels(input.game).buttons == 0u16 && input_levels(input.game).move_y == 0i8,
+        "capture recovery must suppress the still-held ADS and movement")?
+    queue_pacing_input(session, mut input, true)?
+    let mut shots = 0u64
+    while audit.at_ns < started + 150000000u64 {
+        audit = next_audit(ticks, clk, settle)?
+        if audit.fired {
+            shots += 1u64
+        }
+    }
+    let at_stall_end = audit
+    let during = next_pacing_picture(session, clk, settle)?
+    let stall_ticks = at_stall_end.tick - baseline.tick
+    let stall_acks = at_stall_end.ack - baseline.ack
+    let expected = hz * 15u32 / 100u32
+    let dx = at_stall_end.x - baseline.x
+    let dz = at_stall_end.z - baseline.z
+    write_pacing_audit(out, "150 ms", hz, stalled, stall_ticks, stall_acks, during.inputs_sent -
+        before.inputs_sent, shots, at_stall_end.starved - baseline.starved)
+    require(stall_ticks + 1u32 >= expected && stall_ticks <= expected + 1u32 && stall_acks + 1u32 >=
+        expected && stall_acks <= expected + 1u32,
+        "published ticks or accepted commands missed the 150 ms tolerance")?
+    require(during.clock_est.newest_tick >= at_stall_end.tick - 1u32 && during.ack_tick >=
+        at_stall_end.ack - 1u32,
+        "the independent client must drain authenticated snapshots through the stall")?
+    require(shots == 1u64 && baseline.sidearm_mag == at_stall_end.sidearm_mag + 1u16 && float.gt(
+        dx * dx + dz * dz, 0.0025f32),
+        "the server must accept one semi-auto tap and advance authoritative movement")?
+    while audit.at_ns < started + NS_PER_SECOND {
+        audit = next_audit(ticks, clk, settle)?
+        if audit.fired {
+            shots += 1u64
+        }
+    }
+    let after = next_pacing_picture(session, clk, settle)?
+    let ticks_in_second = audit.tick - baseline.tick
+    let acks_in_second = audit.ack - baseline.ack
+    write_pacing_audit(out, "one second", hz, stalled, ticks_in_second, acks_in_second,
+        after.inputs_sent - before.inputs_sent, shots, audit.starved - baseline.starved)
+    require(ticks_in_second + 1u32 >= hz && ticks_in_second <= hz + 1u32 && acks_in_second + 1u32 >=
+        hz && acks_in_second <= hz + 1u32,
+        "the server must publish and acknowledge ticks at match rate over one second")?
+    require(audit.starved == baseline.starved && shots == 1u64 && audit.sidearm_mag ==
+        at_stall_end.sidearm_mag && after.ack_tick >= audit.ack - 1u32,
+        "the desktop must neither starve commands nor repeat the consumed press")?
+    close_desktop_session(take session)
+    let _ = std.task.cancel_join(take worker)
+    Ok(())
+}
+
+@test
+fn law_desktop_session_keeps_published_and_acknowledged_ticks_during_a_stall(network: Net,
+    clk: Clock, rnd: Random, tasks: Tasks, out: Stdout) -> Result[(), String] waits {
+    for hz in [60u32, 120u32] {
+        desktop_pacing_case(network, clk, rnd, tasks, out, hz, false)?
+        desktop_pacing_case(network, clk, rnd, tasks, out, hz, true)?
+    }
+    Ok(())
 }

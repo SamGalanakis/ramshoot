@@ -521,23 +521,34 @@ fn law_lobby_deploy_handshake(network: Net, clock: Clock, tasks: Tasks, random: 
     let minted = LobbyTicket(ticket: take ticket, address: srv.bound_addr,
         team: game_rules.TEAM_A_U8, class_id: game_rules.CLASS_ASSAULT,
         weapon_id: game_rules.WPN_ASSAULT_RIFLE, tick_hz: int.widen(SOLO_HZ))
-    let mut connection = start_lobby_handshake(network, random, take minted, host.mono_ns(clock))?
-    let mut ready = false
-    while !ready {
-        let _ = server.server_poll_udp(mut srv, clock, host.wall_ms(clock), 50000000u64, 4u64)
-        ready = lobby_handshake_ready(mut connection, clock, host.mono_ns(clock))?
+    let connection = start_lobby_handshake(network, random, clock, tasks, take minted)?
+    let LobbyHandshake(session: take session, choice) = take connection
+    let until = host.mono_ns(clock) + HANDSHAKE_TIMEOUT_NS
+    let mut slot: Option[u64] = None
+    while host.mono_ns(clock) < until {
+        let _ = server.server_poll_udp(mut srv, clock, host.wall_ms(clock), 10000000u64, 4u64)
+        if let Ok(picture) = channel.try_receive(session.pictures) {
+            slot = Some((int.widen(picture.client_id) : u64))
+            break
+        }
     }
-    let LobbyHandshake(pending: take handshake, tick_hz, choice, ..) = take connection
-    let mut session = client_core.finish_connection(take handshake, tick_hz)?
-    let slot: u64 = int.widen(session.client_id)
-    assert(srv.rules.combatants.life_state[slot] == game_rules.LIFE_DEAD)
-    client_core.session_send_loadout(mut session, server.LoadoutRequest(class_id: choice.class_id,
+    let Some(seat) = slot else {
+        return Error("desktop worker did not publish an authenticated initial picture")
+    }
+    assert(srv.rules.combatants.life_state[seat] == game_rules.LIFE_DEAD)
+    let request = server.LoadoutRequest(class_id: choice.class_id,
         primary_weapon_id: choice.weapon_id, spawn_kind: choice.spawn_kind,
-        spawn_target_id: choice.spawn_target, flags: 0u8))?
-    let _ = server.server_poll_udp(mut srv, clock, host.wall_ms(clock), 50000000u64, 4u64)
-    assert(srv.peer_deploy_seq[slot] == 1u8 && srv.rules.combatants.life_state[slot] ==
+        spawn_target_id: choice.spawn_target, flags: 0u8)
+    if let Error(_) = channel.try_send(session.requests, Loadout(request)) {
+        return Error("desktop worker did not accept a deploy request")
+    }
+    let deadline = host.mono_ns(clock) + DEPLOY_TIMEOUT_NS
+    while srv.peer_deploy_seq[seat] == 0u8 && host.mono_ns(clock) < deadline {
+        let _ = server.server_poll_udp(mut srv, clock, host.wall_ms(clock), 10000000u64, 4u64)
+    }
+    assert(srv.peer_deploy_seq[seat] == 1u8 && srv.rules.combatants.life_state[seat] ==
         game_rules.LIFE_ALIVE)
-    client_core.close_session(take session)
+    close_desktop_session(take session)
     server.close_match_server(take srv)
     Ok(())
 }
@@ -636,15 +647,10 @@ fn law_missing_music_leaves_audio_bridge_running(audio: Foreign[miniaudio.Audio]
     Ok(())
 }
 
-fn law_lobby_step(mut lobby: DesktopLobby, clk: Clock, elapsed_ns: u64) -> Result[(),
-    String] waits {
-    let state = if let Some(mut game) = lobby.game {
-        advance_match(mut game, clk, netcode.types.empty_input_cmd(0u32))?
-        (game.session.hud.vm.life_state, game.session.deploy_seq)
-    } else {
-        return Error("The respawn loop lost the match session")
-    }
-    let (life, seq) = state
+fn law_lobby_step(mut lobby: DesktopLobby, mut game: Match, clk: Clock, elapsed_ns: u64) -> Result[
+    (), String] waits {
+    advance_match(mut game, clk, netcode.types.empty_input_cmd(0u32))?
+    let (life, seq) = (game.session.hud.vm.life_state, game.session.deploy_seq)
     update_deploy_state(mut lobby, life, seq, false, elapsed_ns)
     Ok(())
 }
@@ -654,45 +660,38 @@ fn law_dead_player_redeploys_on_the_same_session(network: Net, clk: Clock, rnd: 
     tasks: Tasks) -> Result[(), String] waits {
     let mut options = law_options()
     options.bots = 0u16
-    let opened = open_match(network, clk, rnd, tasks, options)?
-    let connection = opened.session.conn_id
+    let mut game = open_match(network, clk, rnd, tasks, options)?
+    let connection = game.session.conn_id
     let mut flow = new_lobby_flow("respawn-law")
     lobby_flow_deployed(mut flow)
-    let mut lobby = new_desktop_lobby(take flow, Some(take opened))
-    law_lobby_step(mut lobby, clk, 0u64)?
-    if let Some(mut game) = lobby.game {
-        if let Some(mut solo) = game.solo {
-            solo.rules.combatants.life_state[int.widen(game.session.client_id)] =
-                game_rules.LIFE_DEAD
-            solo.rules.combatants.respawn_cooldown_ticks[int.widen(game.session.client_id)] = 180u16
-        }
+    let mut lobby = new_desktop_lobby(take flow, None)
+    law_lobby_step(mut lobby, mut game, clk, 0u64)?
+    if let Some(mut solo) = game.solo {
+        solo.rules.combatants.life_state[int.widen(game.session.client_id)] = game_rules.LIFE_DEAD
+        solo.rules.combatants.respawn_cooldown_ticks[int.widen(game.session.client_id)] = 180u16
     }
-    law_lobby_step(mut lobby, clk, 1u64)?
+    law_lobby_step(mut lobby, mut game, clk, 1u64)?
     let DeploySelect(_) = lobby.flow.screen else {
         return Error("An authoritative death must open Deploy")
     }
     assert(lobby.flow.model.notice == "YOU DIED" && lobby.flow.model.deploy_wait == 3u64)
-    if let Some(mut game) = lobby.game {
-        if let Some(mut solo) = game.solo {
-            solo.rules.combatants.respawn_cooldown_ticks[int.widen(game.session.client_id)] = 0u16
-        }
+    if let Some(mut solo) = game.solo {
+        solo.rules.combatants.respawn_cooldown_ticks[int.widen(game.session.client_id)] = 0u16
     }
-    law_lobby_step(mut lobby, clk, RESPAWN_DELAY_NS + 1u64)?
+    law_lobby_step(mut lobby, mut game, clk, RESPAWN_DELAY_NS + 1u64)?
     assert(lobby.flow.model.deploy_wait == 0u64)
     let spawn = server.LoadoutRequest(class_id: game_rules.CLASS_RECON,
         primary_weapon_id: game_rules.WPN_DMR, spawn_kind: server.SPAWN_HQ, spawn_target_id: 0u16,
         flags: 0u8)
-    request_desktop_loadout(mut lobby, spawn, RESPAWN_DELAY_NS + 2u64)
-    law_lobby_step(mut lobby, clk, RESPAWN_DELAY_NS + 3u64)?
+    client_core.session_send_loadout(mut game.session, spawn)?
+    begin_desktop_deploy(mut lobby, spawn, game.session.hud.vm.life_state, game.session.deploy_seq,
+        RESPAWN_DELAY_NS + 2u64)
+    law_lobby_step(mut lobby, mut game, clk, RESPAWN_DELAY_NS + 3u64)?
     let Playing = lobby.flow.screen else {
         return Error("The spawn ACK must return to Playing")
     }
-    if let Some(game) = lobby.game {
-        assert(game.session.conn_id == connection && game.session.hud.vm.life_state ==
-            game_rules.LIFE_ALIVE && game.session.hud.vm.class_id == game_rules.CLASS_RECON)
-    } else {
-        return Error("Redeploy detached the match")
-    }
-    close_lobby_match(mut lobby)
+    assert(game.session.conn_id == connection && game.session.hud.vm.life_state ==
+        game_rules.LIFE_ALIVE && game.session.hud.vm.class_id == game_rules.CLASS_RECON)
+    close_match(take game)
     Ok(())
 }

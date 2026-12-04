@@ -49,6 +49,13 @@ fn practice_server(take job: PracticeJob) -> Result[(), String] waits {
         server.close_match_server(take srv)
         return Ok(())
     }
+    let result = run_practice_ticks(mut srv, clock, hz, scoped fn(_srv: server.MatchServer) {})
+    server.close_match_server(take srv)
+    result
+}
+
+fn run_practice_ticks(mut srv: server.MatchServer, clock: Clock, hz: u32, observe: scoped fn(
+    server.MatchServer)) -> Result[(), String] waits {
     let mut deadlines = tick_deadline(host.mono_ns(clock), hz)
     advance_deadline(mut deadlines)
     loop {
@@ -60,9 +67,9 @@ fn practice_server(take job: PracticeJob) -> Result[(), String] waits {
             let _ = server.server_poll_udp(mut srv, clock, host.wall_ms(clock), 0u64, 1u64)
             let _ = server.server_step_fow(mut srv, host.wall_ms(clock))
             if !server.server_step_and_send_tick(mut srv, clock).bound_zero_ok {
-                server.close_match_server(take srv)
                 return Error("solo server tick refused its allocation bound")
             }
+            observe(srv)
             advance_deadline(mut deadlines)
         }
     }
@@ -87,4 +94,258 @@ fn start_practice_server(network: Net, clock: Clock, tasks: Tasks,
             Error("loopback match server stopped before startup")
         },
     }
+}
+
+type DesktopCommand {
+    levels: netcode.types.InputCmd,
+    taps: u16,
+    fire: Option[NativeFirePress],
+    capture: u64,
+    active: bool,
+}
+
+type SessionRequest: send = Controls(DesktopCommand) | Loadout(server.LoadoutRequest)
+
+type SessionConnect: send {
+    endpoint: Addr,
+    ticket: fleet_control.JoinTicket,
+    nonce: u64,
+    team: u8,
+    class_id: u8,
+    tick_hz: u32,
+    choose_deploy: bool,
+}
+
+type TerrainChange: send {
+    coord: voxel.ChunkCoord,
+    chunk: voxel.Chunk,
+}
+
+type SessionPicture: send {
+    map_seed: u64,
+    client_id: u16,
+    conn_id: u16,
+    tick_hz: u32,
+    time_ns: u64,
+    input_tick: u32,
+    ack_tick: u32,
+    inputs_sent: u64,
+    own: client_core.PredictedFrame,
+    camera: DesktopCamera,
+    vm: client_core.HudViewModel,
+    iv: client_core.InterpView,
+    clock_est: client_core.ServerClockEstimate,
+    deploy_seq: u8,
+    last_snap: netcode.types.SnapshotHeader,
+    audio: client_core.AudioEventRing,
+    voip: client_core.VoipHookState,
+    terrain: List[TerrainChange],
+}
+
+type SessionJob: send {
+    network: Net,
+    clock: Clock,
+    connect: SessionConnect,
+    requests: Receiver[SessionRequest],
+    demand: Receiver[bool],
+    pictures: Sender[SessionPicture],
+}
+
+type DesktopSession {
+    requests: Sender[SessionRequest],
+    demand: Sender[bool],
+    pictures: Receiver[SessionPicture],
+    worker: Option[Task[Result[(), String]]],
+}
+
+fn neutral_desktop_command() -> DesktopCommand noalloc {
+    DesktopCommand(levels: netcode.types.empty_input_cmd(0u32), taps: 0u16, fire: None,
+        capture: 0u64, active: false)
+}
+
+fn merge_desktop_command(mut pending: DesktopCommand, incoming: DesktopCommand) noalloc {
+    if !incoming.active || pending.capture != incoming.capture {
+        pending = incoming
+        return
+    }
+    pending.levels = incoming.levels
+    pending.taps |= incoming.taps
+    if option.is_none(pending.fire) {
+        pending.fire = incoming.fire
+    }
+}
+
+fn desktop_tick_command(mut pending: DesktopCommand, vm: client_core.HudViewModel, begin_ns: u64,
+    end_ns: u64) -> netcode.types.InputCmd noalloc {
+    let mut cmd = pending.levels
+    if !pending.active {
+        cmd.move_x = 0i8
+        cmd.move_y = 0i8
+        cmd.buttons = 0u16
+        cmd.weapon_slot = vm.active_slot
+    } else {
+        cmd.buttons |= pending.taps
+        if let Some(fire) = pending.fire {
+            // The current wire's scale is 0 for absent, then 1..255 within the command.
+            // A compositor clock outside this interval cannot date the action on this wire.
+            if fire.time_ns >= begin_ns && fire.time_ns < end_ns {
+                cmd.subtick_fire = 1u8 + int.narrow((fire.time_ns - begin_ns) * 255u64 / (end_ns -
+                    begin_ns))
+            }
+        }
+        if vm.revive_prompt && cmd.buttons & netcode.types.BTN_USE_SEAT != 0u16 {
+            cmd.buttons = (cmd.buttons & ~netcode.types.BTN_USE_SEAT) | server.BTN_REVIVE
+        }
+    }
+    pending.taps = 0u16
+    pending.fire = None
+    cmd
+}
+
+fn connect_desktop_session(network: Net, clock: Clock, take connect: SessionConnect) -> Result[
+    client_core.ClientSession, String] waits {
+    let SessionConnect(endpoint, ticket: take ticket, nonce, team, class_id, tick_hz,
+        choose_deploy) = take connect
+    let mut pending = if choose_deploy {
+        client_core.begin_deploy_connection(network, endpoint, take ticket, nonce, team, class_id)?
+    } else {
+        client_core.begin_connection(network, endpoint, take ticket, nonce, team, class_id)?
+    }
+    let deadline = host.mono_ns(clock) + HANDSHAKE_TIMEOUT_NS
+    while host.mono_ns(clock) < deadline {
+        match client_core.pending_poll(mut pending, clock, 50000000u64)? {
+            Connected => return client_core.finish_connection(take pending, tick_hz),
+            Rejected(_) => return Error("Server rejected the join ticket"),
+            _ => {},
+        }
+    }
+    Error("UDP connection timed out")
+}
+
+fn session_picture(mut session: client_core.ClientSession, camera: DesktopCamera,
+    mut revisions: List[u32], now: u64) -> SessionPicture {
+    let world = view session.replica.map.world
+    let mut terrain: List[TerrainChange] = list.new()
+    for i in 0u64 .. list.len(world.chunks) {
+        let c = view world.chunks[i]
+        if c.rev != revisions[i] {
+            list.push(mut terrain, TerrainChange(coord: world.coords[i], chunk: clone(c)))
+            revisions[i] = c.rev
+        }
+    }
+    let audio = replace(mut session.audio, client_core.new_audio_event_ring())
+    let voip = session.voip
+    session.voip.in_head = (session.voip.in_head + session.voip.in_count) & 7u64
+    session.voip.in_count = 0u64
+    SessionPicture(map_seed: session.map_seed, client_id: session.client_id,
+        conn_id: session.conn_id, tick_hz: session.tick_hz, time_ns: now,
+        input_tick: session.net.client_tick, ack_tick: session.net.input_ring.last_acked_tick,
+        inputs_sent: session.stats.inputs_sent, own: session.predictor.current, camera: camera,
+        vm: session.hud.vm, iv: session.iv, clock_est: session.clock_est,
+        deploy_seq: session.deploy_seq, last_snap: session.stats.last_snap_hdr, audio: audio,
+        voip: voip, terrain: take terrain)
+}
+
+fn poll_session_worker(mut session: client_core.ClientSession, clock: Clock, inbox: Receiver[
+    SessionRequest], demand: Receiver[bool], pictures: Sender[SessionPicture]) -> Result[(),
+    String] waits {
+    let mut camera = new_desktop_camera()
+    let mut command = neutral_desktop_command()
+    let mut tick = tick_deadline(host.mono_ns(clock), session.tick_hz)
+    let mut previous_tick_ns = tick.next_ns
+    advance_deadline(mut tick)
+    let mut revisions: List[u32] = list.with_capacity(list.len(session.replica.map.world.chunks))
+    for chunk in session.replica.map.world.chunks {
+        list.push(mut revisions, chunk.rev)
+    }
+    loop {
+        for _ in 0u64 .. 64u64 {
+            match channel.try_receive(inbox) {
+                Ok(Controls(input)) => merge_desktop_command(mut command, input),
+                Ok(Loadout(request)) => client_core.session_send_loadout(mut session, request)?,
+                Error(Empty) => break,
+                Error(Closed) => return Ok(()),
+            }
+        }
+        let now = host.mono_ns(clock)
+        let ack = session.net.input_ring.last_acked_tick
+        if now > tick.next_ns + 500000000u64 || (session.net.input_ring.has_acked &&
+            session.net.client_tick - order.min(session.net.client_tick, ack) >= 128u32) {
+            return Error("Desktop session clock lost its baseline. Join again.")
+        }
+        if let Some(take notice) = snapshot_timeout_notice(
+            client_core.session_snapshot_age_ms(session, now)) {
+            return Error(take notice)
+        }
+        if now >= tick.next_ns {
+            client_core.session_render(mut session, clock)
+            let cmd = desktop_tick_command(mut command, session.hud.vm, previous_tick_ns,
+                tick.next_ns)
+            let _ = client_core.session_send_input(mut session, clock, cmd)?
+            previous_tick_ns = tick.next_ns
+            let interval_ns = client_core.session_next_tick_dt_ns(session)
+            advance_deadline(mut tick)
+            tick.next_ns = tick.next_ns - tick.whole_ns + interval_ns
+        }
+        match channel.try_receive(demand) {
+            Ok(_) => {
+                let picture = session_picture(mut session, camera, mut revisions, now)
+                if let Error(_) = channel.try_send(pictures, take picture) {
+                    return Error("Desktop picture receiver closed")
+                }
+            },
+            Error(Closed) => return Ok(()),
+            Error(Empty) => {},
+        }
+        let before = camera_checkpoint(session)
+        let started = host.mono_ns(clock)
+        let _ = client_core.session_poll(mut session, clock,
+            tick.next_ns - order.min(tick.next_ns, started))?
+        camera_reconcile(mut camera, before, camera_checkpoint(session), host.mono_ns(clock))
+    }
+}
+
+fn run_desktop_session(take job: SessionJob) -> Result[(), String] waits {
+    let SessionJob(network, clock, connect: take connect, requests: take requests,
+        demand: take demand, pictures: take pictures) = take job
+    let mut session = connect_desktop_session(network, clock, take connect)?
+    let result = poll_session_worker(mut session, clock, requests, demand, pictures)
+    client_core.close_session(take session)
+    result
+}
+
+fn start_desktop_session(network: Net, clock: Clock, tasks: Tasks, take connect: SessionConnect) ->
+    DesktopSession {
+    let (take requests, take inbox): (Sender[SessionRequest], Receiver[SessionRequest]) =
+        channel.new(64u64)
+    let (take demand, take draw): (Sender[bool], Receiver[bool]) = channel.new(1u64)
+    let (take outbox, take pictures): (Sender[SessionPicture], Receiver[SessionPicture]) =
+        channel.new(1u64)
+    let _ = channel.try_send(demand, true)
+    let take worker = task.spawn(tasks, bytes 268435456u64, SessionJob(network: network,
+        clock: clock, connect: take connect, requests: take inbox, demand: take draw,
+        pictures: take outbox), run_desktop_session)
+    DesktopSession(requests: take requests, demand: take demand, pictures: take pictures,
+        worker: Some(take worker))
+}
+
+fn close_desktop_session(take game: DesktopSession) waits {
+    let DesktopSession(requests: take requests, demand: take demand, worker: take worker, ..) =
+        take game
+    drop(take requests)
+    drop(take demand)
+    if let Some(take running) = take worker {
+        let _ = task.join(take running)
+    }
+}
+
+fn snapshot_timeout_notice(age: u64) -> Option[String] {
+    if age < SNAPSHOT_TIMEOUT_MS {
+        return None
+    }
+    let mut notice = string.with_capacity(64u64)
+    string.push(mut notice, "SERVER TIMEOUT (")
+    string.push_u64(mut notice, age)
+    string.push(mut notice, " MS). JOIN AGAIN.")
+    Some(take notice)
 }
