@@ -1,213 +1,125 @@
-name: Build Ramshoot playtest artifact
+name: Build the Ramshoot Hirsel candidate and verify Darwin parity
 
 on:
   workflow_dispatch:
-    inputs:
-      server_endpoint:
-        description: Server hostname or IP and UDP port
-        type: string
-        default: ramshoot.hirsel.ai:27015
-      include_server:
-        description: Bundle the dedicated server
-        type: boolean
-        default: true
-      build_macos:
-        description: Also build for Apple Silicon
-        type: boolean
-        default: false
 
 permissions:
   contents: read
 
-defaults:
-  run:
-    shell: bash
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
 
 env:
-  HIRSEL_SOURCE: f5e89a5b969ca09003e39a55f92a2e3d8684b0cd
+  RAMSHOOT_SOURCE: 5f34a9ae59d719fa378df46e8ede88079bffc1dc
+  HIRSEL_SOURCE: 3e091942667a6158ec9ec63c26d13218afe9e10d
 
 jobs:
-  qualify:
-    runs-on: ubuntu-latest
+  darwin-runtimes:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
     steps:
-      - &checkout
-        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
+          repository: hirsel-lang/hirsel
+          ref: ${{ env.HIRSEL_SOURCE }}
           persist-credentials: false
-
-      - name: Install Linux test dependencies
+      - name: Export pinned Darwin archives on Linux
         run: |
-          sudo apt-get update
-          sudo apt-get install -y libvulkan-dev libwayland-dev libxkbcommon-dev libpipewire-0.3-dev mesa-vulkan-drivers
-          sudo sysctl -w net.core.rmem_max=4194304 net.core.wmem_max=4194304
-
-      - name: Install pinned Hirsel
-        run: &install_hirsel |
-          # Hirsel gap: the exact source pin has no published compiler release.
-          case "$RUNNER_OS/$RUNNER_ARCH" in
-            Linux/X64)
-              asset=hirsel-linux-x86_64.tar.gz
-              sha256=703d124096b499be751f9fcd08f97a67b9105d6e18473f81a6c436756dbb2c11
-              ;;
-            macOS/ARM64)
-              asset=hirsel-macos-arm64.tar.gz
-              sha256=ef5d5d4143e71e366c785787566223bc7f2413f94c3959836204ab66302fb07a
-              ;;
-            *) echo "Unsupported Hirsel host: $RUNNER_OS/$RUNNER_ARCH" >&2; exit 1 ;;
-          esac
-          archive="$RUNNER_TEMP/$asset"
-          prefix="$RUNNER_TEMP/hirsel"
-          curl --proto '=https' --tlsv1.2 -fsSL \
-            "https://github.com/hirsel-lang/ramshoot/releases/download/hirsel-toolchain-${HIRSEL_SOURCE:0:8}/$asset" \
-            -o "$archive"
-          printf '%s  %s\n' "$sha256" "$archive" | shasum -a 256 -c -
-          mkdir "$prefix"
-          tar -xzf "$archive" -C "$prefix"
-          rm "$archive"
-          "$prefix/hirsel" --version
-          printf '%s\n' "$prefix" >> "$GITHUB_PATH"
-
-      # The workspace includes native headless Vulkan laws. Both artifact builds
-      # depend on this Linux run of the same commit and toolchain source.
-      - name: Qualify release source
-        run: |
-          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          bash deploy/qualify-release.sh
-
-  build:
-    needs: qualify
-    strategy:
-      fail-fast: false
-      matrix:
-        os: ${{ fromJSON(inputs.build_macos && '["ubuntu-latest", "macos-26"]' || '["ubuntu-latest"]') }}
-    runs-on: ${{ matrix.os }}
-    env:
-      BUNDLE_NAME: ${{ matrix.os == 'ubuntu-latest' && 'ramshoot-linux-x86_64' || 'ramshoot-macos-arm64' }}
-    steps:
-      - *checkout
-
-      - name: Install Linux build dependencies
-        if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y libvulkan-dev libwayland-dev libxkbcommon-dev libpipewire-0.3-dev
-
-      - name: Install pinned Hirsel
-        run: *install_hirsel
-
-      - name: Check out pinned gfx shaders
-        if: runner.os == 'macOS'
-        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+          test "$(git rev-parse HEAD)" = "$HIRSEL_SOURCE"
+          rustup toolchain install --no-self-update
+          cargo fetch --locked
+          HIRSEL_CONFIG_EXPORTER=$(python3 tools/buck2/bootstrap_config_exporter.py)
+          export HIRSEL_CONFIG_EXPORTER
+          python3 tools/buck2/prepare.py --local
+          archives="$RUNNER_TEMP/darwin-runtime-archives"
+          python3 tools/ci/mac_native.py export-driver-inputs "$RUNNER_TEMP/driver-inputs" --release-runtimes "$archives"
+          cd "$archives"
+          printf '%s\n' "$HIRSEL_SOURCE" > SOURCE
+          sha256sum -- SOURCE ./*.a > SHA256SUMS
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          repository: hirsel-lang/gfx
-          ref: 7ee1794242921aee17b813844901efd8a69e237b
-          path: .ci/gfx-shaders
-          persist-credentials: false
-
-      - name: Embed Metal shaders
-        if: runner.os == 'macOS'
-        run: |
-          if ! xcrun -sdk macosx metal --version; then
-            xcodebuild -downloadComponent MetalToolchain
-          fi
-          slang="$RUNNER_TEMP/slang"
-          archive="$RUNNER_TEMP/slang.tar.gz"
-          curl --proto '=https' --tlsv1.2 -fsSL \
-            https://github.com/shader-slang/slang/releases/download/v2026.23/slang-2026.23-macos-aarch64.tar.gz \
-            -o "$archive"
-          printf '%s  %s\n' 74cf600026e89e714540d07e200d59c9496be773b95fc39fe2495e8684216d88 "$archive" |
-            shasum -a 256 -c -
-          mkdir "$slang"
-          tar -xzf "$archive" -C "$slang"
-          python3 client_app/build_assets.py .ci/gfx-shaders --slangc "$slang/bin/slangc"
-          sed -n '/^fn metal_library(/,/^}/p' client_app/assets.hirsel | grep -F 'Some(' >/dev/null
-
-      - name: Build client
-        run: |
-          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          mkdir -p dist
-          hirsel build client_app --release --locked -o dist/ramshoot-client
-
-      - name: Check Linux client linkage
-        if: runner.os == 'Linux'
-        run: |
-          libraries=$(ldd dist/ramshoot-client)
-          printf '%s\n' "$libraries"
-          if grep -qiE 'libSDL3|=> not found' <<< "$libraries"; then
-            echo '::error::The Linux client links SDL3 or has an unresolved library.'
-            exit 1
-          fi
-
-      - name: Build dedicated server
-        if: inputs.include_server
-        run: hirsel build server_app --release --locked -o dist/ramshoot-server
-
-      - name: Package playtest bundle
-        env:
-          SERVER_ENDPOINT: ${{ inputs.server_endpoint }}
-          INCLUDE_SERVER: ${{ inputs.include_server }}
-        run: |
-          endpoint_pattern='^([a-zA-Z0-9][a-zA-Z0-9.-]*|\[[0-9a-fA-F:.]+\]):[0-9]{1,5}$'
-          if [[ ! "$SERVER_ENDPOINT" =~ $endpoint_pattern ]] ||
-            (( 10#${SERVER_ENDPOINT##*:} < 1 || 10#${SERVER_ENDPOINT##*:} > 65535 )); then
-            echo '::error::Use HOST:PORT or [IPv6]:PORT with a port from 1 to 65535.'
-            exit 1
-          fi
-
-          cd dist
-          files=(ramshoot-client play-ramshoot.sh RUN.txt)
-          printf '%s\n' '#!/bin/sh' "endpoint='$SERVER_ENDPOINT'" > play-ramshoot.sh
-          cat >> play-ramshoot.sh <<'SH'
-          set -eu
-          cd "$(dirname "$0")"
-
-          # The client accepts numeric addresses. Resolve hostnames at launch.
-          host=${endpoint%:*}
-          case "$host" in
-            \[*\]) ;;
-            *[!0-9.]*)
-              case "$(uname -s)" in
-                Linux) addresses=$(getent ahosts "$host" | awk '{ print $1 }') ;;
-                Darwin) addresses=$(dscacheutil -q host -a name "$host" | awk '/^ip(v6)?_address:/ { print $2 }') ;;
-              esac
-              address=$(printf '%s\n' "$addresses" | awk '
-                /^[0-9.]+$/ { print; ipv4 = 1; exit }
-                NR == 1 && /:/ { ipv6 = $0 }
-                END { if (!ipv4 && ipv6) print "[" ipv6 "]" }
-              ')
-              if [ -z "$address" ]; then
-                printf 'Could not resolve %s\n' "$host" >&2
-                exit 1
-              fi
-              endpoint="$address:${endpoint##*:}"
-              ;;
-          esac
-          exec ./ramshoot-client --connect "$endpoint" "$@"
-          SH
-          chmod +x play-ramshoot.sh
-
-          cat > RUN.txt <<EOF
-          Run ./play-ramshoot.sh to join $SERVER_ENDPOINT.
-          Run ./ramshoot-client --solo to play locally with bots.
-          Verify the bundle with shasum -a 256 -c SHA256SUMS.txt.
-          EOF
-          if [[ "$RUNNER_OS" == Linux ]]; then
-            printf '\nLinux needs a Wayland session, a Vulkan 1.3 driver, libxkbcommon and PipeWire.\n' >> RUN.txt
-          fi
-          if [[ "$INCLUDE_SERVER" == true ]]; then
-            files+=(ramshoot-server)
-            printf '\nRun ./ramshoot-server to host a match on 127.0.0.1:27015.\n' >> RUN.txt
-            printf 'Join it with ./ramshoot-client --connect 127.0.0.1:27015.\n' >> RUN.txt
-          fi
-
-          shasum -a 256 "${files[@]}" > SHA256SUMS.txt
-          tar -czf "$BUNDLE_NAME.tar.gz" "${files[@]}" SHA256SUMS.txt
-
-      - name: Upload playtest bundle
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        with:
-          name: ${{ env.BUNDLE_NAME }}
-          path: dist/${{ env.BUNDLE_NAME }}.tar.gz
+          name: darwin-runtime-archives
+          path: ${{ runner.temp }}/darwin-runtime-archives
           if-no-files-found: error
+          retention-days: 3
+
+  darwin-toolchain:
+    needs: darwin-runtimes
+    runs-on: macos-26
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+          path: ramshoot
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: hirsel-lang/hirsel
+          path: hirsel-source
+          ref: ${{ env.HIRSEL_SOURCE }}
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: '3.12'
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: darwin-runtime-archives
+          path: ${{ runner.temp }}/darwin-runtime-archives
+      - name: Build and verify the native toolchain
+        working-directory: hirsel-source
+        run: |
+          test "$(git rev-parse HEAD)" = "$HIRSEL_SOURCE"
+          tools/ci/mac_assert.sh
+          archives="$RUNNER_TEMP/darwin-runtime-archives"
+          (cd "$archives" && shasum -a 256 -c SHA256SUMS && grep -Fx "$HIRSEL_SOURCE" SOURCE)
+          rustup toolchain install --no-self-update
+          cargo fetch --locked
+          HIRSEL_CONFIG_EXPORTER=$(python3 tools/buck2/bootstrap_config_exporter.py)
+          export HIRSEL_CONFIG_EXPORTER
+          python3 tools/buck2/bootstrap_config_exporter.py --projections
+          python3 "$GITHUB_WORKSPACE/ramshoot/tools/dated-aim-native-prefix.py" \
+            "$RUNNER_TEMP/prefix" "$RUNNER_TEMP/build-work" "$archives"
+          file "$RUNNER_TEMP/prefix/hirsel" | grep 'Mach-O.*arm64'
+          test -f "$RUNNER_TEMP/prefix/core-packages/store-1.hpkg"
+          test -f "$RUNNER_TEMP/prefix/core-packages/runner-1.hpkg"
+          "$RUNNER_TEMP/prefix/hirsel" env --target aarch64-apple-darwin --json | tee "$RUNNER_TEMP/toolchain-env.json"
+          test -f "$(jq -er .runtime "$RUNNER_TEMP/toolchain-env.json")"
+          mkdir "$RUNNER_TEMP/artifact"
+          printf '%s\n' "$HIRSEL_SOURCE" > "$RUNNER_TEMP/artifact/SOURCE"
+          tar -czf "$RUNNER_TEMP/artifact/hirsel-macos-arm64.tar.gz" -C "$RUNNER_TEMP/prefix" .
+          cd "$RUNNER_TEMP/artifact"
+          shasum -a 256 -- SOURCE hirsel-macos-arm64.tar.gz > SHA256SUMS
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: hirsel-macos-arm64-toolchain
+          path: ${{ runner.temp }}/artifact
           compression-level: 0
-          retention-days: 14
+          if-no-files-found: error
+          retention-days: 3
+      - name: Check the release source and run the live and isolated LLVM digest laws
+        working-directory: ramshoot
+        run: |
+          test "$(git rev-parse HEAD^)" = "$RAMSHOOT_SOURCE"
+          test "$(git diff --name-only "$RAMSHOOT_SOURCE" -- ':!.github' ':!tools')" = ""
+          git apply tools/dated-aim-rev2.patch
+          out="$RUNNER_TEMP/parity"
+          mkdir "$out"
+          def=ramshoot.ai/server@0/server/law_reload_completion_shot_reaches_the_match_resolver
+          isolated=ramshoot.ai/determinism@0/main/law_canonical_scenario_byte_identical_across_runs
+          compiler="$RUNNER_TEMP/prefix/hirsel"
+          "$compiler" test server --locked --release --backend llvm -j 2 --rerun \
+            --exact "$def" --test-outputs "$out/live" 2>&1 | tee "$out/live.log"
+          grep -F "pass executed $def " "$out/live.log"
+          cat "$out/live/$def.stdout"
+          "$compiler" test determinism --locked --release --backend llvm -j 2 --rerun \
+            --exact "$isolated" 2>&1 | tee "$out/isolated.log"
+          grep -F "pass executed $isolated " "$out/isolated.log"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: ${{ !cancelled() }}
+        with:
+          name: dated-aim-rev2-macos-arm64-llvm
+          path: ${{ runner.temp }}/parity
+          if-no-files-found: warn
+          retention-days: 7
