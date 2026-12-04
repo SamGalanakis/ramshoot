@@ -63,6 +63,10 @@ type ViewerOutput: cross {
     id: u64,
     controls_sent: u8,
     carve_seq: Option[u32],
+    // The sent snapshot's sequence, which the lead times until the viewer acknowledges it.
+    snapshot_seq: Option[u32],
+    // The interpolation delay an honest viewer reports now, in ticks.
+    view_delay_ticks: f64,
 }
 
 type DatagramBatch {
@@ -141,7 +145,8 @@ fn new_datagram_batch(span: u64) -> DatagramBatch {
     list.fill(mut packets, span,
         UdpTx(to: Addr(ip: net.LOCALHOST_V4, port: 0u16), at: 0u64, len: 0u64, ecn: 0u8, dscp: 0u8))
     let mut viewers: List[ViewerOutput] = list.with_capacity(span)
-    list.fill(mut viewers, span, ViewerOutput(id: 0u64, controls_sent: 0u8, carve_seq: None))
+    list.fill(mut viewers, span, ViewerOutput(id: 0u64, controls_sent: 0u8, carve_seq: None,
+        snapshot_seq: None, view_delay_ticks: 0.0))
     DatagramBatch(data: take data, packets: take packets, viewers: take viewers, data_len: 0u64,
         packet_count: 0u64, viewer_count: 0u64, max_bytes: 0u64, ch1_overflows: 0u64)
 }
@@ -189,6 +194,23 @@ fn append_datagram(mut batch: DatagramBatch, data: Bytes, addr: Addr, dscp: u8) 
     if len > batch.max_bytes {
         batch.max_bytes = len
     }
+}
+
+// The interpolation offset an honest client reports (`client_core.interp_report_offset`): the
+// smallest delay over its duel set, or the duel delay when the set is empty. The scheduler slews
+// the same delays the client renders, so the server knows it without trusting the wire.
+fn viewer_report_delay_ticks(sched: netcode.priority.PriorityScheduler, viewer: u16) -> f64 {
+    let n = netcode.priority.duel_set_len(sched, viewer)
+    if n == 0u64 {
+        return duel_delay_ticks()
+    }
+    let mut best = netcode.priority.viewer_target_interp_delay_ticks(sched, viewer,
+        netcode.priority.duel_set_entry(sched, viewer, 0u64))
+    for i in 1u64 .. n {
+        best = float.min(best, netcode.priority.viewer_target_interp_delay_ticks(sched, viewer,
+            netcode.priority.duel_set_entry(sched, viewer, i)))
+    }
+    best
 }
 
 fn encode_snapshots(mut encoder: ShardEncoder, frame: SnapshotFrame, mut batch: DatagramBatch) {
@@ -252,6 +274,7 @@ fn encode_snapshots(mut encoder: ShardEncoder, frame: SnapshotFrame, mut batch: 
             }
         }
         let mut carve_seq: Option[u32] = None
+        let mut snapshot_seq: Option[u32] = None
         list.clear(mut encoder.aim_trailer)
         append_snapshot_aim(mut encoder.aim_trailer, viewer.aim, viewer.receipt)
         if let Ok((seq, len, _)) = netcode.transport.server_build_snapshot_plain_with_trailer(
@@ -269,6 +292,7 @@ fn encode_snapshots(mut encoder: ShardEncoder, frame: SnapshotFrame, mut batch: 
                     if wlen <= SERVER_MAX_DATAGRAM_BYTES {
                         append_datagram(mut batch, encoder.net.scratch.sealed, viewer.addr,
                             DSCP_SNAPSHOT)
+                        snapshot_seq = Some(seq)
                         if has_carve {
                             carve_seq = Some(seq)
                         }
@@ -278,7 +302,8 @@ fn encode_snapshots(mut encoder: ShardEncoder, frame: SnapshotFrame, mut batch: 
         }
         let sent = viewer.control_count - encoder.net.peers[local].ch0_count
         batch.viewers[batch.viewer_count] = ViewerOutput(id: id, controls_sent: sent,
-            carve_seq: carve_seq)
+            carve_seq: carve_seq, snapshot_seq: snapshot_seq,
+            view_delay_ticks: viewer_report_delay_ticks(encoder.net.scheduler, cid))
         batch.viewer_count += 1u64
     }
 }
