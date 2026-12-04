@@ -945,8 +945,7 @@ fn law_desktop_pointer_drain_splits_aim_at_press_and_clears_on_discontinuity() -
     let Some(press) = input.game.fires.presses[0u64] else {
         return Error("the native stream lost a complete click")
     }
-    require(press.time_ns == 11u64 && press.epoch == 1u64 && press.yaw_q16 == 1u16 &&
-        press.pitch_q16 == 3i16,
+    require(press.host_time_ns == Some(11u64) && press.yaw_q16 == 1u16 && press.pitch_q16 == 3i16,
         "fire must take only the motion before the edge, including when timestamps tie")?
     let cmd = consume_input_command(mut input.game, false)
     require(cmd.yaw_q16 == 3u16 && cmd.pitch_q16 == 6i16 && cmd.buttons == netcode.types.BTN_FIRE &&
@@ -988,8 +987,33 @@ fn law_desktop_pointer_drain_splits_aim_at_press_and_clears_on_discontinuity() -
     let Some(b) = second else {
         return Error("second complete press was lost")
     }
-    require(a.raw_yaw_q16 == 3u16 && b.raw_yaw_q16 > a.raw_yaw_q16 && b.tick_fraction == 0u8,
+    require(a.raw_yaw_q16 == 3u16 && a.tick_fraction == 51u8 && b.raw_yaw_q16 > a.raw_yaw_q16 &&
+        b.tick_fraction == 0u8,
         "two complete presses must retain independent angles and respect the half-open boundary")?
+    for motion_ns in [25u64, 1796362413249712000u64] {
+        let mut wayland = new_desktop_input()
+        let mut motion = law_pointer_motion(1u64, motion_ns, 4096i64, -4096i64)
+        motion.flags |= gfx.POINTER_CLOCK_WAYLAND_RELATIVE
+        let mut button = law_pointer_button(272u32, 1u32, 1u64, 25u64)
+        button.flags |= gfx.POINTER_CLOCK_WAYLAND_BUTTON
+        list.clear(mut wayland.pointer_samples)
+        append_law_pointer(mut wayland.pointer_samples, motion)
+        append_law_pointer(mut wayland.pointer_samples, button)
+        append_law_pointer(mut wayland.pointer_samples, motion)
+        desktop_pointer_cut(mut wayland, gfx.PointerPoll(count: 3u64, dropped_total: 0u64,
+            epoch: 1u64, flags: GAME_POINTER_FLAGS), backend, true, 1i64)
+        let mut command = DesktopCommand(levels: input_levels(wayland.game),
+            taps: wayland.game.taps, fires: wayland.game.fires, capture: wayland.capture_sequence,
+            active: true)
+        let (_, fire_sample) = desktop_tick_command(mut command, hud.vm, 20u64, 30u64, 31u64)
+        let Some(wayland_press) = fire_sample else {
+            return Error("Wayland fire edge was lost")
+        }
+        require(wayland_press.tick_fraction == 0u8 && wayland_press.raw_yaw_q16 == 1u16 &&
+            wayland_press.raw_pitch_q16 == 3i16 && command.levels.yaw_q16 == 3u16 &&
+            command.levels.pitch_q16 == 6i16,
+            "Wayland clock origins must preserve edge order and use the command boundary")?
+    }
     changed.epoch = 3u64
     changed.count = 0u64
     changed.flags = 0u32
@@ -1243,10 +1267,13 @@ fn desktop_pacing_case(network: Net, clk: Clock, rnd: Random, tasks: Tasks, out:
     while audit.tick < warm {
         audit = next_audit(ticks, clk, settle)?
     }
-    let before = next_pacing_picture(session, clk, settle)?
     let baseline = audit
-    require(before.clock_est.valid && before.ack_tick >= baseline.ack,
-        "an authenticated picture must carry the server's admission-era input acknowledgement")?
+    // The audit is sent after the UDP write, before the client necessarily opens it.
+    let mut before = next_pacing_picture(session, clk, settle)?
+    while !before.clock_est.valid || before.ack_tick < baseline.ack {
+        let _ = next_audit(ticks, clk, settle)?
+        before = next_pacing_picture(session, clk, settle)?
+    }
     desktop_pointer_sample(mut input, backend,
         law_pointer_button(273u32, 1u32, 1u64, baseline.at_ns), true, 1u64)
     desktop_key(mut input, backend, 17u32, true, true)
