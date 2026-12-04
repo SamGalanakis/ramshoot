@@ -26,6 +26,7 @@ pub type CollapseSpawn: cross {
 }
 
 pub type ExplosionOutcome: cross {
+    deferred: bool,
     carved: bool,
     voxels_removed: u32,
     dirty_chunks_added: u8,
@@ -37,6 +38,11 @@ pub type ExplosionOutcome: cross {
 // `step_destruction`, `pop_dirty_chunk`, `remesh_dirty_chunk`) run under `bound bytes 0`.
 pub type DestructionState: send {
     solver: voxel.CollapseSolver,
+    collapse_suspended: bool,
+    next_collapse_seq: u16,
+    collapse_pass_seq: u16,
+    last_collapse_cluster: Option[u16],
+    collapse_rubble_spawned: u32,
     dirty_chunks: Inline[voxel.ChunkCoord, 128],
     dirty_count: u8,
     collapse_spawns: List[CollapseSpawn],
@@ -74,6 +80,11 @@ pub fn new_destruction_state(w: voxel.World, mats: voxel.MaterialTable) -> Destr
         64u64)
     DestructionState(
         solver: solver,
+        collapse_suspended: false,
+        next_collapse_seq: 0u16,
+        collapse_pass_seq: 0u16,
+        last_collapse_cluster: None,
+        collapse_rubble_spawned: 0u32,
         dirty_chunks: [zero_chunk_coord(); 128],
         dirty_count: 0u8,
         collapse_spawns: list.with_capacity(MAX_COLLAPSE_SPAWNS),
@@ -210,6 +221,7 @@ pub fn apply_weapon_explosion(
         seq,
     ) else {
         return ExplosionOutcome(
+            deferred: false,
             carved: false,
             voxels_removed: 0u32,
             dirty_chunks_added: 0u8,
@@ -224,12 +236,19 @@ pub fn apply_weapon_explosion(
 // Applies an explicit 12-byte `VoxelCarveCmd` sphere detonation (any explosive source: infantry
 // weapons above, or vehicle cannons such as lane 14002c's Tank HE shell): carves voxels, refreshes
 // A3 air_vis, marks touched chunks dirty, and notifies the A2 support-forest collapse solver.
+// A deferred outcome leaves terrain and the solver untouched. The caller retains the command
+// in admission order and submits it once the active pass converges.
 pub fn apply_carve_explosion(
     mut w: voxel.World,
     mut d: DestructionState,
     mats: voxel.MaterialTable,
     cmd: voxel.VoxelCarveCmd,
 ) -> ExplosionOutcome {
+    // Hirsel gap: Voxel reports suspension but does not expose whether finalization has started.
+    if d.collapse_suspended {
+        return ExplosionOutcome(deferred: true, carved: false, voxels_removed: 0u32,
+            dirty_chunks_added: 0u8, cmd: cmd)
+    }
     let vx_i32: i32 = int.widen(cmd.x)
     let vy_i32: i32 = int.widen(cmd.y)
     let vz_i32: i32 = int.widen(cmd.z)
@@ -248,6 +267,7 @@ pub fn apply_carve_explosion(
     d.total_explosions += 1u64
     d.total_carved_voxels += int.widen(removed)
     ExplosionOutcome(
+        deferred: false,
         carved: removed > 0u32,
         voxels_removed: removed,
         dirty_chunks_added: dirty_added,
@@ -266,6 +286,11 @@ pub fn step_destruction(
     list.clear(mut d.out_carves)
     list.clear(mut d.out_debris)
     list.clear(mut d.collapse_spawns)
+    if !d.collapse_suspended {
+        d.collapse_pass_seq = d.next_collapse_seq
+        d.last_collapse_cluster = None
+        d.collapse_rubble_spawned = 0u32
+    }
     let res = voxel.collapse_step(
         mut d.solver,
         mut w,
@@ -274,6 +299,9 @@ pub fn step_destruction(
         mut d.out_carves,
         mut d.out_debris,
     )
+    d.collapse_suspended = !res.converged
+    d.next_collapse_seq = int.wrapping_add(d.next_collapse_seq,
+        int.truncate(res.detached_components))
     let n_carves = list.len(d.out_carves)
     let mut previous_chunk: Option[voxel.ChunkCoord] = None
     for i in 0u64 .. n_carves {
@@ -285,7 +313,7 @@ pub fn step_destruction(
                 y: int.widen(ccmd.y),
                 z: int.widen(ccmd.z),
             )
-            // collapse_step finishes all clears before returning commands sorted by chunk.
+            // collapse_step finishes this call's clears before returning commands sorted by chunk.
             // Every brick in this run sees the same final occupancy.
             if previous_chunk == Some(cc) {
                 continue
@@ -297,29 +325,58 @@ pub fn step_destruction(
             }
         }
     }
-    let n_debris = list.len(d.out_debris)
-    let mut previous: Option[u32] = None
-    for i in 0u64 .. n_debris {
-        let dcmd = d.out_debris[i]
-        if previous == Some(dcmd.cluster_id) {
-            continue
-        }
-        previous = Some(dcmd.cluster_id)
-        // Anchor the representative cubes at an actual cleared cell.
-        let corner = voxel_to_meters(int.widen(dcmd.x), int.widen(dcmd.y), int.widen(dcmd.z))
-        let px = math3d.vec3.add(corner, math3d.vec3.splat(0.5f32 * VOXEL_SIZE_M))
-        let spawn = CollapseSpawn(
-            cluster_id: dcmd.cluster_id,
-            pos_m: px,
-            vel_mps: math3d.vec3.new(0.0f32, -1.5f32, 0.0f32),
-            approx_bricks: dcmd.vel_packed & 0x3Fu16,
-            material_id: dcmd.material_id,
-        )
-        assert(list.push_within(mut d.collapse_spawns, spawn))
-    }
+    drain_collapse_spawns(mut d)
+    assert(list.len(d.collapse_spawns) == (int.widen(res.debris_clusters) : u64))
     d.total_collapsed_voxels += int.widen(res.cleared_voxels)
     d.total_collapse_clusters += int.widen(res.debris_clusters)
     res
+}
+
+fn drain_collapse_spawns(mut d: DestructionState) noalloc {
+    let mut at = 0u64
+    let mut previous_seq: Option[u16] = None
+    for i in 0u64 .. list.len(d.out_carves) {
+        let cmd = d.out_carves[i]
+        if previous_seq != Some(cmd.seq) {
+            previous_seq = Some(cmd.seq)
+            // Hirsel gap: adjacent Voxel clusters may have the same hashed ID.
+            // Every detached component consumes one carve sequence, including empty
+            // components that emit no commands. Each group of eight is one cluster.
+            let cluster = int.wrapping_sub(cmd.seq, d.collapse_pass_seq) / (int.narrow(
+                COLLAPSE_CLUSTER_BRICKS) : u16)
+            if d.last_collapse_cluster != Some(cluster) {
+                d.last_collapse_cluster = Some(cluster)
+                let first = d.out_debris[at]
+                let corner = voxel_to_meters(int.widen(first.x), int.widen(first.y),
+                    int.widen(first.z))
+                let spawn = CollapseSpawn(
+                    cluster_id: first.cluster_id,
+                    pos_m: math3d.vec3.add(corner, math3d.vec3.splat(0.5f32 * VOXEL_SIZE_M)),
+                    vel_mps: math3d.vec3.new(0.0f32, -1.5f32, 0.0f32),
+                    approx_bricks: first.vel_packed & 0x3Fu16,
+                    material_id: first.material_id,
+                )
+                assert(list.push_within(mut d.collapse_spawns, spawn))
+            }
+        }
+        if cmd.op == voxel.CMD_BRICK_MASK_CLEAR {
+            at += int.widen(int.count_ones(cmd.param))
+        } else {
+            // A whole clear is the last component in this brick with debris.
+            // Its commands run until the next brick or the end of the drain.
+            let first = d.out_debris[at]
+            at += 1u64
+            while at < list.len(d.out_debris) {
+                let next = d.out_debris[at]
+                if (next.x >> 2i16) != (first.x >> 2i16) || (next.y >> 2i16) != (first.y >> 2i16) ||
+                    (next.z >> 2i16) != (first.z >> 2i16) {
+                    break
+                }
+                at += 1u64
+            }
+        }
+    }
+    assert(at == list.len(d.out_debris))
 }
 
 // Zero-adapter helper invoking `hirsel.ai/voxel`'s binary greedy mesher directly on a dirty chunk

@@ -222,7 +222,11 @@ fn damage(mut d: Demo, i: u64, amount: f32) {
     }
 }
 
-fn carve(mut d: Demo, vx: i32, vy: i32, vz: i32, radius: u32, explosive: bool) {
+pub fn peer_blast(mut d: Demo, vx: i32, vy: i32, vz: i32, radius: u32, w: u32) -> bool {
+    // The worker retains this edit at the front of its queue until we can take it.
+    if d.collapsing {
+        return false
+    }
     let p = math3d.vec3.add(conquest_map.voxel_to_meters(vx, vy, vz),
         math3d.vec3.new(0.25, 0.25, 0.25))
     let mat = voxel.world_material(d.map.world, vx, vy, vz)
@@ -230,10 +234,11 @@ fn carve(mut d: Demo, vx: i32, vy: i32, vz: i32, radius: u32, explosive: bool) {
         x: int.truncate(vx), y: int.truncate(vy), z: int.truncate(vz), seq: 0)
     let out = conquest_map.apply_carve_explosion(mut d.map.world, mut d.destruction, d.map.mats,
         cmd)
+    assert(!out.deferred)
     d.collapsing = true
     d.impact_pos = p
-    if !explosive {
-        return
+    if w != 1u32 {
+        return true
     }
     let dir = math3d.vec3.unit_y()
     d.blasts += 1u32
@@ -251,10 +256,7 @@ fn carve(mut d: Demo, vx: i32, vy: i32, vz: i32, radius: u32, explosive: bool) {
             mat
         })
     }
-}
-
-pub fn peer_blast(mut d: Demo, vx: i32, vy: i32, vz: i32, radius: u32, w: u32) {
-    carve(mut d, vx, vy, vz, radius, w == 1u32)
+    true
 }
 
 pub fn peer_fire(mut d: Demo, x: f32, y: f32, z: f32, dx: f32, dy: f32, dz: f32, w: u32) {
@@ -285,7 +287,6 @@ fn detonate(mut d: Demo, p: math3d.Vec3) {
         conquest_map.MAP_SIZE_X), vy: impact_cell(p.y, conquest_map.MAP_SIZE_Y),
         vz: impact_cell(p.z, conquest_map.MAP_SIZE_Z), radius: int.widen(spec.carve.radius_voxels))
     d.contacts[1] = impact
-    carve(mut d, impact.vx, impact.vy, impact.vz, impact.radius, true)
 }
 
 fn trace(mut d: Demo, p: math3d.Vec3, dir: math3d.Vec3, range: f32, explosive: bool) -> bool {
@@ -382,7 +383,6 @@ fn trace(mut d: Demo, p: math3d.Vec3, dir: math3d.Vec3, range: f32, explosive: b
         d.chip_count += 1u32
         if d.chip_count >= 4u32 {
             d.contacts[0] = Contact(target: 0, vx: hit.vx, vy: hit.vy, vz: hit.vz, radius: 1)
-            carve(mut d, hit.vx, hit.vy, hit.vz, 1u32, false)
             d.chip_count = 0
         }
     }
@@ -397,9 +397,8 @@ pub fn blast_ray(mut d: Demo, ox: f32, oy: f32, oz: f32, dx: f32, dy: f32, dz: f
     d.flight_ticks = 0
 }
 
-pub fn advance(mut d: Demo, dt: f32, keys: u32, yaw: f32, pitch: f32, mode: u32) -> bool {
+pub fn advance(mut d: Demo, dt: f32, keys: u32, yaw: f32, pitch: f32, mode: u32) {
     d.contacts = [empty_contact(); 2]
-    let previous_blasts = d.blasts
     d.time += dt
     for i in 0u64 .. bot_count(d) {
         if float.le(d.down_until[i], d.time) {
@@ -505,7 +504,6 @@ pub fn advance(mut d: Demo, dt: f32, keys: u32, yaw: f32, pitch: f32, mode: u32)
             d.rocket_pos = math3d.vec3.add(d.rocket_pos, math3d.vec3.scale(dir, range))
         }
     }
-    d.blasts != previous_blasts
 }
 
 pub fn collapse(mut d: Demo) {

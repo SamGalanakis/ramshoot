@@ -48,6 +48,7 @@ pub type HotTickReport: key + send + cross {
     snapshots_built: u32,
     max_datagram_bytes: u64,
     carves_emitted: u32,
+    carve_admission_refusals: u64,
     ch0_events_emitted: u32,
     explosions_triggered: u32,
     bound_zero_ok: bool,
@@ -69,6 +70,7 @@ pub type ServerStats: key + send + cross {
     snapshots_sent: u64,
     max_datagram_sent: u64,
     carves_recorded: u64,
+    carve_admission_refusals: u64,
     ch1_queue_overflows: u64,
     ch0_events_broadcast: u64,
     voip_packets_received: u64,
@@ -90,6 +92,7 @@ pub fn empty_server_stats() -> ServerStats noalloc {
         snapshots_sent: 0u64,
         max_datagram_sent: 0u64,
         carves_recorded: 0u64,
+        carve_admission_refusals: 0u64,
         ch1_queue_overflows: 0u64,
         ch0_events_broadcast: 0u64,
         voip_packets_received: 0u64,
@@ -107,6 +110,16 @@ type CarveCursor {
     block_id: u16,
     last_seq: u32,
     sent_bits: u32,
+}
+
+type ImpactRubble =
+    NoImpactRubble
+    | TankImpact(math3d.Vec3)
+    | RpgImpact(math3d.Vec3, math3d.Vec3, u8)
+
+type DeferredExplosion {
+    cmd: voxel.VoxelCarveCmd,
+    impact: ImpactRubble,
 }
 
 fn new_carve_cursor() -> CarveCursor noalloc {
@@ -186,6 +199,7 @@ pub type MatchServer {
     use_fow: bool,
     fow_world_dirty: bool,
     carve_journal: List[voxel.VoxelCarveCmd],
+    deferred_explosions: List[DeferredExplosion],
     carve_cursors: Inline[CarveCursor, 254],
     conquest_sync_cursor: u8,
     score_sync_cursor: u64,
@@ -446,6 +460,7 @@ pub fn new_match_server(
         use_fow: cfg.enable_fow,
         fow_world_dirty: false,
         carve_journal: list.with_capacity(carve_capacity),
+        deferred_explosions: list.with_capacity(16u64 * SERVER_MAX_PLAYERS),
         carve_cursors: [new_carve_cursor(); 254],
         conquest_sync_cursor: 0u8,
         score_sync_cursor: 0u64,
@@ -1540,6 +1555,52 @@ fn spawn_rpg_impact_rubble(mut srv: MatchServer, hit_point: math3d.Vec3, directi
     srv.stats.rubble_cubes_spawned += 8u64
 }
 
+fn record_explosion(mut srv: MatchServer, outcome: conquest_map.ExplosionOutcome,
+    impact: ImpactRubble) {
+    if outcome.deferred {
+        if !list.push_within(mut srv.deferred_explosions,
+            DeferredExplosion(cmd: outcome.cmd, impact: impact)) {
+            srv.stats.carve_admission_refusals += 1u64
+        }
+        return
+    }
+    if !outcome.carved {
+        return
+    }
+    record_carve(mut srv, outcome.cmd)
+    match impact {
+        RpgImpact(point, direction, material) => spawn_rpg_impact_rubble(mut srv, point, direction,
+            material),
+        TankImpact(point) => {
+            let material = vehicles.sample_rubble_material(srv.map.world, point)
+            for i in 0u32 .. 3u32 {
+                let at: f32 = float.from_int(i)
+                let position = math3d.vec3.new(point.x + (at - 1.0f32) * 0.45f32, point.y + 0.6f32 +
+                    at * 0.25f32, point.z)
+                let velocity = math3d.vec3.new((at - 1.0f32) * 1.4f32, 1.8f32, -1.2f32)
+                let _ = vehicles.spawn_rubble_cube(mut srv.battlefield.rubble,
+                    mut srv.battlefield.world, position, velocity, material)
+                srv.stats.rubble_cubes_spawned += 1u64
+            }
+        },
+        NoImpactRubble => {},
+    }
+}
+
+fn replay_deferred_explosions(mut srv: MatchServer) {
+    if srv.destruction.collapse_suspended {
+        return
+    }
+    for i in 0u64 .. list.len(srv.deferred_explosions) {
+        let pending = srv.deferred_explosions[i]
+        let outcome = conquest_map.apply_carve_explosion(mut srv.map.world, mut srv.destruction,
+            srv.map.mats, pending.cmd)
+        assert(!outcome.deferred)
+        record_explosion(mut srv, outcome, pending.impact)
+    }
+    list.clear(mut srv.deferred_explosions)
+}
+
 fn shot_hit_head(cb: vehicles.CombatBridge, shot: vehicles.ShotOutcome, victim: u16) ->
     bool noalloc {
     let index: u64 = int.widen(shot.hit_tick & physics.ballistics.POSE_RING_MASK)
@@ -2018,6 +2079,8 @@ fn finish_gameplay(mut srv: MatchServer, sim_now_ns: u64) -> HotTickReport {
     //    and `SWISS WORKS` voxels.
     let mut explosions_triggered: u32 = 0u32
     let carve_start = list.len(srv.carve_journal)
+    let carve_refusal_start = srv.stats.carve_admission_refusals
+    replay_deferred_explosions(mut srv)
     for pid in 0u64 .. SERVER_MAX_PLAYERS {
         if !player_present(srv, pid) || srv.rules.combatants.life_state[pid] !=
             game_rules.LIFE_ALIVE {
@@ -2049,22 +2112,7 @@ fn finish_gameplay(mut srv: MatchServer, sim_now_ns: u64) -> HotTickReport {
                     srv.stats.tank_shells_fired += 1u64
                     explosions_triggered += 1u32
                     srv.peer_fired_this_tick[pid] = true
-                    if res.explosion.carved {
-                        record_carve(mut srv, res.explosion.cmd)
-                        // Spawn 3 live Box3D rubble cubes right at the breach point!
-                        let rmat = vehicles.sample_rubble_material(srv.map.world, res.impact_m)
-                        let spawn_base = math3d.vec3.new(res.impact_m.x, res.impact_m.y + 0.6f32,
-                            res.impact_m.z)
-                        for rc in 0u32 .. 3u32 {
-                            let rcf: f32 = float.from_int(rc)
-                            let rpos = math3d.vec3.new(spawn_base.x + (rcf - 1.0f32) * 0.45f32,
-                                spawn_base.y + rcf * 0.25f32, spawn_base.z)
-                            let rvel = math3d.vec3.new((rcf - 1.0f32) * 1.4f32, 1.8f32, -1.2f32)
-                            let _ = vehicles.spawn_rubble_cube(mut srv.battlefield.rubble,
-                                mut srv.battlefield.world, rpos, rvel, rmat)
-                            srv.stats.rubble_cubes_spawned += 1u64
-                        }
-                    }
+                    record_explosion(mut srv, res.explosion, TankImpact(res.impact_m))
                     if res.hit_entity != vehicles.NO_ENTITY {
                         let is_veh = res.hit_entity >= vehicles.VEHICLE_ENTITY_BASE
                         let tid: u16 = if is_veh {
@@ -2114,12 +2162,11 @@ fn finish_gameplay(mut srv: MatchServer, sim_now_ns: u64) -> HotTickReport {
                     hit_pos,
                 )
                 explosions_triggered += 1u32
-                if outcome.carved {
-                    record_carve(mut srv, outcome.cmd)
-                    if wpn_id == game_rules.WPN_RPG7 {
-                        spawn_rpg_impact_rubble(mut srv, hit.point, ray.dir, hit.material_id)
-                    }
-                }
+                record_explosion(mut srv, outcome, if wpn_id == game_rules.WPN_RPG7 {
+                    RpgImpact(hit.point, ray.dir, hit.material_id)
+                } else {
+                    NoImpactRubble
+                })
                 apply_explosion_splash(mut srv, pid, wpn_id, hit_pos, spec.carve.splash_radius_m)
                 broadcast_explosion(mut srv, pid16, wpn_id, hit_pos)
             }
@@ -2620,6 +2667,7 @@ fn finish_gameplay(mut srv: MatchServer, sim_now_ns: u64) -> HotTickReport {
         snapshots_built: 0u32,
         max_datagram_bytes: 0u64,
         carves_emitted: carves_emitted,
+        carve_admission_refusals: srv.stats.carve_admission_refusals - carve_refusal_start,
         ch0_events_emitted: ch0_emitted,
         explosions_triggered: explosions_triggered,
         bound_zero_ok: true,
@@ -2702,9 +2750,9 @@ fn flush_batch(mut sock: UdpSocket, batch: DatagramBatch) -> u64 waits {
 fn empty_hot_tick_report(srv: MatchServer) -> HotTickReport noalloc {
     HotTickReport(server_tick: srv.server_tick, active_players: srv.active_players,
         snapshots_built: 0u32, max_datagram_bytes: 0u64, carves_emitted: 0u32,
-        ch0_events_emitted: 0u32, explosions_triggered: 0u32, bound_zero_ok: false,
-        movement_ns: 0u64, movement_worker_ns: 0u64, gameplay_ns: 0u64, snapshots_ns: 0u64,
-        snapshot_worker_ns: 0u64, udp_ns: 0u64)
+        carve_admission_refusals: 0u64, ch0_events_emitted: 0u32, explosions_triggered: 0u32,
+        bound_zero_ok: false, movement_ns: 0u64, movement_worker_ns: 0u64, gameplay_ns: 0u64,
+        snapshots_ns: 0u64, snapshot_worker_ns: 0u64, udp_ns: 0u64)
 }
 
 fn inner_hot_tick(mut srv: MatchServer, clk: Clock, sim_now_ns: u64, start_ns: u64) ->

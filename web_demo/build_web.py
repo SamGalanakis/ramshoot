@@ -47,6 +47,10 @@ def build():
                 subprocess.run([optimizer, *features, "--flatten", "--rereloop", "--local-cse",
                                 "--simplify-locals", *passes[1:], *passes[1:],
                                 str(output), "-o", str(output)], check=True)
+                # Finalization adds new loops. Repeat the size pass while it shrinks the module.
+                subprocess.run([optimizer, *features, "--converge", "--flatten", "--rereloop",
+                                "--local-cse", "--simplify-locals", *passes[1:],
+                                str(output), "-o", str(output)], check=True)
             subprocess.run(["node", "-e", """
                 const module = new WebAssembly.Module(require('node:fs').readFileSync(process.argv[1]));
                 if (WebAssembly.Module.imports(module).length) throw Error('unexpected host imports');

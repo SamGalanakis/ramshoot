@@ -150,6 +150,7 @@ function observe() {
         arenaProof.packets.some((p) => p.t === 'blast' && p.w === 1) &&
         arenaProof.draws.some((d) => d.id === 1 && d.walk === 'false'),
     );
+    await a.waitForFunction(() => +document.querySelector('#carved').value > 0);
     const crater = await carved(a);
     assert.equal(await carved(b), crater);
     assert.ok(crater >= 40);
@@ -212,11 +213,42 @@ function observe() {
       () => performance.now() - arenaProof.packets.find((p) => p.t === 'hit').at,
     );
     assert.ok(respawnMs >= 2950 && respawnMs < 3500, String(respawnMs));
+    // Both seats submit overlapping edits. The hub's order includes the sender's own edit.
+    await Promise.all(
+      [a, b].map((p, i) =>
+        p.evaluate((offset) => {
+          const { vx, vy, vz } = arenaProof.packets.find((p) => p.t === 'blast');
+          arenaProof.socket.send(
+            JSON.stringify({ t: 'blast', vx: vx + offset, vy, vz, r: 5, w: 1 }),
+          );
+        }, i === 0 ? -3 : 3),
+      ),
+    );
+    for (const p of [a, b]) {
+      await p.waitForFunction(
+        () =>
+          +document.querySelector('#stage').dataset.impacts === 3 &&
+          arenaProof.packets.filter((event) => event.t === 'blast').length === 3,
+      );
+    }
+    const confirmed = (p) =>
+      p.evaluate(() =>
+        arenaProof.packets
+          .filter((event) => event.t === 'blast')
+          .map(({ seq, id, vx, vy, vz, r, w }) => ({ seq, id, vx, vy, vz, r, w })),
+      );
+    const accepted = await confirmed(a);
+    assert.deepEqual(accepted.map((event) => event.seq), [1, 2, 3]);
+    assert.deepEqual(accepted.map((event) => event.id).slice(1).sort(), [1, 2]);
+    assert.deepEqual(await confirmed(b), accepted);
+    const replayCarved = await carved(a);
+    assert.ok(replayCarved > crater);
+    assert.equal(await carved(b), replayCarved);
     // Reconnect while the other seat retains the room. A fresh worker must
     // reproduce the rubble and all 128 chunk meshes from the welcome history.
     await b.evaluate(() => arenaProof.socket.close());
     await b.waitForFunction(() => arenaProof.packets.filter((p) => p.t === 'welcome').length === 2);
-    await b.waitForFunction((n) => +document.querySelector('#carved').value === n, crater);
+    await b.waitForFunction((n) => +document.querySelector('#carved').value === n, replayCarved);
     const expected = await meshes(a);
     await b.waitForFunction(
       (chunks) => chunks.every((hash, i) => hash === arenaProof.meshes.get(i)),
@@ -227,6 +259,10 @@ function observe() {
       pans: arenaProof.pans,
       replay: arenaProof.packets.filter((p) => p.t === 'welcome').at(-1).blasts,
     }));
+    assert.deepEqual(
+      ports.replay,
+      accepted.map(({ vx, vy, vz, r, w }) => ({ vx, vy, vz, r, w })),
+    );
     assert.ok(ports.pans >= 2);
     const rates = await a.evaluate(() =>
       arenaProof.stateTimes.map((times) => {

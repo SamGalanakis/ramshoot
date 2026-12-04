@@ -130,6 +130,10 @@ function joinArena(onEvent, getState) {
     send(packet) {
       if (!seat) return;
       if (packet.t === 'blast') {
+        if (blastQueue.length >= 256) {
+          onEvent({ t: 'blast_refused', reason: 'busy' });
+          return;
+        }
         blastQueue.push(packet);
         drainBlasts();
       } else send(packet);

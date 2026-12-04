@@ -368,7 +368,8 @@ async function exhibit() {
     dead = false,
     arenaHits = 0,
     spawn = null;
-  let peerBlasts = [],
+  let nextBlast = 1,
+    peerBlasts = [],
     peerFires = [];
   function setDead(value) {
     dead = value;
@@ -383,6 +384,7 @@ async function exhibit() {
   function received(event) {
     if (event.t === 'welcome' || event.t === 'reset') {
       peerBlasts = (event.blasts || []).slice();
+      nextBlast = peerBlasts.length + 1;
       peerFires = [];
       arenaHits = 0;
       setDead(false);
@@ -411,8 +413,18 @@ async function exhibit() {
         audio.play(4);
       }
       if (event.target === arena.seat.id) setDead(true);
-    } else if (event.t === 'blast') peerBlasts.push(event);
-    else if (event.t === 'fire' && !document.hidden) {
+    } else if (event.t === 'blast') {
+      if (event.seq < nextBlast) return;
+      if (event.seq !== nextBlast) {
+        failure(Error('Arena terrain history skipped an edit'));
+        return;
+      }
+      nextBlast++;
+      peerBlasts.push(event);
+    } else if (event.t === 'blast_refused') {
+      el('hint').textContent =
+        event.reason === 'history_full' ? 'Arena terrain edit limit reached' : 'Terrain edit busy';
+    } else if (event.t === 'fire' && !document.hidden) {
       if (peerFires.length < 48) peerFires.push(event);
       if (cam) {
         const rel = sub([event.ox, event.oy, event.oz], cam.eye);
@@ -573,7 +585,10 @@ async function exhibit() {
       failure(Error(event.message));
     };
     worker.onmessage = ({ data }) => {
-      for (const event of data.events) arena.send(event);
+      for (const event of data.events) {
+        if (event.t === 'blast_refused') received(event);
+        else arena.send(event);
+      }
       snapshots.push(data);
       if (!data.more) singleStep = performance.now() - solveStarted > 1000 / 60;
     };
@@ -689,6 +704,7 @@ async function exhibit() {
           peers: arena.sample(performance.now()),
           fires: peerFires.splice(0),
           blast: peerBlasts.shift(),
+          online: !!arena.seat,
           weapon,
           rays: rays.splice(0),
         });

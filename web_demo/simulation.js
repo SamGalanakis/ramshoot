@@ -7,6 +7,7 @@ let lastPose = -1,
   flying = false,
   batchSize = 0;
 const events = [];
+const blasts = [];
 const pendingMeshes = new Set(),
   rays = [];
 function mesh(id) {
@@ -91,10 +92,7 @@ async function simulate(data) {
     wasm.call('population', new Uint8Array(words.buffer));
   }
   hadPeers = peers.length > 0;
-  if (data.blast) {
-    const { vx, vy, vz, r, w } = data.blast;
-    wasm.call('peer_blast', [vx, vy, vz, r, w], [0, 1, 2, 3, 4]);
-  }
+  if (data.blast) blasts.push(data.blast);
   for (const f of data.fires) {
     wasm.call('peer_fire', [f.ox, f.oy, f.oz, f.dx, f.dy, f.dz, f.w], [6]);
     effectUntil = lastPose + 2;
@@ -111,24 +109,29 @@ async function simulate(data) {
       const [ox, oy, oz, dx, dy, dz] = ray;
       events.push({ t: 'fire', ox, oy, oz, dx, dy, dz, w: 1 });
     }
-    const detonated = wasm.call(
+    wasm.call(
       'advance',
       [dt, data.input | (i === 0 ? data.once : 0), data.yaw, data.pitch, data.walk],
       [1, 4],
     );
-    if (detonated[0] && !data.walk) {
-      // Show the actual impact and its local meshes before solving detached
-      // structures and rigid-body contacts. Both stages own the same world.
-      collectDirty();
-      states.push(wasm.call('player'));
-      publish(
-        states.splice(0),
-        takeMeshes(pendingMeshes.size),
-        wasm.call('scene', [0], [0]),
-        wasm.call('effects'),
-        data.weapon,
-        true,
-      );
+    if (blasts.length) {
+      const { vx, vy, vz, r, w } = blasts[0];
+      if (wasm.call('peer_blast', [vx, vy, vz, r, w], [0, 1, 2, 3, 4])[0]) {
+        blasts.shift();
+        if (w === 1 && !data.walk) {
+          // Present the impact before processing detached structures.
+          collectDirty();
+          states.push(wasm.call('player'));
+          publish(
+            states.splice(0),
+            takeMeshes(pendingMeshes.size),
+            wasm.call('scene', [0], [0]),
+            wasm.call('effects'),
+            data.weapon,
+            true,
+          );
+        }
+      }
     }
     wasm.call('collapse');
     wasm.call('step_rubble', [dt]);
@@ -153,7 +156,12 @@ async function simulate(data) {
     for (let w = 0; w <= 1; w++) {
       const [target, vx, vy, vz, r] = u.subarray(18 + w * 5, 23 + w * 5);
       if (target) events.push({ t: 'hit', target, w });
-      if (r) events.push({ t: 'blast', vx, vy, vz, r, w });
+      if (r) {
+        const blast = { t: 'blast', vx, vy, vz, r, w };
+        if (data.online) events.push(blast);
+        else if (blasts.length < 256) blasts.push(blast);
+        else events.push({ t: 'blast_refused', reason: 'busy' });
+      }
     }
     states.push(state);
     dirty ||= u[12] > 0;

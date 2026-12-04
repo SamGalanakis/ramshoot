@@ -38,12 +38,22 @@ fn law_arena_room_cap_overflow_and_reuse() -> Result[(), String] {
             }
         }
         assert(blue == 15u64)
-        for i in 0u64 .. ARENA_BLASTS + 2u64 {
-            arena_remember(mut room,
-                ArenaBlast(vx: i % 256u64, vy: i / 256u64, vz: 90u64, r: 4u64, w: 0u64))
+        for i in 0u64 .. ARENA_BLASTS {
+            assert(list.push_within(mut room.blasts,
+                ArenaBlast(vx: i, vy: 0u64, vz: 90u64, r: 4u64, w: 0u64)))
         }
-        assert(list.len(room.blasts) == 256u64 && room.next_blast == 2u64 &&
-            room.blasts[room.next_blast].vx == 2u64 && room.blasts[1u64].vy == 1u64)
+        arena_input(mut room, first,
+            Blast(ArenaBlast(vx: 0u64, vy: 1u64, vz: 90u64, r: 4u64, w: 0u64)), 1u64)
+        assert(list.len(room.blasts) == 256u64 && room.blasts[0u64].vy == 0u64 &&
+            room.blasts[255u64].vx == 255u64)
+        let Ok(refusal) = channel.try_receive(receivers[0u64]) else {
+            return Error("the arena did not explicitly refuse an edit with full history")
+        }
+        let expected = b"{\"t\":\"blast_refused\",\"reason\":\"history_full\"}"
+        assert(list.len(refusal) == list.len(expected))
+        for i in 0u64 .. list.len(expected) {
+            assert(refusal[i] == expected[i])
+        }
     }
     arena_leave(mut hub, first)
     let (reopen_tx, _reopen_rx): (Sender[Arc[Bytes]], Receiver[Arc[Bytes]]) = channel.new(1u64)
@@ -59,7 +69,7 @@ fn law_arena_room_cap_overflow_and_reuse() -> Result[(), String] {
     }
     arena_leave(mut hub, reopened)
     assert(law_arena_room(hub, first.room) == "")
-    let (fresh_tx, _fresh_rx): (Sender[Arc[Bytes]], Receiver[Arc[Bytes]]) = channel.new(1u64)
+    let (fresh_tx, _fresh_rx): (Sender[Arc[Bytes]], Receiver[Arc[Bytes]]) = channel.new(8u64)
     let fresh = arena_join(mut hub, "", take fresh_tx)?
     assert(fresh.id == 1u64 && law_arena_room(hub, fresh.room) == "ARENA-01")
     if let Some(mut room) = hub.rooms[fresh.room] {
@@ -164,6 +174,8 @@ fn law_arena_websocket_live_two_clients(network: Net, clk: Clock, rnd: Random, t
         b"{\"t\":\"fire\",\"w\":0,\"ox\":63,\"oy\":7.05,\"oz\":59,\"dx\":0,\"dy\":0,\"dz\":1}")?
     law_arena_send(mut a, clk, rnd,
         b"{\"t\":\"blast\",\"vx\":120,\"vy\":14,\"vz\":90,\"r\":4,\"w\":1}")?
+    let accepted_a = law_arena_message(mut a, clk, rnd, "blast", "\"vx\":120", "blast_refused")?
+    assert(law_number(accepted_a, "seq") == 1u64)
     law_arena_summary(network, clk, http.addr, 1u64, "\"active\":1,\"blasts\":1")?
     let _ = channel.try_receive(http.activity)
     let Ok(()) = channel.receive_until(http.activity, At(clk, host.mono_ns(clk) +

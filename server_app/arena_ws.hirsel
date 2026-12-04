@@ -79,7 +79,6 @@ type ArenaRoom: send {
     members: List[Option[ArenaMember]],
     online: u64,
     blasts: List[ArenaBlast],
-    next_blast: u64,
 }
 
 type ArenaHub {
@@ -192,7 +191,7 @@ fn arena_join(mut hub: ArenaHub, requested: String, take out: Sender[Arc[Bytes]]
             list.push(mut members, None)
         }
         hub.rooms[i] = Some(ArenaRoom(code: take code, members: take members, online: 0u64,
-            blasts: list.new(), next_blast: 0u64))
+            blasts: list.with_capacity(ARENA_BLASTS)))
     }
     hub.serial += 1u64
     if let Some(mut room) = hub.rooms[i] {
@@ -252,15 +251,6 @@ fn arena_leave(mut hub: ArenaHub, seat: ArenaSeat) {
     if empty {
         hub.rooms[seat.room] = None
     }
-}
-
-fn arena_remember(mut room: ArenaRoom, blast: ArenaBlast) {
-    if list.len(room.blasts) < ARENA_BLASTS {
-        list.push(mut room.blasts, blast)
-    } else {
-        room.blasts[room.next_blast] = blast
-    }
-    room.next_blast = (room.next_blast + 1u64) % ARENA_BLASTS
 }
 
 fn arena_float(fields: LobbyFields, key: String) -> Result[f64, fleet_control.SquadError] {
@@ -396,18 +386,12 @@ fn arena_snapshot(room: ArenaRoom, welcome: Option[u64]) -> Arc[Bytes] {
     string.push(mut out, "]")
     if let Some(_) = welcome {
         string.push(mut out, ",\"blasts\":[")
-        let n = list.len(room.blasts)
-        let first = if n == ARENA_BLASTS {
-            room.next_blast
-        } else {
-            0u64
-        }
-        for i in 0u64 .. n {
+        for i in 0u64 .. list.len(room.blasts) {
             if i != 0u64 {
                 string.push(mut out, ",")
             }
             string.push(mut out, "{")
-            arena_blast_fields(mut out, room.blasts[(first + i) % ARENA_BLASTS])
+            arena_blast_fields(mut out, room.blasts[i])
             string.push(mut out, "}")
         }
         string.push(mut out, "]")
@@ -447,6 +431,19 @@ fn arena_relay(mut room: ArenaRoom, except: u64, take json: String) {
     let mut out = take json
     string.push(mut out, "}")
     arena_fanout(mut room, except, arc.new(string.into_bytes(take out)))
+}
+
+fn arena_refuse_blast(mut room: ArenaRoom, slot: u64, reason: String) {
+    let mut out = string.from("{\"t\":\"blast_refused\",")
+    json_text(mut out, "reason", reason)
+    string.push(mut out, "}")
+    let sent = match room.members[slot] {
+        Some(player) => channel.try_send(player.out, arc.new(string.into_bytes(take out))),
+        None => return,
+    }
+    if let Error(_) = sent {
+        arena_drop_member(mut room, slot)
+    }
 }
 
 fn arena_living(room: ArenaRoom, id: u64) -> bool noalloc {
@@ -515,25 +512,38 @@ fn arena_input(mut room: ArenaRoom, seat: ArenaSeat, take command: ArenaInput, n
             arena_relay(mut room, seat.id, take out)
         },
         Blast(blast) => {
-            if let Some(mut player) = room.members[slot] {
-                if let Some(at) = player.blasts_at[player.next_blast] {
-                    if now - at < ARENA_SECOND_NS {
-                        return
-                    }
-                }
-                player.blasts_at[player.next_blast] = Some(now)
-                player.next_blast = (player.next_blast + 1u64) % 5u64
+            if list.len(room.blasts) == ARENA_BLASTS {
+                arena_refuse_blast(mut room, slot, "history_full")
+                return
             }
-            arena_remember(mut room, blast)
+            let admitted = if let Some(mut player) = room.members[slot] {
+                let paced = match player.blasts_at[player.next_blast] {
+                    Some(at) => now - at >= ARENA_SECOND_NS,
+                    None => true,
+                }
+                if paced {
+                    player.blasts_at[player.next_blast] = Some(now)
+                    player.next_blast = (player.next_blast + 1u64) % 5u64
+                }
+                paced
+            } else {
+                false
+            }
+            if !admitted {
+                arena_refuse_blast(mut room, slot, "rate_limit")
+                return
+            }
+            assert(list.push_within(mut room.blasts, blast))
             let mut out = arena_event("blast", seat.id)
             string.push(mut out, ",")
+            json_number(mut out, "seq", list.len(room.blasts))
+            string.push(mut out, ",")
             arena_blast_fields(mut out, blast)
-            arena_relay(mut room, seat.id, take out)
+            arena_relay(mut room, 0u64, take out)
         },
         Hit(target, w) => arena_hit(mut room, seat.id, target, w, now),
         Reset => if room.online == 1u64 {
             list.clear(mut room.blasts)
-            room.next_blast = 0u64
             arena_relay(mut room, 0u64, arena_event("reset", seat.id))
         },
     }
