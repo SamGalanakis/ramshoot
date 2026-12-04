@@ -888,7 +888,6 @@ fn handle_challenge_req(mut srv: MatchServer, peer: Addr, now_ns: u64) waits {
     let Ok(client_nonce) = netcode.wire.decode_challenge_request(srv.rx_pkt_scratch) else {
         return
     }
-    srv.last_human_udp_ns = now_ns
     let cookie = netcode.wire.compute_challenge_cookie(
         srv.cookie_k0,
         srv.cookie_k1,
@@ -949,7 +948,6 @@ fn handle_connect_req(mut srv: MatchServer, peer: Addr, now_ns: u64, now_ms: u64
         send_connect_reject(mut srv, peer, req.client_nonce, REJECT_INVALID_TICKET)
         return
     }
-    srv.last_human_udp_ns = now_ns
     for slot in 0u64 .. SERVER_MAX_PLAYERS {
         if let Some(admission) = srv.peer_admission[slot] {
             if srv.peers[slot].peer_addr == peer && admission.response.client_nonce ==
@@ -1097,6 +1095,9 @@ fn handle_connect_req(mut srv: MatchServer, peer: Addr, now_ns: u64, now_ms: u64
     srv.peer_admission[slot] = Some(PeerAdmission(response: resp, ticket_mac: req.ticket.mac))
     list.push(mut srv.spent_tickets,
         SpentTicket(mac: req.ticket.mac, expires_ms: req.ticket.expires_ms))
+    // Only an admission or an opened session packet holds off the idle timeout. Challenges and
+    // refused connects are unauthenticated and must not keep an empty server awake.
+    srv.last_human_udp_ns = now_ns
     if let Ok(_) = encode_connect_response(mut srv.ctrl_tx_buf, resp) {
         let _ = send_control_datagram(mut srv, peer)
     }
