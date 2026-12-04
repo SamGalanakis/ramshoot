@@ -6,6 +6,13 @@ const KEY_LEFT: u16 = 4u16
 
 const KEY_RIGHT: u16 = 8u16
 
+type NativeFirePress: cross {
+    time_ns: u64,
+    epoch: u64,
+    yaw_q16: u16,
+    pitch_q16: i16,
+}
+
 type InputState {
     movement: u16,
     buttons: u16,
@@ -23,16 +30,14 @@ type InputState {
     telemetry: bool,
     telemetry_down: bool,
     closed: bool,
-    events: Bytes,
+    fire_press: Option[NativeFirePress],
 }
 
 fn new_input() -> InputState {
-    let events = client_audio.alloc_zero_bytes(256u64 * 16u64)
     InputState(movement: 0u16, buttons: 0u16, taps: 0u16, crouch_keys: 0u16, sprint_keys: 0u16,
         weapon_slot: game_rules.SLOT_PRIMARY, yaw: 0i64, pitch: 0i64, yaw_remainder: 0.0f64,
         pitch_remainder: 0.0f64, settings: default_desktop_settings(), optic_gain: 1.0f32,
-        scoreboard: false, telemetry: false, telemetry_down: false, closed: false,
-        events: take events)
+        scoreboard: false, telemetry: false, telemetry_down: false, closed: false, fire_press: None)
 }
 
 fn set_bit(bits: u16, mask: u16, down: bool) -> u16 noalloc {
@@ -170,7 +175,7 @@ fn input_keycode(backend: u32, key: u32) -> u32 noalloc {
     }
 }
 
-fn input_mouse(mut input: InputState, mouse: gfx.RawMouse) noalloc {
+fn input_mouse(mut input: InputState, dx_fp16: i64, dy_fp16: i64) noalloc {
     let yaw_per_fp16 = float.widen(input.settings.sensitivity_deg_per_count * input.optic_gain) /
         360.0f64
     let pitch_per_fp16 = if input.settings.invert_y {
@@ -178,8 +183,8 @@ fn input_mouse(mut input: InputState, mouse: gfx.RawMouse) noalloc {
     } else {
         -2.0f64
     } * yaw_per_fp16
-    let dx = (float.from_int(mouse.dx_fp16) : f64) * yaw_per_fp16 + input.yaw_remainder
-    let dy = (float.from_int(mouse.dy_fp16) : f64) * pitch_per_fp16 + input.pitch_remainder
+    let dx = (float.from_int(dx_fp16) : f64) * yaw_per_fp16 + input.yaw_remainder
+    let dy = (float.from_int(dy_fp16) : f64) * pitch_per_fp16 + input.pitch_remainder
     let Ok(yaw_delta) = (float.to_int(float.trunc(dx)) : Result[i64, FloatError]) else {
         return
     }
@@ -218,32 +223,13 @@ fn reset_game_buttons(mut input: InputState) noalloc {
     input.buttons = 0u16
     input.movement = 0u16
     input.taps = 0u16
+    input.fire_press = None
     input.crouch_keys = 0u16
     input.sprint_keys = 0u16
     input.yaw_remainder = 0.0f64
     input.pitch_remainder = 0.0f64
     input.scoreboard = false
     input.telemetry_down = false
-}
-
-fn poll_input(mut ctx: gfx.Context, mut input: InputState, backend: u32) -> Result[(),
-    gfx.GfxError] waits {
-    let poll = gfx.poll_input(mut ctx, mut input.events)?
-    for i in 0u64 .. poll.event_count {
-        let ev = gfx.decode_input_event(input.events, i * 16u64)?
-        let kind: u32 = int.widen(ev.kind)
-        if kind == gfx.EVENT_CLOSE {
-            input.closed = true
-        } else if kind == gfx.EVENT_KEY_DOWN || kind == gfx.EVENT_KEY_UP {
-            input_key(mut input, input_keycode(backend, ev.code), kind == gfx.EVENT_KEY_DOWN)
-        } else if kind == gfx.EVENT_MOUSE_BUTTON {
-            input_mouse_button(mut input, backend, ev.code, ev.value != 0u32)
-        } else if kind == gfx.EVENT_FOCUS && ev.value == 0u32 {
-            reset_game_buttons(mut input)
-        }
-    }
-    input_mouse(mut input, poll.mouse)
-    Ok(())
 }
 
 fn axis(movement: u16, positive: u16, negative: u16) -> i8 noalloc {
@@ -271,6 +257,7 @@ fn input_command(input: InputState) -> netcode.types.InputCmd noalloc {
 fn consume_input_command(mut input: InputState, revive: bool) -> netcode.types.InputCmd noalloc {
     let mut cmd = input_command(input)
     input.taps = 0u16
+    input.fire_press = None
     if revive && cmd.buttons & netcode.types.BTN_USE_SEAT != 0u16 {
         cmd.buttons = (cmd.buttons & ~netcode.types.BTN_USE_SEAT) | server.BTN_REVIVE
     }

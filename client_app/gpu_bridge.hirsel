@@ -15,7 +15,7 @@ type FrameTargets {
     height: u16,
 }
 
-// Matches the slot ring retired by gfx@7ee17942's Vulkan frame_begin.
+// Matches the slot ring retired by gfx's Vulkan frame acquisition.
 const VULKAN_FRAME_SLOTS: u64 = 2u64
 
 type TargetSize {
@@ -403,9 +403,15 @@ fn gpu_upload_pages(mut gpu: Gpu, mut pool: client_render.ChunkPagePool) -> Resu
     Ok(())
 }
 
-fn gpu_begin(mut gpu: Gpu, _clk: Clock) -> Result[bool, gfx.GfxError] waits {
-    match gfx.frame_begin(mut gpu.ctx)? {
+fn gpu_begin(mut gpu: Gpu) -> Result[bool, gfx.GfxError] waits {
+    let begin = match gfx.try_frame_begin(mut gpu.ctx)? {
+        Busy => return Ok(false),
+        NeedsRecreate => gfx.frame_begin(mut gpu.ctx)?,
+        Started(frame) => frame,
+    }
+    match begin {
         Ready(timing) => {
+            gpu.surface = gfx.get_surface_info(mut gpu.ctx)?
             gpu.frame_slot = (timing.frame_id - 1u64) % list.len(gpu.frames)
             use_frame_resources(mut gpu.encoder.res, gpu.frames[gpu.frame_slot])
             Ok(true)
@@ -598,7 +604,7 @@ fn capture_frame(mut gpu: Gpu, pool: client_render.ChunkPagePool, cam: client_re
     layout: conquest_map.ConquestMapLayout, hud: ui_im.DrawList, clk: Clock, mut rgba: Bytes) ->
     Result[(), String] waits {
     let now = host.mono_ns(clk)
-    if !gfx_result(gpu_begin(mut gpu, clk))? {
+    if !gfx_result(gpu_begin(mut gpu))? {
         return Error("headless capture frame unavailable")
     }
     gfx_result(gpu_encode(mut gpu, pool, cam, iv, weapon, layout, hud))?

@@ -152,12 +152,12 @@ fn law_headless_live_udp_solo_60_frames(graphics: Foreign[gfx.Gfx], playback: Fo
             start = math3d.vec3.new(p.x, p.y, p.z)
         }
         let begin_ns = host.mono_ns(clk)
-        require(gfx_result(gpu_begin(mut gpu, clk))?, "headless frame did not begin")?
+        require(gfx_result(gpu_begin(mut gpu))?, "headless frame did not begin")?
         let cam = camera_for(mut game, input, gpu, frame * 16666667u64)
         tick_audio_bridge(mut audio, mut game.session, cam, MatchMusic, default_mixer_volumes(),
             begin_ns, 600u64)?
         render_game_hud(mut hud, mut game.session, input, gpu)?
-        render_match(mut gpu, mut game, mut pool, mut input, hud.ctx.draw_list, true, clk, cam,
+        render_match(mut gpu, mut game, mut pool, input, hud.ctx.draw_list, true, clk, cam,
             begin_ns)?
         if frame == 38u64 || frame == 48u64 || frame == 59u64 {
             let eye = gpu.encoder.camera_ubo_f32[61u64] + gpu.encoder.cam_chunk_origin_m.y -
@@ -667,10 +667,8 @@ fn law_desktop_latches_taps_and_accepts_both_crouch_keys() -> Result[(), String]
     input_key(mut input, 18u32, true)
     assert(consume_input_command(mut input, true).buttons == server.BTN_REVIVE)
     assert(consume_input_command(mut input, false).buttons == netcode.types.BTN_USE_SEAT)
-    let motion = gfx.RawMouse(dx_fp16: 2048i64, dy_fp16: -2048i64, wheel_x_fp16: 0i64,
-        wheel_y_fp16: 0i64, buttons_mask: 0i64, last_event_ns: 0i64)
     for _ in 0u64 .. 4u64 {
-        input_mouse(mut input, motion)
+        input_mouse(mut input, 2048i64, -2048i64)
     }
     assert(input.yaw == 3i64 && input.pitch == 6i64)
     Ok(())
@@ -704,8 +702,7 @@ fn law_desktop_config_restores_angular_gain_and_replaces_bad_record(config: Dir,
     let mut input = new_input()
     input.settings = loaded
     input.optic_gain = optics.gain
-    input_mouse(mut input, gfx.RawMouse(dx_fp16: 655360i64, dy_fp16: 655360i64, wheel_x_fp16: 0i64,
-        wheel_y_fp16: 0i64, buttons_mask: 0i64, last_event_ns: 0i64))
+    input_mouse(mut input, 655360i64, 655360i64)
     require(input.yaw == 365i64 && input.pitch == 731i64,
         "scoped sensitivity and inversion must take effect on both axes")?
     if let Error(_) = std.file.replace(config, SETTINGS_FILE, string.as_bytes("bad version")) {
@@ -865,17 +862,21 @@ fn law_desktop_capture_requires_fresh_buttons() -> Result[(), String] {
     input.blocked_mouse_buttons = 1i64
     desktop_key(mut input, backend, 17u32, true, true)
     desktop_key(mut input, backend, 57u32, true, true)
-    desktop_game_mouse_button(mut input, backend, 272u32, true)
-    desktop_game_mouse_button(mut input, backend, 273u32, true)
+    desktop_pointer_sample(mut input, backend, law_pointer_button(272u32, 1u32, 0u64, 0u64), true,
+        0u64)
+    desktop_pointer_sample(mut input, backend, law_pointer_button(273u32, 1u32, 0u64, 0u64), true,
+        0u64)
     let recaptured = consume_input_command(mut input.game, false)
     require(recaptured.move_y == 0i8 && recaptured.buttons == netcode.types.BTN_ADS,
         "recapture must suppress held inputs and accept a fresh independent button")?
     desktop_key(mut input, backend, 17u32, false, true)
     desktop_key(mut input, backend, 57u32, false, true)
-    desktop_game_mouse_button(mut input, backend, 272u32, false)
+    desktop_pointer_sample(mut input, backend, law_pointer_button(272u32, 0u32, 0u64, 0u64), true,
+        0u64)
     desktop_key(mut input, backend, 17u32, true, true)
     desktop_key(mut input, backend, 57u32, true, true)
-    desktop_game_mouse_button(mut input, backend, 272u32, true)
+    desktop_pointer_sample(mut input, backend, law_pointer_button(272u32, 1u32, 0u64, 0u64), true,
+        0u64)
     let pressed = consume_input_command(mut input.game, false)
     require(pressed.move_y == 127i8 && pressed.buttons & netcode.types.BTN_FIRE != 0u16 &&
         pressed.buttons & netcode.types.BTN_JUMP != 0u16,
@@ -893,4 +894,71 @@ fn law_desktop_capture_requires_fresh_buttons() -> Result[(), String] {
     let posture = consume_input_command(mut input.game, false)
     require(posture.buttons & netcode.types.BTN_PRONE != 0u16 && posture.buttons &
         server.BTN_BANDAGE != 0u16, "the native prone and bandage keys must arrive in the command")
+}
+
+fn law_pointer_button(code: u32, value: u32, epoch: u64, time: u64) -> gfx.PointerSample noalloc {
+    gfx.PointerSample(kind: gfx.POINTER_BUTTON, flags: GAME_POINTER_FLAGS, code: code, value: value,
+        epoch: epoch, time_ns: time, dx_fp16: 0i64, dy_fp16: 0i64)
+}
+
+fn law_pointer_motion(epoch: u64, time: u64, dx: i64, dy: i64) -> gfx.PointerSample noalloc {
+    gfx.PointerSample(kind: gfx.POINTER_MOTION, flags: GAME_POINTER_FLAGS | gfx.POINTER_RAW,
+        code: 0u32, value: 0u32, epoch: epoch, time_ns: time, dx_fp16: dx, dy_fp16: dy)
+}
+
+fn append_law_pointer(mut dest: Bytes, sample: gfx.PointerSample) {
+    list.put_word_le(mut dest, sample.kind)
+    list.put_word_le(mut dest, sample.flags)
+    list.put_word_le(mut dest, sample.code)
+    list.put_word_le(mut dest, sample.value)
+    list.put_word_le(mut dest, sample.epoch)
+    list.put_word_le(mut dest, sample.time_ns)
+    list.put_word_le(mut dest, sample.dx_fp16)
+    list.put_word_le(mut dest, sample.dy_fp16)
+}
+
+@test
+fn law_desktop_pointer_drain_splits_aim_at_press_and_clears_on_discontinuity() -> Result[(),
+    String] {
+    let mut input = new_desktop_input()
+    let backend = gfx.BACKEND_VULKAN
+    list.clear(mut input.pointer_samples)
+    append_law_pointer(mut input.pointer_samples,
+        law_pointer_motion(1u64, 10u64, 4096i64, -4096i64))
+    append_law_pointer(mut input.pointer_samples, law_pointer_button(272u32, 1u32, 1u64, 11u64))
+    append_law_pointer(mut input.pointer_samples,
+        law_pointer_motion(1u64, 11u64, 4096i64, -4096i64))
+    append_law_pointer(mut input.pointer_samples, law_pointer_button(272u32, 0u32, 1u64, 12u64))
+    let poll = gfx.PointerPoll(count: 4u64, dropped_total: 0u64, epoch: 1u64,
+        flags: GAME_POINTER_FLAGS)
+    desktop_pointer_cut(mut input, poll, backend, true, 0i64)
+    let Some(press) = input.game.fire_press else {
+        return Error("the native stream lost a complete click")
+    }
+    require(press.time_ns == 11u64 && press.epoch == 1u64 && press.yaw_q16 == 1u16 &&
+        press.pitch_q16 == 3i16,
+        "fire must take only the motion before the edge, including when timestamps tie")?
+    let cmd = consume_input_command(mut input.game, false)
+    require(cmd.yaw_q16 == 3u16 && cmd.pitch_q16 == 6i16 && cmd.buttons == netcode.types.BTN_FIRE &&
+        input_command(input.game).buttons == 0u16,
+        "fractional motion must compose through the release and the click must publish once")?
+    let mut changed = poll
+    changed.dropped_total = 1u64
+    desktop_pointer_cut(mut input, changed, backend, true, 1i64)
+    require(option.is_none(input.game.fire_press) && input.game.yaw == 3i64,
+        "a dropped sample must refuse the remaining batch without applying motion")?
+    desktop_pointer_sample(mut input, backend, law_pointer_button(272u32, 1u32, 2u64, 20u64), true,
+        2u64)
+    require(option.is_none(input.game.fire_press), "an already-held button fired on recapture")?
+    desktop_pointer_sample(mut input, backend, law_pointer_button(272u32, 0u32, 2u64, 21u64), true,
+        2u64)
+    desktop_pointer_sample(mut input, backend, law_pointer_button(272u32, 1u32, 2u64, 22u64), true,
+        2u64)
+    require(option.is_some(input.game.fire_press), "a fresh press was lost after recapture")?
+    changed.epoch = 3u64
+    changed.count = 0u64
+    changed.flags = 0u32
+    desktop_pointer_cut(mut input, changed, backend, true, 1i64)
+    require(option.is_none(input.game.fire_press) && input_command(input.game).buttons == 0u16,
+        "capture loss must discard unconsumed edges and release held levels")
 }
