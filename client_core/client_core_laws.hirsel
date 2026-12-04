@@ -1356,3 +1356,127 @@ fn law_body_lifetimes_and_terrain_revision() -> Result[(), String] {
     }
     Ok(())
 }
+
+fn flat_floor() -> voxel.World {
+    let mut grid = voxel.world_new()
+    for vx in 0i32 .. 160i32 {
+        for vz in 0i32 .. 160i32 {
+            for vy in 0i32 .. 8i32 {
+                let _ = voxel.world_set_voxel(mut grid, vx, vy, vz, 1u8)
+            }
+        }
+    }
+    grid
+}
+
+fn round_i16_scaled(v: f32, scale: f32) -> i16 {
+    round_i16(v * scale)
+}
+
+// The server hull as the wire carries it to its driver (WIRE.md §1 and `OwnPlayerState`).
+fn hull_over_wire(bf: vehicles.Battlefield, slot: u32) -> HullState {
+    let xf = vehicles.vehicle_transform_phys(bf, slot)
+    let v = vehicles.vehicle_velocity_mps(bf, slot)
+    let w = physics.body.get_angular_velocity(bf.world.bodies, bf.slots[slot].body)
+    let (lo, hi) = server.pack_driver_rotation(xf.q)
+    hull_state_from_wire([round_i32(xf.p.x * 1000.0f32), round_i32(xf.p.y * 1000.0f32), round_i32(
+        xf.p.z * 1000.0f32)], [round_i16_scaled(v.x, 100.0f32), round_i16_scaled(v.y, 100.0f32),
+        round_i16_scaled(v.z, 100.0f32)], lo, hi, [round_i16_scaled(w.x, 1000.0f32),
+        round_i16_scaled(w.y, 1000.0f32), round_i16_scaled(w.z, 1000.0f32)])
+}
+
+fn drive_input(t: u32) -> physics.vehicle.VehicleInput {
+    let mut inp = physics.vehicle.VEHICLE_INPUT_ZERO
+    inp.throttle = 1.0f32
+    inp.steer = if t >= 150u32 && t < 230u32 {
+        0.4f32
+    } else {
+        0.0f32
+    }
+    inp
+}
+
+// Hull error between the client's prediction and the server at the same tick, past `pos_tol`.
+fn hull_off(a: HullState, b: HullState, pos_tol: f32) -> bool {
+    float.gt(math3d.vec3.length(math3d.vec3.sub(a.pos, b.pos)), pos_tol) || float.lt(
+        float.abs(a.rot.x * b.rot.x + a.rot.y * b.rot.y + a.rot.z * b.rot.z + a.rot.w * b.rot.w),
+        HULL_DOT_MIN)
+}
+
+// Bound from the wire, per tick: the ack-tick hull is off by <= 0.9 mm (mm rounding) and
+// <= 0.9 cm/s, and its heading by up to the rotation packing's worst step theta_q. Replaying up to
+// 8 ticks (T = 0.133 s) moves the hull |v| * theta_q * T sideways, with |v| the server hull's speed.
+const HULL_POS_FLOOR_M: f32 = 0.0018f32
+
+const HULL_REPLAY_S: f32 = 0.1333f32
+
+// `pack_driver_rotation`: three components at 1/722.66, each off by <= 1/1445.3, so the angle is
+// off by <= 2 * sqrt(3) / 1445.3 rad.
+const HULL_ROT_STEP_RAD: f32 = 0.0024f32
+
+// cos(0.5 deg): rotations within 1 deg.
+const HULL_DOT_MIN: f32 = 0.99996192f32
+
+// Law: the seated driver's hull prediction runs the server's controller and converges after a
+// correction.
+// - A tank drives a straight run and a turn on flat ground. Snapshots reach the client every 3
+//   ticks with the hull 6 ticks old, through the wire's quantization. An ack from before the seed
+//   changes nothing. After each correction the
+//   predicted hull matches the server at the same tick within the wire bound.
+// - At tick 200 the server hull is shoved 2 m/s sideways, which the client cannot predict. The
+//   prediction is off past the bound right after, and back within it once a snapshot after the
+//   shove has been replayed (from tick 210 on).
+@test
+fn law_driver_hull_prediction_converges() -> Result[(), String] {
+    let grid = flat_floor()
+    let mut srv = vehicles.new_battlefield()
+    let slot = vehicles.spawn_vehicle_at(mut srv, Tank, TeamA,
+        math3d.Vec3(x: 15.0f32, y: 5.7f32, z: 40.0f32), 0.0f32)
+    require(match vehicles.enter_seat(mut srv, slot, 7u16, 0u64) {
+        Seated => true,
+        _ => false,
+    }, "the driver must take seat 0")?
+    for _ in 0u32 .. 90u32 {
+        vehicles.step_battlefield(mut srv, grid, vehicles.TICK_DT)
+    }
+    let mut hp = new_hull_predictor()
+    hull_seed(mut hp, 1u8, hull_over_wire(srv, slot), 90u32)
+    let mut sent: Inline[HullState, 16] = [hull_over_wire(srv, slot); 16]
+    let mut shoved_off = false
+    for t in 91u32 ..= 330u32 {
+        let input = drive_input(t)
+        let _ = vehicles.set_drive_input(mut srv, slot, 7u16, input)
+        vehicles.step_battlefield(mut srv, grid, vehicles.TICK_DT)
+        if t == 200u32 {
+            let body = srv.slots[slot].body
+            let v = physics.body.get_linear_velocity(srv.world.bodies, body)
+            let w = physics.body.get_angular_velocity(srv.world.bodies, body)
+            physics.body.set_velocity(mut srv.world.bodies, body,
+                math3d.vec3.add(v, math3d.Vec3(x: 0.0f32, y: 0.0f32, z: 2.0f32)), w)
+        }
+        sent[int.widen(t % 16u32)] = hull_over_wire(srv, slot)
+        hull_predict(mut hp, grid, t, input)
+        if t == 93u32 {
+            // An ack from before the seed has no recorded state and must neither move nor stall
+            // the prediction.
+            hull_reconcile(mut hp, grid, 87u32, hull_over_wire(srv, slot))
+        }
+        if t % 3u32 == 0u32 && t >= 96u32 {
+            hull_reconcile(mut hp, grid, t - 6u32, sent[int.widen((t - 6u32) % 16u32)])
+        }
+        let truth = vehicles.vehicle_transform_phys(srv, slot)
+        let tol = HULL_POS_FLOOR_M + math3d.vec3.length(vehicles.vehicle_velocity_mps(srv, slot)) *
+            HULL_ROT_STEP_RAD * HULL_REPLAY_S
+        let off = hull_off(hull_state(hp), HullState(pos: truth.p, rot: truth.q,
+            lin_vel: math3d.Vec3(x: 0.0f32, y: 0.0f32, z: 0.0f32),
+            ang_vel: math3d.Vec3(x: 0.0f32, y: 0.0f32, z: 0.0f32)), tol)
+        if t > 200u32 && t < 206u32 && off {
+            shoved_off = true
+        }
+        if ((t >= 99u32 && t <= 200u32) || t >= 210u32) && off {
+            return Error("the predicted hull must match the server within the wire bound")
+        }
+    }
+    require(shoved_off, "an unpredicted shove must show before its snapshot arrives")?
+    require(hp.corrections >= 70u64, "every snapshot must correct the prediction")
+}

@@ -643,3 +643,208 @@ pub fn frame_aim_sample(frame: PredictedFrame, tick_hz: u32, seed: u64, tick: u3
         ads_phase: state.ads_phase, life_seed: seed, burst_index: state.burst_index,
         recoil_pitch_deg: state.recoil_pitch_deg, recoil_yaw_deg: state.recoil_yaw_deg))
 }
+
+// ---------------------------------------------------------------------------------------------
+// Driver hull prediction (lane 14049)
+// ---------------------------------------------------------------------------------------------
+// The seated driver predicts their own hull with the server's controller: the `vehicles`
+// archetype stepped by `vehicles.step_battlefield` on the client's terrain, one tick per input.
+// On each authoritative hull (the snapshot's own state at the ack tick) the predictor restores
+// the body to it, restores its own controller state (tire joints) recorded at that tick, and
+// replays the inputs after it.
+pub const HULL_HISTORY: u64 = 64u64
+
+pub type HullState {
+    pos: math3d.Vec3,
+    rot: math3d.Quat,
+    lin_vel: math3d.Vec3,
+    ang_vel: math3d.Vec3,
+}
+
+pub type HullPredictor {
+    bf: vehicles.Battlefield,
+    // Battlefield slots of the jeep, tank and helicopter archetypes (wire kinds 0, 1, 2).
+    slots: Inline[u32, 3],
+    active: bool,
+    kind: u8,
+    // Tick of the newest predicted state.
+    tick: u32,
+    input_tick: Inline[u32, 64],
+    inputs: Inline[physics.vehicle.VehicleInput, 64],
+    state_tick: Inline[u32, 64],
+    states: Inline[HullState, 64],
+    controllers: Inline[physics.vehicle.Vehicle, 64],
+    // Position error at the ack tick before the last correction, in metres.
+    last_error_m: f32,
+    corrections: u64,
+}
+
+fn hull_park(kind: u64) -> math3d.Vec3 noalloc {
+    let k: f32 = float.from_int(kind)
+    math3d.Vec3(x: -1000.0f32 - 50.0f32 * k, y: 500.0f32, z: -1000.0f32)
+}
+
+pub fn new_hull_predictor() -> HullPredictor {
+    let mut bf = vehicles.new_battlefield()
+    let jeep = vehicles.spawn_vehicle_at(mut bf, Jeep, TeamNone, hull_park(0u64), 0.0f32)
+    let tank = vehicles.spawn_vehicle_at(mut bf, Tank, TeamNone, hull_park(1u64), 0.0f32)
+    let heli = vehicles.spawn_vehicle_at(mut bf, Heli, TeamNone, hull_park(2u64), 0.0f32)
+    let _ = vehicles.enter_seat(mut bf, jeep, 0u16, 0u64)
+    let _ = vehicles.enter_seat(mut bf, tank, 1u16, 0u64)
+    let _ = vehicles.enter_seat(mut bf, heli, 2u16, 0u64)
+    let zero = HullState(pos: hull_park(0u64), rot: math3d.quat.identity(),
+        lin_vel: math3d.Vec3(x: 0.0f32, y: 0.0f32, z: 0.0f32),
+        ang_vel: math3d.Vec3(x: 0.0f32, y: 0.0f32, z: 0.0f32))
+    let ctl = physics.vehicle.get_vehicle(bf.world.vehicles, bf.slots[jeep].phys_index)
+    HullPredictor(bf: take bf, slots: [jeep, tank, heli], active: false, kind: 0u8, tick: 0u32,
+        input_tick: [TICK_NEVER; 64], inputs: [physics.vehicle.VEHICLE_INPUT_ZERO; 64],
+        state_tick: [TICK_NEVER; 64], states: [zero; 64], controllers: [ctl; 64],
+        last_error_m: 0.0f32, corrections: 0u64)
+}
+
+// The hull state the wire carries for the driver: own-state position (mm) and linear velocity
+// (cm/s), the driver block's packed rotation and angular velocity (mrad/s).
+pub fn hull_state_from_wire(pos_mm: Inline[i32, 3], vel_cms: Inline[i16, 3], rot_lo: u16,
+    rot_hi: u16, ang_mrads: Inline[i16, 3]) -> HullState noalloc {
+    let rot = server.unpack_driver_rotation(rot_lo, rot_hi)
+    let px: f32 = float.from_int(pos_mm[0])
+    let py: f32 = float.from_int(pos_mm[1])
+    let pz: f32 = float.from_int(pos_mm[2])
+    let vx: f32 = float.from_int(vel_cms[0])
+    let vy: f32 = float.from_int(vel_cms[1])
+    let vz: f32 = float.from_int(vel_cms[2])
+    let wx: f32 = float.from_int(ang_mrads[0])
+    let wy: f32 = float.from_int(ang_mrads[1])
+    let wz: f32 = float.from_int(ang_mrads[2])
+    HullState(pos: math3d.Vec3(x: px * 0.001f32, y: py * 0.001f32, z: pz * 0.001f32), rot: rot,
+        lin_vel: math3d.Vec3(x: vx * 0.01f32, y: vy * 0.01f32, z: vz * 0.01f32),
+        ang_vel: math3d.Vec3(x: wx * 0.001f32, y: wy * 0.001f32, z: wz * 0.001f32))
+}
+
+fn hull_slot(hp: HullPredictor) -> u32 noalloc {
+    hp.slots[order.min(int.widen(hp.kind), 2u64)]
+}
+
+pub fn hull_state(hp: HullPredictor) -> HullState noalloc {
+    let s = hull_slot(hp)
+    let body = hp.bf.slots[s].body
+    let xf = physics.body.get_transform(hp.bf.world.bodies, body)
+    HullState(pos: xf.p, rot: xf.q,
+        lin_vel: physics.body.get_linear_velocity(hp.bf.world.bodies, body),
+        ang_vel: physics.body.get_angular_velocity(hp.bf.world.bodies, body))
+}
+
+fn hull_put(mut hp: HullPredictor, st: HullState) noalloc {
+    let body = hp.bf.slots[hull_slot(hp)].body
+    physics.body.set_transform(mut hp.bf.world.bodies, body, st.pos, st.rot)
+    physics.body.set_velocity(mut hp.bf.world.bodies, body, st.lin_vel, st.ang_vel)
+}
+
+fn hull_record(mut hp: HullPredictor, tick: u32) noalloc {
+    let at: u64 = int.widen(tick % 64u32)
+    hp.state_tick[at] = tick
+    hp.states[at] = hull_state(hp)
+    hp.controllers[at] = physics.vehicle.get_vehicle(hp.bf.world.vehicles,
+        hp.bf.slots[hull_slot(hp)].phys_index)
+}
+
+// Advances the driven hull one tick with `input`; the other archetypes stay parked.
+fn hull_step(mut hp: HullPredictor, grid: voxel.World,
+    input: physics.vehicle.VehicleInput) noalloc {
+    for k in 0u64 .. 3u64 {
+        let s = hp.slots[k]
+        let player: u16 = int.truncate(k)
+        if k == int.widen(hp.kind) {
+            let _ = vehicles.set_drive_input(mut hp.bf, s, player, input)
+        } else {
+            let body = hp.bf.slots[s].body
+            physics.body.set_transform(mut hp.bf.world.bodies, body, hull_park(k),
+                math3d.quat.identity())
+            let z = math3d.Vec3(x: 0.0f32, y: 0.0f32, z: 0.0f32)
+            physics.body.set_velocity(mut hp.bf.world.bodies, body, z, z)
+            let _ = vehicles.set_drive_input(mut hp.bf, s, player,
+                physics.vehicle.VEHICLE_INPUT_ZERO)
+        }
+    }
+    // Hirsel gap: `vehicles.step_battlefield` is not marked `noalloc`; its world step is.
+    physics.step_world_with_voxels(mut hp.bf.world, grid, hp.bf.char_inputs, hp.bf.veh_inputs,
+        vehicles.TICK_DT)
+}
+
+// Starts predicting a hull of wire `kind` from the authoritative `state` at `tick`.
+pub fn hull_seed(mut hp: HullPredictor, kind: u8, state: HullState, tick: u32) noalloc {
+    hp.active = true
+    hp.kind = order.min(kind, 2u8)
+    hp.tick = tick
+    hp.input_tick = [TICK_NEVER; 64]
+    hp.state_tick = [TICK_NEVER; 64]
+    hull_put(mut hp, state)
+    hull_record(mut hp, tick)
+}
+
+pub fn hull_release(mut hp: HullPredictor) noalloc {
+    hp.active = false
+}
+
+// Predicts local tick `tick` from the driver's `input`. Ticks the client skipped are stepped
+// with the same input; a tick at or before the newest prediction is a repeat and is ignored.
+pub fn hull_predict(mut hp: HullPredictor, grid: voxel.World, tick: u32,
+    input: physics.vehicle.VehicleInput) noalloc {
+    if !hp.active || tick <= hp.tick {
+        return
+    }
+    let mut t = if tick - hp.tick > 63u32 {
+        tick - 63u32
+    } else {
+        hp.tick + 1u32
+    }
+    while t <= tick {
+        let at: u64 = int.widen(t % 64u32)
+        hp.input_tick[at] = t
+        hp.inputs[at] = input
+        hull_step(mut hp, grid, input)
+        hp.tick = t
+        hull_record(mut hp, t)
+        t += 1u32
+    }
+}
+
+// Corrects the prediction with the authoritative hull at `ack_tick` and replays every input
+// after it up to the newest predicted tick. An ack ahead of the prediction reseeds there; an ack
+// with no recorded state (before the seed, or past the history) is stale and changes nothing.
+pub fn hull_reconcile(mut hp: HullPredictor, grid: voxel.World, ack_tick: u32,
+    auth: HullState) noalloc {
+    if !hp.active {
+        return
+    }
+    if ack_tick > hp.tick {
+        hull_seed(mut hp, hp.kind, auth, ack_tick)
+        hp.corrections += 1u64
+        return
+    }
+    let at: u64 = int.widen(ack_tick % 64u32)
+    if hp.tick - ack_tick >= 63u32 || hp.state_tick[at] != ack_tick {
+        return
+    }
+    let p = hp.states[at].pos
+    hp.last_error_m = math3d.vec3.length(math3d.vec3.sub(p, auth.pos))
+    let phys = hp.bf.slots[hull_slot(hp)].phys_index
+    let ctl = hp.controllers[at]
+    physics.vehicle.set_vehicle(mut hp.bf.world.vehicles, phys, ctl)
+    hull_put(mut hp, auth)
+    hull_record(mut hp, ack_tick)
+    let newest = hp.tick
+    let mut t = ack_tick + 1u32
+    while t <= newest {
+        let i: u64 = int.widen(t % 64u32)
+        let input = if hp.input_tick[i] == t {
+            hp.inputs[i]
+        } else {
+            physics.vehicle.VEHICLE_INPUT_ZERO
+        }
+        hull_step(mut hp, grid, input)
+        hull_record(mut hp, t)
+        t += 1u32
+    }
+    hp.corrections += 1u64
+}
