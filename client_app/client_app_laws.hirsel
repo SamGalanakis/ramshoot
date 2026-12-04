@@ -425,10 +425,21 @@ fn video_frame(mut gpu: Gpu, pool: client_render.ChunkPagePool, cam: client_rend
     require(sv.render_passes == passes, "unexpected render pass count for the video setting")
 }
 
-// Compares a frame with the default one: HUD plate bytes must match, scene pixels outside it
-// are counted when they differ.
-fn scene_changes(base: Bytes, rgba: Bytes) -> Result[u64, String] {
-    let mut changed = 0u64
+/// Scene pixels outside the HUD plate: the count that differ from the default frame and their
+/// summed per-channel distance.
+type SceneChange: cross {
+    pixels: u64,
+    distance: u64,
+}
+
+const SCENE_PIXELS: u64 = 640u64 * 360u64 - 120u64 * 40u64
+
+// Compares a frame with the default one: HUD plate bytes must match. Garbage, black or a cropped
+// scene averages tens of levels per channel away from the default; a softer or aliased render of
+// the same picture stays within a few (`same_picture`).
+fn scene_changes(base: Bytes, rgba: Bytes, out: Stdout, name: String) -> Result[SceneChange,
+    String] waits {
+    let mut c = SceneChange(pixels: 0u64, distance: 0u64)
     for y in 0u64 .. 360u64 {
         for x in 0u64 .. 640u64 {
             let at = (y * 640u64 + x) * 4u64
@@ -436,18 +447,40 @@ fn scene_changes(base: Bytes, rgba: Bytes) -> Result[u64, String] {
             if x >= 40u64 && x < 160u64 && y >= 300u64 && y < 340u64 {
                 require(same, "a video setting reached the HUD plate")?
             } else if !same {
-                changed += 1u64
+                c.pixels += 1u64
+                for k in 0u64 .. 3u64 {
+                    let a: u64 = int.widen(base[at + k])
+                    let b: u64 = int.widen(rgba[at + k])
+                    c.distance += if a > b {
+                        a - b
+                    } else {
+                        b - a
+                    }
+                }
             }
         }
     }
-    Ok(changed)
+    let mut line = string.with_capacity(96u64)
+    string.push(mut line, name)
+    string.push(mut line, ": changed scene pixels ")
+    string.push_u64(mut line, c.pixels)
+    string.push(mut line, ", mean channel distance x100 ")
+    string.push_u64(mut line, c.distance * 100u64 / (3u64 * SCENE_PIXELS))
+    string.push(mut line, "\n")
+    let _ = stdout.write(out, line)
+    Ok(c)
+}
+
+/// Under six levels per channel on average over the scene: the default picture, re-rendered.
+fn same_picture(c: SceneChange) -> bool noalloc {
+    c.distance < 3u64 * SCENE_PIXELS * 6u64
 }
 
 // Every Video-tab setting changes the frame through the pass it names, the HUD is drawn after
 // all of them, and returning to the defaults restores the default frame byte for byte.
 @test
-fn law_video_passes_change_the_frame_and_return_it(graphics: Foreign[gfx.Gfx], clk: Clock) ->
-    Result[(), String] waits {
+fn law_video_passes_change_the_frame_and_return_it(graphics: Foreign[gfx.Gfx], clk: Clock,
+    out: Stdout) -> Result[(), String] waits {
     let map = conquest_map.generate_riverfront_map(MAP_SEED)
     let mut pool = client_render.new_chunk_page_pool(client_render.DEFAULT_PAGE_CAPACITY,
         client_render.MAX_CHUNKS_TRACKED)
@@ -502,7 +535,7 @@ fn law_video_passes_change_the_frame_and_return_it(graphics: Foreign[gfx.Gfx], c
         }
     }
     require(brighter > 100000u64, "brightness 1.5 should lift most scene channels")?
-    let _ = scene_changes(base, rgba)?
+    let _ = scene_changes(base, rgba, out, "brightness 1.5")?
     // Half scale renders the scene at 320x180, then the post and HUD passes cover the output.
     v = defaults
     v.scale_pct = 50u8
@@ -517,7 +550,9 @@ fn law_video_passes_change_the_frame_and_return_it(graphics: Foreign[gfx.Gfx], c
         gpu.encoder.cmd_buf, ui) == (640u16, 360u16) && (list.word_le(gpu.encoder.cmd_buf, post +
         4u64) : u32) == gpu.encoder.res.output_tex_id,
         "the post and HUD passes must fill the full output")?
-    require(scene_changes(base, rgba)? > 20000u64, "a half-scale scene must look softer")?
+    let soft = scene_changes(base, rgba, out, "scale 50%")?
+    require(soft.pixels > 20000u64 && same_picture(soft),
+        "a half-scale scene must be the same picture, softer")?
     // One sample renders straight into the output without a resolve.
     v = defaults
     v.samples = 1u32
@@ -529,7 +564,9 @@ fn law_video_passes_change_the_frame_and_return_it(graphics: Foreign[gfx.Gfx], c
         4u64) : u32) == gpu.encoder.res.output_tex_id && (list.word_le(gpu.encoder.cmd_buf, single +
         8u64) : u32) == client_render.HGFX_TEX_ID_NONE,
         "anti-aliasing off must draw single-sample into the output")?
-    require(scene_changes(base, rgba)? > 500u64, "anti-aliasing off must leave aliased edges")?
+    let aliased = scene_changes(base, rgba, out, "anti-aliasing off")?
+    require(aliased.pixels > 500u64 && aliased.pixels < SCENE_PIXELS / 4u64 && same_picture(
+        aliased), "anti-aliasing off must change edges, not surfaces")?
     // A 1024 shadow map halves the sun pass and doubles the texel the shader filters with.
     v = defaults
     v.shadow_px = 1024u16
@@ -539,7 +576,9 @@ fn law_video_passes_change_the_frame_and_return_it(graphics: Foreign[gfx.Gfx], c
     require(render_extent(gpu.encoder.cmd_buf, sun) == (1024u16, 1024u16) && (list.word_le(
         gpu.encoder.frame_bytes, 116u64) : u32) == float.to_bits32(1.0f32 / 1024.0f32),
         "low shadows must render and sample a 1024 sun map")?
-    require(scene_changes(base, rgba)? > 50u64, "a coarser sun map must move shadow edges")?
+    let coarse = scene_changes(base, rgba, out, "shadows 1024")?
+    require(coarse.pixels > 50u64 && coarse.pixels < SCENE_PIXELS / 4u64 && same_picture(coarse),
+        "a coarser sun map must move shadow edges, not relight the scene")?
     video_frame(mut gpu, pool, cam, iv, weapon, map.layout, hud.ctx.draw_list, clk, defaults, 3u32,
         mut rgba)?
     require(base == rgba, "restoring the default video settings must restore the default frame")
