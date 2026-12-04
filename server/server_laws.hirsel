@@ -654,23 +654,55 @@ fn observe_vehicle_clock(mut srv: MatchServer, network: Net, clk: Clock, match_i
     Ok((float.from_int(forward_z - stopped_z), float.from_int(forward_z - reverse_z)))
 }
 
-fn write_soak_percentiles(out: Stdout, stage: String, take times: List[u64]) waits {
-    let mut sorted = take times
-    list.sort_ordered(mut sorted)
-    let n = list.len(sorted)
+fn soak_percentile_index(n: u64, pct: u64) -> u64 {
+    (n * pct + 99u64) / 100u64 - 1u64
+}
+
+fn write_soak_percentiles(out: Stdout, stage: String, mut times: List[u64]) waits {
+    list.sort_ordered(mut times)
+    let n = list.len(times)
     let mut line = string.with_capacity(128u64)
     string.push(mut line, "SOAK_254_TIMING_NS ")
     string.push(mut line, stage)
     string.push(mut line, " p50=")
-    string.push_u64(mut line, sorted[(n * 50u64 + 99u64) / 100u64 - 1u64])
+    string.push_u64(mut line, times[soak_percentile_index(n, 50u64)])
     string.push(mut line, " p95=")
-    string.push_u64(mut line, sorted[(n * 95u64 + 99u64) / 100u64 - 1u64])
+    string.push_u64(mut line, times[soak_percentile_index(n, 95u64)])
     string.push(mut line, " p99=")
-    string.push_u64(mut line, sorted[(n * 99u64 + 99u64) / 100u64 - 1u64])
+    string.push_u64(mut line, times[soak_percentile_index(n, 99u64)])
     string.push(mut line, " max=")
-    string.push_u64(mut line, sorted[n - 1u64])
+    string.push_u64(mut line, times[n - 1u64])
     string.push(mut line, "\n")
     let _ = stdout.write(out, line)
+}
+
+type SoakServiceSample {
+    tick: u32,
+    service_ns: u64,
+    movement_shard: u64,
+    snapshot_shard: u64,
+}
+
+fn write_soak_service_tail(out: Stdout, rank: String, samples: List[SoakServiceSample],
+    service_ns: u64) waits {
+    for i in 0u64 .. list.len(samples) {
+        let sample = samples[i]
+        if sample.service_ns == service_ns {
+            let mut line = string.from("SOAK_254_SERVICE_TAIL ")
+            string.push(mut line, rank)
+            string.push(mut line, " tick=")
+            string.push_u64(mut line, int.widen(sample.tick))
+            string.push(mut line, " service_ns=")
+            string.push_u64(mut line, sample.service_ns)
+            string.push(mut line, " movement_last_shard=")
+            string.push_u64(mut line, sample.movement_shard)
+            string.push(mut line, " snapshot_last_shard=")
+            string.push_u64(mut line, sample.snapshot_shard)
+            string.push(mut line, "\n")
+            let _ = stdout.write(out, line)
+            return
+        }
+    }
 }
 
 // Law 3: One dedicated loopback UDP socket per authenticated bot. Each 120 Hz tick
@@ -734,11 +766,15 @@ fn law_3_254_bot_loopback_udp_soak(clk: Clock, network: Net, tasks: Tasks, out: 
     let mut snapshots: List[u64] = list.with_capacity(soak_ticks_u64)
     let mut udp: List[u64] = list.with_capacity(soak_ticks_u64)
     let mut total: List[u64] = list.with_capacity(soak_ticks_u64)
+    let mut service_samples: List[SoakServiceSample] = list.with_capacity(soak_ticks_u64)
+    let mut deadline_lateness: List[u64] = list.with_capacity(soak_ticks_u64)
+    let mut deadline_misses = 0u64
     let start = host.mono_ns(clk)
     for tick in 1u32 ..= soak_ticks {
         let tick_u64: u64 = int.widen(tick)
         let elapsed = tick_u64 * srv.tick_dt_ns
-        host.sleep_until(clk, start + elapsed)
+        let scheduled = start + elapsed
+        host.sleep_until(clk, scheduled)
         let send_now = host.mono_ns(clk)
         for bi in 0u64 .. bot_count {
             let yaw: u16 = int.truncate(((tick_u64 * 257u64) + bi * 131u64) & 65535u64)
@@ -783,7 +819,23 @@ fn law_3_254_bot_loopback_udp_soak(clk: Clock, network: Net, tasks: Tasks, out: 
         list.push(mut gameplay, rep.gameplay_ns)
         list.push(mut snapshots, rep.snapshots_ns)
         list.push(mut udp, rep.udp_ns)
-        list.push(mut total, recv_now - tick_start)
+        let service_ns = recv_now - tick_start
+        list.push(mut total, service_ns)
+        let late_ns = int.saturating_sub(recv_now, scheduled + srv.tick_dt_ns)
+        list.push(mut deadline_lateness, late_ns)
+        if late_ns > 0u64 {
+            deadline_misses += 1u64
+        }
+        let Some(movement_shard) = rep.movement_last_shard else {
+            return Error("soak movement phase reported no finishing shard")
+        }
+        let Some(snapshot_shard) = rep.snapshot_last_shard else {
+            return Error("soak snapshot phase reported no finishing shard")
+        }
+        require(movement_shard < list.len(srv.shards) && snapshot_shard < list.len(srv.shards),
+            "soak reported a completion outside the active shards")?
+        list.push(mut service_samples, SoakServiceSample(tick: rep.server_tick,
+            service_ns: service_ns, movement_shard: movement_shard, snapshot_shard: snapshot_shard))
         require(rep.bound_zero_ok, "254-bot soak hot tick tripped bound bytes 0")?
         require(rep.snapshots_built == 254u32, "expected 254 sealed snapshots built per tick")?
         require(rep.max_datagram_bytes > 0u64 && rep.max_datagram_bytes <=
@@ -817,14 +869,22 @@ fn law_3_254_bot_loopback_udp_soak(clk: Clock, network: Net, tasks: Tasks, out: 
     string.push_u64(mut line, srv.stats.bound_zero_refusals)
     string.push(mut line, "\n")
     let _ = stdout.write(out, line)
-    write_soak_percentiles(out, "ingress", take ingress)
-    write_soak_percentiles(out, "movement", take movement)
-    write_soak_percentiles(out, "gameplay", take gameplay)
-    write_soak_percentiles(out, "snapshot", take snapshots)
-    write_soak_percentiles(out, "movement_worker", take movement_work)
-    write_soak_percentiles(out, "snapshot_worker", take snapshot_work)
-    write_soak_percentiles(out, "udp", take udp)
-    write_soak_percentiles(out, "total", take total)
+    write_soak_percentiles(out, "ingress", mut ingress)
+    write_soak_percentiles(out, "movement", mut movement)
+    write_soak_percentiles(out, "gameplay", mut gameplay)
+    write_soak_percentiles(out, "snapshot", mut snapshots)
+    write_soak_percentiles(out, "movement_worker", mut movement_work)
+    write_soak_percentiles(out, "snapshot_worker", mut snapshot_work)
+    write_soak_percentiles(out, "udp", mut udp)
+    write_soak_percentiles(out, "total", mut total)
+    write_soak_percentiles(out, "deadline_lateness", mut deadline_lateness)
+    write_soak_service_tail(out, "p99", service_samples,
+        total[soak_percentile_index(soak_ticks_u64, 99u64)])
+    write_soak_service_tail(out, "max", service_samples, total[soak_ticks_u64 - 1u64])
+    let mut deadlines = string.from("SOAK_254_DEADLINES misses=")
+    string.push_u64(mut deadlines, deadline_misses)
+    string.push(mut deadlines, "\n")
+    let _ = stdout.write(out, deadlines)
     let _ = take bots
     close_match_server(take srv)
     Ok(())

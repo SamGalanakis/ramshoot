@@ -54,9 +54,11 @@ pub type HotTickReport: key + send + cross {
     bound_zero_ok: bool,
     movement_ns: u64,
     movement_worker_ns: u64,
+    movement_last_shard: Option[u64],
     gameplay_ns: u64,
     snapshots_ns: u64,
     snapshot_worker_ns: u64,
+    snapshot_last_shard: Option[u64],
     udp_ns: u64,
 }
 
@@ -2673,9 +2675,11 @@ fn finish_gameplay(mut srv: MatchServer, sim_now_ns: u64) -> HotTickReport {
         bound_zero_ok: true,
         movement_ns: 0u64,
         movement_worker_ns: 0u64,
+        movement_last_shard: None,
         gameplay_ns: 0u64,
         snapshots_ns: 0u64,
         snapshot_worker_ns: 0u64,
+        snapshot_last_shard: None,
         udp_ns: 0u64,
     )
 }
@@ -2751,8 +2755,9 @@ fn empty_hot_tick_report(srv: MatchServer) -> HotTickReport noalloc {
     HotTickReport(server_tick: srv.server_tick, active_players: srv.active_players,
         snapshots_built: 0u32, max_datagram_bytes: 0u64, carves_emitted: 0u32,
         carve_admission_refusals: 0u64, ch0_events_emitted: 0u32, explosions_triggered: 0u32,
-        bound_zero_ok: false, movement_ns: 0u64, movement_worker_ns: 0u64, gameplay_ns: 0u64,
-        snapshots_ns: 0u64, snapshot_worker_ns: 0u64, udp_ns: 0u64)
+        bound_zero_ok: false, movement_ns: 0u64, movement_worker_ns: 0u64, movement_last_shard: None,
+        gameplay_ns: 0u64, snapshots_ns: 0u64, snapshot_worker_ns: 0u64, snapshot_last_shard: None,
+        udp_ns: 0u64)
 }
 
 fn inner_hot_tick(mut srv: MatchServer, clk: Clock, sim_now_ns: u64, start_ns: u64) ->
@@ -2788,7 +2793,8 @@ fn inner_hot_tick(mut srv: MatchServer, clk: Clock, sim_now_ns: u64, start_ns: u
     report
 }
 
-fn step_shard_movement(mut srv: MatchServer, mut worker_ns: u64) -> bool waits {
+fn step_shard_movement(mut srv: MatchServer, mut worker_ns: u64, mut last_shard: Option[u64]) ->
+    bool waits {
     let prepared = bound bytes 0 {
         prepare_movement(mut srv)
     }
@@ -2808,12 +2814,18 @@ fn step_shard_movement(mut srv: MatchServer, mut worker_ns: u64) -> bool waits {
     let mut completed: List[Shared[List[Option[physics.character.Character]]]] = list.with_capacity(
         count)
     let mut ok = true
+    let mut latest_finish = 0u64
     for i in 0u64 .. count {
         let Ok(take response) = conn.receive(srv.shards[i].movements) else {
             fail("match shard closed while stepping capsules")
         }
-        let MovementOutput(positions: take positions, bounded, compute_ns) = take response
+        let MovementOutput(positions: take positions, bounded, compute_ns, finished_ns) =
+            take response
         worker_ns = order.max(worker_ns, compute_ns)
+        if finished_ns > latest_finish {
+            latest_finish = finished_ns
+            last_shard = Some(i)
+        }
         ok = ok && bounded
         list.push(mut completed, take positions)
     }
@@ -2848,10 +2860,15 @@ fn step_shard_snapshots(mut srv: MatchServer, mut report: HotTickReport) waits {
     }
     drop(take snapshot)
     drop(take reply)
+    let mut latest_finish = 0u64
     for _ in 0u64 .. count {
         let take batch = receive_batch(replies)
         report.snapshot_worker_ns = order.max(report.snapshot_worker_ns, batch.compute_ns)
         report.udp_ns = order.max(report.udp_ns, batch.udp_ns)
+        if batch.finished_ns > latest_finish {
+            latest_finish = batch.finished_ns
+            report.snapshot_last_shard = Some(batch.shard)
+        }
         if batch.bounded {
             let merged = bound bytes 0 {
                 merge_viewer_output(mut srv, batch.viewers, list.len(batch.viewers))
@@ -2875,7 +2892,8 @@ fn step_shard_snapshots(mut srv: MatchServer, mut report: HotTickReport) waits {
 fn inner_sharded_tick(mut srv: MatchServer, clk: Clock, sim_now_ns: u64, start_ns: u64) ->
     HotTickReport waits {
     let mut worker_ns = 0u64
-    if !step_shard_movement(mut srv, mut worker_ns) {
+    let mut last_shard: Option[u64] = None
+    if !step_shard_movement(mut srv, mut worker_ns, mut last_shard) {
         return empty_hot_tick_report(srv)
     }
     let moved_ns = host.mono_ns(clk)
@@ -2890,6 +2908,7 @@ fn inner_sharded_tick(mut srv: MatchServer, clk: Clock, sim_now_ns: u64, start_n
     step_shard_snapshots(mut srv, mut report)
     report.movement_ns = moved_ns - start_ns
     report.movement_worker_ns = worker_ns
+    report.movement_last_shard = last_shard
     report.gameplay_ns = gameplay_ns - moved_ns
     report.snapshots_ns = host.mono_ns(clk) - gameplay_ns - report.udp_ns
     report

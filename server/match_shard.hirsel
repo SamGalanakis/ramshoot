@@ -102,6 +102,7 @@ type DatagramOutcome: cross {
     bounded: bool,
     compute_ns: u64,
     udp_ns: u64,
+    finished_ns: u64,
     packet_count: u64,
     sent: u64,
 }
@@ -110,6 +111,7 @@ type MovementOutput: cross {
     positions: Shared[List[Option[physics.character.Character]]],
     bounded: bool,
     compute_ns: u64,
+    finished_ns: u64,
 }
 
 type ShardArgs: cross {
@@ -311,11 +313,13 @@ fn send_shard_batch(take udp: ShardUdp, batch: DatagramBatch, clock: Clock, boun
     } else {
         0u64
     }
-    let udp_ns = host.mono_ns(clock) - start
+    let finished_ns = host.mono_ns(clock)
+    let udp_ns = finished_ns - start
     let viewers: List[ViewerOutput] = clone(list.slice(batch.viewers, 0u64, batch.viewer_count))
     conn.send(reply, DatagramOutcome(shard: shard, socket: take socket, viewers: take viewers,
         max_bytes: batch.max_bytes, ch1_overflows: batch.ch1_overflows, bounded: bounded,
-        compute_ns: compute_ns, udp_ns: udp_ns, packet_count: batch.packet_count, sent: sent))
+        compute_ns: compute_ns, udp_ns: udp_ns, finished_ns: finished_ns,
+        packet_count: batch.packet_count, sent: sent))
 }
 
 // Rotate columns between rows so dense map regions spread across cores.
@@ -379,12 +383,12 @@ fn run_match_shard(take arg: ShardArgs) waits {
                         }
                     })
                 }
-                let elapsed = host.mono_ns(clock) - started
+                let finished_ns = host.mono_ns(clock)
                 drop(take frame)
                 let moved: List[Option[physics.character.Character]] = clone(positions)
                 if let Error(_) = conn.send(movements, MovementOutput(
                     positions: shared.new(take moved), bounded: bound_succeeded(stepped),
-                    compute_ns: elapsed)) {
+                    compute_ns: finished_ns - started, finished_ns: finished_ns)) {
                     break
                 }
             },
