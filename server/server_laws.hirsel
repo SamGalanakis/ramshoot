@@ -729,7 +729,7 @@ fn observe_vehicle_clock(mut srv: MatchServer, network: Net, clk: Clock, match_i
         let _ = soak_decode_snapshot(mut observer, pkt, host.mono_ns(clk), tick, mut open_plain,
             empty_extra)?
         let jeep_buf = observer.net_cli.remotes[SERVER_VEHICLE_ENTITY_BASE]
-        let jeep_sample = jeep_buf.states[((int.widen(jeep_buf.cursor) : u64) + 7u64) & 7u64]
+        let jeep_sample = jeep_buf.states[0u64]
         if tick == hz {
             let jeep_y: f32 = float.from_int(jeep_sample.pos_y_mm)
             let expected_y = start_y - vehicles.GRAVITY_MPS2 * 0.5f32
@@ -737,7 +737,7 @@ fn observe_vehicle_clock(mut srv: MatchServer, network: Net, clk: Clock, match_i
             require(float.le(float.abs(jeep_y * 0.001f32 - expected_y), one_tick + 0.001f32),
                 "published jeep free fall must cover one second within one tick of integration error")?
             let heli_buf = observer.net_cli.remotes[SERVER_VEHICLE_ENTITY_BASE + 2u16]
-            let heli_sample = heli_buf.states[((int.widen(heli_buf.cursor) : u64) + 7u64) & 7u64]
+            let heli_sample = heli_buf.states[0u64]
             require(heli_sample.vehicle_seat == rad_to_u16_angle(18.0f32),
                 "published rotor must cover 18 radians after one second")?
         } else if tick == 2u32 * hz {
@@ -1036,7 +1036,6 @@ fn law_sim_tick(mut srv: MatchServer) {
     let tick: u64 = int.widen(srv.server_tick)
     simulate_movement(mut srv)
     let _ = finish_gameplay(mut srv, 1000000000u64 + (tick + 1u64) * srv.tick_dt_ns)
-    list.clear(mut srv.snapshot.feedback)
 }
 
 // An empty heli lifts off its pad on ground effect before a pilot can walk to it from the HQ
@@ -1792,15 +1791,21 @@ fn law_rewind_is_bounded_by_measured_rtt(clk: Clock, network: Net, tasks: Tasks)
     let match_id = 140130u64
     let mut srv = result.unwrap(new_match_server(network, clk, tasks,
         default_test_server_cfg(match_id, 0x14013a01u64, false)))
-    let checked = observe_claimed_rewind(mut srv, network, clk, match_id)
+    let checked = observe_claimed_rewind(mut srv, network, clk, match_id, false)
     close_match_server(take srv)
-    checked
+    checked?
+    let mut cfg = default_test_server_cfg(match_id, 0x14013a01u64, false)
+    cfg.shards = 8u64
+    let mut sharded = result.unwrap(new_match_server(network, clk, tasks, cfg))
+    let delayed = observe_claimed_rewind(mut sharded, network, clk, match_id, true)
+    close_match_server(take sharded)
+    delayed
 }
 
-// A client that claims a 10-tick view on a loopback link must not hit where its target stood
-// 10 ticks ago, but still hits where the target stood within its measured window.
-fn observe_claimed_rewind(mut srv: MatchServer, network: Net, clk: Clock, match_id: u64) -> Result[
-    (), String] waits {
+// The same claim misses on a fast link and hits when the first authenticated ACK arrives late
+// enough to open the full rewind window.
+fn observe_claimed_rewind(mut srv: MatchServer, network: Net, clk: Clock, match_id: u64,
+    hold_first_ack: bool) -> Result[(), String] waits {
     let now_ms = 30000u64
     let key = law_ticket_key()
     let gunman_ticket = fleet_control.sign_join_ticket(key, match_id, 1u64, "gunman", now_ms,
@@ -1838,11 +1843,17 @@ fn observe_claimed_rewind(mut srv: MatchServer, network: Net, clk: Clock, match_
         // The client builds commands ahead of the server; date the press by its own tick.
         let next = gunman.net_cli.client_tick + 1u32
         if next == 14u32 || next == 22u32 {
-            require(srv.peer_rtt[source].est.samples > 0u32,
-                "acknowledged snapshots did not measure the gunman's round trip")?
+            if hold_first_ack && next == 14u32 {
+                host.sleep_until(clk, host.mono_ns(clk) + 300000000u64)
+            }
             seal_claimed_input(mut gunman, host.mono_ns(clk), cmd, Some(press), 10u8)?
         } else {
+            let ack = gunman.net_cli.ack_tracker
+            if hold_first_ack && next < 14u32 {
+                gunman.net_cli.ack_tracker = netcode.wire.new_seq_ack_tracker()
+            }
             seal_test_input(mut gunman, host.mono_ns(clk), cmd, None)?
+            gunman.net_cli.ack_tracker = ack
         }
         let _ = send_one_udp(mut gunman.sock, srv.bound_addr, gunman.net_cli.scratch.sealed,
             mut tx_meta)?
@@ -1856,8 +1867,13 @@ fn observe_claimed_rewind(mut srv: MatchServer, network: Net, clk: Clock, match_
         let _ = soak_decode_snapshot(mut target, other, host.mono_ns(clk), tick, mut open_plain,
             empty_extra)?
         if tick == 14u32 {
-            require(srv.rules.total_shots_fired == 1u64 && srv.rules.combatants.hp[victim] ==
-                health, "a claimed 10-tick view rewound past the measured round trip")?
+            require(srv.rules.total_shots_fired == 1u64, "the rewind probe did not fire")?
+            if hold_first_ack {
+                return require(srv.rules.combatants.hp[victim] < health,
+                    "the carrier-confirmed delayed ACK must open the 10-tick rewind window")
+            }
+            require(srv.rules.combatants.hp[victim] == health,
+                "a claimed 10-tick view rewound past the measured round trip")?
         }
     }
     require(srv.rules.total_shots_fired == 2u64 && srv.rules.combatants.hp[victim] < health,

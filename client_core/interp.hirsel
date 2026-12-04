@@ -166,29 +166,6 @@ fn q8_ticks(q8: u16) -> f32 noalloc {
     f / 256.0f32
 }
 
-// The two ring samples around one render time. Every field of a drawn pose comes from this one
-// bracket: continuous fields interpolate at `alpha`, discrete fields come from `lo`. Outside the
-// ring's span both ends are the same held sample, so the whole pose holds together.
-pub type PoseBracket {
-    lo: netcode.types.NetEntityState,
-    hi: netcode.types.NetEntityState,
-    lo_tick: u32,
-    hi_tick: u32,
-    alpha: f32,
-    base_tick: u32,
-    frac: u8,
-}
-
-// Brackets `buf` at `server_est_tick` minus its interpolation delay by server tick, never by
-// arrival order, so a reordered or duplicated packet cannot pair a position with another tick's
-// rotation.
-// Netcode gap: `netcode.predict.sample_remote_entity` returns only the position and
-// `newest_sample` used arrival order (`predict.hirsel:539`, `:505`).
-pub fn remote_bracket(buf: netcode.predict.RemoteInterpBuffer, server_est_tick: f64) -> Option[
-    PoseBracket] noalloc {
-    bracket_within(buf, server_est_tick, unbounded_body_window(), false, false)
-}
-
 // A replicated body's current lifetime as the snapshots' live masks and generations report it.
 // - Samples outside `[first_tick, end_tick)` belong to another lifetime and never bracket.
 // - `generation` is the slot's generation; rubble records carry it in `vehicle_seat`.
@@ -230,108 +207,37 @@ pub fn body_window_observe(mut w: BodyWindow, server_tick: u32, live: bool,
     }
 }
 
-// Drops every sample of `buf` from another lifetime than `w`.
-pub fn body_window_prune(mut buf: netcode.predict.RemoteInterpBuffer, w: BodyWindow,
-    match_generation: bool) noalloc {
+fn tick_before(a: u32, b: u32) -> bool noalloc {
+    let distance = int.wrapping_sub(b, a)
+    distance != 0u32 && distance < 0x80000000u32
+}
+
+// Netcode owns tick ordering, interpolation and the retire-through cutoff. Filter only
+// Ramshoot's lifetime metadata, keeping a retiring body until its delayed render time ends.
+fn sample_body_pose(buf: netcode.predict.RemoteInterpBuffer, server_est_tick: f64, w: BodyWindow,
+    match_generation: bool) -> Option[netcode.predict.RemotePoseSample] noalloc {
+    let mut samples = buf
     let n: u64 = int.widen(buf.count)
+    let mut retained = 0u64
     for i in 0u64 .. n {
-        if buf.valid[i] && !in_window(buf.ticks[i], buf.states[i], w, match_generation) {
-            buf.valid[i] = false
-        }
-    }
-}
-
-fn in_window(t: u32, st: netcode.types.NetEntityState, w: BodyWindow, match_generation: bool) ->
-    bool noalloc {
-    t >= w.first_tick && t < w.end_tick && (!match_generation || st.vehicle_seat == w.generation)
-}
-
-// Brackets a body's samples of its current lifetime. A body is drawn only from a sample of that
-// lifetime at or before render time, and not once render time reaches its retirement.
-pub fn remote_body_bracket(buf: netcode.predict.RemoteInterpBuffer, server_est_tick: f64,
-    w: BodyWindow, match_generation: bool) -> Option[PoseBracket] noalloc {
-    bracket_within(buf, server_est_tick, w, match_generation, true)
-}
-
-fn bracket_within(buf: netcode.predict.RemoteInterpBuffer, server_est_tick: f64, w: BodyWindow,
-    match_generation: bool, require_lo: bool) -> Option[PoseBracket] noalloc {
-    if buf.count == 0u8 {
-        return None
-    }
-    let d_q8: f64 = float.from_int(buf.interp_delay_q8)
-    let render_t = float.max(0.0, server_est_tick - d_q8 / 256.0)
-    let end_f: f64 = float.from_int(w.end_tick)
-    if w.end_tick != TICK_NEVER && float.ge(render_t, end_f) {
-        return None
-    }
-    let n: u64 = int.widen(buf.count)
-    let mut has_lo = false
-    let mut lo_i: u64 = 0u64
-    let mut lo_t: u32 = 0u32
-    let mut has_hi = false
-    let mut hi_i: u64 = 0u64
-    let mut hi_t: u32 = 0u32
-    for i in 0u64 .. n {
-        if !buf.valid[i] || !in_window(buf.ticks[i], buf.states[i], w, match_generation) {
+        let t: u32 = int.truncate(buf.ticks[i])
+        if (w.first_tick != 0u32 && tick_before(t, w.first_tick)) || (w.end_tick != TICK_NEVER &&
+            !tick_before(t, w.end_tick)) || (match_generation && buf.states[i].vehicle_seat !=
+            w.generation) {
             continue
         }
-        let t = buf.ticks[i]
-        let tf: f64 = float.from_int(t)
-        if float.le(tf, render_t) && (!has_lo || t > lo_t) {
-            has_lo = true
-            lo_t = t
-            lo_i = i
-        }
-        if float.ge(tf, render_t) && (!has_hi || t < hi_t) {
-            has_hi = true
-            hi_t = t
-            hi_i = i
-        }
+        samples.ticks[retained] = buf.ticks[i]
+        samples.states[retained] = buf.states[i]
+        retained += 1u64
     }
-    if !has_lo && (!has_hi || require_lo) {
-        return None
-    }
-    let floor_t = float.floor(render_t)
-    // Hirsel gap: `float.to_int` infers no target from the annotated `match` result.
-    let base_r: Result[u32, FloatError] = float.to_int(floor_t)
-    let base_tick: u32 = match base_r {
-        Ok(v) => v,
-        Error(_) => 0u32,
-    }
-    let frac_r: Result[u8, FloatError] = float.to_int(float.clamp(float.round((render_t - floor_t) *
-        255.0), 0.0, 255.0))
-    let frac: u8 = match frac_r {
-        Ok(v) => v,
-        Error(_) => 0u8,
-    }
-    if !has_lo {
-        lo_i = hi_i
-        lo_t = hi_t
-    } else if !has_hi {
-        hi_i = lo_i
-        hi_t = lo_t
-    }
-    let alpha: f32 = if hi_t > lo_t {
-        let lo_f: f64 = float.from_int(lo_t)
-        let span: f64 = float.from_int(hi_t - lo_t)
-        float.narrow(float.clamp((render_t - lo_f) / span, 0.0, 1.0))
+    samples.count = int.truncate(retained)
+    let pose = netcode.predict.sample_remote_pose(samples, server_est_tick)?
+    if tick_before(pose.base_tick, pose.lower_tick) || (w.end_tick != TICK_NEVER && !tick_before(
+        pose.base_tick, w.end_tick)) {
+        None
     } else {
-        0.0f32
+        Some(pose)
     }
-    Some(PoseBracket(lo: buf.states[lo_i], hi: buf.states[hi_i], lo_tick: lo_t, hi_tick: hi_t,
-        alpha: alpha, base_tick: base_tick, frac: frac))
-}
-
-fn lerp_mm(a: i32, b: i32, t: f32) -> f32 noalloc {
-    let fa: f32 = float.from_int(a)
-    let fb: f32 = float.from_int(b)
-    (fa + (fb - fa) * t) * 0.001f32
-}
-
-fn lerp_cms(a: i16, b: i16, t: f32) -> f32 noalloc {
-    let fa: f32 = float.from_int(a)
-    let fb: f32 = float.from_int(b)
-    (fa + (fb - fa) * t) * 0.01f32
 }
 
 fn wrap_pi(a: f32) -> f32 noalloc {
@@ -343,7 +249,7 @@ pub fn remote_sample_at_tick(buf: netcode.predict.RemoteInterpBuffer, tick: u32)
     netcode.types.NetEntityState] noalloc {
     let n: u64 = int.widen(buf.count)
     for i in 0u64 .. n {
-        if buf.valid[i] && buf.ticks[i] == tick {
+        if (int.truncate(buf.ticks[i]) : u32) == tick {
             return Some(buf.states[i])
         }
     }
@@ -355,67 +261,39 @@ fn lerp_angle(a: f32, b: f32, t: f32) -> f32 noalloc {
     wrap_pi(a + wrap_pi(b - a) * t)
 }
 
-fn lerp_yaw_q16(a: u16, b: u16, t: f32) -> u16 noalloc {
-    let a32: i32 = int.widen(a)
-    let b32: i32 = int.widen(b)
-    let mut step = b32 - a32
-    if step > 32767i32 {
-        step -= 65536i32
-    } else if step < -32768i32 {
-        step += 65536i32
-    }
-    let fs: f32 = float.from_int(step)
-    let d_r: Result[i32, FloatError] = float.to_int(float.round(fs * t))
-    let d: i32 = match d_r {
+fn rad_to_pitch_q16(rad: f32) -> i16 noalloc {
+    let scaled = float.round((float.widen(rad) : f64) / 1.5707963267948966 * 32768.0)
+    let result: Result[i16, FloatError] = float.to_int(float.clamp(scaled, -32768.0, 32767.0))
+    match result {
         Ok(v) => v,
-        Error(_) => 0i32,
-    }
-    int.truncate((a32 + d) & 65535i32)
-}
-
-fn lerp_i16(a: i16, b: i16, t: f32) -> i16 noalloc {
-    let fa: f32 = float.from_int(a)
-    let fb: f32 = float.from_int(b)
-    let r: Result[i16, FloatError] = float.to_int(float.round(fa + (fb - fa) * t))
-    match r {
-        Ok(v) => v,
-        Error(_) => a,
+        Error(_) => 0i16,
     }
 }
 
-// Body rotation and the four spare bits (a vehicle's occupied seats) at the bracket fraction.
-pub fn bracket_body_rotation(b: PoseBracket) -> (math3d.Quat, u8) noalloc {
-    let (q0, bits) = server.unpack_body_rotation(b.lo.yaw_pitch, b.lo.event_seq_type)
-    let (q1, _) = server.unpack_body_rotation(b.hi.yaw_pitch, b.hi.event_seq_type)
-    (math3d.quat.nlerp(q0, q1, b.alpha), bits)
-}
-
-pub fn bracket_position(b: PoseBracket) -> math3d.Vec3 noalloc {
-    math3d.Vec3(x: lerp_mm(b.lo.pos_x_mm, b.hi.pos_x_mm, b.alpha),
-        y: lerp_mm(b.lo.pos_y_mm, b.hi.pos_y_mm, b.alpha),
-        z: lerp_mm(b.lo.pos_z_mm, b.hi.pos_z_mm, b.alpha))
+// Body angles are packed into application words. When both endpoints share the entity
+// stream, look up the exact samples named by the canonical pose.
+fn body_rotation(lo: netcode.types.NetEntityState, hi: netcode.types.NetEntityState, alpha: f32) ->
+    (math3d.Quat, u8) noalloc {
+    let (q0, bits) = server.unpack_body_rotation(lo.yaw_pitch, lo.event_seq_type)
+    let (q1, _) = server.unpack_body_rotation(hi.yaw_pitch, hi.event_seq_type)
+    (math3d.quat.nlerp(q0, q1, alpha), bits)
 }
 
 // Renders one soldier entity ring at `server_est_tick`, or None if it has no samples.
 pub fn interp_render_entity(entity_id: u16, buf: netcode.predict.RemoteInterpBuffer,
     server_est_tick: f64) -> Option[RemoteRender] {
-    let Some(b) = remote_bracket(buf, server_est_tick) else {
-        return None
-    }
-    let p = bracket_position(b)
-    let st = b.lo
-    let (yaw0, pitch0) = netcode.types.unpack_yaw_pitch(b.lo.yaw_pitch)
-    let (yaw1, pitch1) = netcode.types.unpack_yaw_pitch(b.hi.yaw_pitch)
+    let pose = netcode.predict.sample_remote_pose(buf, server_est_tick)?
     let (health, stance, life_state, team, class_id) = server.unpack_player_ash(
-        st.anim_stance_health)
-    let (fired, squad_id, bleeding, weapon_id) = server.unpack_player_event_meta(st.event_seq_type)
+        pose.anim_stance_health)
+    let (fired, squad_id, bleeding, weapon_id) = server.unpack_player_event_meta(
+        pose.event_seq_type)
     Some(RemoteRender(
         entity_id: entity_id,
-        x: p.x,
-        y: p.y,
-        z: p.z,
-        yaw_q16: lerp_yaw_q16(yaw0, yaw1, b.alpha),
-        pitch_q16: lerp_i16(pitch0, pitch1, b.alpha),
+        x: pose.pos_x,
+        y: pose.pos_y,
+        z: pose.pos_z,
+        yaw_q16: netcode.predict.rad_to_yaw_q16(pose.yaw_rad),
+        pitch_q16: rad_to_pitch_q16(pose.pitch_rad),
         health: health,
         stance: stance,
         life_state: life_state,
@@ -425,8 +303,8 @@ pub fn interp_render_entity(entity_id: u16, buf: netcode.predict.RemoteInterpBuf
         bleeding: bleeding,
         fired: fired,
         weapon_id: weapon_id,
-        vehicle_id: st.vehicle_seat >> 4u16,
-        seat_idx: int.truncate(st.vehicle_seat & 15u16),
+        vehicle_id: pose.vehicle_seat >> 4u16,
+        seat_idx: int.truncate(pose.vehicle_seat & 15u16),
         send_class: if buf.in_duel_set {
             DuelSet
         } else {
@@ -434,37 +312,40 @@ pub fn interp_render_entity(entity_id: u16, buf: netcode.predict.RemoteInterpBuf
         },
         delay_ticks: q8_ticks(buf.interp_delay_q8),
         target_delay_ticks: q8_ticks(buf.target_delay_q8),
-        base_tick: b.base_tick,
-        frac: b.frac,
+        base_tick: pose.base_tick,
+        frac: pose.interp_frac,
     ))
 }
 
-// The whole vehicle pose of slot `slot` (entities `254..262`) from one bracket.
-pub fn vehicle_render_from_bracket(slot: u8, b: PoseBracket) -> VehicleRender noalloc {
-    let p = bracket_position(b)
-    let (hp, kind, team, destroyed) = server.unpack_vehicle_status(b.lo.anim_stance_health)
-    let (rotation, occupied) = bracket_body_rotation(b)
+// Render a vehicle using the canonical position and status and Ramshoot's body angle words.
+pub fn interp_render_vehicle(slot: u8, buf: netcode.predict.RemoteInterpBuffer,
+    server_est_tick: f64, w: BodyWindow) -> Option[VehicleRender] noalloc {
+    let p = sample_body_pose(buf, server_est_tick, w, false)?
+    let lo = remote_sample_at_tick(buf, p.lower_tick)?
+    let hi = remote_sample_at_tick(buf, p.upper_tick)?
+    let (hp, kind, team, destroyed) = server.unpack_vehicle_status(p.anim_stance_health)
+    let (rotation, occupied) = body_rotation(lo, hi, p.alpha)
     let mut tyaw: f32 = 0.0f32
     let mut tpitch: f32 = 0.0f32
     let mut rotor: f32 = 0.0f32
     if kind == 1u8 {
-        let (ty0, tp0) = server.unpack_turret_angles(b.lo.vehicle_seat)
-        let (ty1, tp1) = server.unpack_turret_angles(b.hi.vehicle_seat)
-        tyaw = lerp_angle(ty0, ty1, b.alpha)
-        tpitch = tp0 + (tp1 - tp0) * b.alpha
+        let (ty0, tp0) = server.unpack_turret_angles(lo.vehicle_seat)
+        let (ty1, tp1) = server.unpack_turret_angles(hi.vehicle_seat)
+        tyaw = lerp_angle(ty0, ty1, p.alpha)
+        tpitch = tp0 + (tp1 - tp0) * p.alpha
     } else if kind == 2u8 {
-        rotor = lerp_angle(server.u16_angle_to_rad(b.lo.vehicle_seat),
-            server.u16_angle_to_rad(b.hi.vehicle_seat), b.alpha)
+        rotor = lerp_angle(server.u16_angle_to_rad(lo.vehicle_seat),
+            server.u16_angle_to_rad(hi.vehicle_seat), p.alpha)
     }
-    VehicleRender(
+    Some(VehicleRender(
         active: true,
         destroyed: destroyed,
         slot: slot,
         kind: kind,
         team: team,
-        x: p.x,
-        y: p.y,
-        z: p.z,
+        x: p.pos_x,
+        y: p.pos_y,
+        z: p.pos_z,
         rotation: rotation,
         turret_yaw_rad: tyaw,
         turret_pitch_rad: tpitch,
@@ -473,18 +354,9 @@ pub fn vehicle_render_from_bracket(slot: u8, b: PoseBracket) -> VehicleRender no
         max_hp: server.vehicle_max_hp(kind),
         seats: server.vehicle_seats(kind),
         occupied_mask: occupied,
-        sample_tick: b.lo_tick,
+        sample_tick: p.lower_tick,
         rig: empty_rig_pose(),
-    )
-}
-
-// Renders one vehicle entity ring (slots `254..262`) at `server_est_tick` within lifetime `w`.
-pub fn interp_render_vehicle(slot: u8, buf: netcode.predict.RemoteInterpBuffer,
-    server_est_tick: f64, w: BodyWindow) -> Option[VehicleRender] noalloc {
-    let Some(b) = remote_body_bracket(buf, server_est_tick, w, false) else {
-        return None
-    }
-    Some(vehicle_render_from_bracket(slot, b))
+    ))
 }
 
 // Every replicated body slot's current lifetime.
@@ -497,23 +369,10 @@ pub fn new_body_lifetimes() -> BodyLifetimes noalloc {
     BodyLifetimes(vehicles: [unbounded_body_window(); 8], rubble: [unbounded_body_window(); 64])
 }
 
-// The generation the newest sample of a rubble ring carries.
-fn newest_rubble_generation(buf: netcode.predict.RemoteInterpBuffer) -> Option[u16] noalloc {
-    let n: u64 = int.widen(buf.count)
-    let mut found = false
-    let mut best_t: u32 = 0u32
-    let mut generation: u16 = 0u16
-    for i in 0u64 .. n {
-        if buf.valid[i] && (!found || buf.ticks[i] > best_t) {
-            found = true
-            best_t = buf.ticks[i]
-            generation = buf.states[i].vehicle_seat
-        }
-    }
-    if found {
-        Some(generation)
-    } else {
-        None
+// The start of a new lifetime is an authoritative cutoff for late old samples.
+fn retire_old_lifetime(mut buf: netcode.predict.RemoteInterpBuffer, w: BodyWindow) noalloc {
+    if w.first_tick != 0u32 {
+        netcode.predict.retire_remote_samples(mut buf, w.first_tick - 1u32)
     }
 }
 
@@ -529,36 +388,32 @@ pub fn body_lifetimes_observe(mut lt: BodyLifetimes, mut remotes: List[
         body_window_observe(mut lt.vehicles[vi], server_tick, (vehicle_live & bit) != 0u8,
             int.widen(vehicle_generation[vi]))
         if vbase + vi < total {
-            body_window_prune(mut remotes[vbase + vi], lt.vehicles[vi], false)
+            retire_old_lifetime(mut remotes[vbase + vi], lt.vehicles[vi])
         }
     }
     for ri in 0u64 .. MAX_REPLICATED_RUBBLE {
         let eid = server.SERVER_RUBBLE_ENTITY_BASE + ri
         let live = ((rubble_live >> ri) & 1u64) != 0u64
-        let generation = if eid < total {
-            match newest_rubble_generation(remotes[eid]) {
-                Some(g) => g,
-                None => lt.rubble[ri].generation,
-            }
+        let generation = if eid < total && remotes[eid].count > 0u8 {
+            remotes[eid].states[0u64].vehicle_seat
         } else {
             lt.rubble[ri].generation
         }
         body_window_observe(mut lt.rubble[ri], server_tick, live, generation)
         if eid < total {
-            body_window_prune(mut remotes[eid], lt.rubble[ri], true)
+            retire_old_lifetime(mut remotes[eid], lt.rubble[ri])
         }
     }
 }
 
-// The whole rubble cube pose from one bracket.
-pub fn rubble_render_from_bracket(b: PoseBracket) -> RubbleRender noalloc {
-    let p = bracket_position(b)
-    let (rotation, _) = bracket_body_rotation(b)
-    RubbleRender(live: true, x: p.x, y: p.y, z: p.z,
-        vx: lerp_cms(b.lo.vel_x_cms, b.hi.vel_x_cms, b.alpha),
-        vy: lerp_cms(b.lo.vel_y_cms, b.hi.vel_y_cms, b.alpha),
-        vz: lerp_cms(b.lo.vel_z_cms, b.hi.vel_z_cms, b.alpha),
-        material: int.truncate(b.lo.anim_stance_health), rotation: rotation)
+fn interp_render_rubble(buf: netcode.predict.RemoteInterpBuffer, server_est_tick: f64,
+    w: BodyWindow) -> Option[RubbleRender] noalloc {
+    let p = sample_body_pose(buf, server_est_tick, w, true)?
+    let lo = remote_sample_at_tick(buf, p.lower_tick)?
+    let hi = remote_sample_at_tick(buf, p.upper_tick)?
+    let (rotation, _) = body_rotation(lo, hi, p.alpha)
+    Some(RubbleRender(live: true, x: p.pos_x, y: p.pos_y, z: p.pos_z, vx: p.vel_x, vy: p.vel_y,
+        vz: p.vel_z, material: int.truncate(p.anim_stance_health), rotation: rotation))
 }
 
 // Rebuilds the compacted render view of soldiers (`0..254`) and replicated vehicles (`254..262`).
@@ -607,9 +462,8 @@ pub fn interp_render_all(mut iv: InterpView, remotes: List[netcode.predict.Remot
         if eid >= total_remotes || remotes[eid].count == 0u8 {
             continue
         }
-        if let Some(b) = remote_body_bracket(remotes[eid], server_est_tick, lifetimes.rubble[ri],
-            true) {
-            iv.rubble[ri] = rubble_render_from_bracket(b)
+        if let Some(r) = interp_render_rubble(remotes[eid], server_est_tick, lifetimes.rubble[ri]) {
+            iv.rubble[ri] = r
             rubble_count += 1u8
         }
     }
@@ -617,36 +471,35 @@ pub fn interp_render_all(mut iv: InterpView, remotes: List[netcode.predict.Remot
     iv.server_est_tick = server_est_tick
 }
 
-// The interp offset the client reports in its input bundle so server lag compensation rewinds to
-// what the player saw: the smallest current delay among duel-set entities (2 ticks if none).
-pub fn interp_report_offset(iv: InterpView) -> (u8, u8) {
-    let mut best: f32 = q8_ticks(netcode.priority.DELAY_Q8_DUEL)
-    let mut found = false
-    let n: u64 = int.widen(iv.count)
-    for i in 0u64 .. n {
+// Report the latest rendered duel pose relative to the input bundle's end tick.
+pub fn interp_report_offset(iv: InterpView, end_tick: u32) -> (u8, u8) noalloc {
+    let mut best: Option[RemoteRender] = None
+    for i in 0u64 .. int.widen(iv.count) {
         let e = iv.entities[i]
-        match e.send_class {
-            DuelSet => {
-                if !found || float.lt(e.delay_ticks, best) {
-                    best = e.delay_ticks
-                    found = true
-                }
-            },
-            AccumPrio => {}
+        if let DuelSet = e.send_class {
+            match best {
+                None => {
+                    best = Some(e)
+                },
+                Some(prior) => {
+                    if tick_before(prior.base_tick, e.base_tick) || (prior.base_tick ==
+                        e.base_tick && prior.frac < e.frac) {
+                        best = Some(e)
+                    }
+                },
+            }
         }
     }
-    let b64: f64 = float.widen(best)
-    let whole = float.floor(b64)
-    let w: Result[u8, FloatError] = float.to_int(float.clamp(whole, 0.0, 255.0))
-    let f: Result[u8, FloatError] = float.to_int(
-        float.clamp(float.round((b64 - whole) * 255.0), 0.0, 255.0))
-    let wu = match w {
-        Ok(v) => v,
-        Error(_) => 2u8
+    let Some(e) = best else {
+        return (int.truncate(netcode.priority.DELAY_Q8_DUEL / 256u16), 0u8)
     }
-    let fu = match f {
-        Ok(v) => v,
-        Error(_) => 0u8
+    if !tick_before(e.base_tick, end_tick) {
+        return (0u8, 0u8)
     }
-    (wu, fu)
+    let offset = int.wrapping_sub(end_tick, e.base_tick)
+    if offset > 255u32 {
+        (255u8, 0u8)
+    } else {
+        (int.truncate(offset), e.frac)
+    }
 }

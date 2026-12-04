@@ -10,14 +10,19 @@ type MovementFrame: shareable + cross {
     dt: f32,
     steps: Inline[Option[CapsuleStep], 254],
     carves: List[voxel.VoxelCarveCmd],
+    sessions: Inline[u64, 254],
+    feedback: List[ViewerFeedback],
+    feedback_data: Bytes,
 }
 
 type ViewerFeedback: shareable + cross {
     id: u16,
     session: u64,
-    ack: netcode.types.AckHeader,
-    nack_count: u8,
-    nack_ids: Inline[u16, 16],
+    header: netcode.types.PacketOuterHeader,
+    addr: Addr,
+    received_ns: u64,
+    at: u64,
+    len: u64,
 }
 
 type ViewerCarve: cross {
@@ -29,7 +34,6 @@ type ViewerCarve: cross {
 // The lead owns ingress and the gameplay queues. The encoder owns the outgoing sequence,
 // baselines, rate limit, scheduler and sealer for the lifetime of the peer.
 type ViewerFrame: shareable + cross {
-    session: u64,
     addr: Addr,
     ack_tracker: netcode.wire.SequenceAckTracker,
     queue_mon: netcode.clock.ServerQueueMonitor,
@@ -54,7 +58,6 @@ type SnapshotFrame: shareable + cross {
     world: SnapshotWorld,
     viewers: Inline[Option[ViewerFrame], 254],
     carves: List[ViewerCarve],
-    feedback: List[ViewerFeedback],
 }
 
 type VoiceFrame: shareable + cross {
@@ -66,8 +69,6 @@ type ViewerOutput: cross {
     id: u64,
     controls_sent: u8,
     carve_seq: Option[u32],
-    // The sent snapshot's sequence, which the lead times until the viewer acknowledges it.
-    snapshot_seq: Option[u32],
     // The interpolation delay an honest viewer reports now, in ticks.
     view_delay_ticks: f64,
 }
@@ -76,6 +77,7 @@ type DatagramBatch {
     data: Bytes,
     packets: List[UdpTx],
     viewers: List[ViewerOutput],
+    snapshot_sends: List[netcode.transport.SnapshotSend],
     data_len: u64,
     packet_count: u64,
     viewer_count: u64,
@@ -88,6 +90,7 @@ type ShardEncoder {
     sealers: List[Option[packet.Sealer]],
     voice_sealed: Bytes,
     aim_trailer: Bytes,
+    feedback_plain: Bytes,
 }
 
 type ShardRequest: cross =
@@ -119,6 +122,7 @@ type DatagramOutcome: cross {
 
 type MovementOutput: cross {
     positions: Shared[List[Option[physics.character.Character]]],
+    rtts: Shared[List[u64]],
     bounded: bool,
     compute_ns: u64,
     finished_ns: u64,
@@ -148,10 +152,11 @@ fn new_datagram_batch(span: u64) -> DatagramBatch {
     list.fill(mut packets, span,
         UdpTx(to: Addr(ip: net.LOCALHOST_V4, port: 0u16), at: 0u64, len: 0u64, ecn: 0u8, dscp: 0u8))
     let mut viewers: List[ViewerOutput] = list.with_capacity(span)
-    list.fill(mut viewers, span, ViewerOutput(id: 0u64, controls_sent: 0u8, carve_seq: None,
-        snapshot_seq: None, view_delay_ticks: 0.0))
-    DatagramBatch(data: take data, packets: take packets, viewers: take viewers, data_len: 0u64,
-        packet_count: 0u64, viewer_count: 0u64, max_bytes: 0u64, ch1_overflows: 0u64)
+    list.fill(mut viewers, span,
+        ViewerOutput(id: 0u64, controls_sent: 0u8, carve_seq: None, view_delay_ticks: 0.0))
+    DatagramBatch(data: take data, packets: take packets, viewers: take viewers,
+        snapshot_sends: list.with_capacity(span), data_len: 0u64, packet_count: 0u64,
+        viewer_count: 0u64, max_bytes: 0u64, ch1_overflows: 0u64)
 }
 
 fn clear_datagram_batch(mut batch: DatagramBatch) noalloc {
@@ -160,6 +165,7 @@ fn clear_datagram_batch(mut batch: DatagramBatch) noalloc {
     batch.viewer_count = 0u64
     batch.max_bytes = 0u64
     batch.ch1_overflows = 0u64
+    list.clear(mut batch.snapshot_sends)
 }
 
 fn new_shard_encoder(hz: u32, slice: netcode.types.ViewerSlice) -> ShardEncoder {
@@ -170,7 +176,8 @@ fn new_shard_encoder(hz: u32, slice: netcode.types.ViewerSlice) -> ShardEncoder 
         list.push(mut sealers, None)
     }
     ShardEncoder(net: take net, sealers: take sealers, voice_sealed: list.with_capacity(256u64),
-        aim_trailer: list.with_capacity(SNAPSHOT_TRAILER_CAPACITY))
+        aim_trailer: list.with_capacity(SNAPSHOT_TRAILER_CAPACITY),
+        feedback_plain: list.with_capacity(SERVER_MAX_DATAGRAM_BYTES))
 }
 
 fn admit_to_encoder(mut encoder: ShardEncoder, id: u16, conn_id: u16, addr: Addr,
@@ -216,30 +223,36 @@ fn viewer_report_delay_ticks(sched: netcode.priority.PriorityScheduler, viewer: 
     best
 }
 
+fn ingest_shard_feedback(mut encoder: ShardEncoder, frame: MovementFrame, mut rtts: List[u64]) {
+    let slice = encoder.net.viewers
+    // Apply feedback before either gameplay or replication advances to the next tick.
+    for feedback in frame.feedback {
+        let id: u64 = int.widen(feedback.id)
+        if id < slice.start || id >= slice.end || feedback.session != frame.sessions[id] {
+            continue
+        }
+        list.clear(mut encoder.feedback_plain)
+        assert(list.fill_within(mut encoder.feedback_plain, feedback.len, 0u8))
+        list.copy_from_slice(mut encoder.feedback_plain, 0u64,
+            list.slice(frame.feedback_data, feedback.at, feedback.at + feedback.len))
+        let _ = netcode.transport.server_handle_input_payload(mut encoder.net, feedback.id,
+            feedback.header, feedback.addr, feedback.received_ns, encoder.feedback_plain)
+    }
+    for id in slice.start .. slice.end {
+        rtts[id - slice.start] = viewer_srtt_ns(encoder, int.truncate(id))
+    }
+}
+
+fn viewer_srtt_ns(encoder: ShardEncoder, viewer: u16) -> u64 noalloc {
+    match netcode.transport.server_rewind_rtt_ns(encoder.net, viewer) {
+        Some(ns) => ns,
+        None => 0u64,
+    }
+}
+
 fn encode_snapshots(mut encoder: ShardEncoder, frame: SnapshotFrame, mut batch: DatagramBatch) {
     clear_datagram_batch(mut batch)
     let slice = encoder.net.viewers
-    // Feedback refers to the previous tick, before advancing the world ring.
-    for i in 0u64 .. list.len(frame.feedback) {
-        let feedback = frame.feedback[i]
-        let id: u64 = int.widen(feedback.id)
-        if id < slice.start || id >= slice.end {
-            continue
-        }
-        let Some(viewer) = frame.viewers[id] else {
-            continue
-        }
-        if feedback.session != viewer.session {
-            continue
-        }
-        let _ = netcode.baseline.process_ack_window(mut encoder.net.baselines,
-            encoder.net.world_ring, feedback.id, encoder.net.server_tick, feedback.ack.ack,
-            feedback.ack.ack_bits)
-        if feedback.nack_count > 0u8 {
-            netcode.baseline.apply_nack_ids(mut encoder.net.baselines, feedback.id,
-                feedback.nack_count, feedback.nack_ids)
-        }
-    }
     encoder.net.server_tick = frame.tick
     netcode.baseline.begin_world_tick(mut encoder.net.world_ring, frame.tick)
     for i in 0u64 .. frame.entity_limit {
@@ -277,7 +290,6 @@ fn encode_snapshots(mut encoder: ShardEncoder, frame: SnapshotFrame, mut batch: 
             }
         }
         let mut carve_seq: Option[u32] = None
-        let mut snapshot_seq: Option[u32] = None
         list.clear(mut encoder.aim_trailer)
         let mut world = frame.world
         world.driver = viewer.driver
@@ -293,11 +305,11 @@ fn encode_snapshots(mut encoder: ShardEncoder, frame: SnapshotFrame, mut batch: 
                 let sealed = netcode.transport.server_seal_snapshot_with_trailer(mut encoder.net,
                     mut sealer, cid, seq, encoder.aim_trailer)
                 encoder.sealers[local] = Some(take sealer)
-                if let Ok(wlen) = sealed {
+                if let Ok((wlen, send)) = sealed {
                     if wlen <= SERVER_MAX_DATAGRAM_BYTES {
                         append_datagram(mut batch, encoder.net.scratch.sealed, viewer.addr,
                             DSCP_SNAPSHOT)
-                        snapshot_seq = Some(seq)
+                        assert(list.push_within(mut batch.snapshot_sends, send))
                         if has_carve {
                             carve_seq = Some(seq)
                         }
@@ -307,7 +319,7 @@ fn encode_snapshots(mut encoder: ShardEncoder, frame: SnapshotFrame, mut batch: 
         }
         let sent = viewer.control_count - encoder.net.peers[local].ch0_count
         batch.viewers[batch.viewer_count] = ViewerOutput(id: id, controls_sent: sent,
-            carve_seq: carve_seq, snapshot_seq: snapshot_seq,
+            carve_seq: carve_seq,
             view_delay_ticks: viewer_report_delay_ticks(encoder.net.scheduler, cid))
         batch.viewer_count += 1u64
     }
@@ -339,8 +351,15 @@ fn encode_voice(mut encoder: ShardEncoder, frame: VoiceFrame, mut batch: Datagra
     }
 }
 
-fn send_shard_batch(take udp: ShardUdp, batch: DatagramBatch, clock: Clock, bounded: bool,
-    compute_ns: u64) -> Result[(), Closed[DatagramOutcome]] waits {
+fn accept_snapshot_sends(mut encoder: ShardEncoder, sends: List[netcode.transport.SnapshotSend],
+    sent: u64, sent_ns: u64) noalloc {
+    for i in 0u64 .. order.min(sent, list.len(sends)) {
+        assert(netcode.transport.server_note_snapshot_sent(mut encoder.net, sends[i], sent_ns))
+    }
+}
+
+fn send_shard_batch(take udp: ShardUdp, mut encoder: ShardEncoder, batch: DatagramBatch,
+    clock: Clock, bounded: bool, compute_ns: u64) -> Result[(), Closed[DatagramOutcome]] waits {
     let ShardUdp(shard, socket: take original, reply: take reply) = take udp
     let mut socket = take original
     let start = host.mono_ns(clock)
@@ -350,6 +369,7 @@ fn send_shard_batch(take udp: ShardUdp, batch: DatagramBatch, clock: Clock, boun
         0u64
     }
     let finished_ns = host.mono_ns(clock)
+    accept_snapshot_sends(mut encoder, batch.snapshot_sends, sent, finished_ns)
     let udp_ns = finished_ns - start
     let viewers: List[ViewerOutput] = clone(list.slice(batch.viewers, 0u64, batch.viewer_count))
     conn.send(reply, DatagramOutcome(shard: shard, socket: take socket, viewers: take viewers,
@@ -379,6 +399,8 @@ fn run_match_shard(take arg: ShardArgs) waits {
         movement_count)
     list.fill(mut positions, movement_count, None)
     let mut batch = new_datagram_batch(slice.end - slice.start)
+    let mut rtts: List[u64] = list.with_capacity(slice.end - slice.start)
+    list.fill(mut rtts, slice.end - slice.start, 0u64)
     if let Error(_) = conn.send(ready, take tx) {
         return
     }
@@ -395,6 +417,7 @@ fn run_match_shard(take arg: ShardArgs) waits {
             MovePlayers(frame: take frame) => {
                 let started = host.mono_ns(clock)
                 let stepped = bound bytes 0 {
+                    ingest_shard_feedback(mut encoder, frame, mut rtts)
                     for i in 0u64 .. list.len(frame.carves) {
                         let _ = voxel.apply_carve_cmd(mut map.world, frame.carves[i])
                     }
@@ -422,9 +445,11 @@ fn run_match_shard(take arg: ShardArgs) waits {
                 let finished_ns = host.mono_ns(clock)
                 drop(take frame)
                 let moved: List[Option[physics.character.Character]] = clone(positions)
+                let measured: List[u64] = clone(rtts)
                 if let Error(_) = conn.send(movements, MovementOutput(
-                    positions: shared.new(take moved), bounded: bound_succeeded(stepped),
-                    compute_ns: finished_ns - started, finished_ns: finished_ns)) {
+                    positions: shared.new(take moved), rtts: shared.new(take measured),
+                    bounded: bound_succeeded(stepped), compute_ns: finished_ns - started,
+                    finished_ns: finished_ns)) {
                     break
                 }
             },
@@ -435,8 +460,8 @@ fn run_match_shard(take arg: ShardArgs) waits {
                 }
                 let compute_ns = host.mono_ns(clock) - started
                 drop(take frame)
-                if let Error(_) = send_shard_batch(take udp, batch, clock, bound_succeeded(encoded),
-                    compute_ns) {
+                if let Error(_) = send_shard_batch(take udp, mut encoder, batch, clock,
+                    bound_succeeded(encoded), compute_ns) {
                     break
                 }
             },
@@ -447,8 +472,8 @@ fn run_match_shard(take arg: ShardArgs) waits {
                 }
                 let compute_ns = host.mono_ns(clock) - started
                 drop(take frame)
-                if let Error(_) = send_shard_batch(take udp, batch, clock, bound_succeeded(encoded),
-                    compute_ns) {
+                if let Error(_) = send_shard_batch(take udp, mut encoder, batch, clock,
+                    bound_succeeded(encoded), compute_ns) {
                     break
                 }
             },

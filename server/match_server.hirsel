@@ -152,15 +152,10 @@ type SpentTicket {
     expires_ms: u64,
 }
 
-// Send times of a peer's recent snapshots, matched to its ACKs to measure round trip time.
-type PeerRtt: cross {
-    seqs: Inline[u32, 32],
-    sent_ns: Inline[u64, 32],
-    est: netcode.clock.RttEstimator,
-}
-
-fn new_peer_rtt() -> PeerRtt noalloc {
-    PeerRtt(seqs: [0u32; 32], sent_ns: [0u64; 32], est: netcode.clock.new_rtt_estimator())
+type RewindView {
+    end_tick: u32,
+    offset: u8,
+    fraction: u8,
 }
 
 pub type MatchServer {
@@ -199,6 +194,8 @@ pub type MatchServer {
     movement: Inline[Option[CapsuleStep], 254],
     movement_carves: u64,
     snapshot: SnapshotFrame,
+    feedback: List[ViewerFeedback],
+    feedback_data: Bytes,
     batch: DatagramBatch,
     active_players: u16,
     bot_count: u16,
@@ -217,8 +214,9 @@ pub type MatchServer {
     peer_last_pz: Inline[f32, 254],
     peer_chars: Inline[physics.character.Character, 254],
     peer_ack_input_tick: Inline[u32, 254],
-    peer_interp_offset: Inline[u8, 254],
-    peer_rtt: List[PeerRtt],
+    peer_rewind_view: Inline[RewindView, 254],
+    peer_input_head_steps: List[Inline[u8, 64]],
+    peer_srtt_ns: Inline[u64, 254],
     peer_view_delay_ticks: Inline[f64, 254],
     peer_prev_buttons: Inline[u16, 254],
     peer_cur_buttons: Inline[u16, 254],
@@ -418,8 +416,8 @@ pub fn new_match_server(
     let carve_capacity: u64 = int.narrow(conquest_map.MAP_SIZE_X * conquest_map.MAP_SIZE_Y *
         conquest_map.MAP_SIZE_Z)
     let mut voip_recv_talkers: List[Inline[u16, 6]] = list.with_capacity(SERVER_MAX_PLAYERS)
-    let mut peer_rtt: List[PeerRtt] = list.with_capacity(SERVER_MAX_PLAYERS)
-    list.fill(mut peer_rtt, SERVER_MAX_PLAYERS, new_peer_rtt())
+    let mut input_head_steps: List[Inline[u8, 64]] = list.with_capacity(SERVER_MAX_PLAYERS)
+    list.fill(mut input_head_steps, SERVER_MAX_PLAYERS, [0u8; 64])
     let mut voip_recv_ticks: List[Inline[u32, 6]] = list.with_capacity(SERVER_MAX_PLAYERS)
     for _ in 0u64 .. SERVER_MAX_PLAYERS {
         list.push(mut voip_recv_talkers, [game_rules.INVALID_PLAYER_ID; 6])
@@ -472,8 +470,9 @@ pub fn new_match_server(
             visibility: clone(fow_engine.matrix.bits), kinematics: take kinematics,
             entities: [netcode.types.empty_entity_state(); 326], entity_limit: 0u64,
             world: empty_snapshot_world(), viewers: [None; 254],
-            carves: list.with_capacity(SERVER_MAX_PLAYERS),
-            feedback: list.with_capacity(int.widen(SERVER_UDP_SLOTS))),
+            carves: list.with_capacity(SERVER_MAX_PLAYERS)),
+        feedback: list.with_capacity(int.widen(SERVER_UDP_SLOTS)),
+        feedback_data: list.with_capacity(rx_cap),
         batch: new_datagram_batch(if shards == 1u64 {
             SERVER_MAX_PLAYERS
         } else {
@@ -497,8 +496,9 @@ pub fn new_match_server(
         peer_last_pz: [0.0f32; 254],
         peer_chars: [physics.character.CHARACTER_DEFAULT; 254],
         peer_ack_input_tick: [0u32; 254],
-        peer_interp_offset: [0u8; 254],
-        peer_rtt: take peer_rtt,
+        peer_rewind_view: [RewindView(end_tick: 0u32, offset: 0u8, fraction: 0u8); 254],
+        peer_input_head_steps: take input_head_steps,
+        peer_srtt_ns: [0u64; 254],
         peer_view_delay_ticks: [duel_delay_ticks(); 254],
         peer_prev_buttons: [0u16; 254],
         peer_cur_buttons: [0u16; 254],
@@ -878,8 +878,9 @@ fn place_admitted_player(mut srv: MatchServer, slot: u64, team_u8: u8, class_req
     srv.peer_yaw[slot] = init_yaw
     srv.peer_pitch[slot] = 0i16
     srv.peer_ack_input_tick[slot] = 0u32
-    srv.peer_interp_offset[slot] = 0u8
-    srv.peer_rtt[slot] = new_peer_rtt()
+    srv.peer_rewind_view[slot] = RewindView(end_tick: 0u32, offset: 0u8, fraction: 0u8)
+    srv.peer_input_head_steps[slot] = [0u8; 64]
+    srv.peer_srtt_ns[slot] = 0u64
     srv.peer_view_delay_ticks[slot] = duel_delay_ticks()
     srv.peer_prev_buttons[slot] = 0u16
     srv.peer_cur_buttons[slot] = 0u16
@@ -1082,15 +1083,18 @@ fn handle_connect_req(mut srv: MatchServer, peer: Addr, now_ns: u64, now_ms: u64
     srv.peer_session[slot] = server_nonce
     srv.peer_last_udp_ns[slot] = now_ns
     let local = replace(mut srv.encoder, None)
+    let mut srtt_ns = 0u64
     if let Some(take owned) = take local {
         let mut encoder = take owned
         admit_to_encoder(mut encoder, client_id, conn_id, peer, take s_sealer)
+        srtt_ns = viewer_srtt_ns(encoder, client_id)
         srv.encoder = Some(take encoder)
     } else {
         send_shard(srv.shards[shard_for_slot(srv, slot)].requests,
             Admit(id: client_id, conn_id: conn_id, addr: peer, sealer: take s_sealer))
     }
     place_admitted_player(mut srv, slot, team, req.desired_class & 127u8, lobby_squad)
+    srv.peer_srtt_ns[slot] = srtt_ns
     if (req.desired_class & CONNECT_DEPLOY_SELECT) != 0u8 {
         srv.rules.combatants.life_state[slot] = game_rules.LIFE_DEAD
     }
@@ -1424,7 +1428,7 @@ fn handle_sealed_client_packet(mut srv: MatchServer, peer: Addr, now_ns: u64) wa
             }
             srv.openers[slot] = Some(take opener)
             if ohdr.pkt_type == netcode.types.PKT_INPUT {
-                ingest_peer_input(mut srv, slot, peer, now_ns, ohdr.pkt_seq)
+                ingest_peer_input(mut srv, slot, peer, now_ns, ohdr)
             } else if ohdr.pkt_type == PKT_VOIP {
                 relay_voip_packet(mut srv, slot, now_ns)
             } else if ohdr.pkt_type == PKT_LOADOUT_REQ {
@@ -1446,21 +1450,10 @@ fn handle_sealed_client_packet(mut srv: MatchServer, peer: Addr, now_ns: u64) wa
     }
 }
 
-// One RTT sample per acknowledged snapshot. A peer that acknowledges late inflates its measured RTT
-// and widens its own rewind, but never past `vehicles.max_rewind_ticks`.
-fn sample_snapshot_rtt(mut srv: MatchServer, slot: u64, ack: netcode.types.AckHeader, now_ns: u64) {
-    let at = (int.widen(ack.ack) : u64) & 31u64
-    let sent = srv.peer_rtt[slot].sent_ns[at]
-    if sent != 0u64 && srv.peer_rtt[slot].seqs[at] == ack.ack {
-        let _ = netcode.clock.update_rtt(mut srv.peer_rtt[slot].est, now_ns, sent,
-            ack.ack_hold_32us)
-        srv.peer_rtt[slot].sent_ns[at] = 0u64
-    }
-}
-
-// Read the validated input bundle once. Replication feedback is applied in arrival order by
-// the viewer's encoder against the same snapshot tick it refers to.
-fn ingest_peer_input(mut srv: MatchServer, slot: u64, addr: Addr, now_ns: u64, seq: u32) {
+// Give the replication owner only input that passed authentication and Ramshoot validation.
+fn ingest_peer_input(mut srv: MatchServer, slot: u64, addr: Addr, now_ns: u64,
+    header: netcode.types.PacketOuterHeader) {
+    let seq = header.pkt_seq
     let Some((length, input_aim)) = read_input_aim(srv.open_plain) else {
         return
     }
@@ -1478,11 +1471,21 @@ fn ingest_peer_input(mut srv: MatchServer, slot: u64, addr: Addr, now_ns: u64, s
     srv.peers[slot].packets_recv_total += 1u64
     netcode.wire.record_received_seq(mut srv.peers[slot].ack_tracker, seq, now_ns)
     netcode.clock.note_client_packet_arrival(mut srv.peers[slot].queue_mon, now_ns)
-    sample_snapshot_rtt(mut srv, slot, ack, now_ns)
     if ack.ack_bits != 0u32 || bundle.nack_count != 0u8 {
-        list.push(mut srv.snapshot.feedback, ViewerFeedback(id: int.truncate(slot),
-            session: srv.peer_session[slot], ack: ack, nack_count: bundle.nack_count,
-            nack_ids: bundle.nack_ids))
+        let local = replace(mut srv.encoder, None)
+        let id: u16 = int.truncate(slot)
+        if let Some(take owned) = take local {
+            let mut encoder = take owned
+            let _ = netcode.transport.server_handle_input_payload(mut encoder.net, id, header, addr,
+                now_ns, srv.open_plain)
+            srv.peer_srtt_ns[slot] = viewer_srtt_ns(encoder, id)
+            srv.encoder = Some(take encoder)
+        } else {
+            let at = list.len(srv.feedback_data)
+            list.append(mut srv.feedback_data, srv.open_plain)
+            list.push(mut srv.feedback, ViewerFeedback(id: id, session: srv.peer_session[slot],
+                header: header, addr: addr, received_ns: now_ns, at: at, len: length))
+        }
     }
     if deliver_input(mut srv, slot, bundle, input_aim) {
         srv.stats.inputs_ingested += 1u64
@@ -1496,9 +1499,30 @@ fn ingest_peer_input(mut srv: MatchServer, slot: u64, addr: Addr, now_ns: u64, s
 // straight from its brain, so both are consumed by the same tick of the same simulation.
 fn deliver_input(mut srv: MatchServer, slot: u64, bundle: netcode.types.InputBundle,
     input_aim: InputAim) -> bool noalloc {
+    // Hirsel gap: the input ring keeps offset/fraction but drops the bundle end tick,
+    // which differs from the command tick for a redundant input.
+    let mut inserted: u32 = 0u32
+    let count = order.min(int.widen(bundle.cmd_count), (int.widen(bundle.end_tick) : u64) + 1u64)
+    {
+        let ring = view srv.peers[slot].input_ring
+        for i in 0u64 .. count {
+            let tick = bundle.end_tick - (int.truncate(i) : u32)
+            let at = (int.widen(tick) : u64) & netcode.types.RING_MASK
+            if !(ring.has_consumed && tick <= ring.last_consumed_tick) && !(ring.present[at] &&
+                ring.cmds[at].tick == tick) {
+                inserted |= 1u32 << int.truncate(i)
+            }
+        }
+    }
     let Ok(_) = netcode.input.ingest_bundle(mut srv.peers[slot].input_ring, srv.server_tick,
         bundle) else {
         return false
+    }
+    for i in 0u64 .. count {
+        if inserted & (1u32 << int.truncate(i)) != 0u32 {
+            let at = ((int.widen(bundle.end_tick) : u64) - i) & netcode.types.RING_MASK
+            srv.peer_input_head_steps[slot][at] = int.truncate(i)
+        }
     }
     store_dated_presses(mut srv, slot, input_aim)
     acknowledge_shot_receipt(mut srv.shot_receipts[slot], input_aim.receipt_ack)
@@ -2097,34 +2121,21 @@ fn duel_delay_ticks() -> f64 noalloc {
     duel / 256.0
 }
 
-// The client claims how far back it sees. Netcode bounds the claim by what the server measured:
-// half the RTT, the viewer's own interpolation delay and jitter slack. An unmeasured peer gets no
-// latency allowance. `vehicles.max_rewind_ticks` still caps every rewind.
 fn player_rewind_tick(srv: MatchServer, pid: u64) -> u32 {
     let tick = srv.battlefield.tick
-    let rtt = srv.peer_rtt[pid].est
-    let srtt_ns: u64 = if rtt.samples == 0u32 {
-        0u64
-    } else {
-        let rounded: Result[u64, FloatError] = float.to_int(float.round(rtt.srtt_ns))
-        match rounded {
-            Ok(ns) => ns,
-            Error(_) => 0u64,
-        }
+    let view_time = srv.peer_rewind_view[pid]
+    if view_time.end_tick == 0u32 {
+        return tick
     }
-    let claimed = netcode.lagcomp.decode_client_view_tick(tick, srv.peer_interp_offset[pid], 0u8)
-    let (seen, _, _) = netcode.lagcomp.clamp_rewind_time(tick, claimed, srtt_ns,
-        srv.peer_view_delay_ticks[pid], SERVER_MAX_REWIND_MS, srv.tick_hz)
-    let ceiled: Result[u32, FloatError] = float.to_int(float.ceil(seen))
-    let earliest: u32 = match ceiled {
-        Ok(t) => order.min(t, tick),
-        Error(_) => tick,
-    }
-    let ticks = order.min(tick - earliest, vehicles.max_rewind_ticks(srv.tick_hz))
-    if tick > ticks {
-        tick - ticks
+    let policy = netcode.lagcomp.explicit_rewind_policy(ramshoot_net_config(srv.tick_hz), tick,
+        0xFFFFu16, view_time.end_tick, view_time.offset, view_time.fraction, srv.peer_srtt_ns[pid],
+        srv.peer_view_delay_ticks[pid])
+    // Hirsel gap: Physics' ballistic rewind takes whole ticks. Round toward the present so
+    // rounding cannot cross the policy's plausibility boundary.
+    if float.gt(policy.subtick_alpha, 0.0f32) {
+        policy.base_tick + 1u32
     } else {
-        tick
+        policy.base_tick
     }
 }
 
@@ -2170,11 +2181,13 @@ fn prepare_movement(mut srv: MatchServer) {
             netcode.clock.record_queue_depth(mut srv.peers[pid].queue_mon, cons.queue_depth_ticks)
             if !cons.starved {
                 srv.peer_ack_input_tick[pid] = cons.cmd.tick
-                srv.peer_interp_offset[pid] = cons.interp_tick_offset
+                let at = (int.widen(cons.cmd.tick) : u64) & netcode.types.RING_MASK
+                let end_tick = cons.cmd.tick + int.widen(srv.peer_input_head_steps[pid][at])
+                srv.peer_rewind_view[pid] = RewindView(end_tick: end_tick,
+                    offset: cons.interp_tick_offset, fraction: cons.interp_frac)
                 if cons.cmd.buttons & BTN_FIRE_PRESS != 0u16 {
                     // A press aimed further from its command than one tick of turn is refused, so
                     // no shot leaves along an aim other players never saw.
-                    let at = (int.widen(cons.cmd.tick) : u64) & 63u64
                     let dated = srv.peer_press_history[pid][at]
                     if dated.tick == cons.cmd.tick && game_rules.press_aim_plausible(
                         dated.sample.raw_yaw_q16, dated.sample.raw_pitch_q16, cons.cmd.yaw_q16,
@@ -2959,12 +2972,11 @@ fn finish_gameplay(mut srv: MatchServer, sim_now_ns: u64) -> HotTickReport {
         } else {
             None
         }
-        srv.snapshot.viewers[pid] = Some(ViewerFrame(session: srv.peer_session[pid],
-            addr: srv.peers[pid].peer_addr, ack_tracker: srv.peers[pid].ack_tracker,
-            queue_mon: srv.peers[pid].queue_mon, controls: srv.peers[pid].ch0_queue,
-            control_count: srv.peers[pid].ch0_count, carve: carve, own: own, aim: AimBaseline(
-            life: srv.rules.combatants.life_sequence[pid], raw_yaw_q16: srv.peer_yaw[pid],
-            raw_pitch_q16: srv.peer_pitch[pid],
+        srv.snapshot.viewers[pid] = Some(ViewerFrame(addr: srv.peers[pid].peer_addr,
+            ack_tracker: srv.peers[pid].ack_tracker, queue_mon: srv.peers[pid].queue_mon,
+            controls: srv.peers[pid].ch0_queue, control_count: srv.peers[pid].ch0_count,
+            carve: carve, own: own, aim: AimBaseline(life: srv.rules.combatants.life_sequence[pid],
+            raw_yaw_q16: srv.peer_yaw[pid], raw_pitch_q16: srv.peer_pitch[pid],
             weapon_id: game_rules.active_weapon_id(srv.rules.weapons, pid),
             state: weapon_aim_state(option.unwrap(columns.get(srv.rules.weapons, pid)))),
             receipt: pending_shot_receipt(srv.shot_receipts[pid]),
@@ -3032,15 +3044,9 @@ fn return_shard_udp(mut srv: MatchServer, take batch: DatagramOutcome) {
     srv.shard_sockets[shard] = Some(take socket)
 }
 
-fn merge_viewer_output(mut srv: MatchServer, viewers: List[ViewerOutput], count: u64,
-    sent_ns: u64) {
+fn merge_viewer_output(mut srv: MatchServer, viewers: List[ViewerOutput], count: u64) {
     for i in 0u64 .. count {
         let v = viewers[i]
-        if let Some(seq) = v.snapshot_seq {
-            let at = (int.widen(seq) : u64) & 31u64
-            srv.peer_rtt[v.id].seqs[at] = seq
-            srv.peer_rtt[v.id].sent_ns[at] = sent_ns
-        }
         srv.peer_view_delay_ticks[v.id] = v.view_delay_ticks
         let sent: u64 = int.widen(v.controls_sent)
         let remaining = srv.peers[v.id].ch0_count - v.controls_sent
@@ -3100,12 +3106,11 @@ fn inner_hot_tick(mut srv: MatchServer, clk: Clock, sim_now_ns: u64, start_ns: u
     encode_snapshots(mut encoder, srv.snapshot, mut srv.batch)
     srv.encoder = Some(take encoder)
     let batch = replace(mut srv.batch, new_datagram_batch(0u64))
-    merge_viewer_output(mut srv, batch.viewers, batch.viewer_count, gameplay_ns)
+    merge_viewer_output(mut srv, batch.viewers, batch.viewer_count)
     srv.stats.ch1_queue_overflows += batch.ch1_overflows
     report.snapshots_built = int.narrow(batch.packet_count)
     report.max_datagram_bytes = batch.max_bytes
     srv.batch = take batch
-    list.clear(mut srv.snapshot.feedback)
     report.movement_ns = moved_ns - start_ns
     report.gameplay_ns = gameplay_ns - moved_ns
     report.snapshots_ns = host.mono_ns(clk) - gameplay_ns
@@ -3123,8 +3128,13 @@ fn step_shard_movement(mut srv: MatchServer, mut worker_ns: u64, mut last_shard:
     let next_carve = list.len(srv.carve_journal)
     let carves: List[voxel.VoxelCarveCmd] = clone(
         list.slice(srv.carve_journal, srv.movement_carves, next_carve))
-    let movement = shared.new(
-        MovementFrame(dt: srv.rules.dt, steps: srv.movement, carves: take carves))
+    let feedback: List[ViewerFeedback] = clone(srv.feedback)
+    let feedback_data: Bytes = clone(srv.feedback_data)
+    list.clear(mut srv.feedback)
+    list.clear(mut srv.feedback_data)
+    let movement = shared.new(MovementFrame(dt: srv.rules.dt, steps: srv.movement,
+        carves: take carves, sessions: srv.peer_session, feedback: take feedback,
+        feedback_data: take feedback_data))
     let count = list.len(srv.shards)
     for i in 0u64 .. count {
         send_shard(srv.shards[i].requests, MovePlayers(frame: shared.share(movement)))
@@ -3134,12 +3144,22 @@ fn step_shard_movement(mut srv: MatchServer, mut worker_ns: u64, mut last_shard:
         count)
     let mut ok = true
     let mut latest_finish = 0u64
+    let mut viewer = 0u64
     for i in 0u64 .. count {
         let Ok(take response) = conn.receive(srv.shards[i].movements) else {
             fail("match shard closed while stepping capsules")
         }
-        let MovementOutput(positions: take positions, bounded, compute_ns, finished_ns) =
-            take response
+        let MovementOutput(positions: take positions, rtts: take rtts, bounded, compute_ns,
+            finished_ns) = take response
+        let span = srv.shard_span + if i < srv.extra_shards {
+            1u64
+        } else {
+            0u64
+        }
+        for local in 0u64 .. span {
+            srv.peer_srtt_ns[viewer] = rtts[local]
+            viewer += 1u64
+        }
         worker_ns = order.max(worker_ns, compute_ns)
         if finished_ns > latest_finish {
             latest_finish = finished_ns
@@ -3164,8 +3184,7 @@ fn step_shard_movement(mut srv: MatchServer, mut worker_ns: u64, mut last_shard:
     ok
 }
 
-// `sent_ns` is the monotonic time before encoding, so a measured RTT never undercounts.
-fn step_shard_snapshots(mut srv: MatchServer, mut report: HotTickReport, sent_ns: u64) waits {
+fn step_shard_snapshots(mut srv: MatchServer, mut report: HotTickReport) waits {
     if srv.active_players == srv.bot_count {
         return
     }
@@ -3191,7 +3210,7 @@ fn step_shard_snapshots(mut srv: MatchServer, mut report: HotTickReport, sent_ns
         }
         if batch.bounded {
             let merged = bound bytes 0 {
-                merge_viewer_output(mut srv, batch.viewers, list.len(batch.viewers), sent_ns)
+                merge_viewer_output(mut srv, batch.viewers, list.len(batch.viewers))
             }
             if bound_succeeded(merged) {
                 srv.stats.ch1_queue_overflows += batch.ch1_overflows
@@ -3206,7 +3225,6 @@ fn step_shard_snapshots(mut srv: MatchServer, mut report: HotTickReport, sent_ns
         }
         return_shard_udp(mut srv, take batch)
     }
-    list.clear(mut srv.snapshot.feedback)
 }
 
 fn inner_sharded_tick(mut srv: MatchServer, clk: Clock, sim_now_ns: u64, start_ns: u64) ->
@@ -3225,7 +3243,7 @@ fn inner_sharded_tick(mut srv: MatchServer, clk: Clock, sim_now_ns: u64, start_n
     }
     let mut report = r
     let gameplay_ns = host.mono_ns(clk)
-    step_shard_snapshots(mut srv, mut report, gameplay_ns)
+    step_shard_snapshots(mut srv, mut report)
     report.movement_ns = moved_ns - start_ns
     report.movement_worker_ns = worker_ns
     report.movement_last_shard = last_shard
@@ -3258,8 +3276,16 @@ pub fn server_step_and_send_tick(mut srv: MatchServer, clk: Clock) -> HotTickRep
     }
     if !parallel {
         let flush_start = host.mono_ns(clk)
-        srv.stats.snapshots_sent += flush_batch(mut srv.sock, srv.batch)
-        report.udp_ns = host.mono_ns(clk) - flush_start
+        let sent = flush_batch(mut srv.sock, srv.batch)
+        let sent_ns = host.mono_ns(clk)
+        let Some(take owned) = replace(mut srv.encoder, None) else {
+            fail("single-unit match server lost its encoder")
+        }
+        let mut encoder = take owned
+        accept_snapshot_sends(mut encoder, srv.batch.snapshot_sends, sent, sent_ns)
+        srv.encoder = Some(take encoder)
+        srv.stats.snapshots_sent += sent
+        report.udp_ns = sent_ns - flush_start
     }
     srv.stats.max_datagram_sent = order.max(srv.stats.max_datagram_sent, report.max_datagram_bytes)
     report
