@@ -17,6 +17,12 @@ pub type DeployChoice: cross {
     redeploy: bool,
 }
 
+/// A point on the Deploy map as fractions of the map's X (east) and Z (south) extent.
+pub type MapPoint: cross {
+    x_fraction: f32,
+    z_fraction: f32,
+}
+
 pub type SpawnMarker: cross {
     entity_id: u16,
     x_fraction: f32,
@@ -70,6 +76,7 @@ pub type LobbyOverlayModel {
     team: u8,
     flag_owners: Inline[u8, 5],
     flags_contested: Inline[bool, 5],
+    flag_points: Inline[MapPoint, 5],
     desktop_settings: DesktopSettings,
     desktop_settings_notice: String,
     squad_spawns: Inline[Option[SpawnMarker], 7],
@@ -124,8 +131,9 @@ pub fn empty_lobby_model() -> LobbyOverlayModel {
     LobbyOverlayModel(servers: list.new(), squad: None, player_id: "", notice: "", audio_notice: "",
         audio_underruns: 0u64, deploy_wait: 0u64, deploying: false,
         volumes: default_mixer_volumes(), team: game_rules.TEAM_NONE_U8, flag_owners: [0u8; 5],
-        flags_contested: [false; 5], desktop_settings: default_desktop_settings(),
-        desktop_settings_notice: "", squad_spawns: [None; 7])
+        flags_contested: [false; 5], flag_points: lobby_layout_flag_points(),
+        desktop_settings: default_desktop_settings(), desktop_settings_notice: "",
+        squad_spawns: [None; 7])
 }
 
 pub fn initial_deploy_choice() -> DeployChoice noalloc {
@@ -167,6 +175,23 @@ pub fn lobby_audio_mode(screen: LobbyScreen) -> BridgeMusic noalloc {
     }
 }
 
+/// The one world-to-map transform shared by flags, squad spawns and the river.
+fn lobby_map_point(x_m: f32, z_m: f32) -> MapPoint noalloc {
+    let x_voxels: f32 = float.from_int(conquest_map.MAP_SIZE_X)
+    let z_voxels: f32 = float.from_int(conquest_map.MAP_SIZE_Z)
+    MapPoint(x_fraction: x_m / (x_voxels * conquest_map.VOXEL_SIZE_M), z_fraction: z_m / (z_voxels *
+        conquest_map.VOXEL_SIZE_M))
+}
+
+fn lobby_layout_flag_points() -> Inline[MapPoint, 5] {
+    let layout = conquest_map.build_riverfront_layout(0u64)
+    let mut points = [MapPoint(x_fraction: 0.0f32, z_fraction: 0.0f32); 5]
+    for i in 0u64 .. 5u64 {
+        points[i] = lobby_map_point(layout.flags[i].pos.x, layout.flags[i].pos.z)
+    }
+    points
+}
+
 /// Updates live deploy targets from the same authoritative HUD and interpolation data gameplay uses.
 pub fn lobby_deploy_targets(mut model: LobbyOverlayModel, vm: client_core.HudViewModel,
     interp: client_core.InterpView) noalloc {
@@ -174,15 +199,12 @@ pub fn lobby_deploy_targets(mut model: LobbyOverlayModel, vm: client_core.HudVie
     for i in 0u64 .. 5u64 {
         model.flag_owners[i] = vm.flags[i].owner_team
         model.flags_contested[i] = vm.flags[i].contested
+        model.flag_points[i] = lobby_map_point(vm.flags[i].pos_x, vm.flags[i].pos_z)
     }
     model.squad_spawns = [None; 7]
     if vm.local_squad == game_rules.UNASSIGNED_SQUAD {
         return
     }
-    let x_voxels: f32 = float.from_int(conquest_map.MAP_SIZE_X)
-    let z_voxels: f32 = float.from_int(conquest_map.MAP_SIZE_Z)
-    let width = x_voxels * conquest_map.VOXEL_SIZE_M
-    let depth = z_voxels * conquest_map.VOXEL_SIZE_M
     let mut slot = 0u64
     for i in 0u64 .. int.widen(interp.count) {
         let entity = interp.entities[i]
@@ -190,8 +212,9 @@ pub fn lobby_deploy_targets(mut model: LobbyOverlayModel, vm: client_core.HudVie
             game_rules.LIFE_ALIVE {
             continue
         }
+        let at = lobby_map_point(entity.x, entity.z)
         model.squad_spawns[slot] = Some(SpawnMarker(entity_id: entity.entity_id,
-            x_fraction: entity.x / width, z_fraction: entity.z / depth))
+            x_fraction: at.x_fraction, z_fraction: at.z_fraction))
         slot += 1u64
         if slot == 7u64 {
             break
@@ -893,24 +916,47 @@ fn poster_map_chip(p: PosterLayout, map: ui_im.Rect, fx: f32, fy: f32, cells: f3
     ui_im.rect(float.floor(x), float.floor(y), w, h)
 }
 
+/// Why a flag cannot be chosen as a spawn, or "" when it can.
+fn poster_flag_refusal(model: LobbyOverlayModel, i: u64) -> String noalloc {
+    if model.team == game_rules.TEAM_NONE_U8 {
+        "NO TEAM YET"
+    } else if model.flags_contested[i] {
+        "CONTESTED"
+    } else if model.flag_owners[i] == model.team {
+        ""
+    } else if model.flag_owners[i] == game_rules.TEAM_NONE_U8 {
+        "UNCAPTURED"
+    } else {
+        "ENEMY HELD"
+    }
+}
+
+/// Draws the map from the world transform flags and squad spawns share, and returns the reason a
+/// hovered flag is unavailable ("" otherwise).
 fn poster_deploy_map(mut ui: LobbyOverlay, p: PosterLayout, map: ui_im.Rect,
-    mut choice: DeployChoice, model: LobbyOverlayModel) {
+    mut choice: DeployChoice, model: LobbyOverlayModel) -> String {
     ui_im.draw.rect_filled(mut ui.ctx, map, poster_rule())
-    ui_im.draw.rect_filled(mut ui.ctx,
-        ui_im.rect(map.x, float.floor(map.y + map.h * 0.45f32), map.w, float.floor(map.h *
-        0.21f32)), poster_blue())
-    ui_im.draw.rect_filled(mut ui.ctx,
-        ui_im.rect(float.floor(map.x + map.w * 0.45f32), map.y, float.floor(map.w * 0.07f32),
-        map.h), poster_cream())
+    let river_z0: f32 = float.from_int(conquest_map.RIVER_Z_MIN)
+    let river_z1: f32 = float.from_int(conquest_map.RIVER_Z_MAX)
+    let river_n = lobby_map_point(0.0f32, river_z0 * conquest_map.VOXEL_SIZE_M)
+    let river_s = lobby_map_point(0.0f32, river_z1 * conquest_map.VOXEL_SIZE_M)
+    let river_y = float.floor(map.y + map.h * river_n.z_fraction)
+    ui_im.draw.rect_filled(mut ui.ctx, ui_im.rect(map.x, river_y, map.w, float.floor(map.y + map.h *
+        river_s.z_fraction) - river_y), poster_blue())
     let names: Inline[String, 5] = ["A3", "B-2", "R-17", "EAST", "S-6"]
-    let xs: Inline[f32, 5] = [0.48f32, 0.16f32, 0.48f32, 0.85f32, 0.48f32]
-    let ys: Inline[f32, 5] = [0.15f32, 0.44f32, 0.56f32, 0.44f32, 0.85f32]
+    let mut refusal = ""
     for i in 0u64 .. 5u64 {
         let id: u16 = int.narrow(i)
         let selected = choice.spawn_kind == server.SPAWN_FLAG && choice.spawn_target == id
-        let enabled = model.team != game_rules.TEAM_NONE_U8 && model.flag_owners[i] == model.team &&
-            !model.flags_contested[i]
-        let chip = poster_map_chip(p, map, xs[i], ys[i], ui_im.f32_of(string.byte_len(names[i])))
+        let why = poster_flag_refusal(model, i)
+        let enabled = why == ""
+        let at = model.flag_points[i]
+        let chip = poster_map_chip(p, map, std.float.clamp_f32(at.x_fraction, 0.0f32, 1.0f32),
+            std.float.clamp_f32(at.z_fraction, 0.0f32, 1.0f32),
+            ui_im.f32_of(string.byte_len(names[i])))
+        if !enabled && ui_im.rect_contains(chip, ui.ctx.input.pointer) {
+            refusal = why
+        }
         if poster_button(mut ui, p, chip, names[i], if selected {
             poster_ochre()
         } else {
@@ -934,6 +980,7 @@ fn poster_deploy_map(mut ui: LobbyOverlay, p: PosterLayout, map: ui_im.Rect,
             }
         }
     }
+    refusal
 }
 
 fn poster_deploy(mut ui: LobbyOverlay, mut p: PosterLayout, mut choice: DeployChoice,
@@ -946,7 +993,7 @@ fn poster_deploy(mut ui: LobbyOverlay, mut p: PosterLayout, mut choice: DeployCh
     let below = 4.0f32 * (ch + p.gap) + poster_primary_h(p)
     let map_h = std.float.clamp_f32(float.floor(p.floor - p.top - below - p.gap), 2.0f32 * p.cell,
         12.0f32 * p.cell)
-    poster_deploy_map(mut ui, p, poster_row(mut p, map_h), mut choice, model)
+    let refusal = poster_deploy_map(mut ui, p, poster_row(mut p, map_h), mut choice, model)
     let (hq, wait) = poster_split_right(p, poster_row(mut p, ch), 11.0f32)
     if poster_button(mut ui, p, hq, "SPAWN HQ", poster_toggle(choice.spawn_kind == server.SPAWN_HQ),
         poster_ink(), true) || !poster_spawn_valid(choice, model) {
@@ -958,6 +1005,8 @@ fn poster_deploy(mut ui: LobbyOverlay, mut p: PosterLayout, mut choice: DeployCh
         poster_number(mut ui.text, model.deploy_wait)
         poster_append(mut ui.text, "S")
         poster_text(mut ui, wait, p.scale, poster_ink(), false, true)
+    } else if refusal != "" {
+        poster_label(mut ui, wait, refusal, p.scale, poster_ink())
     }
     poster_loadout(mut ui, mut p, mut choice)
     let ready = !model.deploying && model.deploy_wait == 0u64
