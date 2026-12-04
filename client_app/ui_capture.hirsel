@@ -97,17 +97,17 @@ fn capture_hud_view(layout: conquest_map.ConquestMapLayout, scoreboard: bool, ad
     vm
 }
 
-type CaptureShot: cross = MenuShot(LobbyScreen, u8) | HudShot(u8)
+type CaptureShot: cross = MenuShot(LobbyScreen, u8) | SettingsShot(SettingsTab) | HudShot(u8)
 
 fn capture_ui(root: Dir, directory: String, graphics: Foreign[gfx.Gfx], clk: Clock) -> Result[u64,
     String] waits {
     let mut map = conquest_map.generate_riverfront_map(MAP_SEED ^ 2u64)
-    let model = capture_model()?
+    let mut model = capture_model()?
     let mut ended = capture_model()?
     ended.notice = "ROUND ENDED"
     let mut redeploy = initial_deploy_choice()
     redeploy.redeploy = true
-    let shots: Inline[(CaptureShot, String), 13] = [
+    let shots: Inline[(CaptureShot, String), 15] = [
         (MenuShot(Lobby(QuickPlay), 0u8), "lobby-play"),
         (MenuShot(Lobby(Servers), 0u8), "lobby-servers"),
         (MenuShot(Lobby(Squad), 0u8), "lobby-squad"),
@@ -115,83 +115,96 @@ fn capture_ui(root: Dir, directory: String, graphics: Foreign[gfx.Gfx], clk: Clo
         (MenuShot(DeploySelect(redeploy), 1u8), "post-match"),
         (MenuShot(Pause, 0u8), "pause"),
         (MenuShot(Pause, 2u8), "pause-leave"),
-        (MenuShot(Pause, 3u8), "settings-controls"),
-        (MenuShot(Pause, 4u8), "settings-video"),
-        (MenuShot(Pause, 5u8), "settings-audio"),
+        (SettingsShot(ControlsTab), "settings-controls"),
+        (SettingsShot(VideoTab), "settings-video"),
+        (SettingsShot(AudioTab), "settings-audio"),
+        (SettingsShot(HudTab), "settings-hud"),
+        (SettingsShot(AccessTab), "settings-accessibility"),
         (HudShot(0u8), "hud"),
         (HudShot(1u8), "hud-scoreboard"),
         (HudShot(2u8), "hud-ads"),
     ]
     let sizes: Inline[(u32, u32), 3] = [(1280u32, 720u32), (1920u32, 1080u32), (2560u32, 1440u32)]
+    let scales: Inline[(f32, String), 2] = [(1.0f32, "100"), (2.0f32, "200")]
     let mut written = 0u64
-    for (w, h) in sizes {
-        let mut pool = client_render.new_chunk_page_pool(client_render.DEFAULT_PAGE_CAPACITY,
-            client_render.MAX_CHUNKS_TRACKED)
-        seed_pages(mut pool, map)?
-        let mut gpu = gfx_result(new_gpu(graphics, w, h, true, true, pool))?
-        gfx_result(gpu_upload_pages(mut gpu, mut pool))?
-        gpu.scene.tick_hz = 120u32
-        gpu.scene.timing = client_render.new_held_reload_timing(120u32)
-        let mut iv = client_core.new_interp_view()
-        let predictor = client_core.new_weapon_predictor(game_rules.CLASS_ASSAULT, 60u32)
-        let weapon = client_core.weapon_predictor_row(predictor)
-        let (hero, _) = hero_camera(3u32)
-        let mut cam = hero
-        cam.aspect = (float.from_int(w) : f32) / (float.from_int(h) : f32)
-        stage_hero(mut gpu, mut iv, cam, 3u32)
-        let mut rgba = client_audio.alloc_zero_bytes((int.widen(w) : u64) * (int.widen(h) : u64) *
-            4u64)
-        let fw: f32 = float.from_int(w)
-        let fh: f32 = float.from_int(h)
-        let mut hud = client_hud.new_hud_renderer()
-        for (shot, name) in shots {
-            let mut ui = new_lobby_overlay()
-            match shot {
-                MenuShot(screen, mode) => {
-                    let mut active = screen
-                    // A first frame enters the screen; the modal state set after it then holds.
-                    let _ = render_overlay(mut ui, mut active, model, ui_im.empty_input(),
-                        empty_lobby_keys(), fw, fh)
-                    ui.confirm_leave = mode == 2u8
-                    ui.settings_open = mode >= 3u8
-                    ui.settings_tab = if mode == 4u8 {
-                        VideoTab
-                    } else if mode == 5u8 {
-                        AudioTab
-                    } else {
-                        ControlsTab
-                    }
-                    let _ = if mode == 1u8 {
-                        render_overlay(mut ui, mut active, ended, ui_im.empty_input(),
+    for (scale, percent) in scales {
+        model.desktop_settings.interface_scale = scale
+        ended.desktop_settings.interface_scale = scale
+        for (w, h) in sizes {
+            let mut pool = client_render.new_chunk_page_pool(client_render.DEFAULT_PAGE_CAPACITY,
+                client_render.MAX_CHUNKS_TRACKED)
+            seed_pages(mut pool, map)?
+            let mut gpu = gfx_result(new_gpu(graphics, w, h, true, true, pool))?
+            gfx_result(gpu_upload_pages(mut gpu, mut pool))?
+            gpu.scene.tick_hz = 120u32
+            gpu.scene.timing = client_render.new_held_reload_timing(120u32)
+            let mut iv = client_core.new_interp_view()
+            let predictor = client_core.new_weapon_predictor(game_rules.CLASS_ASSAULT, 60u32)
+            let weapon = client_core.weapon_predictor_row(predictor)
+            let (hero, _) = hero_camera(3u32)
+            let mut cam = hero
+            cam.aspect = (float.from_int(w) : f32) / (float.from_int(h) : f32)
+            stage_hero(mut gpu, mut iv, cam, 3u32)
+            let mut rgba = client_audio.alloc_zero_bytes(
+                (int.widen(w) : u64) * (int.widen(h) : u64) * 4u64)
+            let fw: f32 = float.from_int(w)
+            let fh: f32 = float.from_int(h)
+            let mut hud = client_hud.new_hud_renderer()
+            hud.ui_scale = scale
+            for (shot, name) in shots {
+                let mut ui = new_lobby_overlay()
+                match shot {
+                    SettingsShot(tab) => {
+                        let mut active = Pause
+                        // A first frame enters the screen; the modal state set after it then holds.
+                        let _ = render_overlay(mut ui, mut active, model, ui_im.empty_input(),
                             empty_lobby_keys(), fw, fh)
-                    } else {
-                        render_overlay(mut ui, mut active, model, ui_im.empty_input(),
+                        ui.settings_open = true
+                        ui.settings_tab = tab
+                        let _ = render_overlay(mut ui, mut active, model, ui_im.empty_input(),
                             empty_lobby_keys(), fw, fh)
-                    }
-                    capture_frame(mut gpu, pool, cam, iv, weapon, map.layout, ui.ctx.draw_list, clk,
-                        mut rgba)?
-                },
-                HudShot(mode) => {
-                    let vm = capture_hud_view(map.layout, mode == 1u8, if mode == 2u8 {
-                        1.0f32
-                    } else {
-                        0.0f32
-                    })
-                    client_hud.render_hud_frame(mut hud, vm, map.layout, fw, fh)
-                    capture_frame(mut gpu, pool, cam, iv, weapon, map.layout, hud.ctx.draw_list,
-                        clk, mut rgba)?
-                },
+                        capture_frame(mut gpu, pool, cam, iv, weapon, map.layout, ui.ctx.draw_list,
+                            clk, mut rgba)?
+                    },
+                    MenuShot(screen, mode) => {
+                        let mut active = screen
+                        let _ = render_overlay(mut ui, mut active, model, ui_im.empty_input(),
+                            empty_lobby_keys(), fw, fh)
+                        ui.confirm_leave = mode == 2u8
+                        let _ = if mode == 1u8 {
+                            render_overlay(mut ui, mut active, ended, ui_im.empty_input(),
+                                empty_lobby_keys(), fw, fh)
+                        } else {
+                            render_overlay(mut ui, mut active, model, ui_im.empty_input(),
+                                empty_lobby_keys(), fw, fh)
+                        }
+                        capture_frame(mut gpu, pool, cam, iv, weapon, map.layout, ui.ctx.draw_list,
+                            clk, mut rgba)?
+                    },
+                    HudShot(mode) => {
+                        let vm = capture_hud_view(map.layout, mode == 1u8, if mode == 2u8 {
+                            1.0f32
+                        } else {
+                            0.0f32
+                        })
+                        client_hud.render_hud_frame(mut hud, vm, map.layout, fw, fh)
+                        capture_frame(mut gpu, pool, cam, iv, weapon, map.layout, hud.ctx.draw_list,
+                            clk, mut rgba)?
+                    },
+                }
+                let png = encode_png_rgba8_srgb(w, h, rgba)?
+                let mut file = string.with_capacity(64u64)
+                string.push(mut file, name)
+                string.push(mut file, "-")
+                string.push_u64(mut file, int.widen(w))
+                string.push(mut file, "x")
+                string.push_u64(mut file, int.widen(h))
+                string.push(mut file, "@")
+                string.push(mut file, percent)
+                string.push(mut file, ".png")
+                write_bytes_to_dir(root, directory, file, png)?
+                written += 1u64
             }
-            let png = encode_png_rgba8_srgb(w, h, rgba)?
-            let mut file = string.with_capacity(64u64)
-            string.push(mut file, name)
-            string.push(mut file, "-")
-            string.push_u64(mut file, int.widen(w))
-            string.push(mut file, "x")
-            string.push_u64(mut file, int.widen(h))
-            string.push(mut file, ".png")
-            write_bytes_to_dir(root, directory, file, png)?
-            written += 1u64
         }
     }
     Ok(written)
