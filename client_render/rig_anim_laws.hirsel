@@ -686,3 +686,82 @@ fn law_animation_max_254_soldiers_8_vehicles_64_rubble_and_held_zero_alloc(out: 
     let _ = stdout.write(out, "4 ticks, 327 roots, 4177 rigid joints, 24 IK soldiers, 0 refusals\n")
     Ok(())
 }
+
+fn sight_native_pixels(frame: RigFrame, pose: AnimatedRigPose, anchor: RigSocket,
+    projection: math3d.Mat4, width: f32, height: f32) -> f32 noalloc {
+    let at: u64 = int.widen(anchor.joint_id)
+    let Some(joint_rows) = unpack_pose_joint(rig_pose_bytes(frame), at * POSE_JOINT_BYTES) else {
+        return 10000.0f32
+    }
+    let p = law_pose_point(pose.root, law_pose_point(joint_rows, anchor.point))
+    if float.ge(p.z, -HELD_NEAR_PLANE_M) {
+        return 10000.0f32
+    }
+    let w = simd.extract(projection.z, 3) * p.z + simd.extract(projection.w, 3)
+    let x = simd.extract(projection.x, 0) * p.x * width * 0.5f32 / w
+    let y = simd.extract(projection.y, 1) * p.y * height * 0.5f32 / w
+    float.sqrt(x * x + y * y)
+}
+
+@test
+fn law_all_seven_sights_hold_the_view_axis_during_motion() -> Result[(), String] {
+    let catalog = law_rig_catalog()?
+    let mut batch = new_rig_anim_batch()
+    let mut frame = new_rig_frame()
+    let sights = [game_rules.WPN_ASSAULT_RIFLE, game_rules.WPN_SMG, game_rules.WPN_LMG,
+        game_rules.WPN_SNIPER_RIFLE, game_rules.WPN_DMR, game_rules.WPN_SIDEARM,
+        game_rules.WPN_RPG7]
+    for rate in [60u32, 120u32] {
+        let timing = new_held_reload_timing(rate)
+        for weapon in sights {
+            let mut input = anim_law_held_input(weapon)
+            let mut state = new_held_anim_state()
+            input.dt_s = 1.0f32 / (float.from_int(rate) : f32)
+            input.ads_blend = 1.0f32
+            let fov = client_core.ads_fov_deg(weapon)
+            for i in 0u64 .. 4u64 {
+                if i == 1u64 {
+                    input.speed_mps = 4.5f32
+                    input.look_yaw_delta = 0.02f32
+                    input.look_pitch_delta = -0.02f32
+                } else if i == 2u64 {
+                    input.shot_sequence = Some(18u32)
+                    input.equipment_action = 1.0f32
+                    input.base_pitch = 0.07f32
+                    input.base_yaw = 0.025f32
+                } else if i == 3u64 {
+                    input.wall_obstruction = 0.60f32
+                }
+                let Some(held) = held_animation_pose(mut state, catalog, timing, input) else {
+                    return Error("held weapon has no animated pose")
+                }
+                let Some(model) = rig_model(catalog, held.pose.mesh_id) else {
+                    return Error("held weapon has no model")
+                }
+                let Some(rear) = model.sockets.rear_sight else {
+                    return Error("missing rear optical centre")
+                }
+                let Some(front) = model.sockets.front_post else {
+                    return Error("missing front optical centre")
+                }
+                anim_law_pack_held(mut frame, mut batch, catalog, held)?
+                for height in [720.0f32, 1080.0f32] {
+                    let aspect = 16.0f32 / 9.0f32
+                    let width = height * aspect
+                    let proj = camera_projection(fov, aspect, HELD_NEAR_PLANE_M, 256.0f32)
+                    require(float.le(
+                        sight_native_pixels(frame, held.pose, rear, proj, width, height), 1.0f32) &&
+                        float.le(sight_native_pixels(frame, held.pose, front, proj, width, height),
+                        1.0f32), "full ADS lost optical alignment")?
+                }
+            }
+            input.wall_obstruction = 0.88f32
+            let Some(blocked) = held_animation_pose(mut state, catalog, timing, input) else {
+                return Error("obstructed weapon has no pose")
+            }
+            require(float.eq(blocked.pose.aux[1], 0.0f32),
+                "weapon must leave the sight when there is no space to raise it")?
+        }
+    }
+    Ok(())
+}

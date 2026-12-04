@@ -773,7 +773,10 @@ pub fn held_animation_pose(mut state: HeldAnimState, catalog: RigCatalog, timing
     } else {
         std.float.max_f32(0.0f32, state.flash_left - dt)
     }
-    let ads = anim_smooth(input.ads_blend)
+    let wall = anim_saturate(input.wall_obstruction)
+    let obstruction = anim_smooth(anim_ramp(wall, 0.62f32, 0.82f32))
+    let ads = anim_smooth(input.ads_blend) * (1.0f32 - obstruction)
+    let hip_weight = 1.0f32 - ads
     let hip = point(0.22f32, -0.20f32, -0.45f32)
     let mut position = hip
     let mut ads_rotation = math3d.quat.identity()
@@ -811,19 +814,21 @@ pub fn held_animation_pose(mut state: HeldAnimState, catalog: RigCatalog, timing
         0.0f32
     }
     let reload = held_reload_pose(mesh, reload_phase, state.recoil_z.displacement)
-    let wall = anim_smooth(input.wall_obstruction)
-    let mut pitch = input.base_pitch + state.recoil_pitch.displacement - 0.36f32 * reload.tilt -
-        0.50f32 * wall
-    let mut roll = state.sway_roll * (1.0f32 - ads) + 0.51f32 * reload.tilt + 0.25f32 * wall
+    let wall_drop = wall * hip_weight
+    let mut pitch = (input.base_pitch + state.recoil_pitch.displacement) * hip_weight - 0.36f32 *
+        reload.tilt - 0.50f32 * wall_drop
+    let mut roll = state.sway_roll * hip_weight + 0.51f32 * reload.tilt + 0.25f32 * wall_drop
     position = math3d.vec3.add(position, point(-0.09f32 * reload.tilt, -0.12f32 * reload.tilt -
-        0.17f32 * wall, 0.01f32 * wall))
+        0.17f32 * wall_drop, wall * (0.01f32 + 0.07f32 * ads)))
     let action = anim_saturate(input.equipment_action)
     let mut action_joint = reload.action
     if mesh == RIG_RPG7 {
         let raise = anim_smooth(action)
-        pitch += 0.32f32 * raise
-        roll -= 0.18f32 * (1.0f32 - raise)
-        position = math3d.vec3.add(position, point(0.0f32, 0.08f32 * raise, -0.07f32 * raise))
+        let hip_raise = raise * hip_weight
+        pitch += 0.32f32 * hip_raise
+        roll -= 0.18f32 * (1.0f32 - raise) * hip_weight
+        position = math3d.vec3.add(position, point(0.0f32, 0.08f32 * hip_raise, -0.07f32 *
+            hip_raise))
     } else if mesh == RIG_GRENADE {
         let windup = anim_ramp(action, 0.0f32, 0.55f32) * (1.0f32 - anim_ramp(action, 0.55f32,
             1.0f32))
@@ -840,10 +845,9 @@ pub fn held_animation_pose(mut state: HeldAnimState, catalog: RigCatalog, timing
             reach))
         action_joint.slide = 0.016f32 * reach
     }
-    position = math3d.vec3.add(position,
-        math3d.quat.rotate_vec3(ads_rotation, point(0.0f32, 0.0f32, state.recoil_z.displacement)))
-    let rotation = math3d.quat.mul(ads_rotation, math3d.quat.mul(anim_rot_y(input.base_yaw +
-        state.sway_yaw * (1.0f32 - ads)), math3d.quat.mul(anim_rot_x(pitch), anim_rot_z(roll))))
+    position.z += state.recoil_z.displacement
+    let rotation = math3d.quat.mul(ads_rotation, math3d.quat.mul(anim_rot_y((input.base_yaw +
+        state.sway_yaw) * hip_weight), math3d.quat.mul(anim_rot_x(pitch), anim_rot_z(roll))))
     let mut pose = anim_pose(mesh, position, rotation, math3d.vec3.zero())
     pose.joints[3].rotation = reload.mag.rotation
     pose.joints[3].slide = reload.mag.slide
