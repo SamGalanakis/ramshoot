@@ -246,7 +246,7 @@ pub fn voip_drain_and_mix(
         }
         let voice_id = VOIP_VOICE_BASE + slot
         if vp.spatial_speaker_ids[slot] != frame.speaker_id {
-            if let Error(_) = spatial_reset(mut eng, voice_id) {
+            if let Error(_) = miniaudio.reset_voice(mut eng.mixer, voice_id) {
                 return Error("miniaudio could not reset the VoIP mixer slot")
             }
             vp.spatial_speaker_ids[slot] = frame.speaker_id
@@ -261,9 +261,9 @@ pub fn voip_drain_and_mix(
             let relative = math3d.vec3.sub(position, eng.listener_pos)
             if float.le(math3d.vec3.length_squared(relative), 1225.0f32) {
                 let occ = probe_source_occlusion(world, mats, position, eng.listener_pos)
-                if let Error(_) = spatial_mix(mut eng.mixer, voice_id,
-                    mut eng.spatial_filters[voice_id], mut vp.dec_pcm_scratch, mut spatial_accum,
-                    position, occ.weighted_thickness, 0.85f32 * occ.transmission) {
+                if let Error(_) = spatial_mix(mut eng.mixer, voice_id, vp.dec_pcm_scratch,
+                    mut spatial_accum, position, occ.weighted_thickness, 0.85f32 *
+                    occ.transmission) {
                     return Error("miniaudio could not mix the proximity VoIP frame")
                 }
                 vp.proximity_frames_mixed += 1u64
@@ -371,18 +371,7 @@ pub fn open_mic_loopback(audio: Foreign[miniaudio.Audio], opus: Foreign[opus_dnn
         Error(e) => return Error(MicCodec(e)),
     }
     let capture = alloc_zero_bytes(AUDIO_BLOCK_FRAMES * 4u64)
-    let mut packet = alloc_zero_bytes(1275u64)
-    // Hirsel gap: the contained Opus loan area grows on its first PCM call.
-    // Reserve it before starting capture, without advancing the live encoder.
-    let mut warmup = match opus_dnn.encoder(opus, Mono) {
-        Ok(take value) => take value,
-        Error(e) => return Error(MicCodec(e)),
-    }
-    let reserved = opus_dnn.encode_f32(mut warmup, capture, mut packet)
-    opus_dnn.destroy_encoder(take warmup)
-    if let Error(e) = reserved {
-        return Error(MicCodec(e))
-    }
+    let packet = alloc_zero_bytes(1275u64)
     if let Error(e) = miniaudio.start_device(mut device) {
         return Error(MicDevice(e))
     }

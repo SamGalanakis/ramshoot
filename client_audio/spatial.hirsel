@@ -1,33 +1,6 @@
-type SpatialFilter {
-    filter: miniaudio.dsp.LowPass,
-    thickness: f32,
-}
-
-fn new_spatial_filter() -> SpatialFilter noalloc {
-    SpatialFilter(filter: miniaudio.dsp.low_pass(), thickness: 0.0f32)
-}
-
-fn spatial_reset(mut eng: AudioEngine, slot: u64) -> Result[(), miniaudio.Error] {
-    eng.spatial_filters[slot] = new_spatial_filter()
-    // Re-enabling HRTF at the next mix clears the previous source's FIR history.
-    miniaudio.set_voice_flags(mut eng.mixer, slot, false, false, 0.0f32)
-}
-
-fn spatial_mix(mut mixer: miniaudio.Mixer, slot: u64, mut occlusion: SpatialFilter, mut mono: Bytes,
-    mut stereo: Bytes, position: math3d.Vec3, thickness: f32, gain: f32) -> Result[(),
-    miniaudio.Error] {
-    // Hirsel gap: miniaudio can reset FIR history on slot reuse but has no occlusion reset.
-    if !float.eq(thickness, occlusion.thickness) {
-        let _ = miniaudio.dsp.occlude(mut occlusion.filter, thickness)
-        occlusion.thickness = thickness
-    }
-    if float.gt(thickness, 0.0f32) {
-        for i in 0u64 .. AUDIO_BLOCK_FRAMES {
-            let input = read_f32_le(mono, i)
-            let filtered = miniaudio.dsp.filter(mut occlusion.filter, input)
-            write_f32_le(mut mono, i, filtered)
-        }
-    }
+fn spatial_mix(mut mixer: miniaudio.Mixer, slot: u64, mono: Bytes, mut stereo: Bytes,
+    position: math3d.Vec3, thickness: f32, gain: f32) -> Result[(), miniaudio.Error] {
+    let _ = miniaudio.set_voice_occlusion(mut mixer, slot, thickness)?
     let zero = to_ma_vec3(math3d.vec3.zero())
     miniaudio.set_voice_spatial(mut mixer, slot, to_ma_vec3(position), zero, 1.5f32, 1.5f32, 1.0f32,
         0.0f32, Inverse, 0u64)?

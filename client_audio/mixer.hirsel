@@ -59,7 +59,6 @@ pub type AudioEngine {
     reverb: ReverbEnvironment,
     sfx_voices: Inline[SfxVoice, 20],
     vehicle_voices: Inline[VehicleVoice, 4],
-    spatial_filters: List[SpatialFilter],
     delayed: SfxQueue,
     distant: DistantBattleBed,
     hdr: HdrMixer,
@@ -145,13 +144,9 @@ pub fn create_audio_engine(audio_f: Foreign[miniaudio.Audio], use_null_backend: 
     let fwd = math3d.vec3.new(0.0f32, 0.0f32, -1.0f32)
     miniaudio.set_listener(mut mixer, to_ma_vec3(zero), to_ma_vec3(fwd), to_ma_vec3(zero))?
     miniaudio.set_reverb(mut mixer, 0.0f32, 0.15f32)?
-    let mut spatial_filters: List[SpatialFilter] = list.with_capacity(voice_count)
-    for _ in 0u64 .. voice_count {
-        list.push(mut spatial_filters, new_spatial_filter())
-    }
     Ok(AudioEngine(dev: take dev, mixer: take mixer, listener_pos: zero, listener_dir: fwd,
         listener_vel: zero, reverb: default_reverb_env(), sfx_voices: [empty_sfx_voice(); 20],
-        vehicle_voices: [empty_vehicle_voice(); 4], spatial_filters: take spatial_filters,
+        vehicle_voices: [empty_vehicle_voice(); 4],
         delayed: SfxQueue(voices: [empty_sfx_voice(); 64], write: 0u64, count: 0u64),
         distant: new_distant_bed(), hdr: new_hdr(), music: None,
         mono_scratch: alloc_zero_bytes(AUDIO_BLOCK_FRAMES * 4u64),
@@ -402,9 +397,8 @@ fn render_sfx(mut eng: AudioEngine, slot: u64, offset: u64, fade_start: u64, end
     synth_voice(mut voice, mut eng.mono_scratch, mut eng.bus_dry, spatial, eng.reverb, hdr, offset,
         fade_start, end)
     if spatial {
-        spatial_mix(mut eng.mixer, slot, mut eng.spatial_filters[slot], mut eng.mono_scratch,
-            mut eng.bus_spatial, voice.pos_m, voice.occlusion, float.narrow(voice.gain * hdr) *
-            voice.transmission)?
+        spatial_mix(mut eng.mixer, slot, eng.mono_scratch, mut eng.bus_spatial, voice.pos_m,
+            voice.occlusion, float.narrow(voice.gain * hdr) * voice.transmission)?
     }
     eng.sfx_voices[slot] = voice
     Ok(())
@@ -426,7 +420,7 @@ fn begin_due_voice(mut eng: AudioEngine, voice: SfxVoice) -> Result[(), miniaudi
         render_sfx(mut eng, slot, 0u64, fade_at, fade_at + STEAL_FADE)?
     }
     if !voice.dry {
-        spatial_reset(mut eng, slot)?
+        miniaudio.reset_voice(mut eng.mixer, slot)?
     }
     let blast = match voice.cue {
         Explosion(_) => true,
