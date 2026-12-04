@@ -1,0 +1,618 @@
+// Player controls shared by every client shell: bindings, the reducer from bound key and button
+// edges and pointer motion to the levels, taps and queued fire presses of a fixed tick, capture
+// epochs, and the per-tick command. Shells turn their device events into evdev key codes,
+// `BIND_MOUSE` button codes and 16.16 pointer counts and feed them here.
+pub const KEY_FORWARD: u16 = 1u16
+
+pub const KEY_BACK: u16 = 2u16
+
+pub const KEY_LEFT: u16 = 4u16
+
+pub const KEY_RIGHT: u16 = 8u16
+
+pub type FirePress: cross {
+    host_time_ns: Option[u64],
+    yaw_q16: u16,
+    pitch_q16: i16,
+}
+
+pub const FIRE_QUEUE_CAPACITY: u64 = 16u64
+
+pub type FireQueue: cross {
+    presses: Inline[Option[FirePress], 16],
+    count: u64,
+}
+
+pub fn empty_fire_queue() -> FireQueue noalloc {
+    FireQueue(presses: [None; 16], count: 0u64)
+}
+
+fn enqueue_fire(mut queue: FireQueue, press: Option[FirePress]) noalloc {
+    assert(queue.count < FIRE_QUEUE_CAPACITY)
+    queue.presses[queue.count] = press
+    queue.count += 1u64
+}
+
+/// One pointer's aim: 16-bit yaw and pitch steps with the sub-step remainders the next motion
+/// continues from.
+pub type LookAim: cross {
+    yaw: i64,
+    pitch: i64,
+    yaw_remainder: f64,
+    pitch_remainder: f64,
+}
+
+pub type ControlState {
+    movement: u16,
+    buttons: u16,
+    taps: u16,
+    /// One bit per binding slot whose key or button is down (`slot = action * 2 + n`).
+    held: u64,
+    weapon_slot: u8,
+    look: LookAim,
+    settings: PlayerSettings,
+    optic_gain: f32,
+    scoreboard: bool,
+    telemetry: bool,
+    fires: FireQueue,
+    /// Keys and pointer buttons physically down, and those held across the last capture reset,
+    /// which stay inert until released.
+    held_keys: Inline[bool, 128],
+    blocked_keys: Inline[bool, 128],
+    held_mouse_buttons: i64,
+    blocked_mouse_buttons: i64,
+    /// Advances on every capture reset; the session replaces rather than merges commands across
+    /// it.
+    capture_sequence: u64,
+    captured: bool,
+}
+
+pub fn new_controls() -> ControlState {
+    ControlState(movement: 0u16, buttons: 0u16, taps: 0u16, held: 0u64,
+        weapon_slot: game_rules.SLOT_PRIMARY,
+        look: LookAim(yaw: 0i64, pitch: 0i64, yaw_remainder: 0.0f64, pitch_remainder: 0.0f64),
+        settings: default_settings(), optic_gain: 1.0f32, scoreboard: false, telemetry: false,
+        fires: empty_fire_queue(), held_keys: [false; 128], blocked_keys: [false; 128],
+        held_mouse_buttons: 0i64, blocked_mouse_buttons: 0i64, capture_sequence: 0u64,
+        captured: false)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Bindings
+// ---------------------------------------------------------------------------------------------
+/// Actions a player can bind, in the order the Controls tab lists them. Each has two slots.
+pub const ACTION_COUNT: u64 = 20u64
+
+pub const BINDING_SLOTS: u64 = 2u64 * ACTION_COUNT
+
+pub const ACT_PTT: u64 = 19u64
+
+/// A binding is an evdev key code in 2..128 (Escape, 1, stays the pause key) or `BIND_MOUSE` plus
+/// one of the first eight pointer buttons; 0 is an empty slot.
+pub const BIND_MOUSE: u16 = 512u16
+
+const BIND_MOUSE_BUTTONS: u16 = 8u16
+
+pub fn default_bindings() -> Inline[u16, 40] noalloc {
+    [
+        17u16,
+        0u16, // Forward: W
+        31u16,
+        0u16, // Back: S
+        30u16,
+        0u16, // Left: A
+        32u16,
+        0u16, // Right: D
+        57u16,
+        0u16, // Jump: Space
+        42u16,
+        54u16, // Sprint: Shift, right Shift
+        29u16,
+        46u16, // Crouch: Ctrl, C
+        44u16,
+        0u16, // Prone: Z
+        512u16,
+        0u16, // Fire: left button
+        513u16,
+        0u16, // Aim: right button
+        19u16,
+        0u16, // Reload: R
+        18u16,
+        0u16, // Interact: E
+        48u16,
+        0u16, // Bandage: B
+        5u16,
+        0u16, // Grenade: 4
+        2u16,
+        0u16, // Primary: 1
+        3u16,
+        0u16, // Secondary: 2
+        4u16,
+        0u16, // Gadget: 3
+        15u16,
+        0u16, // Scoreboard: Tab
+        61u16,
+        0u16, // Net stats: F3
+        47u16,
+        0u16, // Push to talk: V
+    ]
+}
+
+pub fn action_name(action: u64) -> String noalloc {
+    match action {
+        0u64 => "Forward",
+        1u64 => "Back",
+        2u64 => "Left",
+        3u64 => "Right",
+        4u64 => "Jump",
+        5u64 => "Sprint",
+        6u64 => "Crouch",
+        7u64 => "Prone",
+        8u64 => "Fire",
+        9u64 => "Aim",
+        10u64 => "Reload",
+        11u64 => "Interact",
+        12u64 => "Bandage",
+        13u64 => "Grenade",
+        14u64 => "Primary",
+        15u64 => "Secondary",
+        16u64 => "Gadget",
+        17u64 => "Scoreboard",
+        18u64 => "Net stats",
+        _ => "Push to talk",
+    }
+}
+
+pub fn bindable_code(code: u16) -> bool noalloc {
+    (code >= 2u16 && code < 128u16) || (code >= BIND_MOUSE && code < BIND_MOUSE +
+        BIND_MOUSE_BUTTONS)
+}
+
+/// Every slot empty or bindable, and no key or button in two slots.
+fn valid_bindings(b: Inline[u16, 40]) -> bool noalloc {
+    for i in 0u64 .. BINDING_SLOTS {
+        if b[i] == 0u16 {
+            continue
+        }
+        if !bindable_code(b[i]) {
+            return false
+        }
+        for j in (i + 1u64) .. BINDING_SLOTS {
+            if b[j] == b[i] {
+                return false
+            }
+        }
+    }
+    true
+}
+
+/// Binds `code` to `slot`, taking it from whichever slot held it. Returns false for a slot or code
+/// that cannot be bound.
+pub fn bind_slot(mut b: Inline[u16, 40], slot: u8, code: u16) -> bool noalloc {
+    let s: u64 = int.widen(slot)
+    if s >= BINDING_SLOTS || !bindable_code(code) {
+        return false
+    }
+    for j in 0u64 .. BINDING_SLOTS {
+        if b[j] == code {
+            b[j] = 0u16
+        }
+    }
+    b[s] = code
+    true
+}
+
+/// The slot other than `slot` that holds `code`, if any: the binding a rebind takes over.
+pub fn binding_owner(b: Inline[u16, 40], slot: u8, code: u16) -> Option[u64] noalloc {
+    let s: u64 = int.widen(slot)
+    for j in 0u64 .. BINDING_SLOTS {
+        if j != s && b[j] == code {
+            return Some(j)
+        }
+    }
+    None
+}
+
+/// The binding code of an evdev key, or 0 for one that cannot be bound.
+pub fn key_binding(key: u32) -> u16 noalloc {
+    if key >= 2u32 && key < 128u32 {
+        int.narrow(key)
+    } else {
+        0u16
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Reducer
+// ---------------------------------------------------------------------------------------------
+fn set_bit(bits: u16, mask: u16, down: bool) -> u16 noalloc {
+    if down {
+        bits | mask
+    } else {
+        bits & ~mask
+    }
+}
+
+fn input_button(mut input: ControlState, bit: u16, down: bool) noalloc {
+    if down && input.buttons & bit == 0u16 {
+        input.taps |= bit
+    }
+    input.buttons = set_bit(input.buttons, bit, down)
+}
+
+/// A held action follows its keys; a toggled one flips on each fresh press and ignores releases.
+fn hold_or_toggle(buttons: u16, button: u16, held: bool, pressed: bool, toggle: bool) ->
+    u16 noalloc {
+    if !toggle {
+        set_bit(buttons, button, held)
+    } else if pressed {
+        buttons ^ button
+    } else {
+        buttons
+    }
+}
+
+/// Applies one action's level (either slot down) and its fresh press. Returns true for a fresh
+/// fire press, which the shell queues with its aim for subtick fire.
+fn input_action(mut input: ControlState, action: u64, held: bool, pressed: bool) -> bool noalloc {
+    match action {
+        0u64 => {
+            input.movement = set_bit(input.movement, KEY_FORWARD, held)
+        },
+        1u64 => {
+            input.movement = set_bit(input.movement, KEY_BACK, held)
+        },
+        2u64 => {
+            input.movement = set_bit(input.movement, KEY_LEFT, held)
+        },
+        3u64 => {
+            input.movement = set_bit(input.movement, KEY_RIGHT, held)
+        },
+        4u64 => input_button(mut input, netcode.types.BTN_JUMP, held),
+        5u64 => {
+            input.buttons = hold_or_toggle(input.buttons, netcode.types.BTN_SPRINT, held, pressed,
+                input.settings.sprint_toggle)
+        },
+        6u64 => {
+            input.buttons = hold_or_toggle(input.buttons, netcode.types.BTN_CROUCH, held, pressed,
+                input.settings.crouch_toggle)
+        },
+        7u64 => {
+            input.buttons = set_bit(input.buttons, netcode.types.BTN_PRONE, held)
+        },
+        8u64 => {
+            input_button(mut input, netcode.types.BTN_FIRE, held)
+            return pressed
+        },
+        9u64 => {
+            input.buttons = hold_or_toggle(input.buttons, netcode.types.BTN_ADS, held, pressed,
+                input.settings.ads_toggle)
+        },
+        10u64 => input_button(mut input, netcode.types.BTN_RELOAD, held),
+        11u64 => input_button(mut input, netcode.types.BTN_USE_SEAT, held),
+        12u64 => input_button(mut input, server.BTN_BANDAGE, held),
+        13u64 => input_button(mut input, netcode.types.BTN_GRENADE, held),
+        14u64 => {
+            if pressed {
+                input.weapon_slot = game_rules.SLOT_PRIMARY
+            }
+        },
+        15u64 => {
+            if pressed {
+                input.weapon_slot = game_rules.SLOT_SECONDARY
+            }
+        },
+        16u64 => {
+            if pressed {
+                input.weapon_slot = game_rules.SLOT_GADGET
+            }
+        },
+        17u64 => {
+            input.scoreboard = held
+        },
+        18u64 => {
+            if pressed {
+                input.telemetry = !input.telemetry
+            }
+        },
+        _ => {},
+    }
+    false
+}
+
+/// Feeds one key or button edge through the player's bindings. An action stays down while either
+/// of its slots is down. Returns true for a fresh fire press.
+pub fn input_bound(mut input: ControlState, code: u16, down: bool) -> bool noalloc {
+    if code == 0u16 {
+        return false
+    }
+    let mut fired = false
+    for slot in 0u64 .. BINDING_SLOTS {
+        if input.settings.bindings[slot] != code {
+            continue
+        }
+        let action = slot / 2u64
+        let both: u64 = 3u64 << (2u64 * action)
+        let was = input.held & both != 0u64
+        let bit: u64 = 1u64 << slot
+        input.held = if down {
+            input.held | bit
+        } else {
+            input.held & ~bit
+        }
+        let now = input.held & both != 0u64
+        if input_action(mut input, action, now, now && !was) {
+            fired = true
+        }
+    }
+    fired
+}
+
+pub fn input_ptt(input: ControlState) -> bool noalloc {
+    input.held & (3u64 << (2u64 * ACT_PTT)) != 0u64
+}
+
+pub fn input_key(mut input: ControlState, key: u32, down: bool) noalloc {
+    let _ = input_bound(mut input, key_binding(key), down)
+}
+
+/// Turns `look` by one pointer motion in 16.16 counts at the player's sensitivity and the optic's
+/// gain. Pitch clamps short of straight up and down and drops its remainder at the clamp.
+pub fn turn_look(mut look: LookAim, settings: PlayerSettings, optic_gain: f32, dx_fp16: i64,
+    dy_fp16: i64) noalloc {
+    let yaw_per_fp16 = float.widen(settings.sensitivity_deg_per_count * optic_gain) / 360.0f64
+    let pitch_per_fp16 = if settings.invert_y {
+        2.0f64
+    } else {
+        -2.0f64
+    } * yaw_per_fp16
+    let dx = (float.from_int(dx_fp16) : f64) * yaw_per_fp16 + look.yaw_remainder
+    let dy = (float.from_int(dy_fp16) : f64) * pitch_per_fp16 + look.pitch_remainder
+    let Ok(yaw_delta) = (float.to_int(float.trunc(dx)) : Result[i64, FloatError]) else {
+        return
+    }
+    let Ok(pitch_delta) = (float.to_int(float.trunc(dy)) : Result[i64, FloatError]) else {
+        return
+    }
+    look.yaw = (look.yaw + yaw_delta) & 65535i64
+    let pitch = look.pitch + pitch_delta
+    look.pitch = order.clamp(pitch, -32000i64, 32000i64)
+    look.yaw_remainder = dx - float.from_int(yaw_delta)
+    look.pitch_remainder = if pitch == look.pitch {
+        dy - float.from_int(pitch_delta)
+    } else {
+        0.0f64
+    }
+}
+
+pub fn input_mouse(mut input: ControlState, dx_fp16: i64, dy_fp16: i64) noalloc {
+    turn_look(mut input.look, input.settings, input.optic_gain, dx_fp16, dy_fp16)
+}
+
+/// The turn in radians (yaw plus pitch) from the aim the controls hold to `look`; a late latch
+/// keeps a pointer preview only while this stays inside the frame's cull margin.
+pub fn look_turn_rad(input: ControlState, look: LookAim) -> f32 noalloc {
+    let yaw_step = ((look.yaw - input.look.yaw + 32768i64) & 65535i64) - 32768i64
+    let yaw = (float.from_int(yaw_step) : f32) * (math3d.TAU / 65536.0f32)
+    let pitch = (float.from_int(look.pitch - input.look.pitch) : f32) * (math3d.FRAC_PI_2 /
+        32768.0f32)
+    float.abs(yaw) + float.abs(pitch)
+}
+
+pub fn reset_game_buttons(mut input: ControlState) noalloc {
+    input.buttons = 0u16
+    input.movement = 0u16
+    input.taps = 0u16
+    input.fires = empty_fire_queue()
+    input.held = 0u64
+    input.look.yaw_remainder = 0.0f64
+    input.look.pitch_remainder = 0.0f64
+    input.scoreboard = false
+}
+
+// ---------------------------------------------------------------------------------------------
+// Capture
+// ---------------------------------------------------------------------------------------------
+/// Drops every action, starts a new capture epoch, and blocks the keys and buttons still held
+/// until they are released.
+pub fn reset_capture(mut input: ControlState) noalloc {
+    reset_game_buttons(mut input)
+    input.capture_sequence += 1u64
+    input.captured = false
+    input.blocked_keys = input.held_keys
+    input.blocked_mouse_buttons = input.held_mouse_buttons
+}
+
+/// A bound edge while captured. A fresh fire press queues its aim and host time for subtick fire;
+/// a full queue drops the capture instead.
+fn capture_bound_edge(mut input: ControlState, code: u16, down: bool, host_time_ns: Option[
+    u64]) noalloc {
+    if !input_bound(mut input, code, down) {
+        return
+    }
+    if input.fires.count == FIRE_QUEUE_CAPACITY {
+        reset_capture(mut input)
+        return
+    }
+    enqueue_fire(mut input.fires, Some(FirePress(host_time_ns: host_time_ns,
+        yaw_q16: int.narrow(input.look.yaw), pitch_q16: int.narrow(input.look.pitch))))
+}
+
+/// One evdev key edge. Its held state is always tracked; it reaches the bindings only when
+/// `active` and not held across the last capture reset.
+pub fn capture_key(mut input: ControlState, key: u32, down: bool, active: bool) noalloc {
+    let index: u64 = int.widen(key)
+    let mut blocked = false
+    if index < 128u64 {
+        blocked = input.blocked_keys[index]
+        input.held_keys[index] = down
+        if !down {
+            input.blocked_keys[index] = false
+        }
+    }
+    if active && !blocked {
+        capture_bound_edge(mut input, key_binding(key), down, None)
+    }
+}
+
+/// One pointer button edge as a `BIND_MOUSE` code. Its held state is always tracked; it reaches the
+/// bindings only when `active` and not held across the last capture reset.
+pub fn capture_button(mut input: ControlState, code: u16, down: bool, active: bool,
+    host_time_ns: Option[u64]) noalloc {
+    if code < BIND_MOUSE || code >= BIND_MOUSE + BIND_MOUSE_BUTTONS {
+        return
+    }
+    let mask = 1i64 << (int.widen(code - BIND_MOUSE) : i64)
+    if down {
+        input.held_mouse_buttons |= mask
+    } else {
+        input.held_mouse_buttons &= ~mask
+        input.blocked_mouse_buttons &= ~mask
+    }
+    if active && input.blocked_mouse_buttons & mask == 0i64 {
+        capture_bound_edge(mut input, code, down, host_time_ns)
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Commands
+// ---------------------------------------------------------------------------------------------
+fn move_axis(movement: u16, positive: u16, negative: u16) -> i8 noalloc {
+    let pos = if movement & positive != 0u16 {
+        127i8
+    } else {
+        0i8
+    }
+    let neg = if movement & negative != 0u16 {
+        127i8
+    } else {
+        0i8
+    }
+    pos - neg
+}
+
+pub fn input_levels(input: ControlState) -> netcode.types.InputCmd noalloc {
+    netcode.types.InputCmd(tick: 0u32, yaw_q16: int.narrow(input.look.yaw),
+        pitch_q16: int.narrow(input.look.pitch),
+        move_x: move_axis(input.movement, KEY_LEFT, KEY_RIGHT),
+        move_y: move_axis(input.movement, KEY_FORWARD, KEY_BACK), buttons: (input.buttons &
+        ~(netcode.types.BTN_JUMP | netcode.types.BTN_GRENADE)), weapon_slot: input.weapon_slot,
+        subtick_fire: 0u8)
+}
+
+pub fn input_command(input: ControlState) -> netcode.types.InputCmd noalloc {
+    let mut command = input_levels(input)
+    command.buttons |= input.taps
+    command
+}
+
+pub fn consume_input_command(mut input: ControlState, revive: bool) ->
+    netcode.types.InputCmd noalloc {
+    let mut cmd = input_command(input)
+    input.taps = 0u16
+    input.fires = empty_fire_queue()
+    if revive && cmd.buttons & netcode.types.BTN_USE_SEAT != 0u16 {
+        cmd.buttons = (cmd.buttons & ~netcode.types.BTN_USE_SEAT) | server.BTN_REVIVE
+    }
+    cmd
+}
+
+/// What a shell hands the session between ticks: the levels it holds, the taps and fire presses
+/// since its last hand-off, and the capture they belong to.
+pub type ControlCommand {
+    levels: netcode.types.InputCmd,
+    taps: u16,
+    fires: FireQueue,
+    capture: u64,
+    active: bool,
+}
+
+pub fn neutral_control_command() -> ControlCommand noalloc {
+    ControlCommand(levels: netcode.types.empty_input_cmd(0u32), taps: 0u16,
+        fires: empty_fire_queue(), capture: 0u64, active: false)
+}
+
+/// The command for the controls as they stand; active only while `locked` and captured.
+pub fn control_command(input: ControlState, locked: bool) -> ControlCommand noalloc {
+    ControlCommand(levels: input_levels(input), taps: input.taps, fires: input.fires,
+        capture: input.capture_sequence, active: locked && input.captured)
+}
+
+/// Takes `cmd` as handed off when it carries anything `prior` did not: new levels, a new capture
+/// or activity, a tap or a fire press. Returns false when there was nothing to hand off.
+pub fn take_control_command(mut input: ControlState, mut prior: ControlCommand,
+    cmd: ControlCommand) -> bool noalloc {
+    if cmd.levels == prior.levels && cmd.capture == prior.capture && cmd.active == prior.active &&
+        cmd.taps == 0u16 && cmd.fires.count == 0u64 {
+        return false
+    }
+    input.taps = 0u16
+    input.fires = empty_fire_queue()
+    prior = cmd
+    true
+}
+
+/// Folds a newer hand-off into the one a tick has not used yet. A new capture or an inactive side
+/// replaces it; otherwise levels follow the newer one and taps and presses accumulate.
+pub fn merge_control_command(mut pending: ControlCommand, incoming: ControlCommand) -> Result[(),
+    String] {
+    if !pending.active || !incoming.active || pending.capture != incoming.capture {
+        pending = incoming
+        return Ok(())
+    }
+    if pending.fires.count + incoming.fires.count > FIRE_QUEUE_CAPACITY {
+        return Error("Desktop fire input queue lost its baseline. Join again.")
+    }
+    pending.levels = incoming.levels
+    pending.taps |= incoming.taps
+    for i in 0u64 .. incoming.fires.count {
+        enqueue_fire(mut pending.fires, incoming.fires.presses[i])
+    }
+    Ok(())
+}
+
+/// The input of the tick spanning `begin_ns..end_ns`, observed at `observed_ns`, and the first fire
+/// press inside it as a tick fraction. Presses after the tick stay queued for the next one.
+pub fn tick_command(mut pending: ControlCommand, vm: HudViewModel, begin_ns: u64, end_ns: u64,
+    observed_ns: u64) -> (netcode.types.InputCmd, Option[server.FireSample]) noalloc {
+    let mut cmd = pending.levels
+    let mut action: Option[server.FireSample] = None
+    if !pending.active {
+        cmd.move_x = 0i8
+        cmd.move_y = 0i8
+        cmd.buttons = 0u16
+        cmd.weapon_slot = vm.active_slot
+    } else {
+        cmd.buttons |= pending.taps & ~netcode.types.BTN_FIRE
+        let mut future = empty_fire_queue()
+        for i in 0u64 .. pending.fires.count {
+            let press = pending.fires.presses[i]
+            let Some(fire) = press else {
+                fail("missing queued fire press")
+            }
+            // Preserve delivery order even when a Wayland press has no host timestamp.
+            let time_ns = match fire.host_time_ns {
+                Some(ns) => ns,
+                None => begin_ns,
+            }
+            if future.count != 0u64 || (time_ns >= end_ns && time_ns <= observed_ns) {
+                enqueue_fire(mut future, press)
+            } else if option.is_none(action) {
+                let fraction: u8 = if time_ns >= begin_ns && time_ns < end_ns {
+                    int.narrow((time_ns - begin_ns) * 256u64 / (end_ns - begin_ns))
+                } else {
+                    0u8
+                }
+                action = Some(server.FireSample(tick_fraction: fraction, raw_yaw_q16: fire.yaw_q16,
+                    raw_pitch_q16: fire.pitch_q16))
+            }
+            // The weapon rule can accept at most one press per fixed tick.
+        }
+        pending.fires = future
+        if vm.revive_prompt && cmd.buttons & netcode.types.BTN_USE_SEAT != 0u16 {
+            cmd.buttons = (cmd.buttons & ~netcode.types.BTN_USE_SEAT) | server.BTN_REVIVE
+        }
+    }
+    pending.taps = 0u16
+    (cmd, action)
+}

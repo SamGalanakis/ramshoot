@@ -1,10 +1,3 @@
-pub type MixerVolumes: cross {
-    master: u8,
-    sfx: u8,
-    music: u8,
-    voice: u8,
-}
-
 pub type AudioBridge {
     playback: miniaudio.Device,
     engine: client_audio.AudioEngine,
@@ -20,10 +13,6 @@ pub type AudioBridge {
     underruns: u64,
     started: bool,
     frames_played: u64,
-}
-
-pub fn default_mixer_volumes() -> MixerVolumes noalloc {
-    MixerVolumes(master: 100u8, sfx: 100u8, music: 65u8, voice: 100u8)
 }
 
 fn open_audio(grant: Foreign[miniaudio.Audio], opus: Foreign[opus_dnn.Opus], null_audio: bool) ->
@@ -136,7 +125,7 @@ fn set_bridge_mic_active(mut bridge: AudioBridge, active: bool) waits {
 }
 
 fn queue_bridge_voice(mut capture: client_audio.VoiceCapture, mut voip: client_audio.VoipPipeline,
-    requests: Sender[SessionRequest], settings: client_audio.MicSettings, ptt: bool, squad: bool,
+    requests: Sender[SessionRequest], settings: client_core.MicSettings, ptt: bool, squad: bool,
     read: scoped fn(mut Bytes) -> Result[u64, miniaudio.Error]) -> Result[bool, String] {
     let work = bound bytes 0 {
         client_audio.pump_voice_capture(mut capture, mut voip, settings, ptt, squad, read,
@@ -154,14 +143,14 @@ fn queue_bridge_voice(mut capture: client_audio.VoiceCapture, mut voip: client_a
     }
 }
 
-fn tick_bridge_voice(mut bridge: AudioBridge, requests: Sender[SessionRequest], input: InputState,
-    active: bool, squad: bool, now: u64) waits {
+fn tick_bridge_voice(mut bridge: AudioBridge, requests: Sender[SessionRequest],
+    input: client_core.ControlState, active: bool, squad: bool, now: u64) waits {
     let settings = input.settings.mic
     set_bridge_mic_active(mut bridge, active && settings.level != 0u8 && !bridge.mic_failed)
     if !bridge.mic_started {
         return
     }
-    let ptt = input_ptt(input)
+    let ptt = client_core.input_ptt(input)
     if let Some(mut device) = bridge.mic {
         match queue_bridge_voice(mut bridge.capture, mut bridge.voip, requests, settings, ptt,
             squad, scoped fn(mut pcm: Bytes) -> Result[u64, miniaudio.Error] {
@@ -229,7 +218,7 @@ fn pump_bridge_blocks(mut bridge: AudioBridge, refill: u64, render: scoped fn(mu
 }
 
 pub fn tick_menu_audio_bridge(mut bridge: AudioBridge, mode: client_audio.AudioMode,
-    volumes: MixerVolumes, _now: u64) -> Result[(), String] {
+    volumes: client_core.MixerVolumes, _now: u64) -> Result[(), String] {
     let refill = bridge_refill(mut bridge)?
     let work = bound bytes 0 {
         client_audio.observe_menu_audio(mut bridge.game, mut bridge.engine, mode)
@@ -248,8 +237,9 @@ pub fn tick_menu_audio_bridge(mut bridge: AudioBridge, mode: client_audio.AudioM
 fn bridge_match_tick(mut bridge: AudioBridge, map: conquest_map.GeneratedMap, client_id: u16,
     own: client_core.PredictedFrame, vm: client_core.HudViewModel, iv: client_core.InterpView,
     mut events: client_core.AudioEventRing, mut voip: client_core.VoipHookState,
-    cam: client_render.CameraParams, mode: client_audio.AudioMode, volumes: MixerVolumes, now: u64,
-    seconds_left: u64, refill: u64) -> Result[(), String] {
+    cam: client_render.CameraParams, mode: client_audio.AudioMode,
+    volumes: client_core.MixerVolumes, now: u64, seconds_left: u64, refill: u64) -> Result[(),
+    String] {
     let vel = own.capsule.velocity
     let listener = client_audio.AudioListener(pos_m: cam.pos_m, yaw_rad: cam.yaw_rad,
         pitch_rad: cam.pitch_rad, vel_mps: math3d.vec3.new(vel.x, vel.y, vel.z))
@@ -267,8 +257,8 @@ fn bridge_match_tick(mut bridge: AudioBridge, map: conquest_map.GeneratedMap, cl
 }
 
 pub fn tick_audio_bridge(mut bridge: AudioBridge, mut session: client_core.ClientSession,
-    cam: client_render.CameraParams, mode: client_audio.AudioMode, volumes: MixerVolumes, now: u64,
-    seconds_left: u64) -> Result[(), String] {
+    cam: client_render.CameraParams, mode: client_audio.AudioMode,
+    volumes: client_core.MixerVolumes, now: u64, seconds_left: u64) -> Result[(), String] {
     tick_match_audio(mut bridge, session.replica.map, session.client_id, session.predictor.current,
         session.hud.vm, session.iv, mut session.audio, mut session.voip, cam, mode, volumes, now,
         seconds_left)
@@ -277,8 +267,8 @@ pub fn tick_audio_bridge(mut bridge: AudioBridge, mut session: client_core.Clien
 fn tick_match_audio(mut bridge: AudioBridge, map: conquest_map.GeneratedMap, client_id: u16,
     own: client_core.PredictedFrame, vm: client_core.HudViewModel, iv: client_core.InterpView,
     mut events: client_core.AudioEventRing, mut voip: client_core.VoipHookState,
-    cam: client_render.CameraParams, mode: client_audio.AudioMode, volumes: MixerVolumes, now: u64,
-    seconds_left: u64) -> Result[(), String] {
+    cam: client_render.CameraParams, mode: client_audio.AudioMode,
+    volumes: client_core.MixerVolumes, now: u64, seconds_left: u64) -> Result[(), String] {
     let refill = bridge_refill(mut bridge)?
     let work = bound bytes 0 {
         bridge_match_tick(mut bridge, map, client_id, own, vm, iv, mut events, mut voip, cam, mode,

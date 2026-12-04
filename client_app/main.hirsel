@@ -384,19 +384,20 @@ fn view_aim(frame: client_core.PredictedFrame, hz: u32, seed: u64, yaw_q16: u16,
     (aim.yaw_rad, aim.pitch_rad)
 }
 
-fn match_optic(game: Match, settings: DesktopSettings) -> client_core.DesktopOptic noalloc {
+fn match_optic(game: Match, settings: client_core.PlayerSettings) ->
+    client_core.DesktopOptic noalloc {
     let weapon = game.session.predictor.current.weapon
     client_core.desktop_optic(client_core.weapon_row_active_id(weapon), weapon.ads_blend,
         settings.hip_fov_y_deg, settings.ads_ratio)
 }
 
-fn camera_for(mut game: Match, input: InputState, gpu: Gpu, now: u64) ->
+fn camera_for(mut game: Match, input: client_core.ControlState, gpu: Gpu, now: u64) ->
     client_render.CameraParams noalloc {
     let eye = camera_eye(mut game.camera, game.session, now)
     let life = game.session.aim_baseline.life
     let seed = server.aim_life_seed(game.session.match_epoch, game.session.client_id, life)
     let (yaw, pitch) = view_aim(game.session.predictor.current, game.session.tick_hz, seed,
-        int.narrow(input.yaw), int.narrow(input.pitch))
+        int.narrow(input.look.yaw), int.narrow(input.look.pitch))
     let w: f32 = float.from_int(gpu.targets.width)
     let h: f32 = float.from_int(gpu.targets.height)
     client_render.CameraParams(pos_m: eye, yaw_rad: yaw, pitch_rad: pitch,
@@ -440,16 +441,17 @@ fn update_pages(mut pool: client_render.ChunkPagePool, mut replica: client_core.
 }
 
 fn render_game_hud(mut hud: client_hud.HudRenderer, mut session: client_core.ClientSession,
-    input: InputState, gpu: Gpu) -> Result[(), String] {
+    input: client_core.ControlState, gpu: Gpu) -> Result[(), String] {
     render_match_hud(mut hud, session.hud.vm, session.replica.map.layout, input, gpu)
 }
 
 fn render_match_hud(mut hud: client_hud.HudRenderer, vm: client_core.HudViewModel,
-    map: conquest_map.ConquestMapLayout, input: InputState, gpu: Gpu) -> Result[(), String] {
+    map: conquest_map.ConquestMapLayout, input: client_core.ControlState, gpu: Gpu) -> Result[(),
+    String] {
     let mut model = vm
     model.scoreboard_open = input.scoreboard
     hud.show_telemetry = input.telemetry
-    apply_hud_settings(mut hud, input.settings, gpu.display.frame_interval_ns)
+    client_hud.apply_hud_settings(mut hud, input.settings, gpu.display.frame_interval_ns)
     let w: f32 = float.from_int(gpu.targets.width)
     let h: f32 = float.from_int(gpu.targets.height)
     let rendered = bound bytes 0 {
@@ -557,7 +559,7 @@ type LiveMatch {
     replica: client_core.VoxelReplica,
     pending_chunks: List[bool],
     camera: DesktopCamera,
-    last_controls: DesktopCommand,
+    last_controls: client_core.ControlCommand,
     score_deploy_seq: Option[u8],
 }
 
@@ -572,7 +574,7 @@ fn new_live_match(take session: DesktopSession, take practice_worker: Option[Tas
     let _ = channel.try_send(session.demand, true)
     LiveMatch(session: take session, practice_worker: take practice_worker, picture: take picture,
         replica: take replica, pending_chunks: take pending_chunks, camera: new_desktop_camera(),
-        last_controls: neutral_desktop_command(), score_deploy_seq: None)
+        last_controls: client_core.neutral_control_command(), score_deploy_seq: None)
 }
 
 fn open_live_match(network: Net, clk: Clock, rnd: Random, tasks: Tasks, options: Options,
@@ -678,16 +680,17 @@ fn refresh_live_match(mut game: LiveMatch, mut gpu: Gpu) -> Result[(), String] w
     }
 }
 
-fn live_optic(game: LiveMatch, settings: DesktopSettings) -> client_core.DesktopOptic noalloc {
+fn live_optic(game: LiveMatch, settings: client_core.PlayerSettings) ->
+    client_core.DesktopOptic noalloc {
     let weapon = game.picture.own.weapon
     client_core.desktop_optic(client_core.weapon_row_active_id(weapon), weapon.ads_blend,
         settings.hip_fov_y_deg, settings.ads_ratio)
 }
 
-fn live_camera(mut game: LiveMatch, input: InputState, gpu: Gpu, now: u64) ->
+fn live_camera(mut game: LiveMatch, input: client_core.ControlState, gpu: Gpu, now: u64) ->
     client_render.CameraParams noalloc {
     let (yaw, pitch) = view_aim(game.picture.own, game.picture.tick_hz, game.picture.life_seed,
-        int.narrow(input.yaw), int.narrow(input.pitch))
+        int.narrow(input.look.yaw), int.narrow(input.look.pitch))
     let eye = camera_eye_at(mut game.camera, game.replica.map.world, game.picture.own,
         game.picture.vm.stance, now)
     let w: f32 = float.from_int(gpu.targets.width)
@@ -698,8 +701,8 @@ fn live_camera(mut game: LiveMatch, input: InputState, gpu: Gpu, now: u64) ->
 }
 
 fn live_audio(mut bridge: AudioBridge, mut game: LiveMatch, camera: client_render.CameraParams,
-    mode: client_audio.AudioMode, input: InputState, capture: bool, now: u64) -> Result[(),
-    String] waits {
+    mode: client_audio.AudioMode, input: client_core.ControlState, capture: bool, now: u64) ->
+    Result[(), String] waits {
     tick_bridge_voice(mut bridge, game.session.requests, input, capture,
         game.picture.vm.local_squad != game_rules.UNASSIGNED_SQUAD, now)
     let seq = game.picture.deploy_seq
@@ -739,12 +742,12 @@ fn render_live_match(mut gpu: Gpu, mut game: LiveMatch, mut pool: client_render.
 
 fn run_match(mut game: LiveMatch, mut gpu: Gpu, mut audio: Option[AudioBridge],
     mut pool: client_render.ChunkPagePool, clk: Clock, out: Stdout, limit: Option[u64],
-    settings: DesktopSettings) -> Result[u64, String] waits {
+    settings: client_core.PlayerSettings) -> Result[u64, String] waits {
     seed_pages(mut pool, game.replica.map)?
     gfx_result(gpu_upload_pages(mut gpu, mut pool))?
     prepare_scene_map(mut gpu, game.replica.map.layout)?
     let mut hud = client_hud.new_hud_renderer()
-    let mut input = new_input()
+    let mut input = client_core.new_controls()
     input.settings = settings
     gpu.scene.tick_hz = game.picture.tick_hz
     gpu.scene.timing = client_render.new_held_reload_timing(game.picture.tick_hz)
@@ -791,23 +794,18 @@ const POINTER_CAPACITY: u64 = 512u64
 const GAME_POINTER_FLAGS: u32 = gfx.POINTER_FOCUSED | gfx.POINTER_CAPTURED
 
 type DesktopInput {
-    game: InputState,
+    game: client_core.ControlState,
     ui: ui_im.InputState,
     keys: LobbyTabKeys,
     escape_down: bool,
-    held_mouse_buttons: i64,
-    blocked_mouse_buttons: i64,
     pointer_epoch: u64,
-    capture_sequence: u64,
     pointer_dropped: u64,
     pointer_samples: Bytes,
     pointer_meta: List[u64],
     prefetched_pointer: Option[gfx.PointerPoll],
     events: Bytes,
-    held_keys: Inline[bool, 128],
-    blocked_keys: Inline[bool, 128],
     focus_lost: bool,
-    game_captured: bool,
+    closed: bool,
     logical_pointer: math3d.Vec2,
 }
 
@@ -818,38 +816,24 @@ fn new_desktop_input() -> DesktopInput {
     for _ in 0u64 .. 3u64 {
         list.push(mut pointer_meta, 0u64)
     }
-    DesktopInput(game: new_input(), ui: take ui, keys: empty_lobby_keys(), escape_down: false,
-        held_mouse_buttons: 0i64, blocked_mouse_buttons: 0i64, pointer_epoch: 0u64,
-        capture_sequence: 0u64, pointer_dropped: 0u64,
+    DesktopInput(game: client_core.new_controls(), ui: take ui, keys: empty_lobby_keys(),
+        escape_down: false, pointer_epoch: 0u64, pointer_dropped: 0u64,
         pointer_samples: client_audio.alloc_zero_bytes(POINTER_CAPACITY * gfx.POINTER_SAMPLE_BYTES),
         pointer_meta: take pointer_meta, prefetched_pointer: None,
-        events: client_audio.alloc_zero_bytes(POINTER_CAPACITY * 16u64), held_keys: [false; 128],
-        blocked_keys: [false; 128], focus_lost: false, game_captured: false,
-        logical_pointer: hidden_pointer())
+        events: client_audio.alloc_zero_bytes(POINTER_CAPACITY * 16u64), focus_lost: false,
+        closed: false, logical_pointer: hidden_pointer())
 }
 
 fn desktop_key(mut input: DesktopInput, backend: u32, code: u32, down: bool, locked: bool) noalloc {
     let key = input_keycode(backend, code)
-    let index: u64 = int.widen(key)
-    let mut blocked = false
-    if index < 128u64 {
-        blocked = input.blocked_keys[index]
-        input.held_keys[index] = down
-        if !down {
-            input.blocked_keys[index] = false
-        }
-    }
+    client_core.capture_key(mut input.game, key, down, locked)
     if key == 1u32 {
         input.ui.key_escape = input.ui.key_escape || (down && !input.escape_down)
         input.escape_down = down
-    } else if locked {
-        if !blocked {
-            desktop_bound_edge(mut input, key_binding(key), down, None)
-        }
-    } else if down {
+    } else if !locked && down {
         let metal = backend == gfx.BACKEND_METAL
         if input.keys.bind == 0u16 {
-            input.keys.bind = key_binding(key)
+            input.keys.bind = client_core.key_binding(key)
         }
         input.keys.tab_quick = input.keys.tab_quick || key == 2u32
         input.keys.tab_servers = input.keys.tab_servers || key == 3u32
@@ -883,49 +867,28 @@ fn hidden_pointer() -> math3d.Vec2 noalloc {
     math3d.Vec2(x: -1.0f32, y: -1.0f32)
 }
 
-fn reset_desktop_game_capture(mut input: DesktopInput) noalloc {
-    reset_game_buttons(mut input.game)
-    input.capture_sequence += 1u64
-    input.game_captured = false
-    input.blocked_keys = input.held_keys
-    input.blocked_mouse_buttons = input.held_mouse_buttons
-}
-
 fn desktop_pointer_sample(mut input: DesktopInput, backend: u32, sample: gfx.PointerSample,
     locked: bool, current_epoch: u64) noalloc {
     if input.pointer_epoch != sample.epoch {
         input.pointer_epoch = sample.epoch
-        reset_desktop_game_capture(mut input)
+        client_core.reset_capture(mut input.game)
     }
     let active = locked && sample.epoch == current_epoch && sample.flags & GAME_POINTER_FLAGS ==
         GAME_POINTER_FLAGS
     if sample.kind == gfx.POINTER_MOTION {
         if active {
-            input_mouse(mut input.game, sample.dx_fp16, sample.dy_fp16)
+            client_core.input_mouse(mut input.game, sample.dx_fp16, sample.dy_fp16)
         }
     } else if sample.kind == gfx.POINTER_BUTTON {
-        let code = mouse_binding(backend, sample.code)
-        if code == 0u16 {
-            return
+        // Wayland and browser timestamps have no established mapping to the session clock.
+        let host_time_ns = match gfx.pointer_clock(sample) {
+            UnspecifiedClock => Some(sample.time_ns),
+                WaylandRelativeClock
+                | WaylandButtonClock
+                | BrowserClock => None,
         }
-        let mask = 1i64 << (int.widen(code - BIND_MOUSE) : i64)
-        let down = sample.value != 0u32
-        if down {
-            input.held_mouse_buttons |= mask
-        } else {
-            input.held_mouse_buttons &= ~mask
-            input.blocked_mouse_buttons &= ~mask
-        }
-        if active && input.blocked_mouse_buttons & mask == 0i64 {
-            // Wayland and browser timestamps have no established mapping to the session clock.
-            let host_time_ns = match gfx.pointer_clock(sample) {
-                UnspecifiedClock => Some(sample.time_ns),
-                    WaylandRelativeClock
-                    | WaylandButtonClock
-                    | BrowserClock => None,
-            }
-            desktop_bound_edge(mut input, code, down, host_time_ns)
-        }
+        client_core.capture_button(mut input.game, mouse_binding(backend, sample.code),
+            sample.value != 0u32, active, host_time_ns)
     }
 }
 
@@ -934,8 +897,8 @@ fn desktop_pointer_cut(mut input: DesktopInput, poll: gfx.PointerPoll, backend: 
     if poll.dropped_total != input.pointer_dropped {
         input.pointer_dropped = poll.dropped_total
         input.pointer_epoch = poll.epoch
-        input.held_mouse_buttons = physical_buttons & 255i64
-        reset_desktop_game_capture(mut input)
+        input.game.held_mouse_buttons = physical_buttons & 255i64
+        client_core.reset_capture(mut input.game)
         return
     }
     for i in 0u64 .. poll.count {
@@ -945,26 +908,19 @@ fn desktop_pointer_cut(mut input: DesktopInput, poll: gfx.PointerPoll, backend: 
     }
     if input.pointer_epoch != poll.epoch {
         input.pointer_epoch = poll.epoch
-        reset_desktop_game_capture(mut input)
+        client_core.reset_capture(mut input.game)
     }
 }
 
 fn queue_live_controls(mut game: LiveMatch, mut input: DesktopInput, locked: bool) -> Result[(),
     String] {
-    let cmd = DesktopCommand(levels: input_levels(input.game), taps: input.game.taps,
-        fires: input.game.fires, capture: input.capture_sequence, active: locked &&
-        input.game_captured)
-    let prior = game.last_controls
-    if cmd.levels == prior.levels && cmd.capture == prior.capture && cmd.active == prior.active &&
-        cmd.taps == 0u16 && cmd.fires.count == 0u64 {
+    let cmd = client_core.control_command(input.game, locked)
+    if !client_core.take_control_command(mut input.game, mut game.last_controls, cmd) {
         return Ok(())
     }
     if let Error(_) = channel.try_send(game.session.requests, Controls(cmd)) {
         return Error("Desktop input queue lost its baseline. Join again.")
     }
-    input.game.taps = 0u16
-    input.game.fires = empty_native_fire_queue()
-    game.last_controls = cmd
     Ok(())
 }
 
@@ -991,19 +947,16 @@ fn preview_desktop_pointer(input: DesktopInput, poll: gfx.PointerPoll, cull_marg
         poll.flags & GAME_POINTER_FLAGS != GAME_POINTER_FLAGS {
         return None
     }
-    let mut look = input.game
+    let mut look = input.game.look
     for i in 0u64 .. poll.count {
         if let Some(sample) = gfx.read_pointer_sample(input.pointer_samples, i) {
             if sample.kind == gfx.POINTER_MOTION && sample.epoch == poll.epoch {
-                input_mouse(mut look, sample.dx_fp16, sample.dy_fp16)
+                client_core.turn_look(mut look, input.game.settings, input.game.optic_gain,
+                    sample.dx_fp16, sample.dy_fp16)
             }
         }
     }
-    let yaw_step = ((look.yaw - input.game.yaw + 32768i64) & 65535i64) - 32768i64
-    let yaw = (float.from_int(yaw_step) : f32) * (math3d.TAU / 65536.0f32)
-    let pitch = (float.from_int(look.pitch - input.game.pitch) : f32) * (math3d.FRAC_PI_2 /
-        32768.0f32)
-    if float.gt(float.abs(yaw) + float.abs(pitch), cull_margin) {
+    if float.gt(client_core.look_turn_rad(input.game, look), cull_margin) {
         return None
     }
     Some((int.narrow(look.yaw), int.narrow(look.pitch)))
@@ -1036,12 +989,12 @@ fn poll_desktop(mut gpu: Gpu, mut input: DesktopInput, locked: bool) -> Result[(
         let ev = gfx_result(gfx.decode_input_event(input.events, i * 16u64))?
         let kind: u32 = int.widen(ev.kind)
         if kind == gfx.EVENT_CLOSE {
-            input.game.closed = true
+            input.closed = true
         } else if kind == gfx.EVENT_KEY_DOWN || kind == gfx.EVENT_KEY_UP {
             desktop_key(mut input, backend, ev.code, kind == gfx.EVENT_KEY_DOWN, capturing &&
                 !input.focus_lost)
         } else if kind == gfx.EVENT_FOCUS && ev.value == 0u32 {
-            reset_desktop_game_capture(mut input)
+            client_core.reset_capture(mut input.game)
             input.escape_down = false
             input.focus_lost = true
             reset_desktop_pointer(mut input)
@@ -1067,10 +1020,10 @@ fn poll_desktop(mut gpu: Gpu, mut input: DesktopInput, locked: bool) -> Result[(
             }
         }
     }
-    if locked && ((input.game_captured && !capturing) || input.ui.key_escape) {
-        reset_desktop_game_capture(mut input)
+    if locked && ((input.game.captured && !capturing) || input.ui.key_escape) {
+        client_core.reset_capture(mut input.game)
     }
-    input.game_captured = capturing && !input.focus_lost && !input.ui.key_escape
+    input.game.captured = capturing && !input.focus_lost && !input.ui.key_escape
     if !locked {
         input.ui.scroll_delta.y -= (float.from_int(poll.mouse.wheel_y_fp16) : f32) / 65536.0f32
     }
@@ -1174,14 +1127,14 @@ fn close_lobby_match(mut lobby: DesktopLobby) waits {
 }
 
 fn lobby_host_action(mut lobby: DesktopLobby, mut gpu: Gpu, mut pool: client_render.ChunkPagePool,
-    mut input: InputState, mut saver: DesktopSettingsSaver, take action: LobbyHostAction,
-    network: Net, rnd: Random, clk: Clock, tasks: Tasks, out: Stdout, now: u64) -> Result[(),
-    String] waits {
+    mut input: client_core.ControlState, mut saver: DesktopSettingsSaver,
+    take action: LobbyHostAction, network: Net, rnd: Random, clk: Clock, tasks: Tasks, out: Stdout,
+    now: u64) -> Result[(), String] waits {
     match take action {
         NoLobbyHostAction => {},
         EditDesktopSettings(edit) => {
             // Overlay actions arrive after the current input drain. The next drain uses these values.
-            if edit_desktop_settings(mut input.settings, edit) {
+            if client_core.edit_settings(mut input.settings, edit) {
                 lobby.flow.model.desktop_settings = input.settings
                 gfx_result(apply_video_passes(mut gpu, settings_video_passes(input.settings)))?
                 if let Error(take notice) = apply_display_settings(mut gpu, input.settings) {
@@ -1397,7 +1350,7 @@ fn run_desktop_lobby(mut lobby: DesktopLobby, worker: LobbyNetwork, mut gpu: Gpu
         if desired != locked {
             clear_desktop_ui_events(mut input)
             reset_desktop_pointer(mut input)
-            reset_desktop_game_capture(mut input)
+            client_core.reset_capture(mut input.game)
             if let Error(_) = gfx.set_cursor_locked(mut gpu.ctx, desired) {
                 lobby.flow.screen = Pause
                 lobby.flow.model.notice = "POINTER LOCK UNAVAILABLE"
@@ -1412,14 +1365,14 @@ fn run_desktop_lobby(mut lobby: DesktopLobby, worker: LobbyNetwork, mut gpu: Gpu
             1.0f32
         }
         poll_desktop(mut gpu, mut input, locked)?
-        if input.game.closed {
+        if input.closed {
             break
         }
         if locked && (input.focus_lost || input.ui.key_escape) {
             lobby.flow.screen = Pause
             let _ = gfx.set_cursor_locked(mut gpu.ctx, false)
             reset_desktop_pointer(mut input)
-            reset_desktop_game_capture(mut input)
+            client_core.reset_capture(mut input.game)
             input.ui.key_escape = false
             locked = false
         }
@@ -1433,7 +1386,7 @@ fn run_desktop_lobby(mut lobby: DesktopLobby, worker: LobbyNetwork, mut gpu: Gpu
         if locked && !lobby_pointer_locked(lobby.flow.screen) {
             let _ = gfx.set_cursor_locked(mut gpu.ctx, false)
             reset_desktop_pointer(mut input)
-            reset_desktop_game_capture(mut input)
+            client_core.reset_capture(mut input.game)
             locked = false
         }
         let queued = if let Some(mut game) = lobby.game {
@@ -1450,7 +1403,7 @@ fn run_desktop_lobby(mut lobby: DesktopLobby, worker: LobbyNetwork, mut gpu: Gpu
             let result = if let Some(mut game) = lobby.game {
                 let camera = live_camera(mut game, input.game, gpu, now)
                 live_audio(mut bridge, mut game, camera, mode, input.game, locked &&
-                    input.game_captured, now)
+                    input.game.captured, now)
             } else {
                 set_bridge_mic_active(mut bridge, false)
                 tick_menu_audio_bridge(mut bridge, mode, input.game.settings.volumes, now)
@@ -1498,7 +1451,7 @@ fn run_desktop_lobby(mut lobby: DesktopLobby, worker: LobbyNetwork, mut gpu: Gpu
                 let seed = game.picture.life_seed
                 render_live_match(mut gpu, mut game, mut pool, draw, locked, clk, camera, now,
                     scoped fn(mut ctx: gfx.Context) -> Result[Option[(f32, f32)], String] waits {
-                    if locked && input.game_captured {
+                    if locked && input.game.captured {
                         let peek = prefetch_desktop_pointer(mut ctx, mut input,
                             camera.cull_widen_rad)?
                         if let Some((yaw, pitch)) = peek {

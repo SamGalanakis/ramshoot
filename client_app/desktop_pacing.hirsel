@@ -98,16 +98,8 @@ fn start_practice_server(network: Net, clock: Clock, tasks: Tasks,
     }
 }
 
-type DesktopCommand {
-    levels: netcode.types.InputCmd,
-    taps: u16,
-    fires: NativeFireQueue,
-    capture: u64,
-    active: bool,
-}
-
 type SessionRequest: send =
-    Controls(DesktopCommand)
+    Controls(client_core.ControlCommand)
     | Loadout(server.LoadoutRequest)
     | Voice(client_core.VoipFrame)
 
@@ -164,72 +156,6 @@ type DesktopSession {
     worker: Option[Task[Result[(), String]]],
 }
 
-fn neutral_desktop_command() -> DesktopCommand noalloc {
-    DesktopCommand(levels: netcode.types.empty_input_cmd(0u32), taps: 0u16,
-        fires: empty_native_fire_queue(), capture: 0u64, active: false)
-}
-
-fn merge_desktop_command(mut pending: DesktopCommand, incoming: DesktopCommand) -> Result[(),
-    String] {
-    if !pending.active || !incoming.active || pending.capture != incoming.capture {
-        pending = incoming
-        return Ok(())
-    }
-    if pending.fires.count + incoming.fires.count > NATIVE_FIRE_CAPACITY {
-        return Error("Desktop fire input queue lost its baseline. Join again.")
-    }
-    pending.levels = incoming.levels
-    pending.taps |= incoming.taps
-    for i in 0u64 .. incoming.fires.count {
-        enqueue_native_fire(mut pending.fires, incoming.fires.presses[i])
-    }
-    Ok(())
-}
-
-fn desktop_tick_command(mut pending: DesktopCommand, vm: client_core.HudViewModel, begin_ns: u64,
-    end_ns: u64, observed_ns: u64) -> (netcode.types.InputCmd, Option[server.FireSample]) noalloc {
-    let mut cmd = pending.levels
-    let mut action: Option[server.FireSample] = None
-    if !pending.active {
-        cmd.move_x = 0i8
-        cmd.move_y = 0i8
-        cmd.buttons = 0u16
-        cmd.weapon_slot = vm.active_slot
-    } else {
-        cmd.buttons |= pending.taps & ~netcode.types.BTN_FIRE
-        let mut future = empty_native_fire_queue()
-        for i in 0u64 .. pending.fires.count {
-            let press = pending.fires.presses[i]
-            let Some(fire) = press else {
-                fail("missing queued fire press")
-            }
-            // Preserve delivery order even when a Wayland press has no host timestamp.
-            let time_ns = match fire.host_time_ns {
-                Some(ns) => ns,
-                None => begin_ns,
-            }
-            if future.count != 0u64 || (time_ns >= end_ns && time_ns <= observed_ns) {
-                enqueue_native_fire(mut future, press)
-            } else if option.is_none(action) {
-                let fraction: u8 = if time_ns >= begin_ns && time_ns < end_ns {
-                    int.narrow((time_ns - begin_ns) * 256u64 / (end_ns - begin_ns))
-                } else {
-                    0u8
-                }
-                action = Some(server.FireSample(tick_fraction: fraction, raw_yaw_q16: fire.yaw_q16,
-                    raw_pitch_q16: fire.pitch_q16))
-            }
-            // The weapon rule can accept at most one press per fixed tick.
-        }
-        pending.fires = future
-        if vm.revive_prompt && cmd.buttons & netcode.types.BTN_USE_SEAT != 0u16 {
-            cmd.buttons = (cmd.buttons & ~netcode.types.BTN_USE_SEAT) | server.BTN_REVIVE
-        }
-    }
-    pending.taps = 0u16
-    (cmd, action)
-}
-
 fn connect_desktop_session(network: Net, clock: Clock, take connect: SessionConnect) -> Result[
     client_core.ClientSession, String] waits {
     let SessionConnect(endpoint, grant: take grant, nonce, team, class_id, choose_deploy) =
@@ -282,7 +208,7 @@ fn poll_session_worker(mut session: client_core.ClientSession, clock: Clock, inb
     SessionRequest], demand: Receiver[bool], pictures: Sender[SessionPicture]) -> Result[(),
     String] waits {
     let mut camera = new_desktop_camera()
-    let mut command = neutral_desktop_command()
+    let mut command = client_core.neutral_control_command()
     let mut tick = tick_deadline(host.mono_ns(clock), session.tick_hz)
     // Snapshots acknowledge input 0 until the server consumes this session's first command, so
     // measure acknowledgement lag from the join tick at the earliest.
@@ -296,7 +222,7 @@ fn poll_session_worker(mut session: client_core.ClientSession, clock: Clock, inb
     loop {
         for _ in 0u64 .. 64u64 {
             match channel.try_receive(inbox) {
-                Ok(Controls(input)) => merge_desktop_command(mut command, input)?,
+                Ok(Controls(input)) => client_core.merge_control_command(mut command, input)?,
                 Ok(Loadout(request)) => client_core.session_send_loadout(mut session, request)?,
                 Ok(Voice(frame)) => {
                     client_core.voip_set_ptt(mut session.voip, true)
@@ -318,8 +244,8 @@ fn poll_session_worker(mut session: client_core.ClientSession, clock: Clock, inb
         }
         if now >= tick.next_ns {
             client_core.session_render(mut session, clock)
-            let (cmd, press) = desktop_tick_command(mut command, session.hud.vm, previous_tick_ns,
-                tick.next_ns, now)
+            let (cmd, press) = client_core.tick_command(mut command, session.hud.vm,
+                previous_tick_ns, tick.next_ns, now)
             let _ = client_core.session_send_ordered_input(mut session, clock, cmd, press)?
             previous_tick_ns = tick.next_ns
             let interval_ns = client_core.session_next_tick_dt_ns(session)
