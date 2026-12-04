@@ -820,27 +820,17 @@ type LobbyHandshake {
     choice: client_hud.DeployChoice,
 }
 
-type PendingDeploy = AwaitSpawn(u8, u64) | AwaitRedeployDeath(u64)
-
-const DEPLOY_TIMEOUT_NS: u64 = 1500000000u64
-
-const RESPAWN_DELAY_NS: u64 = 3000000000u64
-
 type DesktopLobby {
     flow: LobbyFlow,
     overlay: client_hud.LobbyOverlay,
     handshake: Option[LobbyHandshake],
     game: Option[LiveMatch],
-    deploying: Option[PendingDeploy],
-    respawn_at: u64,
-    round_ended: bool,
-    previous_life: u8,
+    deploy: client_hud.DeployState,
 }
 
 fn new_desktop_lobby(take flow: LobbyFlow, take game: Option[LiveMatch]) -> DesktopLobby {
     DesktopLobby(flow: take flow, overlay: client_hud.new_lobby_overlay(), handshake: None,
-        game: take game, deploying: None, respawn_at: 0u64, round_ended: false,
-        previous_life: game_rules.LIFE_DEAD)
+        game: take game, deploy: client_hud.new_deploy_state())
 }
 
 fn start_lobby_handshake(network: Net, rnd: Random, clk: Clock, tasks: Tasks,
@@ -902,12 +892,7 @@ fn poll_lobby_handshake(mut lobby: DesktopLobby, mut gpu: Gpu,
 
 fn close_lobby_match(mut lobby: DesktopLobby) waits {
     lobby.handshake = None
-    lobby.deploying = None
-    lobby.respawn_at = 0u64
-    lobby.round_ended = false
-    lobby.previous_life = game_rules.LIFE_DEAD
-    lobby.flow.model.deploying = false
-    lobby.flow.model.deploy_wait = 0u64
+    client_hud.clear_deploy(mut lobby.deploy, mut lobby.flow.model)
     if let Some(take game) = replace(mut lobby.game, None) {
         close_live_match(take game)
     }
@@ -975,7 +960,7 @@ fn lobby_host_action(mut lobby: DesktopLobby, mut gpu: Gpu, mut pool: client_ren
 }
 
 fn request_desktop_loadout(mut lobby: DesktopLobby, request: server.LoadoutRequest, now: u64) {
-    if let Some(_) = lobby.deploying {
+    if let Some(_) = lobby.deploy.deploying {
         return
     }
     let pending = if let Some(game) = lobby.game {
@@ -988,86 +973,9 @@ fn request_desktop_loadout(mut lobby: DesktopLobby, request: server.LoadoutReque
         None
     }
     if let Some((life, sequence)) = pending {
-        begin_desktop_deploy(mut lobby, request, life, sequence, now)
+        client_hud.begin_deploy(mut lobby.deploy, mut lobby.flow.model, mut lobby.flow.last_deploy,
+            request, life, sequence, now)
     }
-}
-
-fn begin_desktop_deploy(mut lobby: DesktopLobby, request: server.LoadoutRequest, life: u8,
-    sequence: u8, now: u64) {
-    let deadline = now + DEPLOY_TIMEOUT_NS
-    lobby.flow.last_deploy = client_hud.DeployChoice(spawn_kind: request.spawn_kind,
-        spawn_target: request.spawn_target_id, class_id: request.class_id,
-        weapon_id: request.primary_weapon_id, redeploy: false)
-    lobby.deploying = if request.flags == server.LOADOUT_VOLUNTARY_REDEPLOY && life ==
-        game_rules.LIFE_ALIVE {
-        Some(AwaitRedeployDeath(deadline))
-    } else {
-        Some(AwaitSpawn(sequence, deadline))
-    }
-    lobby.flow.model.deploying = true
-    lobby.flow.model.notice = ""
-}
-
-fn show_respawn(mut lobby: DesktopLobby, now: u64, notice: String) {
-    lobby.deploying = None
-    lobby.respawn_at = now + RESPAWN_DELAY_NS
-    lobby.flow.model.deploying = false
-    lobby.flow.model.notice = clone(notice)
-    lobby.flow.screen = DeploySelect(lobby.flow.last_deploy)
-}
-
-fn update_deploy_state(mut lobby: DesktopLobby, life: u8, seq: u8, ended: bool, now: u64) {
-    let became_dead = lobby.previous_life != game_rules.LIFE_DEAD && life == game_rules.LIFE_DEAD
-    lobby.previous_life = life
-    if let Some(pending) = lobby.deploying {
-        match pending {
-            AwaitSpawn(previous, deadline) => {
-                if seq != previous {
-                    lobby.deploying = None
-                    lobby.flow.model.deploying = false
-                    lobby.flow.model.notice = ""
-                    lobby_flow_deployed(mut lobby.flow)
-                } else if now >= deadline {
-                    lobby.deploying = None
-                    lobby.flow.model.deploying = false
-                    lobby.flow.model.notice = "SPAWN UNAVAILABLE. TRY ANOTHER SPAWN."
-                }
-            },
-            AwaitRedeployDeath(deadline) => {
-                if life == game_rules.LIFE_DEAD {
-                    show_respawn(mut lobby, now, "REDEPLOYING")
-                } else if now >= deadline {
-                    lobby.deploying = None
-                    lobby.flow.model.deploying = false
-                    lobby.flow.model.notice = "REDEPLOY REQUEST UNCONFIRMED"
-                }
-            },
-        }
-    }
-    let in_match = match lobby.flow.screen {
-        Playing => true,
-        Pause => true,
-        _ => false,
-    }
-    if in_match && ended && !lobby.round_ended {
-        lobby.round_ended = true
-        if life == game_rules.LIFE_DEAD {
-            show_respawn(mut lobby, now, "ROUND ENDED")
-        } else {
-            let mut choice = lobby.flow.last_deploy
-            choice.redeploy = true
-            lobby.flow.screen = DeploySelect(choice)
-            lobby.flow.model.notice = "ROUND ENDED"
-        }
-    } else if in_match && life == game_rules.LIFE_DEAD {
-        show_respawn(mut lobby, now, "YOU DIED")
-    } else if became_dead && lobby.respawn_at <= now {
-        if let DeploySelect(_) = lobby.flow.screen {
-            show_respawn(mut lobby, now, "YOU DIED")
-        }
-    }
-    let remaining = lobby.respawn_at - order.min(lobby.respawn_at, now)
-    lobby.flow.model.deploy_wait = (remaining + 999999999u64) / 1000000000u64
 }
 
 fn tick_lobby_match(mut lobby: DesktopLobby, mut gpu: Gpu, now: u64) -> Result[(), String] waits {
@@ -1087,7 +995,8 @@ fn tick_lobby_match(mut lobby: DesktopLobby, mut gpu: Gpu, now: u64) -> Result[(
         None
     }
     if let Some((life, seq, ended)) = state {
-        update_deploy_state(mut lobby, life, seq, ended, now)
+        client_hud.update_deploy_state(mut lobby.deploy, mut lobby.flow.screen,
+            mut lobby.flow.model, lobby.flow.last_deploy, life, seq, ended, now)
     }
     Ok(())
 }

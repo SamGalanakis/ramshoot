@@ -1,0 +1,112 @@
+// The deploy transitions between the deploy screen and the match: a sent loadout waits for the
+// session's next deploy (or, for a voluntary redeploy, for the death it asks for), a death or a
+// round end returns to the deploy screen behind a respawn delay, and an unanswered request times
+// out with a notice. The shell sends the loadout and feeds the session's life state each frame.
+pub type PendingDeploy = AwaitSpawn(u8, u64) | AwaitRedeployDeath(u64)
+
+pub const DEPLOY_TIMEOUT_NS: u64 = 1500000000u64
+
+pub const RESPAWN_DELAY_NS: u64 = 3000000000u64
+
+pub type DeployState {
+    deploying: Option[PendingDeploy],
+    respawn_at: u64,
+    round_ended: bool,
+    previous_life: u8,
+}
+
+pub fn new_deploy_state() -> DeployState noalloc {
+    DeployState(deploying: None, respawn_at: 0u64, round_ended: false,
+        previous_life: game_rules.LIFE_DEAD)
+}
+
+/// Forgets the match's deploy progress when the shell leaves the match.
+pub fn clear_deploy(mut deploy: DeployState, mut model: LobbyOverlayModel) noalloc {
+    deploy = new_deploy_state()
+    model.deploying = false
+    model.deploy_wait = 0u64
+}
+
+/// Records a sent loadout and starts waiting for the session to deploy it.
+pub fn begin_deploy(mut deploy: DeployState, mut model: LobbyOverlayModel,
+    mut last_deploy: DeployChoice, request: server.LoadoutRequest, life: u8, sequence: u8,
+    now: u64) {
+    let deadline = now + DEPLOY_TIMEOUT_NS
+    last_deploy = DeployChoice(spawn_kind: request.spawn_kind,
+        spawn_target: request.spawn_target_id, class_id: request.class_id,
+        weapon_id: request.primary_weapon_id, redeploy: false)
+    deploy.deploying = if request.flags == server.LOADOUT_VOLUNTARY_REDEPLOY && life ==
+        game_rules.LIFE_ALIVE {
+        Some(AwaitRedeployDeath(deadline))
+    } else {
+        Some(AwaitSpawn(sequence, deadline))
+    }
+    model.deploying = true
+    model.notice = ""
+}
+
+fn show_respawn(mut deploy: DeployState, mut screen: LobbyScreen, mut model: LobbyOverlayModel,
+    last_deploy: DeployChoice, now: u64, notice: String) {
+    deploy.deploying = None
+    deploy.respawn_at = now + RESPAWN_DELAY_NS
+    model.deploying = false
+    model.notice = clone(notice)
+    screen = DeploySelect(last_deploy)
+}
+
+/// Advances the deploy transitions from the session's life state, deploy sequence and round end.
+pub fn update_deploy_state(mut deploy: DeployState, mut screen: LobbyScreen,
+    mut model: LobbyOverlayModel, last_deploy: DeployChoice, life: u8, seq: u8, ended: bool,
+    now: u64) {
+    let became_dead = deploy.previous_life != game_rules.LIFE_DEAD && life == game_rules.LIFE_DEAD
+    deploy.previous_life = life
+    if let Some(pending) = deploy.deploying {
+        match pending {
+            AwaitSpawn(previous, deadline) => {
+                if seq != previous {
+                    deploy.deploying = None
+                    model.deploying = false
+                    model.notice = ""
+                    screen = Playing
+                } else if now >= deadline {
+                    deploy.deploying = None
+                    model.deploying = false
+                    model.notice = "SPAWN UNAVAILABLE. TRY ANOTHER SPAWN."
+                }
+            },
+            AwaitRedeployDeath(deadline) => {
+                if life == game_rules.LIFE_DEAD {
+                    show_respawn(mut deploy, mut screen, mut model, last_deploy, now, "REDEPLOYING")
+                } else if now >= deadline {
+                    deploy.deploying = None
+                    model.deploying = false
+                    model.notice = "REDEPLOY REQUEST UNCONFIRMED"
+                }
+            },
+        }
+    }
+    let in_match = match screen {
+        Playing => true,
+        Pause => true,
+        _ => false,
+    }
+    if in_match && ended && !deploy.round_ended {
+        deploy.round_ended = true
+        if life == game_rules.LIFE_DEAD {
+            show_respawn(mut deploy, mut screen, mut model, last_deploy, now, "ROUND ENDED")
+        } else {
+            let mut choice = last_deploy
+            choice.redeploy = true
+            screen = DeploySelect(choice)
+            model.notice = "ROUND ENDED"
+        }
+    } else if in_match && life == game_rules.LIFE_DEAD {
+        show_respawn(mut deploy, mut screen, mut model, last_deploy, now, "YOU DIED")
+    } else if became_dead && deploy.respawn_at <= now {
+        if let DeploySelect(_) = screen {
+            show_respawn(mut deploy, mut screen, mut model, last_deploy, now, "YOU DIED")
+        }
+    }
+    let remaining = deploy.respawn_at - order.min(deploy.respawn_at, now)
+    model.deploy_wait = (remaining + 999999999u64) / 1000000000u64
+}

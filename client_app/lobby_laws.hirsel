@@ -642,7 +642,7 @@ fn law_lobby_deploy_handshake(network: Net, clock: Clock, tasks: Tasks, random: 
     if let Error(_) = channel.try_send(session.requests, Loadout(request)) {
         return Error("desktop worker did not accept a deploy request")
     }
-    let deadline = host.mono_ns(clock) + DEPLOY_TIMEOUT_NS
+    let deadline = host.mono_ns(clock) + client_hud.DEPLOY_TIMEOUT_NS
     while srv.peer_deploy_seq[seat] == 0u8 && host.mono_ns(clock) < deadline {
         let _ = server.server_poll_udp(mut srv, clock, host.wall_ms(clock), 10000000u64, 4u64)
     }
@@ -850,7 +850,8 @@ fn law_lobby_step(mut lobby: DesktopLobby, mut game: LawMatch, clk: Clock, elaps
     Result[(), String] waits {
     step_law_match(mut game, clk, netcode.types.empty_input_cmd(0u32))?
     let (life, seq) = (game.shown.view.vm.life_state, game.shown.view.deploy_seq)
-    update_deploy_state(mut lobby, life, seq, false, elapsed_ns)
+    client_hud.update_deploy_state(mut lobby.deploy, mut lobby.flow.screen, mut lobby.flow.model,
+        lobby.flow.last_deploy, life, seq, false, elapsed_ns)
     Ok(())
 }
 
@@ -877,15 +878,16 @@ fn law_dead_player_redeploys_on_the_same_session(network: Net, clk: Clock, rnd: 
     if let Some(mut solo) = game.solo {
         solo.rules.combatants.respawn_cooldown_ticks[int.widen(game.session.client_id)] = 0u16
     }
-    law_lobby_step(mut lobby, mut game, clk, RESPAWN_DELAY_NS + 1u64)?
+    law_lobby_step(mut lobby, mut game, clk, client_hud.RESPAWN_DELAY_NS + 1u64)?
     assert(lobby.flow.model.deploy_wait == 0u64)
     let spawn = server.LoadoutRequest(class_id: game_rules.CLASS_RECON,
         primary_weapon_id: game_rules.WPN_DMR, spawn_kind: server.SPAWN_HQ, spawn_target_id: 0u16,
         flags: 0u8)
     client_core.session_send_loadout(mut game.session, spawn)?
-    begin_desktop_deploy(mut lobby, spawn, game.shown.view.vm.life_state,
-        game.shown.view.deploy_seq, RESPAWN_DELAY_NS + 2u64)
-    law_lobby_step(mut lobby, mut game, clk, RESPAWN_DELAY_NS + 3u64)?
+    client_hud.begin_deploy(mut lobby.deploy, mut lobby.flow.model, mut lobby.flow.last_deploy,
+        spawn, game.shown.view.vm.life_state, game.shown.view.deploy_seq,
+        client_hud.RESPAWN_DELAY_NS + 2u64)
+    law_lobby_step(mut lobby, mut game, clk, client_hud.RESPAWN_DELAY_NS + 3u64)?
     let Playing = lobby.flow.screen else {
         return Error("The spawn ACK must return to Playing")
     }
