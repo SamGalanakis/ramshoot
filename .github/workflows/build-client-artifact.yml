@@ -125,13 +125,13 @@ jobs:
       - name: Build client
         run: |
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          mkdir -p dist
-          hirsel build client_app --release --locked -o dist/ramshoot-client
+          mkdir -p dist/libexec
+          hirsel build client_app --release --locked -o dist/libexec/ramshoot-game
 
       - name: Check Linux client linkage
         if: runner.os == 'Linux'
         run: |
-          libraries=$(ldd dist/ramshoot-client)
+          libraries=$(ldd dist/libexec/ramshoot-game)
           printf '%s\n' "$libraries"
           if grep -qiE 'libSDL3|=> not found' <<< "$libraries"; then
             echo '::error::The Linux client links SDL3 or has an unresolved library.'
@@ -159,7 +159,22 @@ jobs:
           fi
 
           cd dist
-          files=(ramshoot-client play-ramshoot.sh RUN.txt)
+          files=(ramshoot-client play-ramshoot.sh RUN.txt libexec/ramshoot-game libexec/hirsel)
+          hirsel=$(command -v hirsel)
+          install -m 755 "$hirsel" libexec/hirsel
+          notices="$(dirname "$hirsel")/notices"
+          cp -R "$notices" libexec/notices
+          if [[ "$RUNNER_OS" == Linux ]]; then
+            strip --strip-debug libexec/hirsel
+          fi
+          # The client's network grant needs the launcher to provide a DNS resolver.
+          cat > ramshoot-client <<'SH'
+          #!/bin/sh
+          set -eu
+          cd "$(dirname "$0")"
+          exec ./libexec/hirsel launcher run ./libexec/ramshoot-game -- "$@"
+          SH
+
           printf '%s\n' '#!/bin/sh' "lobby_url='$LOBBY_URL'" > play-ramshoot.sh
           cat >> play-ramshoot.sh <<'SH'
           set -eu
@@ -167,7 +182,7 @@ jobs:
 
           exec ./ramshoot-client --connect "$lobby_url" "$@"
           SH
-          chmod +x play-ramshoot.sh
+          chmod +x ramshoot-client play-ramshoot.sh
 
           cat > RUN.txt <<EOF
           Run ./play-ramshoot.sh to join $LOBBY_URL.
@@ -184,7 +199,8 @@ jobs:
           fi
 
           shasum -a 256 "${files[@]}" > SHA256SUMS.txt
-          tar -czf "$BUNDLE_NAME.tar.gz" "${files[@]}" SHA256SUMS.txt
+          find libexec/notices -type f -exec shasum -a 256 {} + >> SHA256SUMS.txt
+          tar -czf "$BUNDLE_NAME.tar.gz" "${files[@]}" libexec/notices SHA256SUMS.txt
 
       - name: Upload playtest bundle
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
