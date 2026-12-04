@@ -672,6 +672,19 @@ fn law_surface_and_weapon_signatures() -> Result[(), String] {
     Ok(())
 }
 
+fn law_music_prime(mut bus: MusicBus, lane: u64, source: MusicSource, packet: u64, target: u64) ->
+    Result[(), MusicError] {
+    let mut plan = empty_music_plan()
+    plan_music_prime(mut bus.program, lane, source, packet, target, mut plan)
+    decode_music_operations(mut bus, plan)
+}
+
+fn law_music_decode_next(mut bus: MusicBus, lane: u64) -> Result[(), MusicError] {
+    let mut plan = empty_music_plan()
+    plan_music_packet(mut bus.program, lane, mut plan)
+    decode_music_operations(mut bus, plan)
+}
+
 @test
 fn law_rsopus_real_stems_and_loop_crossfade(opus: Foreign[opus_native.Opus], assets: Dir) -> Result[
     (), String] waits {
@@ -686,16 +699,16 @@ fn law_rsopus_real_stems_and_loop_crossfade(opus: Foreign[opus_native.Opus], ass
     }
     let mut bus = take opened
     let mut out = alloc_zero_bytes(STEREO_BLOCK_BYTES)
-    let bar = bus.pack.bar_packets
+    let bar = bus.program.index.bar_packets
     let sources: Inline[MusicSource, 9] = [Loop(MusicMenuWorks), Burst(ScoreDeploy), Burst(
         ScoreCapture), Burst(ScoreOvertime), Burst(ScoreVictory), Burst(ScoreDefeat), Loop(
         MusicChillLobby), Loop(MusicDeployOverview), Loop(MusicPostMatch)]
     for source in sources {
-        let lane = 1u64 - bus.active
-        let (first, _) = music_span(bus.pack, source)
-        bus.primed = 0u64
+        let lane = 1u64 - bus.program.active
+        let (first, _) = music_span(bus.program.index, source)
+        bus.program.primed = 0u64
         let Ok(Ok(())) = (bound bytes 0 {
-            music_prime(mut bus, lane, source, first, 2u64)
+            law_music_prime(mut bus, lane, source, first, 2u64)
         }) else {
             return Error("Lyria packet pre-roll must allocate zero bytes")
         }
@@ -707,11 +720,11 @@ fn law_rsopus_real_stems_and_loop_crossfade(opus: Foreign[opus_native.Opus], ass
         }
         for _ in 0u64 .. samples {
             let Ok(Ok(())) = (bound bytes 0 {
-                music_decode_next(mut bus, lane)
+                law_music_decode_next(mut bus, lane)
             }) else {
                 return Error("decode a complete 960-frame stereo Opus packet without allocation")
             }
-            let rms = stereo_rms(bus.pcm[lane], AUDIO_BLOCK_FRAMES)
+            let rms = stereo_rms(bus.program.pcm[lane], AUDIO_BLOCK_FRAMES)
             energy += rms * rms
         }
         let total: f64 = float.from_int(samples)
@@ -724,8 +737,8 @@ fn law_rsopus_real_stems_and_loop_crossfade(opus: Foreign[opus_native.Opus], ass
             return Error(take msg)
         }
     }
-    bus.primed = 0u64
-    music_set_background(mut bus, Some(MusicChillLobby))
+    bus.program.primed = 0u64
+    music_set_background(mut bus.program, Some(MusicChillLobby))
     for _ in 0u64 .. 50u64 {
         let Ok(Ok(())) = (bound bytes 0 {
             music_mix_block(mut bus, mut out)
@@ -733,8 +746,8 @@ fn law_rsopus_real_stems_and_loop_crossfade(opus: Foreign[opus_native.Opus], ass
             return Error("menu decode must allocate zero bytes")
         }
     }
-    let old = bus.active
-    music_set_background(mut bus, Some(MusicDeployOverview))
+    let old = bus.program.active
+    music_set_background(mut bus.program, Some(MusicDeployOverview))
     for block in 0u64 .. 6u64 {
         let Ok(Ok(())) = (bound bytes 0 {
             music_mix_block(mut bus, mut out)
@@ -746,19 +759,19 @@ fn law_rsopus_real_stems_and_loop_crossfade(opus: Foreign[opus_native.Opus], ass
         } else {
             1u64 - old
         }
-        require(bus.active == expected && bus.cursors[1u64 - old].source == Loop(
-            MusicDeployOverview) && bus.cursors[1u64 - old].next_packet == 104u64 + block,
+        require(bus.program.active == expected && bus.program.cursors[1u64 - old].source == Loop(
+            MusicDeployOverview) && bus.program.cursors[1u64 - old].next_packet == 104u64 + block,
             "deploy must crossfade from the first bar, then own the loop")?
     }
-    let active = bus.active
-    let track = bus.pack.tracks[7u64]
-    bus.primed = 0u64
+    let active = bus.program.active
+    let track = bus.program.index.tracks[7u64]
+    bus.program.primed = 0u64
     let Ok(Ok(())) = (bound bytes 0 {
-        music_prime(mut bus, active, Loop(MusicDeployOverview), track.loop_end - 1u64, 2u64)
+        law_music_prime(mut bus, active, Loop(MusicDeployOverview), track.loop_end - 1u64, 2u64)
     }) else {
         return Error("seek to the last block of a real stem")
     }
-    bus.primed = 0u64
+    bus.program.primed = 0u64
     let mut border: Inline[f32, 2] = [0.0f32; 2]
     for block in 0u64 .. 3u64 {
         let Ok(Ok(())) = (bound bytes 0 {
@@ -775,10 +788,11 @@ fn law_rsopus_real_stems_and_loop_crossfade(opus: Foreign[opus_native.Opus], ass
             border[ch] = read_f32_le(out, (AUDIO_BLOCK_FRAMES - 1u64) * 2u64 + ch)
         }
     }
-    require(bus.active != active && bus.cursors[bus.active].next_packet == track.loop_start + 2u64,
+    require(bus.program.active != active && bus.program.cursors[bus.program.active].next_packet ==
+        track.loop_start + 2u64,
         "the overlap must land at the first bar without shifting the packet grid")?
-    music_set_background(mut bus, None)
-    music_queue_score(mut bus, ScoreOvertime)
+    music_set_background(mut bus.program, None)
+    music_queue_score(mut bus.program, ScoreOvertime)
     for _ in 0u64 .. 360u64 {
         let Ok(Ok(())) = (bound bytes 0 {
             music_mix_block(mut bus, mut out)
@@ -786,22 +800,22 @@ fn law_rsopus_real_stems_and_loop_crossfade(opus: Foreign[opus_native.Opus], ass
             return Error("render a pending overtime excerpt")
         }
     }
-    let overtime_lane = bus.active
-    require(bus.cursors[overtime_lane].source == Burst(ScoreOvertime),
+    let overtime_lane = bus.program.active
+    require(bus.program.cursors[overtime_lane].source == Burst(ScoreOvertime),
         "overtime must still be playing six bars")?
-    music_queue_score(mut bus, ScoreDraw)
-    music_cancel_score(mut bus)
-    music_set_background(mut bus, Some(MusicPostMatch))
+    music_queue_score(mut bus.program, ScoreDraw)
+    music_cancel_score(mut bus.program)
+    music_set_background(mut bus.program, Some(MusicPostMatch))
     for block in 0u64 .. 103u64 {
         let Ok(Ok(())) = (bound bytes 0 {
             music_mix_block(mut bus, mut out)
         }) else {
             return Error("crossfade a result within the zero-byte bound")
         }
-        require(bus.cursors[1u64 - overtime_lane].source == Burst(ScoreDraw) && bus.cursors[1u64 -
-            overtime_lane].next_packet == 516u64 + block,
+        require(bus.program.cursors[1u64 - overtime_lane].source == Burst(ScoreDraw) &&
+            bus.program.cursors[1u64 - overtime_lane].next_packet == 516u64 + block,
             "a result must start from its own phrase even when leaving the match")?
-        require(bus.active == (if block < 102u64 {
+        require(bus.program.active == (if block < 102u64 {
             overtime_lane
         } else {
             1u64 - overtime_lane
@@ -876,8 +890,8 @@ fn law_round_score_tape(opus: Foreign[opus_native.Opus], assets: Dir, report: St
     }
     let mut pack = take loaded
     // Corrupt a packet three seconds into the post-match loop, after all five bursts.
-    let packet = pack.tracks[8u64].first + pack.tracks[8u64].loop_start + 150u64
-    let at = pack.blob + music_u32(pack.data, RSOP_INDEX_START + packet * 8u64)
+    let packet = pack.index.tracks[8u64].first + pack.index.tracks[8u64].loop_start + 150u64
+    let at = pack.index.blob + music_u32(pack.data, RSOP_INDEX_START + packet * 8u64)
     pack.data[at] = 255u8
     pack.data[at + 1u64] = 255u8
     let Ok(take bus) = create_music_bus(opus, take pack) else {
@@ -1098,4 +1112,41 @@ fn law_native_capture_forms_twenty_ms_packets(audio: Foreign[miniaudio.Audio], o
             "null capture must decode to silence")?
     }
     Ok(())
+}
+
+@test
+fn law_browser_scene_uses_replica_events_and_round_score() -> Result[(), String] {
+    let map = conquest_map.generate_riverfront_map(0x14057u64)
+    let hud = client_core.new_hud_model(0u16, game_rules.TEAM_A_U8, game_rules.CLASS_ASSAULT, 60u32,
+        map.layout)
+    let pos = math3d.vec3.new(0.0f32, 90.0f32, 0.0f32)
+    let remote = math3d.vec3.new(2.0f32, 90.0f32, -4.0f32)
+    let listener = AudioListener(pos_m: pos, yaw_rad: 0.0f32, pitch_rad: 0.0f32,
+        vel_mps: math3d.vec3.zero())
+    let mut scene_audio = new_game_audio()
+    let mut events = client_core.new_audio_event_ring()
+    let weapon = game_rules.WPN_ASSAULT_RIFLE
+    events.slots[0u64] = Some(EvLocalShot(weapon, pos))
+    events.slots[1u64] = Some(
+        EvRemoteShot(2u16, weapon, remote, math3d.vec3.normalize(math3d.vec3.sub(pos, remote))))
+    events.slots[2u64] = Some(EvFlagState(true, true, 1u16))
+    events.count = 3u64
+    let scene = browser_match_audio_scene(mut scene_audio, map, 0u16, hud.vm,
+        client_core.new_interp_view(), mut events, listener, MatchMusic, 100u8, 0u64, 600u64, true)
+    require(events.count == 0u64 && list.len(scene.cues) == 3u64,
+        "the browser scene must drain the ordered replica cues")?
+    require(scene.cues[0u64].event.local && !scene.cues[1u64].event.local &&
+        scene.cues[1u64].event.enemy_aimed && !scene.cues[1u64].occlusion.occluded,
+        "the browser must preserve the local and spatial cue decisions")?
+    let Some(update) = scene.music else {
+        return Error("the first match observation lost its score update")
+    }
+    require(update.cue == Some(ScoreCapture) && update.cancel && update.background == None,
+        "the objective must cue a capture burst and cancel score from the previous round")?
+    let mut mixer = browser_audio_open()
+    require(browser_audio_observe(mut mixer, scene) == 0u64,
+        "the actual browser mixer must admit all cues in the scene")?
+    let pcm = browser_audio_block(mut mixer, [], b"", b"", 100u8, 100u8)
+    require(float.gt(stereo_rms(pcm, AUDIO_BLOCK_FRAMES), 0.001f64),
+        "the scene must render audible PCM through the browser mix entry")
 }

@@ -59,7 +59,7 @@ async function shot(local, z, checkPermission) {
       pos_m: local ? origin : { x: 2, y: 0, z }, local, gain: 1, enemy_aimed: false,
       dealt_damage: false };
     const refused = audio.observe({ listener: { pos_m: origin, yaw_rad: 0, pitch_rad: 0,
-      vel_mps: origin }, reverb, cues: [{ event, occlusion: clear }], vehicles: [] });
+      vel_mps: origin }, reverb, cues: [{ event, occlusion: clear }], vehicles: [], music: { tag: 'None' } });
     if (refused || audio.pump() !== 7680 || audio.pump() !== 0)
       throw new Error('Audio did not fill exactly its playback watermark');
     const before = audio.playback.stats();
@@ -105,14 +105,19 @@ export async function voice() {
   const audio = await openRamshootAudio();
   let mic;
   let packets;
+  let closedGatePackets = 0;
   let decoded;
   let peak;
   try {
     mic = await audio.requestMicrophone();
     const queue = [];
+    const settings = { mode: { tag: 'PushToTalk' }, level: 100, threshold: 4 };
     await until(() => {
-      const bytes = audio.readVoicePacket();
-      if (bytes) queue.push(bytes);
+      closedGatePackets += audio.readVoicePackets(settings, false).length;
+      return mic.stats().callback_frames_total >= 1920;
+    });
+    await until(() => {
+      queue.push(...audio.readVoicePackets(settings, true));
       return queue.length >= 8;
     });
     packets = queue.length;
@@ -132,6 +137,33 @@ export async function voice() {
   } finally {
     await audio.close();
   }
-  return { packets, decoded, peak, captureEnded: mic.tracks.every(track => track.readyState === 'ended'),
+  return { packets, closedGatePackets, decoded, peak, captureEnded: mic.tracks.every(track => track.readyState === 'ended'),
     playbackClosed: audio.playback.ctx.state === 'closed' };
+}
+
+export async function music() {
+  const audio = await openRamshootAudio();
+  const tap = await monitor(audio.playback);
+  try {
+    const noEarlyFetch = !performance.getEntriesByName(new URL('/assets/music.rsopus', location.href).href).length;
+    await audio.enableSoundtrack('/assets/music.rsopus');
+    if (audio.pump() !== 7680) throw new Error('Soundtrack did not prime the ring');
+    audio.playback.start();
+    await until(() => {
+      const s = audio.playback.stats();
+      return s.callback_frames_total - s.playback_underruns === 7680;
+    });
+    const music = samples(await tap());
+    audio.setScore({ background: { tag: 'None' }, cue: { tag: 'None' }, cancel: true });
+    if (audio.pump() !== 7680) throw new Error('Soundtrack fade did not prime the ring');
+    await until(() => {
+      const s = audio.playback.stats();
+      return s.callback_frames_total - s.playback_underruns === 15360;
+    });
+    const pcm = await tap();
+    return { ...music, noEarlyFetch, fadeTailPeak: samples(pcm.subarray(-1024)).peak,
+      soundtrackFailure: audio.soundtrackFailure?.message };
+  } finally {
+    await audio.close();
+  }
 }

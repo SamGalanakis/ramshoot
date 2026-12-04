@@ -28,7 +28,8 @@ for (let i = 0; i < samples; i++)
   wave.writeInt16LE(Math.round(16383 * Math.sin(i * 2 * Math.PI * 750 / samples)), 44 + i * 2);
 writeFileSync(wav, wave);
 
-const { server, origin } = await serve({ '/audio/': bundle, '/test/': root, '/ma/': join(miniaudio, 'web/test') });
+const { server, origin } = await serve({ '/audio/': bundle, '/assets/': resolve(root, '../../assets'),
+  '/test/': root, '/ma/': join(miniaudio, 'web/test') });
 let chrome;
 try {
   chrome = await launch(['--autoplay-policy=no-user-gesture-required',
@@ -48,10 +49,14 @@ try {
   assert(played.underrun > 0 && played.starvedPeak === 0);
   assert(played.closed && played.latePushRefused);
   assert(played.noOverruns && played.returnedBlocks);
+  const music = await evaluate('music');
+  console.log(JSON.stringify(music));
+  assert(music.peak > 0.01 && music.left !== music.right && music.fadeTailPeak < music.peak * 0.0001);
+  assert(music.noEarlyFetch && !music.soundtrackFailure);
   await permission('granted');
   const voice = await evaluate('voice');
   console.log(JSON.stringify(voice));
-  assert(voice.packets >= 6 && voice.decoded === 960 && voice.peak > 0.1);
+  assert(voice.closedGatePackets === 0 && voice.packets >= 6 && voice.decoded === 960 && voice.peak > 0.1);
   assert(voice.captureEnded && voice.playbackClosed);
 } finally {
   if (chrome) await chrome.close();

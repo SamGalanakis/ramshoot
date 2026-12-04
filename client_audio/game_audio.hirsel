@@ -20,6 +20,12 @@ pub type AudioListener: codec + cross {
     vel_mps: math3d.Vec3,
 }
 
+pub type AudioMusicUpdate: codec + cross {
+    background: Option[MusicState],
+    cue: Option[ScoreCue],
+    cancel: bool,
+}
+
 pub fn new_game_audio() -> GameAudio {
     GameAudio(vehicles: list.with_capacity(8u64),
         vehicle_previous: [client_core.empty_vehicle_render(); 8], previous_vehicle_ns: 0u64,
@@ -117,9 +123,8 @@ fn combat_increment(event: client_core.AudioEvent, listener: math3d.Vec3) -> f32
     }
 }
 
-fn drain_audio_events(mut engine: AudioEngine, mut events: client_core.AudioEventRing,
-    world: voxel.World, mats: voxel.MaterialTable, local_id: u16, listener: math3d.Vec3,
-    gain: f32) -> (f32, Option[ScoreCue]) {
+fn drain_audio_events(mut events: client_core.AudioEventRing, world: voxel.World, local_id: u16,
+    listener: math3d.Vec3, gain: f32, queue: scoped fn(SfxEvent) -> ()) -> (f32, Option[ScoreCue]) {
     let mut heat = 0.0f32
     let mut objective: Option[ScoreCue] = None
     while let Some(event) = client_core.audio_event_pop(mut events) {
@@ -135,15 +140,15 @@ fn drain_audio_events(mut engine: AudioEngine, mut events: client_core.AudioEven
         }
         if float.gt(gain, 0.0f32) {
             if let Some(cue) = route_audio_event(event, world, local_id, listener, gain) {
-                let _ = engine_queue_cue(mut engine, world, mats, cue)
+                queue(cue)
             }
         }
     }
     (heat, objective)
 }
 
-fn update_reload(mut state: GameAudio, mut engine: AudioEngine, map: conquest_map.GeneratedMap,
-    vm: client_core.HudViewModel, pos: math3d.Vec3, gain: f32) {
+fn update_reload(mut state: GameAudio, vm: client_core.HudViewModel, pos: math3d.Vec3, gain: f32,
+    queue: scoped fn(SfxEvent) -> ()) {
     if vm.reloading && float.gt(gain, 0.0f32) {
         let stages: Inline[ReloadStage, 4] = [MagRelease, MagOut, MagIn, BoltRack]
         for stage in stages {
@@ -151,7 +156,7 @@ fn update_reload(mut state: GameAudio, mut engine: AudioEngine, map: conquest_ma
                 stage) {
                 let cue = make_cue(Reload(weapon_sound(vm.weapon_id), stage), pos, true, gain,
                     false)
-                let _ = engine_queue_cue(mut engine, map.world, map.mats, cue)
+                queue(cue)
             }
         }
     }
@@ -203,10 +208,14 @@ fn angular_speed(angle: f32, previous: f32, rate: f32) -> f32 noalloc {
     std.float.min_f32(arc, math3d.TAU - arc) * rate
 }
 
-pub fn reset_audio_round(mut state: GameAudio, mut engine: AudioEngine) {
+fn reset_round_score(mut state: GameAudio) {
     state.round_score = new_round_score()
     state.score_has_spawned = false
     state.score_deploy_pending = false
+}
+
+pub fn reset_audio_round(mut state: GameAudio, mut engine: AudioEngine) {
+    reset_round_score(mut state)
     engine_cancel_score(mut engine)
 }
 
@@ -218,8 +227,8 @@ fn music_background(mode: AudioMode) -> Option[MusicState] noalloc {
     }
 }
 
-fn select_music(mut state: GameAudio, mut engine: AudioEngine, mode: AudioMode,
-    vm: client_core.HudViewModel, now: u64, seconds_left: u64, objective: Option[ScoreCue]) {
+fn select_music(mut state: GameAudio, mode: AudioMode, vm: client_core.HudViewModel, now: u64,
+    seconds_left: u64, objective: Option[ScoreCue]) -> AudioMusicUpdate {
     let playing = mode == MatchMusic || mode == PausedMusic
     let spawned = playing && (state.score_deploy_pending || (!state.score_has_spawned &&
         vm.life_state == game_rules.LIFE_ALIVE))
@@ -232,16 +241,14 @@ fn select_music(mut state: GameAudio, mut engine: AudioEngine, mode: AudioMode,
     } else {
         (vm.tickets_a, vm.tickets_b)
     }
-    if let Some(cue) = round_score_update(mut state.round_score, now, playing, spawned, objective,
-        seconds_left, ours, theirs) {
-        engine_queue_score(mut engine, cue)
-    }
+    let cue = round_score_update(mut state.round_score, now, playing, spawned, objective,
+        seconds_left, ours, theirs)
     let background: Option[MusicState] = if state.round_score.finished {
         Some(MusicPostMatch)
     } else {
         music_background(mode)
     }
-    engine_set_music_background(mut engine, background)
+    AudioMusicUpdate(background: background, cue: cue, cancel: false)
 }
 
 fn scale_pcm(mut pcm: Bytes, gain: f32) {
@@ -252,10 +259,27 @@ fn scale_pcm(mut pcm: Bytes, gain: f32) {
     }
 }
 
-pub fn observe_menu_audio(mut state: GameAudio, mut engine: AudioEngine, mode: AudioMode) {
+pub fn menu_audio_music(mut state: GameAudio, mode: AudioMode) -> AudioMusicUpdate {
     state.combat_heat = 0.0f32
-    reset_audio_round(mut state, mut engine)
-    engine_set_music_background(mut engine, music_background(mode))
+    reset_round_score(mut state)
+    AudioMusicUpdate(background: music_background(mode), cue: None, cancel: true)
+}
+
+fn apply_score_update(mut score: Soundtrack, update: AudioMusicUpdate) {
+    if update.cancel {
+        music_cancel_score(mut score)
+    }
+    if let Some(cue) = update.cue {
+        music_queue_score(mut score, cue)
+    }
+    music_set_background(mut score, update.background)
+}
+
+pub fn observe_menu_audio(mut state: GameAudio, mut engine: AudioEngine, mode: AudioMode) {
+    let update = menu_audio_music(mut state, mode)
+    if let Some(mut bus) = engine.music {
+        apply_score_update(mut bus.program, update)
+    }
 }
 
 fn listener_direction(listener: AudioListener) -> math3d.Vec3 noalloc {
@@ -272,16 +296,28 @@ pub fn observe_match_audio(mut state: GameAudio, mut engine: AudioEngine,
         listener_direction(listener), listener.vel_mps) {
         return Error("Could not update the HDR listener")
     }
+    let update = observe_match_cues(mut state, map.world, client_id, vm, mut events, listener.pos_m,
+        mode, sfx, now, seconds_left, scoped fn(cue: SfxEvent) {
+        let _ = engine_queue_cue(mut engine, map.world, map.mats, cue)
+    })
+    if let Some(mut bus) = engine.music {
+        apply_score_update(mut bus.program, update)
+    }
+    Ok(())
+}
+
+fn observe_match_cues(mut state: GameAudio, world: voxel.World, client_id: u16,
+    vm: client_core.HudViewModel, mut events: client_core.AudioEventRing, listener: math3d.Vec3,
+    mode: AudioMode, sfx: u8, now: u64, seconds_left: u64, queue: scoped fn(SfxEvent) -> ()) ->
+    AudioMusicUpdate {
     let gain = audio_percent(sfx) * (match mode {
         PausedMusic => 0.5f32,
         _ => 1.0f32
     })
-    let (heat, objective) = drain_audio_events(mut engine, mut events, map.world, map.mats,
-        client_id, listener.pos_m, gain)
+    let (heat, objective) = drain_audio_events(mut events, world, client_id, listener, gain, queue)
     state.combat_heat = std.float.clamp_f32(state.combat_heat + heat, 0.0f32, 1.0f32)
-    update_reload(mut state, mut engine, map, vm, listener.pos_m, gain)
-    select_music(mut state, mut engine, mode, vm, now, seconds_left, objective)
-    Ok(())
+    update_reload(mut state, vm, listener, gain, queue)
+    select_music(mut state, mode, vm, now, seconds_left, objective)
 }
 
 pub fn observe_audio_sources(mut state: GameAudio, mut engine: AudioEngine, mut voice: VoipPipeline,

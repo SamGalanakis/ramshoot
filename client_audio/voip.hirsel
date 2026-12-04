@@ -184,9 +184,9 @@ pub fn voip_encode_frame(
     ))
 }
 
-pub type MicMode: key + cross = PushToTalk | OpenMic
+pub type MicMode: codec + key + cross = PushToTalk | OpenMic
 
-pub type MicSettings: cross {
+pub type MicSettings: codec + cross {
     mode: MicMode,
     level: u8,
     threshold: u8,
@@ -224,6 +224,19 @@ pub fn pump_voice_capture(mut capture: VoiceCapture, mut vp: VoipPipeline, setti
         Ok(n) => n,
         Error(e) => return Error(MicDevice(e)),
     }
+    collect_voice_frames(mut capture, settings, ptt, count, scoped fn(pcm: Bytes) -> Result[bool,
+        MicError] {
+        let frame = match voip_encode_frame(mut vp, game_rules.INVALID_PLAYER_ID, 0u16, squad,
+            pcm) {
+            Ok(value) => value,
+            Error(e) => return Error(MicCodec(e)),
+        }
+        Ok(send(frame))
+    })
+}
+
+fn collect_voice_frames(mut capture: VoiceCapture, settings: MicSettings, ptt: bool, count: u64,
+    on_frame: scoped fn(Bytes) -> Result[bool, MicError]) -> Result[bool, MicError] {
     let open = settings.mode == OpenMic
     if settings.level == 0u8 || (!open && !ptt) {
         reset_voice_capture(mut capture)
@@ -248,12 +261,7 @@ pub fn pump_voice_capture(mut capture: VoiceCapture, mut vp: VoipPipeline, setti
             capture.filled = 0u64
             capture.power = 0.0f32
             if passes {
-                let frame = match voip_encode_frame(mut vp, game_rules.INVALID_PLAYER_ID, 0u16,
-                    squad, capture.pcm) {
-                    Ok(value) => value,
-                    Error(e) => return Error(MicCodec(e)),
-                }
-                sent = send(frame) || sent
+                sent = on_frame(capture.pcm)? || sent
             }
         }
     }

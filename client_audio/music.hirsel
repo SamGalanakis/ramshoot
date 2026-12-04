@@ -8,13 +8,13 @@ const RSOP_INDEX_START: u64 = 256u64
 
 const HALF_PI: f64 = 1.5707963267948966
 
-pub type MusicState: key + send + cross =
+pub type MusicState: codec + key + send + cross =
     MusicMenuWorks
     | MusicChillLobby
     | MusicDeployOverview
     | MusicPostMatch
 
-pub type ScoreCue: key + send + cross =
+pub type ScoreCue: codec + key + send + cross =
     ScoreDeploy
     | ScoreCapture
     | ScoreLoss
@@ -102,6 +102,10 @@ type MusicTrack: cross {
 
 pub opaque type MusicPack {
     data: Bytes,
+    index: MusicIndex,
+}
+
+type MusicIndex: cross {
     tracks: Inline[MusicTrack, 9],
     bar_packets: u64,
     blob: u64,
@@ -113,8 +117,13 @@ type MusicCursor: cross {
 }
 
 pub opaque type MusicBus {
-    pack: MusicPack,
+    program: Soundtrack,
     decoders: List[opus_native.Decoder],
+}
+
+type Soundtrack {
+    index: MusicIndex,
+    packet_index: Bytes,
     pcm: List[Bytes],
     cursors: Inline[MusicCursor, 2],
     active: u64,
@@ -133,14 +142,25 @@ fn music_u16(buf: Bytes, at: u64) -> u64 {
     int.widen(v)
 }
 
-fn music_u32(buf: Bytes, at: u64) -> u64 {
+fn music_u32(buf: Bytes, at: u64) -> u64 noalloc {
     let v: u32 = list.word_le(buf, at)
     int.widen(v)
 }
 
 pub fn parse_music_pack(take data: Bytes) -> Result[MusicPack, MusicError] {
-    let size = list.len(data)
-    if size < RSOP_INDEX_START || size > MUSIC_PACK_MAX_BYTES || music_u32(data, 0u64) !=
+    let index = parse_music_index(data, list.len(data))?
+    Ok(MusicPack(data: take data, index: index))
+}
+
+fn music_index_size(data: Bytes) -> u64 noalloc {
+    if list.len(data) < RSOP_INDEX_START {
+        return 0u64
+    }
+    RSOP_INDEX_START + music_u32(data, 20u64) * 8u64
+}
+
+fn parse_music_index(data: Bytes, size: u64) -> Result[MusicIndex, MusicError] {
+    if list.len(data) < RSOP_INDEX_START || size > MUSIC_PACK_MAX_BYTES || music_u32(data, 0u64) !=
         0x504f5352u64 || music_u16(data, 4u64) != 1u64 || music_u16(data, 6u64) !=
         MUSIC_TRACK_COUNT || music_u32(data, 8u64) != AUDIO_SAMPLE_RATE || music_u16(data, 12u64) !=
         AUDIO_CHANNELS || music_u16(data, 14u64) != AUDIO_BLOCK_FRAMES {
@@ -158,8 +178,8 @@ pub fn parse_music_pack(take data: Bytes) -> Result[MusicPack, MusicError] {
             return Error(InvalidMusicPack)
         }
     }
-    let blob = RSOP_INDEX_START + total * 8u64
-    if blob >= size {
+    let blob = music_index_size(data)
+    if blob >= size || blob > list.len(data) {
         return Error(InvalidMusicPack)
     }
     let mut tracks = [MusicTrack(first: 0u64, count: 0u64, loop_start: 0u64, loop_end: 0u64); 9]
@@ -204,7 +224,7 @@ pub fn parse_music_pack(take data: Bytes) -> Result[MusicPack, MusicError] {
     if blob + offset != size {
         return Error(InvalidMusicPack)
     }
-    Ok(MusicPack(data: take data, tracks: tracks, bar_packets: bar, blob: blob))
+    Ok(MusicIndex(tracks: tracks, bar_packets: bar, blob: blob))
 }
 
 fn is_stinger(track: u64) -> bool noalloc {
@@ -225,7 +245,7 @@ fn music_track(source: MusicSource) -> u64 noalloc {
     }
 }
 
-fn music_span(pack: MusicPack, source: MusicSource) -> (u64, u64) noalloc {
+fn music_span(pack: MusicIndex, source: MusicSource) -> (u64, u64) noalloc {
     let track = pack.tracks[music_track(source)]
     let bar = pack.bar_packets
     match source {
@@ -244,32 +264,39 @@ fn music_span(pack: MusicPack, source: MusicSource) -> (u64, u64) noalloc {
     }
 }
 
+fn new_soundtrack(index: MusicIndex, take packet_index: Bytes) -> Soundtrack {
+    let mut pcm: List[Bytes] = list.with_capacity(2u64)
+    for _ in 0u64 .. 2u64 {
+        list.push(mut pcm, alloc_zero_bytes(STEREO_BLOCK_BYTES))
+    }
+    Soundtrack(index: index, packet_index: take packet_index, pcm: take pcm,
+        cursors: [MusicCursor(source: Silent, next_packet: 0u64); 2], active: 0u64,
+        background: Loop(MusicMenuWorks), pending: None, cancel_burst: false, fade_pos: 0u64,
+        fade_frames: 0u64, primed: 0u64, volume: 0.65f32, volume_smoothed: 0.0f32)
+}
+
 pub fn create_music_bus(opus: Foreign[opus_native.Opus], take pack: MusicPack) -> Result[MusicBus,
     MusicError] {
     let mut decoders: List[opus_native.Decoder] = list.with_capacity(2u64)
-    let mut pcm: List[Bytes] = list.with_capacity(2u64)
     for _ in 0u64 .. 2u64 {
         let decoder = match opus_native.decoder(opus, Stereo) {
             Ok(take handle) => take handle,
             Error(err) => return Error(MusicDecode(err)),
         }
         list.push(mut decoders, take decoder)
-        list.push(mut pcm, alloc_zero_bytes(STEREO_BLOCK_BYTES))
     }
-    Ok(MusicBus(pack: take pack, decoders: take decoders, pcm: take pcm,
-        cursors: [MusicCursor(source: Silent, next_packet: 0u64); 2], active: 0u64,
-        background: Loop(MusicMenuWorks), pending: None, cancel_burst: false, fade_pos: 0u64,
-        fade_frames: 0u64, primed: 0u64, volume: 0.65f32, volume_smoothed: 0.0f32))
+    let MusicPack(data: take data, index: index) = take pack
+    Ok(MusicBus(program: new_soundtrack(index, take data), decoders: take decoders))
 }
 
-fn music_set_background(mut bus: MusicBus, state: Option[MusicState]) {
+fn music_set_background(mut bus: Soundtrack, state: Option[MusicState]) {
     bus.background = match state {
         Some(loop_state) => Loop(loop_state),
         None => Silent,
     }
 }
 
-fn music_queue_score(mut bus: MusicBus, cue: ScoreCue) {
+fn music_queue_score(mut bus: Soundtrack, cue: ScoreCue) {
     bus.pending = Some(cue)
 }
 
@@ -280,7 +307,7 @@ fn score_is_result(cue: ScoreCue) -> bool noalloc {
     }
 }
 
-fn music_cancel_score(mut bus: MusicBus) {
+fn music_cancel_score(mut bus: Soundtrack) {
     if let Some(cue) = bus.pending {
         if !score_is_result(cue) {
             bus.pending = None
@@ -290,43 +317,89 @@ fn music_cancel_score(mut bus: MusicBus) {
 }
 
 pub fn music_set_volume(mut bus: MusicBus, gain: f32) {
-    bus.volume = std.float.clamp_f32(gain, 0.0f32, 1.0f32)
+    bus.program.volume = std.float.clamp_f32(gain, 0.0f32, 1.0f32)
 }
 
-fn music_decode_next(mut bus: MusicBus, lane: u64) -> Result[(), MusicError] {
+/// Decode one packet into a lane, reset the decoder before a seek, or clear a silent lane.
+pub type MusicOperation: codec + cross =
+    MusicReset(u8)
+    | MusicSilence(u8)
+    | MusicPacket(u8, u64, u64)
+
+type MusicPlan {
+    ops: Inline[MusicOperation, 5],
+    count: u64,
+    outgoing: MusicCursor,
+    incoming: MusicCursor,
+    silent: bool,
+}
+
+fn empty_music_plan() -> MusicPlan noalloc {
+    let quiet = MusicCursor(source: Silent, next_packet: 0u64)
+    MusicPlan(ops: [MusicSilence(0u8); 5], count: 0u64, outgoing: quiet, incoming: quiet,
+        silent: false)
+}
+
+fn plan_music_op(mut plan: MusicPlan, op: MusicOperation) noalloc {
+    plan.ops[plan.count] = op
+    plan.count += 1u64
+}
+
+fn plan_music_packet(mut bus: Soundtrack, lane: u64, mut plan: MusicPlan) {
     let cursor = bus.cursors[lane]
-    let track = bus.pack.tracks[music_track(cursor.source)]
-    let (_, source_end) = music_span(bus.pack, cursor.source)
+    let track = bus.index.tracks[music_track(cursor.source)]
+    let (_, source_end) = music_span(bus.index, cursor.source)
     let stop = match cursor.source {
         Loop(_) => track.count,
         _ => source_end,
     }
+    let slot: u8 = int.narrow(lane)
     if cursor.next_packet >= stop {
-        clear_pcm_bytes(mut bus.pcm[lane])
-        return Ok(())
+        plan_music_op(mut plan, MusicSilence(slot))
+        return
     }
     let at = RSOP_INDEX_START + (track.first + cursor.next_packet) * 8u64
-    let start = bus.pack.blob + music_u32(bus.pack.data, at)
-    let end = start + music_u16(bus.pack.data, at + 4u64)
-    let decoded = match opus_native.decode_view_f32(mut bus.decoders[lane],
-        Some(list.slice(bus.pack.data, start, end)), mut bus.pcm[lane]) {
-        Ok(frames) => frames,
-        Error(e) => return Error(MusicDecode(e)),
-    }
-    if decoded != AUDIO_BLOCK_FRAMES {
-        return Error(InvalidMusicPack)
-    }
+    let start = bus.index.blob + music_u32(bus.packet_index, at)
+    let end = start + music_u16(bus.packet_index, at + 4u64)
+    plan_music_op(mut plan, MusicPacket(slot, start, end))
     bus.cursors[lane].next_packet += 1u64
+}
+
+fn decode_music_operations(mut bus: MusicBus, plan: MusicPlan) -> Result[(), MusicError] {
+    for i in 0u64 .. plan.count {
+        match plan.ops[i] {
+            MusicReset(lane) => {
+                if let Error(e) = opus_native.decoder_reset(mut bus.decoders[int.widen(lane)]) {
+                    return Error(MusicDecode(e))
+                }
+            },
+            MusicSilence(lane) => {
+                clear_pcm_bytes(mut bus.program.pcm[int.widen(lane)])
+            },
+            MusicPacket(lane, start, end) => {
+                let slot: u64 = int.widen(lane)
+                let packet = list.slice(bus.program.packet_index, start, end)
+                let decoded = match opus_native.decode_view_f32(mut bus.decoders[slot], Some(
+                    packet), mut bus.program.pcm[slot]) {
+                    Ok(frames) => frames,
+                    Error(e) => return Error(MusicDecode(e)),
+                }
+                if decoded != AUDIO_BLOCK_FRAMES {
+                    return Error(InvalidMusicPack)
+                }
+            },
+        }
+    }
     Ok(())
 }
 
-fn music_fade_plan(bus: MusicBus, ahead: u64) -> (MusicSource, u64, u64) {
+fn music_fade_plan(bus: Soundtrack, ahead: u64) -> (MusicSource, u64, u64) {
     let cursor = bus.cursors[bus.active]
-    let (start, end) = music_span(bus.pack, cursor.source)
+    let (start, end) = music_span(bus.index, cursor.source)
     let edge = cursor.next_packet + ahead
     if let Some(cue) = bus.pending {
         let next = Burst(cue)
-        let (first, _) = music_span(bus.pack, next)
+        let (first, _) = music_span(bus.index, next)
         let fade = match cursor.source {
             Burst(_) if edge < end => SCORE_FADE_OUT_BLOCKS,
             _ => MUSIC_TRANSITION_BLOCKS,
@@ -336,14 +409,14 @@ fn music_fade_plan(bus: MusicBus, ahead: u64) -> (MusicSource, u64, u64) {
     if let Burst(cue) = cursor.source {
         if edge < end {
             if bus.cancel_burst && !score_is_result(cue) {
-                let (first, _) = music_span(bus.pack, bus.background)
+                let (first, _) = music_span(bus.index, bus.background)
                 return (bus.background, first, SCORE_FADE_OUT_BLOCKS)
             }
             return (cursor.source, edge, 0u64)
         }
     }
     if cursor.source != bus.background {
-        let (first, _) = music_span(bus.pack, bus.background)
+        let (first, _) = music_span(bus.index, bus.background)
         return (bus.background, first, MUSIC_TRANSITION_BLOCKS)
     }
     if let Loop(_) = cursor.source {
@@ -358,12 +431,12 @@ const MUSIC_TRANSITION_BLOCKS: u64 = 6u64
 
 const SCORE_FADE_OUT_BLOCKS: u64 = 103u64
 
-fn music_level(bus: MusicBus, cursor: MusicCursor, packet: u64) -> f32 noalloc {
+fn music_level(bus: Soundtrack, cursor: MusicCursor, packet: u64) -> f32 noalloc {
     match cursor.source {
         Silent => 0.0f32,
         Loop(_) => 0.50f32,
         Burst(_) => {
-            let (start, end) = music_span(bus.pack, cursor.source)
+            let (start, end) = music_span(bus.index, cursor.source)
             let attack: f32 = float.from_int(order.min(50u64, packet - start))
             let release: f32 = float.from_int(
                 order.min(SCORE_FADE_OUT_BLOCKS, end - order.min(end, packet)))
@@ -374,11 +447,11 @@ fn music_level(bus: MusicBus, cursor: MusicCursor, packet: u64) -> f32 noalloc {
 }
 
 // Reset at each new seek, then warm the decoder with the packets before the target.
-fn music_prime(mut bus: MusicBus, lane: u64, source: MusicSource, packet: u64, target: u64) ->
-    Result[(), MusicError] {
+fn plan_music_prime(mut bus: Soundtrack, lane: u64, source: MusicSource, packet: u64, target: u64,
+    mut plan: MusicPlan) {
     if source == Silent {
         bus.cursors[lane] = MusicCursor(source: Silent, next_packet: 0u64)
-        return Ok(())
+        return
     }
     let start = if packet >= 2u64 {
         packet - 2u64
@@ -388,34 +461,38 @@ fn music_prime(mut bus: MusicBus, lane: u64, source: MusicSource, packet: u64, t
     let needed = packet - start
     if bus.primed == 0u64 || bus.cursors[lane].source != source || bus.cursors[lane].next_packet !=
         start + bus.primed || bus.primed > needed {
-        if let Error(e) = opus_native.decoder_reset(mut bus.decoders[lane]) {
-            return Error(MusicDecode(e))
-        }
+        plan_music_op(mut plan, MusicReset(int.narrow(lane)))
         bus.cursors[lane] = MusicCursor(source: source, next_packet: start)
         bus.primed = 0u64
     }
     while bus.primed < target && bus.primed < needed {
-        music_decode_next(mut bus, lane)?
+        plan_music_packet(mut bus, lane, mut plan)
         bus.primed += 1u64
     }
-    Ok(())
 }
 
 pub fn music_mix_block(mut bus: MusicBus, mut stereo: Bytes) -> Result[(), MusicError] {
     if list.len(stereo) != STEREO_BLOCK_BYTES {
         return Error(InvalidMusicOutput)
     }
+    let plan = plan_music_block(mut bus.program)
+    decode_music_operations(mut bus, plan)?
+    finish_music_block(mut bus.program, plan, mut stereo)
+    Ok(())
+}
+
+fn plan_music_block(mut bus: Soundtrack) -> MusicPlan {
+    let mut plan = empty_music_plan()
     let active = bus.active
     let spare = 1u64 - active
     if bus.fade_frames == 0u64 {
         let (source, packet, blocks) = music_fade_plan(bus, 0u64)
         if source == Silent && blocks == 0u64 {
-            clear_pcm_bytes(mut stereo)
-            bus.volume_smoothed = bus.volume
-            return Ok(())
+            plan.silent = true
+            return take plan
         }
         if blocks != 0u64 {
-            music_prime(mut bus, spare, source, packet, 2u64)?
+            plan_music_prime(mut bus, spare, source, packet, 2u64, mut plan)
             bus.fade_pos = 0u64
             bus.fade_frames = blocks * AUDIO_BLOCK_FRAMES
             bus.pending = None
@@ -423,23 +500,36 @@ pub fn music_mix_block(mut bus: MusicBus, mut stereo: Bytes) -> Result[(), Music
         } else {
             let (next_track, next_packet, after_one) = music_fade_plan(bus, 1u64)
             if after_one != 0u64 {
-                music_prime(mut bus, spare, next_track, next_packet, 2u64)?
+                plan_music_prime(mut bus, spare, next_track, next_packet, 2u64, mut plan)
             } else {
                 let (later_track, later_packet, after_two) = music_fade_plan(bus, 2u64)
                 if after_two != 0u64 {
-                    music_prime(mut bus, spare, later_track, later_packet, 1u64)?
+                    plan_music_prime(mut bus, spare, later_track, later_packet, 1u64, mut plan)
                 } else {
                     bus.primed = 0u64
                 }
             }
         }
     }
-    let outgoing = bus.cursors[active]
-    let incoming = bus.cursors[spare]
-    music_decode_next(mut bus, active)?
+    plan.outgoing = bus.cursors[active]
+    plan.incoming = bus.cursors[spare]
+    plan_music_packet(mut bus, active, mut plan)
     if bus.fade_frames != 0u64 {
-        music_decode_next(mut bus, spare)?
+        plan_music_packet(mut bus, spare, mut plan)
     }
+    take plan
+}
+
+fn finish_music_block(mut bus: Soundtrack, plan: MusicPlan, mut stereo: Bytes) {
+    if plan.silent {
+        clear_pcm_bytes(mut stereo)
+        bus.volume_smoothed = bus.volume
+        return
+    }
+    let outgoing = plan.outgoing
+    let incoming = plan.incoming
+    let active = bus.active
+    let spare = 1u64 - active
     let angle: f64 = if bus.fade_frames == 0u64 {
         0.0
     } else {
@@ -487,5 +577,4 @@ pub fn music_mix_block(mut bus: MusicBus, mut stereo: Bytes) -> Result[(), Music
             bus.primed = 0u64
         }
     }
-    Ok(())
 }

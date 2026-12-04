@@ -14,6 +14,7 @@ pub type AudioScene: codec + cross {
     reverb: ReverbEnvironment,
     cues: List[AudioCue],
     vehicles: List[AudioVehicle],
+    music: Option[AudioMusicUpdate],
 }
 
 pub type DecodedVoice: codec + cross {
@@ -30,6 +31,10 @@ pub opaque type BrowserAudio {
     output: Bytes,
     vehicle_sources: List[VehicleAudioSource],
     speakers: Inline[u16, 6],
+    soundtrack: Option[Soundtrack],
+    music_plan: Option[MusicPlan],
+    music_background: Option[MusicState],
+    capture: VoiceCapture,
 }
 
 pub fn browser_audio_open() -> BrowserAudio {
@@ -37,11 +42,13 @@ pub fn browser_audio_open() -> BrowserAudio {
         fail("Could not initialize Ramshoot audio")
     }
     BrowserAudio(dsp: take dsp, output: alloc_zero_bytes(STEREO_BLOCK_BYTES),
-        vehicle_sources: list.with_capacity(8u64), speakers: [game_rules.INVALID_PLAYER_ID; 6])
+        vehicle_sources: list.with_capacity(8u64), speakers: [game_rules.INVALID_PLAYER_ID; 6],
+        soundtrack: None, music_plan: None, music_background: Some(MusicChillLobby),
+        capture: new_voice_capture())
 }
 
 pub fn browser_audio_observe(mut audio: BrowserAudio, scene: AudioScene) -> u64 {
-    if list.len(scene.cues) > client_core.AUDIO_EVENT_CAPACITY || list.len(scene.vehicles) > 8u64 {
+    if list.len(scene.cues) > AUDIO_SCENE_CUES || list.len(scene.vehicles) > 8u64 {
         fail("Audio scene exceeds the client event or vehicle capacity")
     }
     let listener = scene.listener
@@ -73,15 +80,81 @@ pub fn browser_audio_observe(mut audio: BrowserAudio, scene: AudioScene) -> u64 
     }) else {
         fail("Could not update vehicle audio")
     }
+    if let Some(update) = scene.music {
+        browser_audio_score(mut audio, update)
+    }
     refused
 }
 
+pub fn browser_audio_score(mut audio: BrowserAudio, update: AudioMusicUpdate) {
+    audio.music_background = update.background
+    if let Some(mut score) = audio.soundtrack {
+        apply_score_update(mut score, update)
+    }
+}
+
+pub fn browser_audio_soundtrack_index_size(header: Bytes) -> u64 noalloc {
+    music_index_size(header)
+}
+
+/// Keep the RSOP packet index in compute. The shell reads packets at the returned byte ranges.
+pub fn browser_audio_load_soundtrack(mut audio: BrowserAudio, take index_bytes: Bytes,
+    pack_bytes: u64) -> bool {
+    let Ok(index) = parse_music_index(index_bytes, pack_bytes) else {
+        return false
+    }
+    if list.len(index_bytes) != index.blob {
+        return false
+    }
+    let mut score = new_soundtrack(index, take index_bytes)
+    music_set_background(mut score, audio.music_background)
+    audio.soundtrack = Some(take score)
+    audio.music_plan = None
+    true
+}
+
+pub fn browser_audio_drop_soundtrack(mut audio: BrowserAudio) {
+    audio.soundtrack = None
+    audio.music_plan = None
+    clear_pcm_bytes(mut audio.dsp.bus_music)
+}
+
+pub fn browser_audio_plan_music(mut audio: BrowserAudio, level: u8) -> List[MusicOperation] {
+    if let Some(_) = audio.music_plan {
+        fail("The previous soundtrack block has not been mixed")
+    }
+    let mut ops: List[MusicOperation] = list.with_capacity(5u64)
+    if let Some(mut score) = audio.soundtrack {
+        score.volume = audio_percent(level)
+        let plan = plan_music_block(mut score)
+        for i in 0u64 .. plan.count {
+            let _ = list.push_within(mut ops, plan.ops[i])
+        }
+        audio.music_plan = Some(take plan)
+    }
+    take ops
+}
+
+fn browser_audio_music_pcm(mut audio: BrowserAudio, lane_a: Bytes, lane_b: Bytes) {
+    if let Some(mut score) = audio.soundtrack {
+        let Some(take plan) = replace(mut audio.music_plan, None) else {
+            fail("Missing soundtrack plan for the playback block")
+        }
+        if list.len(lane_a) != STEREO_BLOCK_BYTES || list.len(lane_b) != STEREO_BLOCK_BYTES {
+            fail("Invalid decoded soundtrack block size")
+        }
+        copy_pcm(mut score.pcm[0u64], lane_a)
+        copy_pcm(mut score.pcm[1u64], lane_b)
+        finish_music_block(mut score, plan, mut audio.dsp.bus_music)
+    }
+}
+
 /// Render one 48 kHz stereo block. Decode Opus outside compute and supply mono talker frames and
-/// a stereo soundtrack block through the same HDR and master buses as native.
-pub fn browser_audio_block(mut audio: BrowserAudio, voices: List[DecodedVoice], music: Bytes,
-    voice_level: u8, master_level: u8) -> Bytes {
-    if list.len(voices) > VOIP_MAX_TALKERS || list.len(music) != STEREO_BLOCK_BYTES {
-        fail("Invalid playback block size")
+/// two decoded soundtrack lanes through the same HDR and master buses as native.
+pub fn browser_audio_block(mut audio: BrowserAudio, voices: List[DecodedVoice], music_a: Bytes,
+    music_b: Bytes, voice_level: u8, master_level: u8) -> Bytes {
+    if list.len(voices) > VOIP_MAX_TALKERS {
+        fail("Too many decoded voice frames")
     }
     let mut seen: Inline[bool, 6] = [false; 6]
     for v in voices {
@@ -113,13 +186,70 @@ pub fn browser_audio_block(mut audio: BrowserAudio, voices: List[DecodedVoice], 
     let voice_gain = audio_percent(voice_level)
     scale_pcm(mut audio.dsp.bus_spatial, voice_gain)
     scale_pcm(mut audio.dsp.bus_radio, voice_gain)
-    let Ok(()) = mixer_render_pcm(mut audio.dsp, music, mut audio.output) else {
+    browser_audio_music_pcm(mut audio, music_a, music_b)
+    let Ok(_) = render_effects_and_radio(mut audio.dsp) else {
         fail("Could not mix the HDR audio block")
     }
+    finish_audio_block(mut audio.dsp, mut audio.output)
     scale_pcm(mut audio.output, audio_percent(master_level))
     clone(audio.output)
 }
 
+/// Implements the native mic level and PTT gate before handing whole frames to lean Opus.
+pub fn browser_audio_capture(mut audio: BrowserAudio, input: Bytes, settings: MicSettings,
+    ptt: bool) -> List[Bytes] {
+    let size = list.len(input)
+    if size > MIC_RING_FRAMES * 4u64 || size % 4u64 != 0u64 {
+        fail("Invalid capture PCM size")
+    }
+    for i in 0u64 .. size {
+        audio.capture.input[i] = input[i]
+    }
+    let mut frames: List[Bytes] = list.with_capacity(2u64)
+    let Ok(_) = collect_voice_frames(mut audio.capture, settings, ptt, size / 4u64, scoped fn(
+        pcm: Bytes) -> Result[bool, MicError] {
+        list.push(mut frames, clone(pcm))
+        Ok(true)
+    }) else {
+        fail("Could not assemble the captured voice frames")
+    }
+    take frames
+}
+
 pub fn browser_audio_refill(written: u64, callback_frames: u64, underrun_frames: u64) -> u64 {
     playback_refill_frames(written, callback_frames, underrun_frames)
+}
+
+const AUDIO_SCENE_CUES: u64 = client_core.AUDIO_EVENT_CAPACITY + 4u64
+
+/// Prepare the audio step on the client replica that owns terrain and ordered gameplay events.
+pub fn browser_match_audio_scene(mut state: GameAudio, map: conquest_map.GeneratedMap,
+    client_id: u16, vm: client_core.HudViewModel, interp: client_core.InterpView,
+    mut events: client_core.AudioEventRing, listener: AudioListener, mode: AudioMode, sfx: u8,
+    now: u64, seconds_left: u64, new_round: bool) -> AudioScene {
+    if new_round {
+        reset_round_score(mut state)
+    }
+    let mut cues: List[AudioCue] = list.with_capacity(AUDIO_SCENE_CUES)
+    let update = observe_match_cues(mut state, map.world, client_id, vm, mut events, listener.pos_m,
+        mode, sfx, now, seconds_left, scoped fn(cue: SfxEvent) {
+        let distance = math3d.vec3.length(math3d.vec3.sub(cue.pos_m, listener.pos_m))
+        let acoustic = if is_dry(cue) || float.gt(distance, 55.0f32) || (is_step(cue.cue) &&
+            float.gt(distance, 22.0f32)) {
+            clear_path()
+        } else {
+            probe_source_occlusion(map.world, map.mats, cue.pos_m, listener.pos_m)
+        }
+        let _ = list.push_within(mut cues, AudioCue(event: cue, occlusion: acoustic))
+    })
+    update_vehicle_sources(mut state, interp, now)
+    let mut vehicles: List[AudioVehicle] = list.with_capacity(8u64)
+    for source in state.vehicles {
+        let acoustic = probe_source_occlusion(map.world, map.mats, source.pos_m, listener.pos_m)
+        let _ = list.push_within(mut vehicles, AudioVehicle(source: source, occlusion: acoustic))
+    }
+    AudioScene(listener: listener,
+        reverb: probe_listener_reverb(map.world, listener.pos_m, REVERB_PROBE_MAX_DIST_M),
+        cues: take cues, vehicles: take vehicles, music: Some(
+        AudioMusicUpdate(background: update.background, cue: update.cue, cancel: new_round)))
 }

@@ -7,7 +7,7 @@ const stereoBytes = frames * 2 * Float32Array.BYTES_PER_ELEMENT;
 const talkers = 6;
 const voicePacketBytes = 160;
 const limits = Object.freeze({ bytes: 16_000_000n, steps: 24_000_000_000n });
-const silence = new Uint8Array(stereoBytes);
+const noMusic = [new Uint8Array(), new Uint8Array()];
 
 function result(outcome) {
   if (outcome.tag === 'Returned') return outcome.value;
@@ -58,8 +58,10 @@ export async function openRamshootAudio({ gestureTarget = globalThis } = {}) {
   let micRequest;
   let mic;
   let encoder;
-  let captured = 0;
-  const micPCM = new Float32Array(frames);
+  let soundtrack;
+  let soundtrackRequest;
+  let soundtrackFailure;
+  const micPCM = new Float32Array(frames * 2);
   const wirePacket = new Uint8Array(voicePacketBytes);
   const decoders = [];
   let decoderUse = 0;
@@ -113,14 +115,16 @@ export async function openRamshootAudio({ gestureTarget = globalThis } = {}) {
     }
   }
 
-  function readVoicePacket() {
+  function readVoicePackets(settings, ptt) {
     checkOpen();
-    if (!mic) return null;
-    captured += mic.pullCapture(micPCM.subarray(captured));
-    if (captured !== frames) return null;
-    captured = 0;
-    const length = opus.encodeF32(encoder, micPCM, wirePacket);
-    return wirePacket.slice(0, length);
+    if (!mic) return [];
+    const got = mic.pullCapture(micPCM);
+    const input = new Uint8Array(micPCM.buffer, 0, got * Float32Array.BYTES_PER_ELEMENT);
+    const ready = result(steps.browser_audio_capture(input, settings, ptt, limits));
+    return ready.map(pcm => {
+      const length = opus.encodeF32(encoder, pcm, wirePacket);
+      return wirePacket.slice(0, length);
+    });
   }
 
   function decodeVoice(packet, selected) {
@@ -166,12 +170,90 @@ export async function openRamshootAudio({ gestureTarget = globalThis } = {}) {
     return voices;
   }
 
+  function dropSoundtrack() {
+    if (!soundtrack) return;
+    const { lanes } = soundtrack;
+    soundtrack = undefined;
+    try {
+      for (const lane of lanes) opus.destroyDecoder(lane.decoder);
+    } finally {
+      result(steps.browser_audio_drop_soundtrack(limits));
+    }
+  }
+
+  async function enableSoundtrack(url) {
+    checkOpen();
+    if (soundtrack) return;
+    if (soundtrackRequest) return soundtrackRequest;
+    soundtrackRequest = (async () => {
+      const [response] = await Promise.all([fetch(url), enableVoice()]);
+      if (!response.ok) throw new Error(`Could not load soundtrack (${response.status})`);
+      const pack = new Uint8Array(await response.arrayBuffer());
+      checkOpen();
+      const end = Number(result(binding.call.client_audio.browser_audio_soundtrack_index_size(
+        pack.subarray(0, 256), limits)));
+      const lanes = [];
+      try {
+        for (let lane = 0; lane < 2; lane++)
+          lanes.push({ decoder: opus.decoder('Stereo'), pcm: new Uint8Array(stereoBytes) });
+        if (!result(steps.browser_audio_load_soundtrack(pack.subarray(0, end),
+          BigInt(pack.length), limits))) throw new Error('Invalid soundtrack pack');
+        soundtrack = { pack, lanes };
+        soundtrackFailure = undefined;
+      } catch (error) {
+        for (const lane of lanes) opus.destroyDecoder(lane.decoder);
+        throw error;
+      }
+    })();
+    try {
+      await soundtrackRequest;
+    } catch (error) {
+      soundtrackFailure = error;
+      throw error;
+    } finally {
+      soundtrackRequest = undefined;
+    }
+  }
+
+  function musicForBlock(volume) {
+    if (!soundtrack) return noMusic;
+    const { pack, lanes } = soundtrack;
+    const operations = result(steps.browser_audio_plan_music(level(volume), limits));
+    try {
+      for (const operation of operations) {
+        switch (operation.tag) {
+          case 'MusicReset':
+            opus.decoderReset(lanes[operation.value].decoder);
+            break;
+          case 'MusicSilence':
+            lanes[operation.value].pcm.fill(0);
+            break;
+          case 'MusicPacket': {
+            const [index, start, end] = operation.values;
+            const lane = lanes[index];
+            if (opus.decodeF32(lane.decoder, pack.subarray(Number(start), Number(end)), lane.pcm) !== frames)
+              throw new Error('Soundtrack packet did not decode to 960 samples');
+            break;
+          }
+          default:
+            throw new Error('Unrecognized soundtrack operation');
+        }
+      }
+      return lanes.map(lane => lane.pcm);
+    } catch (error) {
+      soundtrackFailure = error;
+      dropSoundtrack();
+      return noMusic;
+    }
+  }
+
   function render(nextBlock, output) {
-    const { packets = [], music = silence, voice = 100, master = 100 } = nextBlock();
-    if (!(music instanceof Uint8Array) || music.length !== stereoBytes)
-      throw new RangeError('The music bus requires 960 interleaved stereo frames');
-    const pcm = result(steps.browser_audio_block(voicesForBlock(packets), music,
-      level(voice), level(master), limits));
+    const { packets = [], music = 65, voice = 100, master = 100 } = nextBlock();
+    const voiceGain = level(voice);
+    const masterGain = level(master);
+    const voices = voicesForBlock(packets);
+    const [left, right] = musicForBlock(music);
+    const pcm = result(steps.browser_audio_block(voices, left, right, voiceGain, masterGain, limits));
     if (pcm.length !== stereoBytes) throw new Error('Invalid PCM length from Ramshoot audio');
     new Uint8Array(output.buffer).set(pcm);
   }
@@ -179,11 +261,17 @@ export async function openRamshootAudio({ gestureTarget = globalThis } = {}) {
   return {
     playback,
     enableVoice,
+    enableSoundtrack,
+    get soundtrackFailure() { return soundtrackFailure; },
+    setScore(update) {
+      checkOpen();
+      result(steps.browser_audio_score(update, limits));
+    },
     requestMicrophone,
-    readVoicePacket,
+    readVoicePackets,
     observe(scene) {
       checkOpen();
-      if (scene.cues.length > 64 || scene.vehicles.length > 8)
+      if (scene.cues.length > 68 || scene.vehicles.length > 8)
         throw new RangeError('Audio scene exceeds the client event or vehicle capacity');
       return result(steps.browser_audio_observe(scene, limits));
     },
@@ -212,12 +300,17 @@ export async function openRamshootAudio({ gestureTarget = globalThis } = {}) {
     async close() {
       if (closed) return;
       closed = true;
-      machine.close();
       try {
+        if (soundtrack)
+          for (const lane of soundtrack.lanes) opus.destroyDecoder(lane.decoder);
         if (encoder) opus.destroyEncoder(encoder);
         for (const decoder of decoders) opus.destroyDecoder(decoder.codec);
       } finally {
-        await Promise.all([playback.close(), mic?.close()]);
+        try {
+          machine.close();
+        } finally {
+          await Promise.all([playback.close(), mic?.close()]);
+        }
       }
     },
   };

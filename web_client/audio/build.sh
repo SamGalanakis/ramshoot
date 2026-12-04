@@ -23,11 +23,17 @@ prefix=ramshoot.ai/client_audio@0/client_audio
     --entry "$prefix/browser_audio_open" \
     --entry "$prefix/browser_audio_observe" \
     --entry "$prefix/browser_audio_refill" \
+    --entry "$prefix/browser_audio_score" \
+    --entry "$prefix/browser_audio_capture" \
+    --entry "$prefix/browser_audio_soundtrack_index_size" \
+    --entry "$prefix/browser_audio_load_soundtrack" \
+    --entry "$prefix/browser_audio_drop_soundtrack" \
+    --entry "$prefix/browser_audio_plan_music" \
     --entry "$prefix/browser_audio_block" -o "$stage/sdk"
 "$wasm_opt" --enable-multivalue --enable-bulk-memory --enable-sign-ext --enable-simd \
     --enable-nontrapping-float-to-int -Oz \
     "$stage/sdk/compute.wasm" -o "$stage/compute.wasm"
-# The SDK pins the complete binary, so keep its integrity check after optimization.
+# Hirsel gap: the SDK cannot bind an optimized binary. Refresh its artifact pin after Binaryen.
 node --input-type=module - "$stage/sdk" "$stage/compute.wasm" "$opus/native/opus.wasm" <<'JS'
 import { createHash } from 'node:crypto';
 import { readFileSync, writeFileSync } from 'node:fs';
@@ -57,6 +63,13 @@ git -C "$miniaudio" archive HEAD web/device.js web/worklet.js |
     tar -xf - --strip-components=1 -C "$stage/miniaudio"
 git -C "$opus" archive HEAD web/contained.js web/opus.js |
     tar -xf - --strip-components=1 -C "$stage/opus"
+mkdir -p "$stage/miniaudio/vendor/kemar"
+for file in LICENSE NOTICES.md vendor/kemar/LICENSE; do
+    git -C "$miniaudio" show "HEAD:$file" > "$stage/miniaudio/$file"
+done
+for file in LICENSE NOTICES.md COPYING.opus; do
+    git -C "$opus" show "HEAD:$file" > "$stage/opus/$file"
+done
 git -C "$opus" show HEAD:native/opus.wasm > "$stage/opus/opus.wasm"
 cp web_client/audio/audio.js "$stage/audio.js"
 cp -R "$stage/"{audio.js,sdk,miniaudio,opus} "$out/"
