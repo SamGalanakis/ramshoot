@@ -33,6 +33,7 @@ type LobbyOp: send =
 
 type LobbyTicket: send {
     ticket: fleet_control.JoinTicket,
+    secret: Inline[u8, 32],
     team: u8,
     class_id: u8,
     weapon_id: u8,
@@ -62,9 +63,10 @@ type LobbyJob: send {
 
 fn lobby_ticket(key: Bytes, match_id: u64, squad_id: u64, player: String, now_ms: u64, team: u8,
     class_id: u8, weapon_id: u8) -> LobbyTicket {
-    let ticket = fleet_control.sign_join_ticket(key, match_id, squad_id, player, now_ms,
-        fleet_control.DIRECTORY_TICKET_TTL_MS)
-    LobbyTicket(ticket: take ticket, team: team, class_id: class_id, weapon_id: weapon_id)
+    let fleet_control.TicketGrant(ticket: take ticket, secret) = fleet_control.grant_join_ticket(
+        key, match_id, squad_id, player, now_ms, fleet_control.DIRECTORY_TICKET_TTL_MS)
+    LobbyTicket(ticket: take ticket, secret: secret, team: team, class_id: class_id,
+        weapon_id: weapon_id)
 }
 
 fn lobby_transaction(mut tx: store.Tx, input: (fleet_control.SquadTables, LobbyOp, Bytes, u64,
@@ -481,6 +483,12 @@ fn append_ticket(mut out: String, entry: LobbyTicket, identity: StatusIdentity) 
         list.push(mut raw, byte)
     }
     json_text(mut out, "mac_hex", hex_string(raw))
+    string.push(mut out, ",")
+    let mut secret: Bytes = list.with_capacity(32u64)
+    for byte in entry.secret {
+        list.push(mut secret, byte)
+    }
+    json_text(mut out, "secret_hex", hex_string(secret))
     string.push(mut out, ",")
     json_number(mut out, "team", int.widen(entry.team))
     string.push(mut out, ",")

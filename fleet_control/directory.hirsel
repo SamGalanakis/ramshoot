@@ -25,6 +25,13 @@ pub type JoinTicket: codec + send {
     mac: Inline[u8, 32],
 }
 
+// A minted ticket and its session secret. The ticket crosses UDP in the clear; the secret is
+// returned only by the HTTPS mint and is mixed into the UDP session keys.
+pub type TicketGrant: send {
+    ticket: JoinTicket,
+    secret: Inline[u8, 32],
+}
+
 // The refused listing's match id.
 pub type DirectoryError: codec + send = InvalidListing(u64)
 
@@ -60,6 +67,25 @@ pub fn sign_join_ticket(key: Bytes, match_id: u64, squad_id: u64, player_id: Str
     let mac = compute_ticket_mac(key, match_id, squad_id, player_id, issued_ms, expires_ms)
     JoinTicket(match_id: match_id, squad_id: squad_id, player_id: clone(player_id),
         issued_ms: issued_ms, expires_ms: expires_ms, mac: mac)
+}
+
+// Per-ticket session secret: HMAC under the per-boot ticket key over the ticket MAC, in its own
+// domain. It is pseudorandom to anyone without the key, so the server needs no secret table.
+pub fn join_ticket_secret(key: Bytes, ticket: JoinTicket) -> Inline[u8, 32] {
+    let mut h = std.hmac.start(key)
+    let domain = b"ramshoot.ticket.secret.v1"
+    std.hmac.add(mut h, domain, 0u64, list.len(domain))
+    for i in 0u64 .. 32u64 {
+        std.hmac.add_byte(mut h, ticket.mac[i])
+    }
+    std.hmac.finish(h)
+}
+
+pub fn grant_join_ticket(key: Bytes, match_id: u64, squad_id: u64, player_id: String,
+    issued_ms: u64, ttl_ms: u64) -> TicketGrant {
+    let ticket = sign_join_ticket(clone(key), match_id, squad_id, player_id, issued_ms, ttl_ms)
+    let secret = join_ticket_secret(key, clone(ticket))
+    TicketGrant(ticket: take ticket, secret: secret)
 }
 
 pub fn verify_join_ticket(key: Bytes, ticket: JoinTicket, expected_match_id: u64, now_ms: u64) ->

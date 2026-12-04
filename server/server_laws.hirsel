@@ -51,6 +51,8 @@ fn default_test_server_cfg(match_id: u64, seed: u64, enable_fow: bool) -> MatchS
 type TestUdpClient {
     sock: UdpSocket,
     nonce: u64,
+    ticket_mac: Inline[u8, 32],
+    server_nonce: u64,
     net_cli: netcode.transport.NetClient,
     epoch: u64,
     life: u32,
@@ -62,6 +64,32 @@ type TestUdpClient {
     snapshots_ok: u64,
     max_wire_seen: u64,
     last_snap_hdr: netcode.types.SnapshotHeader,
+}
+
+// The session token as derived before tickets carried a secret. Everything it reads crosses UDP in
+// the clear: the ticket MAC in the connect request, the nonces in the handshake.
+fn cleartext_session_token(ticket_mac: Inline[u8, 32], client_nonce: u64, server_nonce: u64) ->
+    Bytes {
+    let mut h = std.sha256.start()
+    let domain = b"ramshoot.udp.session.v1"
+    for i in 0u64 .. list.len(domain) {
+        std.sha256.add_byte(mut h, domain[i])
+    }
+    for i in 0u64 .. 32u64 {
+        std.sha256.add_byte(mut h, ticket_mac[i])
+    }
+    for s in 0u64 .. 8u64 {
+        std.sha256.add_byte(mut h, int.truncate((client_nonce >> (s * 8u64)) & 255u64))
+    }
+    for s in 0u64 .. 8u64 {
+        std.sha256.add_byte(mut h, int.truncate((server_nonce >> (s * 8u64)) & 255u64))
+    }
+    let digest = std.sha256.finish(h)
+    let mut token: Bytes = list.with_capacity(16u64)
+    for i in 0u64 .. 16u64 {
+        list.push(mut token, digest[i])
+    }
+    take token
 }
 
 fn make_player_id(idx: u64) -> String {
@@ -148,6 +176,7 @@ fn handshake_one_client(
     }
     // 2. Send PKT_CONNECT_REQ carrying SipHash cookie + Fleet JoinTicket.
     let ticket_mac = ticket.mac
+    let secret = fleet_control.join_ticket_secret(srv.ticket_key, clone(ticket))
     let req = ConnectRequest(
         revision: MATCH_WIRE_REVISION,
         client_nonce: client_nonce,
@@ -172,7 +201,7 @@ fn handshake_one_client(
         let _ = take sock
         return Error("ConnectResponse map_seed mismatch")
     }
-    let token = derive_session_token(ticket_mac, client_nonce, resp.server_nonce)
+    let token = derive_session_token(ticket_mac, secret, client_nonce, resp.server_nonce)
     let Ok((take c_sealer, take c_opener, take _ss, take _so)) =
         netcode.wire.make_token_crypto_pair(token) else {
         let _ = take sock
@@ -185,6 +214,8 @@ fn handshake_one_client(
     Ok(TestUdpClient(
         sock: take sock,
         nonce: client_nonce,
+        ticket_mac: ticket_mac,
+        server_nonce: resp.server_nonce,
         net_cli: take net_cli,
         epoch: resp.match_epoch,
         life: resp.life_sequence,
@@ -1215,6 +1246,30 @@ fn law_lobby_squad_cohesion_and_sealed_loadout(clk: Clock, network: Net, tasks: 
     assert(srv.rules.combatants.class_id[bi] == game_rules.CLASS_RECON &&
         srv.rules.weapons.primary_id[bi] == game_rules.WPN_DMR &&
         srv.rules.combatants.squad_id[bi] == sid)
+    // A passive observer of bravo's handshake must not open bravo's session.
+    let Ok((take _os, take observer, take _oss, take _oso)) = netcode.wire.make_token_crypto_pair(
+        cleartext_session_token(b.ticket_mac, b.nonce, b.server_nonce)) else {
+        return Error("observer crypto pair failed")
+    }
+    let _ = take _os
+    let _ = take _oss
+    let _ = take _oso
+    let _ = server_step_and_send_tick(mut srv, clk)
+    let mut rx_buf: Bytes = list.with_capacity(16u64 * 1536u64)
+    let mut rx_pkts: List[UdpPacket] = list.with_capacity(16u64)
+    let seen = recv_one_udp(mut b.sock, clk, 50000000u64, mut rx_buf, mut rx_pkts)?
+    let mut plain: Bytes = list.with_capacity(SERVER_MAX_DATAGRAM_BYTES)
+    let no_extra: Bytes = list.with_capacity(0u64)
+    let mut spy = netcode.transport.new_net_client(ramshoot_net_config(srv.tick_hz),
+        b.net_cli.client_id, b.net_cli.conn_id)
+    if let Ok(_) = netcode.wire.open_packet(observer, mut spy.replay, SERVER_MAX_DATAGRAM_BYTES,
+        seen, no_extra, mut plain) {
+        return Error("the session opened under a token derived from cleartext handshake fields")
+    }
+    if let Error(_) = netcode.wire.open_packet(b.opener, mut b.net_cli.replay,
+        SERVER_MAX_DATAGRAM_BYTES, seen, no_extra, mut plain) {
+        return Error("bravo could not open its own session datagram")
+    }
     close_match_server(take srv)
     Ok(())
 }

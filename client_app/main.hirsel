@@ -195,19 +195,20 @@ fn prepare_match_connection(network: Net, clk: Clock, rnd: Random, tasks: Tasks,
     }
     let mut team = game_rules.TEAM_A_U8
     let mut class = game_rules.CLASS_ENGINEER
-    let (take ticket, endpoint) = if let Some(origin) = options.remote {
+    let (take grant, endpoint) = if let Some(origin) = options.remote {
         let worker = start_lobby_network(network, clk, tasks, System, clone(origin))
         let minted = request_direct_lobby_ticket(worker, clk, player_name(rnd))
         stop_lobby_network(take worker)
-        let LobbyTicket(ticket: take sealed, address, team: chosen_team, class_id, ..) = minted?
+        let LobbyTicket(ticket: take sealed, secret, address, team: chosen_team, class_id, ..) =
+            minted?
         team = chosen_team
         class = class_id
-        (take sealed, address)
+        (fleet_control.TicketGrant(ticket: take sealed, secret: secret), address)
     } else {
         // The loopback server's ticket key is random to this run, like a dedicated server's.
         let mut key: Bytes = list.with_capacity(32u64)
         host.random(rnd, mut key)
-        let ticket = fleet_control.sign_join_ticket(clone(key), MATCH_ID, 0u64, player_name(rnd),
+        let grant = fleet_control.grant_join_ticket(clone(key), MATCH_ID, 0u64, player_name(rnd),
             host.wall_ms(clk), fleet_control.DIRECTORY_TICKET_TTL_MS)
         let config = server.MatchServerConfig(match_id: MATCH_ID, seed: MAP_SEED, zone: "solo",
             tick_hz: hz, shards: 1u64, bind_addr: Addr(ip: net.LOCALHOST_V4, port: 0u16),
@@ -219,17 +220,17 @@ fn prepare_match_connection(network: Net, clk: Clock, rnd: Random, tasks: Tasks,
             let (addr, take worker) = start_practice_server(network, clk, tasks, take config,
                 options.bots)?
             practice_worker = Some(take worker)
-            (take ticket, addr)
+            (take grant, addr)
         } else {
             let Ok(take srv) = server.new_match_server(network, clk, tasks, take config) else {
                 return Error("could not initialize the loopback match server")
             }
             let addr = srv.bound_addr
             local = Some(take srv)
-            (take ticket, addr)
+            (take grant, addr)
         }
     }
-    Ok((SessionConnect(endpoint: endpoint, ticket: take ticket, nonce: nonce, team: team,
+    Ok((SessionConnect(endpoint: endpoint, grant: take grant, nonce: nonce, team: team,
         class_id: class, choose_deploy: false), take practice_worker, take local))
 }
 
@@ -238,9 +239,8 @@ fn open_match_with_clock(network: Net, clk: Clock, rnd: Random, tasks: Tasks, op
     let (take connect, take practice_worker, take opened) = prepare_match_connection(network, clk,
         rnd, tasks, options, practice_hz)?
     let mut local = take opened
-    let SessionConnect(endpoint, ticket: take ticket, nonce, team, class_id: class, ..) =
-        take connect
-    let mut pending = client_core.begin_connection(network, endpoint, take ticket, nonce, team,
+    let SessionConnect(endpoint, grant: take grant, nonce, team, class_id: class, ..) = take connect
+    let mut pending = client_core.begin_connection(network, endpoint, take grant, nonce, team,
         class)?
     let deadline = host.mono_ns(clk) + HANDSHAKE_TIMEOUT_NS
     while host.mono_ns(clk) < deadline {
@@ -1081,12 +1081,13 @@ fn new_desktop_lobby(take flow: LobbyFlow, take game: Option[LiveMatch]) -> Desk
 
 fn start_lobby_handshake(network: Net, rnd: Random, clk: Clock, tasks: Tasks,
     take ticket: LobbyTicket) -> Result[LobbyHandshake, String] {
-    let LobbyTicket(ticket: take sealed, address, team, class_id, weapon_id, ..) = take ticket
+    let LobbyTicket(ticket: take sealed, secret, address, team, class_id, weapon_id, ..) =
+        take ticket
     let mut entropy: Bytes = list.with_capacity(8u64)
     host.random(rnd, mut entropy)
     let session = start_desktop_session(network, clk, tasks, SessionConnect(endpoint: address,
-        ticket: take sealed, nonce: list.word_be(entropy, 0u64), team: team, class_id: class_id,
-        choose_deploy: true))
+        grant: fleet_control.TicketGrant(ticket: take sealed, secret: secret),
+        nonce: list.word_be(entropy, 0u64), team: team, class_id: class_id, choose_deploy: true))
     let mut choice = initial_deploy_choice()
     choice.class_id = class_id
     choice.weapon_id = weapon_id
