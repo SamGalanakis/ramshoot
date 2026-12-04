@@ -1,0 +1,349 @@
+diff --git a/server/server_laws.hirsel b/server/server_laws.hirsel
+--- a/server/server_laws.hirsel
++++ b/server/server_laws.hirsel
+@@ -53,6 +53,7 @@
+     nonce: u64,
+     ticket_mac: Inline[u8, 32],
+     server_nonce: u64,
++    admission_packet: Bytes,
+     net_cli: netcode.transport.NetClient,
+     epoch: u64,
+     life: u32,
+@@ -217,6 +218,7 @@
+         nonce: client_nonce,
+         ticket_mac: ticket_mac,
+         server_nonce: resp.server_nonce,
++        admission_packet: take conn_resp_pkt,
+         net_cli: take net_cli,
+         epoch: resp.match_epoch,
+         life: resp.life_sequence,
+@@ -1880,25 +1882,180 @@
+         "a shot within the measured rewind window missed")
+ }
+ 
++type DatedDigests {
++    state: Inline[u8, 32],
++    packets: Inline[u8, 32],
++}
++
++fn hash_dated_packet(mut hash: std.sha256.Sha256, data: Bytes) {
++    let len = list.len(data)
++    std.sha256.add_byte(mut hash, int.truncate(len))
++    std.sha256.add_byte(mut hash, int.truncate(len >> 8u64))
++    for i in 0u64 .. len {
++        std.sha256.add_byte(mut hash, data[i])
++    }
++}
++
++fn capture_dated_state(mut hash: std.sha256.Sha256, srv: MatchServer, source: u64, victim: u64,
++    mut scratch: Bytes) {
++    list.clear(mut scratch)
++    let conquest = game_rules.conquest_state_hash(srv.rules)
++    for i in 0u64 .. 32u64 {
++        let _ = list.push_within(mut scratch, conquest[i])
++    }
++    push_u32_le(mut scratch, srv.server_tick)
++    push_u64_le(mut scratch, srv.match_epoch)
++    push_u64_le(mut scratch, srv.stats.inputs_ingested)
++    let action = srv.peer_fire_action[source]
++    push_u32_le(mut scratch, action.input_sequence)
++    push_u32_le(mut scratch, action.tick)
++    let _ = list.push_within(mut scratch, action.tick_fraction)
++    push_u16_le(mut scratch, action.raw_yaw_q16)
++    push_u16_le(mut scratch, int.truncate(action.raw_pitch_q16))
++    for pid in [source, victim] {
++        push_u32_le(mut scratch, srv.peer_ack_input_tick[pid])
++        push_u16_le(mut scratch, srv.peer_yaw[pid])
++        push_u16_le(mut scratch, int.truncate(srv.peer_pitch[pid]))
++        push_u32_le(mut scratch, srv.rules.combatants.life_sequence[pid])
++        push_u32_le(mut scratch, srv.rules.combatants.shot_sequence[pid])
++        push_u32_le(mut scratch, float.to_bits32(srv.rules.combatants.py[pid]))
++        push_u32_le(mut scratch, srv.rules.weapons.burst_shot_index[pid])
++        push_u16_le(mut scratch, srv.rules.weapons.reload_ticks_remaining[pid])
++        let _ = list.push_within(mut scratch, srv.rules.combatants.stance[pid])
++        push_u64_le(mut scratch, srv.shot_receipts[pid].count)
++        if let Some(receipt) = pending_shot_receipt(srv.shot_receipts[pid]) {
++            push_u32_le(mut scratch, receipt.launch.identity.shot_sequence)
++            push_u32_le(mut scratch, receipt.launch.input_sequence)
++            push_wire_position(mut scratch, receipt.launch.origin_m)
++            push_wire_position(mut scratch, receipt.launch.direction)
++            if let Some(impact) = receipt.impact {
++                push_u32_le(mut scratch, impact.tick)
++                let _ = list.push_within(mut scratch, impact.kind)
++                push_u16_le(mut scratch, impact.target)
++                push_wire_position(mut scratch, impact.point_m)
++            }
++        }
++    }
++    hash_dated_packet(mut hash, scratch)
++}
++
++fn check_dated_input_delta(plain: Bytes, seq: u32, newest: u32, life: u32, ack: u32,
++    press_tick: Option[u32]) -> Result[(), String] {
++    let Some((base, aim)) = read_input_aim(plain) else {
++        return Error("cannot decode the dated input trailer")
++    }
++    let (_, bundle) = result.unwrap(read_netcode_input(plain, seq))
++    let extra = list.len(plain) - base
++    require(bundle.end_tick == newest && aim.life == life && aim.receipt_ack == ack,
++        "input footer changed the command tick, life, or receipt ACK")?
++    if let Some(expected) = press_tick {
++        let press = aim.presses[0]
++        require(extra == 18u64 && aim.count == 1u64 && press.tick == expected &&
++            press.sample.raw_yaw_q16 == 0u16 && press.sample.raw_pitch_q16 == 0i16 &&
++            press.sample.tick_fraction == 128u8,
++            "input delta did not retain the pre-turn angles and fraction on its command tick")
++    } else {
++        require(extra == 9u64 && aim.count == 0u64, "receipt ACK carried an unexpected press")
++    }
++}
++
++fn capture_dated_snapshot(mut hash: std.sha256.Sha256, mut client: TestUdpClient, pkt: Bytes,
++    mut plain: Bytes, extra: Bytes, tick: u32, apply: bool) -> Result[(AimBaseline, Option[
++    ShotReceipt]), String] {
++    let (outer, _) = result.unwrap(netcode.wire.open_packet(client.opener,
++        mut client.net_cli.replay, SERVER_MAX_DATAGRAM_BYTES, pkt, extra, mut plain))
++    require(outer.pkt_type == netcode.types.PKT_SNAPSHOT && outer.conn_id == client.net_cli.conn_id,
++        "snapshot addressed to the wrong peer")?
++    {
++        let mut reader = bitpack.reader(plain)
++        let ack = result.unwrap(netcode.wire.read_ack_header(mut reader, outer.pkt_seq))
++        require(ack.ack_hold_32us == 65535u16, "snapshot encoded a host-dependent ACK delay")?
++        let header = result.unwrap(netcode.wire.read_snapshot_header(mut reader))
++        require(header.server_tick == tick, "snapshot was published at the wrong tick")?
++    }
++    let Some((base, aim, receipt)) = read_snapshot_aim(plain, client.epoch,
++        client.net_cli.client_id) else {
++        return Error("cannot decode the dated snapshot trailer")
++    }
++    let expected = if option.is_some(receipt) {
++        86u64
++    } else {
++        26u64
++    }
++    let Some(world) = read_snapshot_world(plain) else {
++        return Error("snapshot omitted the revision 3 world section")
++    }
++    require(option.is_none(world.driver) && list.len(plain) - base == expected + 16u64,
++        "snapshot delta changed the receipt or world layout")?
++    hash_dated_packet(mut hash, pkt)
++    if apply {
++        list.truncate(mut plain, base)
++        let _ = result.unwrap(netcode.transport.client_handle_snapshot_payload(mut client.net_cli,
++            outer.pkt_seq, int.widen(tick), plain, no_reconcile))
++        while let Some(_) = netcode.transport.client_next_control_event(mut client.net_cli) {}
++    }
++    Ok((aim, receipt))
++}
++
++fn capture_dated_admission(mut hash: std.sha256.Sha256, admission: Bytes, srv: MatchServer) ->
++    Result[(), String] {
++    require(list.len(admission) == 55u64 && read_u16_le(admission, 37u64) == 3u16 && read_u64_le(
++        admission, 39u64) == srv.match_epoch && read_u32_le(admission, 47u64) == srv.tick_hz &&
++        read_u32_le(admission, 51u64) == 1u32,
++        "admission delta did not supply the revision, epoch, rate and life")?
++    hash_dated_packet(mut hash, admission)
++    Ok(())
++}
++
++fn write_dated_digests(out: Stdout, hz: u32, digests: DatedDigests) waits {
++    let mut combined = std.sha256.start()
++    for digest in [digests.state, digests.packets] {
++        for i in 0u64 .. 32u64 {
++            std.sha256.add_byte(mut combined, digest[i])
++        }
++    }
++    let mut line = string.from("dated-aim hz=")
++    string.push_u64(mut line, int.widen(hz))
++    string.push(mut line, " state_sha256=")
++    string.push(mut line, game_rules.digest_to_hex(digests.state))
++    string.push(mut line, " packet_sha256=")
++    string.push(mut line, game_rules.digest_to_hex(digests.packets))
++    string.push(mut line, " combined_sha256=")
++    string.push(mut line, game_rules.digest_to_hex(std.sha256.finish(combined)))
++    string.push(mut line, "\n")
++    let _ = stdout.write(out, line)
++}
++
+ @test
+-fn law_reload_completion_shot_reaches_the_match_resolver(clk: Clock, network: Net, tasks: Tasks) ->
+-    Result[(), String] waits {
+-    // The last arm is the exploit: the press aims at the target while the command looks away.
+-    for (hz, look) in [(60u32, 4096u16), (120u32, 4096u16), (120u32, 32768u16)] {
++fn law_reload_completion_shot_reaches_the_match_resolver(clk: Clock, network: Net, tasks: Tasks,
++    out: Stdout) -> Result[(), String] waits {
++    for hz in [60u32, 120u32] {
++        let look = 4096u16
+         let match_id = 140220u64 + (int.widen(hz) : u64) + (int.widen(look) : u64)
+-        let mut cfg = default_test_server_cfg(match_id, 0x14001a03u64, false)
+-        cfg.tick_hz = hz
+-        let mut srv = result.unwrap(new_match_server(network, clk, tasks, take cfg))
+-        let result = observe_dated_udp(mut srv, clk, network, match_id, look)
+-        close_match_server(take srv)
+-        result?
++        let mut reference: Option[DatedDigests] = None
++        for _ in 0u64 .. 2u64 {
++            let mut cfg = default_test_server_cfg(match_id, 0x14001a03u64, false)
++            cfg.tick_hz = hz
++            let mut srv = result.unwrap(new_match_server(network, clk, tasks, take cfg))
++            let observed = observe_dated_udp(mut srv, clk, network, match_id, look)
++            close_match_server(take srv)
++            let digests = observed?
++            if let Some(first) = reference {
++                for i in 0u64 .. 32u64 {
++                    require(first.state[i] == digests.state[i], "live state digest diverged")?
++                    require(first.packets[i] == digests.packets[i], "live packet digest diverged")?
++                }
++                write_dated_digests(out, hz, digests)
++            } else {
++                reference = Some(digests)
++            }
++        }
+     }
+     Ok(())
+ }
+ 
+ fn observe_dated_udp(mut srv: MatchServer, clk: Clock, network: Net, match_id: u64, look: u16) ->
+-    Result[(), String] waits {
+-    let plausible = game_rules.press_aim_plausible(0u16, 0i16, look, 0i16, srv.tick_hz)
++    Result[DatedDigests, String] waits {
+     let now_ms = 30000u64
+     let key = law_ticket_key()
+     let gunman_ticket = fleet_control.sign_join_ticket(key, match_id, 1u64, "gunman", now_ms,
+@@ -1909,6 +2066,11 @@
+         game_rules.TEAM_A_U8, game_rules.CLASS_ASSAULT, now_ms)?
+     let mut target = handshake_one_client(network, clk, mut srv, take target_ticket, 0x14022012u64,
+         game_rules.TEAM_B_U8, game_rules.CLASS_ASSAULT, now_ms)?
++    let mut state_hash = std.sha256.start()
++    let mut packet_hash = std.sha256.start()
++    let mut state_scratch: Bytes = list.with_capacity(256u64)
++    capture_dated_admission(mut packet_hash, gunman.admission_packet, srv)?
++    capture_dated_admission(mut packet_hash, target.admission_packet, srv)?
+     let source: u64 = int.widen(gunman.net_cli.client_id)
+     let victim: u64 = int.widen(target.net_cli.client_id)
+     game_rules.set_player_position(mut srv.rules, source, 49.0f32, 4.0f32, 7.0f32)
+@@ -1925,6 +2087,7 @@
+     let press = FireSample(tick_fraction: 128u8, raw_yaw_q16: 0u16, raw_pitch_q16: 0i16)
+     let mut tx_meta: List[UdpTx] = list.with_capacity(1u64)
+     seal_test_input(mut gunman, host.mono_ns(clk), cmd, Some(press))?
++    check_dated_input_delta(gunman.net_cli.scratch.plain, 1u32, 1u32, 1u32, 0u32, Some(1u32))?
+     let delayed: Bytes = clone(gunman.net_cli.scratch.sealed)
+     // Drop the second datagram. The third carries the same old press with two later look levels.
+     cmd.yaw_q16 = 24576u16
+@@ -1932,6 +2095,9 @@
+     seal_test_input(mut gunman, host.mono_ns(clk), cmd, None)?
+     cmd.buttons = 0u16
+     seal_test_input(mut gunman, host.mono_ns(clk), cmd, None)?
++    check_dated_input_delta(gunman.net_cli.scratch.plain, 3u32, 3u32, 1u32, 0u32, Some(1u32))?
++    hash_dated_packet(mut packet_hash, gunman.net_cli.scratch.sealed)
++    hash_dated_packet(mut packet_hash, delayed)
+     let _ = send_one_udp(mut gunman.sock, srv.bound_addr, gunman.net_cli.scratch.sealed,
+         mut tx_meta)?
+     let _ = send_one_udp(mut gunman.sock, srv.bound_addr, delayed, mut tx_meta)?
+@@ -1941,40 +2107,24 @@
+     let mut rx_pkts: List[UdpPacket] = list.with_capacity(16u64)
+     let mut open_plain: Bytes = list.with_capacity(SERVER_MAX_DATAGRAM_BYTES)
+     let empty_extra: Bytes = list.new()
+-    if !plausible {
+-        let _ = server_step_and_send_tick(mut srv, clk)
+-        let pkt = recv_one_udp(mut gunman.sock, clk, 100000000u64, mut rx_buf, mut rx_pkts)?
+-        let (_, _) = result.unwrap(netcode.wire.open_packet(gunman.opener,
+-            mut gunman.net_cli.replay, SERVER_MAX_DATAGRAM_BYTES, pkt, empty_extra, mut open_plain))
+-        let Some((_, aim, None)) = read_snapshot_aim(open_plain, gunman.epoch,
+-            gunman.net_cli.client_id) else {
+-            return Error("a press aimed past one tick of turn from its command fired a shot")
+-        }
+-        return require(aim.raw_yaw_q16 == look && srv.rules.total_shots_fired == 0u64 &&
+-            srv.rules.combatants.hp[victim] == health,
+-            "a press past its command aim was not refused")
+-    }
+     let mut first: Option[ShotReceipt] = None
+     let mut mag = 0u16
+     for tick in 1u32 ..= 3u32 {
++        // Saturate netcode's wire ACK delay without changing the scripted gameplay tick.
++        srv.match_start_ns = host.mono_ns(clk) + 3_000_000_000u64
+         let report = server_step_and_send_tick(mut srv, clk)
+         require(report.bound_zero_ok && report.snapshots_built == 2u32 &&
+             srv.peer_ack_input_tick[source] == tick, "dated command did not publish and ACK")?
+         let pkt = recv_one_udp(mut gunman.sock, clk, 100000000u64, mut rx_buf, mut rx_pkts)?
+-        let (_, _) = result.unwrap(netcode.wire.open_packet(gunman.opener,
+-            mut gunman.net_cli.replay, SERVER_MAX_DATAGRAM_BYTES, pkt, empty_extra, mut open_plain))
+-        let Some((snapshot_len, aim, Some(shot))) = read_snapshot_aim(open_plain, gunman.epoch,
+-            gunman.net_cli.client_id) else {
++        let (aim, receipt) = capture_dated_snapshot(mut packet_hash, mut gunman, pkt,
++            mut open_plain, empty_extra, tick, false)?
++        let Some(shot) = receipt else {
+             return Error("authenticated snapshot omitted the unacknowledged receipt")
+         }
+-        require(list.len(pkt) == netcode.types.OUTER_HEADER_BYTES + snapshot_len +
+-            SNAPSHOT_AIM_BYTES + SHOT_LAUNCH_BYTES + SHOT_IMPACT_BYTES + SNAPSHOT_WORLD_BYTES +
+-            netcode.types.AEAD_TAG_BYTES && list.len(pkt) <= SERVER_MAX_DATAGRAM_BYTES,
+-            "the authenticated snapshot must carry exactly one aim and impact trailer")?
+         let other_pkt = recv_one_udp(mut target.sock, clk, 100000000u64, mut rx_buf, mut rx_pkts)?
+-        let _ = soak_decode_snapshot(mut target, other_pkt, host.mono_ns(clk), tick, mut open_plain,
+-            empty_extra)?
+-        require(target.receipt_ack == 0u32, "target received another player's private receipt")?
++        let (_, other_receipt) = capture_dated_snapshot(mut packet_hash, mut target, other_pkt,
++            mut open_plain, empty_extra, tick, true)?
++        require(!option.is_some(other_receipt), "target received another player's private receipt")?
+         if tick == 1u32 {
+             require(aim.raw_yaw_q16 == look && shot.launch.input_sequence == 1u32 &&
+                 shot.launch.tick == 0u32 && shot.launch.tick_fraction == 128u8 &&
+@@ -2001,21 +2151,26 @@
+                 srv.rules.weapons.primary_mag[source] == mag && srv.rules.total_shots_fired == 1u64,
+                 "redundancy consumed the input or changed the retained receipt")?
+         }
++        capture_dated_state(mut state_hash, srv, source, victim, mut state_scratch)
+     }
+     // A current connection cannot submit a press or acknowledge a receipt for a stale life.
+     let before = srv.stats.inputs_ingested
+     gunman.life = 0u32
+     gunman.receipt_ack = 1u32
+     seal_test_input(mut gunman, host.mono_ns(clk), cmd, Some(press))?
++    hash_dated_packet(mut packet_hash, gunman.net_cli.scratch.sealed)
+     let _ = send_one_udp(mut gunman.sock, srv.bound_addr, gunman.net_cli.scratch.sealed,
+         mut tx_meta)?
+     let _ = server_poll_udp(mut srv, clk, now_ms, 50000000u64, 4u64)
+     require(srv.stats.inputs_ingested == before && srv.shot_receipts[source].count == 1u64,
+         "stale life input or receipt ACK was accepted")?
++    capture_dated_state(mut state_hash, srv, source, victim, mut state_scratch)
+     gunman.life = 1u32
+     gunman.net_cli.input_ring.present = [false; 64]
+     gunman.net_cli.client_tick = 3u32
+     seal_test_input(mut gunman, host.mono_ns(clk), cmd, None)?
++    check_dated_input_delta(gunman.net_cli.scratch.plain, 5u32, 4u32, 1u32, 1u32, None)?
++    hash_dated_packet(mut packet_hash, gunman.net_cli.scratch.sealed)
+     let _ = send_one_udp(mut gunman.sock, srv.bound_addr, gunman.net_cli.scratch.sealed,
+         mut tx_meta)?
+     let _ = server_poll_udp(mut srv, clk, now_ms, 50000000u64, 4u64)
+@@ -2025,10 +2180,24 @@
+         fleet_control.DIRECTORY_TICKET_TTL_MS)
+     let mut late = handshake_one_client(network, clk, mut srv, take later_ticket, 0x14022013u64,
+         game_rules.TEAM_B_U8, game_rules.CLASS_ASSAULT, now_ms)?
+-    let _ = server_step_and_send_tick(mut srv, clk)
++    capture_dated_admission(mut packet_hash, late.admission_packet, srv)?
++    srv.match_start_ns = host.mono_ns(clk) + 3_000_000_000u64
++    let report = server_step_and_send_tick(mut srv, clk)
++    require(report.bound_zero_ok && report.snapshots_built == 3u32 && report.max_datagram_bytes <=
++        1200u64, "final tick failed to publish all three snapshots")?
++    let shooter_pkt = recv_one_udp(mut gunman.sock, clk, 100000000u64, mut rx_buf, mut rx_pkts)?
++    let (_, acknowledged) = capture_dated_snapshot(mut packet_hash, mut gunman, shooter_pkt,
++        mut open_plain, empty_extra, 4u32, false)?
++    require(!option.is_some(acknowledged), "the shooter received the retired receipt again")?
++    let victim_pkt = recv_one_udp(mut target.sock, clk, 100000000u64, mut rx_buf, mut rx_pkts)?
++    let (_, victim_receipt) = capture_dated_snapshot(mut packet_hash, mut target, victim_pkt,
++        mut open_plain, empty_extra, 4u32, true)?
++    require(!option.is_some(victim_receipt), "the target received a private receipt")?
+     let late_pkt = recv_one_udp(mut late.sock, clk, 100000000u64, mut rx_buf, mut rx_pkts)?
+-    let _ = soak_decode_snapshot(mut late, late_pkt, host.mono_ns(clk), 4u32, mut open_plain,
+-        empty_extra)?
+-    require(late.receipt_ack == 0u32 && late.life == 1u32,
+-        "late admission did not establish its own life and empty receipt stream")
+-}
++    let (aim, late_receipt) = capture_dated_snapshot(mut packet_hash, mut late, late_pkt,
++        mut open_plain, empty_extra, 4u32, true)?
++    require(!option.is_some(late_receipt) && aim.life == 1u32,
++        "late admission did not establish its own life and empty receipt stream")?
++    capture_dated_state(mut state_hash, srv, source, victim, mut state_scratch)
++    Ok(DatedDigests(state: std.sha256.finish(state_hash), packets: std.sha256.finish(packet_hash)))
++}

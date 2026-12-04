@@ -569,28 +569,34 @@ fn append_squad(mut out: String, rec: fleet_control.SquadRecord, token: Option[B
 }
 
 // The address mints are counted against: Fly-Client-IP when Fly's proxy is the peer, else the peer.
-fn client_ip(req: std.http.Request) -> Ip {
-    let peer = net.unmap_v4(std.http.peer_ip(req))
+fn client_ip(req: std.http.Request) -> Option[Ip] {
+    let IpPeer(transport_ip) = std.http.transport_peer(req) else {
+        return None
+    }
+    let peer = net.unmap_v4(transport_ip)
     let Some(proxy) = net.parse_prefix(FLY_PROXY_PREFIX) else {
         fail("FLY_PROXY_PREFIX is not a prefix")
     }
     if net.contains(proxy, peer) {
         if let Some(raw) = std.http.field(req, b"fly-client-ip") {
             if let Some(ip) = net.parse_canonical_ip(raw) {
-                return net.unmap_v4(ip)
+                return Some(net.unmap_v4(ip))
             }
         }
     }
-    peer
+    Some(peer)
 }
 
 fn send_lobby_op(req: std.http.Request, state: StatusState, take op: LobbyOp, take token: Option[
     Bytes], since: Option[u64]) -> Result[std.http.Outcome, std.http.HandlerError] waits {
+    let Some(source) = client_ip(req) else {
+        return json_reply(400u16, "{\"error\":\"invalid_client_ip\"}")
+    }
     let (take tx, take rx): (Sender[Result[LobbyReply, fleet_control.SquadError]], Receiver[Result[
         LobbyReply, fleet_control.SquadError]]) = channel.new(1u64)
     let live = latest.read(state.snapshot)
     if let Error(_) = channel.try_send(state.lobby, LobbyCall(op: take op, can_join: live.humans <
-        254u16, source: client_ip(req), reply: take tx)) {
+        254u16, source: source, reply: take tx)) {
         return lobby_error(Storage)
     }
     let Ok(take response) = channel.receive_until(rx,

@@ -3,10 +3,10 @@ name: Build Ramshoot playtest artifact
 on:
   workflow_dispatch:
     inputs:
-      server_endpoint:
-        description: Server hostname or IP and UDP port
+      lobby_url:
+        description: HTTP or HTTPS origin of the match lobby
         type: string
-        default: ramshoot.hirsel.ai:27015
+        default: https://ramshoot.hirsel.ai
       include_server:
         description: Bundle the dedicated server
         type: boolean
@@ -24,7 +24,7 @@ defaults:
     shell: bash
 
 env:
-  HIRSEL_SOURCE: f5e89a5b969ca09003e39a55f92a2e3d8684b0cd
+  HIRSEL_SOURCE: 3e091942667a6158ec9ec63c26d13218afe9e10d
 
 jobs:
   qualify:
@@ -34,6 +34,7 @@ jobs:
         uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           persist-credentials: false
+          fetch-depth: 2
 
       - name: Install Linux test dependencies
         run: |
@@ -47,11 +48,11 @@ jobs:
           case "$RUNNER_OS/$RUNNER_ARCH" in
             Linux/X64)
               asset=hirsel-linux-x86_64.tar.gz
-              sha256=703d124096b499be751f9fcd08f97a67b9105d6e18473f81a6c436756dbb2c11
+              sha256=be0770205f830d62283dd66048ffabcdb1472f16387440270489b79d2e9a3a9c
               ;;
             macOS/ARM64)
               asset=hirsel-macos-arm64.tar.gz
-              sha256=ef5d5d4143e71e366c785787566223bc7f2413f94c3959836204ab66302fb07a
+              sha256=165fdaf8af39317eab82d34bfcda4198e06e1f5af98b93bf0ad1645ef3aa251f
               ;;
             *) echo "Unsupported Hirsel host: $RUNNER_OS/$RUNNER_ARCH" >&2; exit 1 ;;
           esac
@@ -72,7 +73,69 @@ jobs:
       - name: Qualify release source
         run: |
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git rev-parse HEAD^)" = 5f34a9ae59d719fa378df46e8ede88079bffc1dc
+          test -z "$(git diff --name-only HEAD^ -- \
+            ':!.github' ':!tools' ':!hirsel.lock' ':!deploy/qualify-release.sh' \
+            ':!server_app/http_lobby.hirsel' ':!server_app/status_http.hirsel')"
           bash deploy/qualify-release.sh
+
+  darwin-parity:
+    if: inputs.build_macos
+    runs-on: macos-26
+    steps:
+      - *checkout
+
+      - name: Install pinned Hirsel
+        run: *install_hirsel
+
+      - name: Run the revision 2 live and isolated LLVM digest laws
+        run: |
+          git apply tools/dated-aim-rev2.patch
+          out="$RUNNER_TEMP/release-parity"
+          mkdir "$out"
+          def=ramshoot.ai/server@0/server/law_reload_completion_shot_reaches_the_match_resolver
+          isolated=ramshoot.ai/determinism@0/main/law_canonical_scenario_byte_identical_across_runs
+          hirsel test server --locked --release --backend llvm -j 2 --rerun --test-timeout 300 \
+            --exact "$def" --test-outputs "$out" 2>&1 | tee "$out/live.log"
+          grep -F "pass executed $def " "$out/live.log"
+          cmp tools/linux-rev2-digests.txt "$out/$def.stdout"
+          cat "$out/$def.stdout"
+          hirsel test determinism --locked --release --backend llvm -j 2 --rerun --test-timeout 300 \
+            --exact "$isolated" 2>&1 | tee "$out/isolated.log"
+          grep -F "pass executed $isolated " "$out/isolated.log"
+
+      - name: Check out revision 3 parity source
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          ref: 4ab385e2916b00b161f0048121a013e2e9503a93
+          path: parity
+          persist-credentials: false
+
+      - name: Run the revision 3 live and isolated LLVM digest laws
+        working-directory: parity
+        run: |
+          test "$(git rev-parse HEAD)" = 4ab385e2916b00b161f0048121a013e2e9503a93
+          git apply ../tools/repin-source.patch ../tools/dated-aim-rev3.patch
+          out="$RUNNER_TEMP/parity"
+          mkdir "$out"
+          def=ramshoot.ai/server@0/server/law_reload_completion_shot_reaches_the_match_resolver
+          isolated=ramshoot.ai/determinism@0/main/law_canonical_scenario_byte_identical_across_runs
+          hirsel test server --locked --release --backend llvm -j 2 --rerun --test-timeout 300 \
+            --exact "$def" --test-outputs "$out/live" 2>&1 | tee "$out/live.log"
+          grep -F "pass executed $def " "$out/live.log"
+          cmp ../tools/linux-rev3-digests.txt "$out/live/$def.stdout"
+          cat "$out/live/$def.stdout"
+          hirsel test determinism --locked --release --backend llvm -j 2 --rerun --test-timeout 300 \
+            --exact "$isolated" 2>&1 | tee "$out/isolated.log"
+          grep -F "pass executed $isolated " "$out/isolated.log"
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: ${{ !cancelled() }}
+        with:
+          name: dated-aim-rev3-macos-arm64-llvm
+          path: ${{ runner.temp }}/parity
+          if-no-files-found: warn
+          retention-days: 7
 
   build:
     needs: qualify
@@ -125,13 +188,13 @@ jobs:
       - name: Build client
         run: |
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          mkdir -p dist
-          hirsel build client_app --release --locked -o dist/ramshoot-client
+          mkdir -p dist/libexec
+          hirsel build client_app --release --locked -o dist/libexec/ramshoot-game
 
       - name: Check Linux client linkage
         if: runner.os == 'Linux'
         run: |
-          libraries=$(ldd dist/ramshoot-client)
+          libraries=$(ldd dist/libexec/ramshoot-game)
           printf '%s\n' "$libraries"
           if grep -qiE 'libSDL3|=> not found' <<< "$libraries"; then
             echo '::error::The Linux client links SDL3 or has an unresolved library.'
@@ -144,50 +207,48 @@ jobs:
 
       - name: Package playtest bundle
         env:
-          SERVER_ENDPOINT: ${{ inputs.server_endpoint }}
+          LOBBY_URL: ${{ inputs.lobby_url }}
           INCLUDE_SERVER: ${{ inputs.include_server }}
         run: |
-          endpoint_pattern='^([a-zA-Z0-9][a-zA-Z0-9.-]*|\[[0-9a-fA-F:.]+\]):[0-9]{1,5}$'
-          if [[ ! "$SERVER_ENDPOINT" =~ $endpoint_pattern ]] ||
-            (( 10#${SERVER_ENDPOINT##*:} < 1 || 10#${SERVER_ENDPOINT##*:} > 65535 )); then
-            echo '::error::Use HOST:PORT or [IPv6]:PORT with a port from 1 to 65535.'
+          origin_pattern='^https?://([a-zA-Z0-9][a-zA-Z0-9.-]*|\[[0-9a-fA-F:.]+\])(:([0-9]{1,5}))?/*$'
+          if [[ ! "$LOBBY_URL" =~ $origin_pattern ]]; then
+            echo '::error::Use an HTTP or HTTPS lobby origin, such as https://ramshoot.hirsel.ai.'
+            exit 1
+          fi
+          port=${BASH_REMATCH[3]}
+          if [[ -n "$port" ]] && (( 10#$port < 1 || 10#$port > 65535 )); then
+            echo '::error::The lobby port must be between 1 and 65535.'
             exit 1
           fi
 
           cd dist
-          files=(ramshoot-client play-ramshoot.sh RUN.txt)
-          printf '%s\n' '#!/bin/sh' "endpoint='$SERVER_ENDPOINT'" > play-ramshoot.sh
+          files=(ramshoot-client play-ramshoot.sh RUN.txt libexec/ramshoot-game libexec/hirsel)
+          hirsel=$(command -v hirsel)
+          install -m 755 "$hirsel" libexec/hirsel
+          notices="$(dirname "$hirsel")/notices"
+          cp -R "$notices" libexec/notices
+          if [[ "$RUNNER_OS" == Linux ]]; then
+            strip --strip-debug libexec/hirsel
+          fi
+          # The client's network grant needs the launcher to provide a DNS resolver.
+          cat > ramshoot-client <<'SH'
+          #!/bin/sh
+          set -eu
+          cd "$(dirname "$0")"
+          exec ./libexec/hirsel launcher run ./libexec/ramshoot-game -- "$@"
+          SH
+
+          printf '%s\n' '#!/bin/sh' "lobby_url='$LOBBY_URL'" > play-ramshoot.sh
           cat >> play-ramshoot.sh <<'SH'
           set -eu
           cd "$(dirname "$0")"
 
-          # The client accepts numeric addresses. Resolve hostnames at launch.
-          host=${endpoint%:*}
-          case "$host" in
-            \[*\]) ;;
-            *[!0-9.]*)
-              case "$(uname -s)" in
-                Linux) addresses=$(getent ahosts "$host" | awk '{ print $1 }') ;;
-                Darwin) addresses=$(dscacheutil -q host -a name "$host" | awk '/^ip(v6)?_address:/ { print $2 }') ;;
-              esac
-              address=$(printf '%s\n' "$addresses" | awk '
-                /^[0-9.]+$/ { print; ipv4 = 1; exit }
-                NR == 1 && /:/ { ipv6 = $0 }
-                END { if (!ipv4 && ipv6) print "[" ipv6 "]" }
-              ')
-              if [ -z "$address" ]; then
-                printf 'Could not resolve %s\n' "$host" >&2
-                exit 1
-              fi
-              endpoint="$address:${endpoint##*:}"
-              ;;
-          esac
-          exec ./ramshoot-client --connect "$endpoint" "$@"
+          exec ./ramshoot-client --connect "$lobby_url" "$@"
           SH
-          chmod +x play-ramshoot.sh
+          chmod +x ramshoot-client play-ramshoot.sh
 
           cat > RUN.txt <<EOF
-          Run ./play-ramshoot.sh to join $SERVER_ENDPOINT.
+          Run ./play-ramshoot.sh to join $LOBBY_URL.
           Run ./ramshoot-client --solo to play locally with bots.
           Verify the bundle with shasum -a 256 -c SHA256SUMS.txt.
           EOF
@@ -196,12 +257,21 @@ jobs:
           fi
           if [[ "$INCLUDE_SERVER" == true ]]; then
             files+=(ramshoot-server)
-            printf '\nRun ./ramshoot-server to host a match on 127.0.0.1:27015.\n' >> RUN.txt
-            printf 'Join it with ./ramshoot-client --connect 127.0.0.1:27015.\n' >> RUN.txt
+            printf '\nRun ./ramshoot-server --http-bind 127.0.0.1:8080 to host a local match.\n' >> RUN.txt
+            printf 'Join it with ./ramshoot-client --connect http://127.0.0.1:8080.\n' >> RUN.txt
           fi
 
           shasum -a 256 "${files[@]}" > SHA256SUMS.txt
-          tar -czf "$BUNDLE_NAME.tar.gz" "${files[@]}" SHA256SUMS.txt
+          find libexec/notices -type f -exec shasum -a 256 {} + >> SHA256SUMS.txt
+          tar -czf "$BUNDLE_NAME.tar.gz" "${files[@]}" libexec/notices SHA256SUMS.txt
+
+      - name: Check packaged client startup
+        run: |
+          bundle=$(mktemp -d "$RUNNER_TEMP/ramshoot-bundle.XXXXXX")
+          tar -xzf "dist/$BUNDLE_NAME.tar.gz" -C "$bundle"
+          cd "$bundle"
+          shasum -a 256 -c SHA256SUMS.txt
+          ./ramshoot-client --help | grep -F -- '--connect LOBBY_URL'
 
       - name: Upload playtest bundle
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
