@@ -6,9 +6,12 @@ const STORAGE_UPLOAD: u32 = gfx.USAGE_STORAGE | gfx.USAGE_HOST_RING
 
 const INDEX_UPLOAD: u32 = gfx.USAGE_INDEX | gfx.USAGE_HOST_RING
 
+/// One frame slot's render targets. The 4x colour exists only with multisampling, and the scene
+/// target only when the post pass scales or grades the scene into the output.
 type FrameTargets {
-    color: gfx.Texture,
+    color: Option[gfx.Texture],
     depth: gfx.Texture,
+    scene: Option[gfx.Texture],
     output: Option[gfx.Texture],
     readback: Option[gfx.Buffer],
     width: u16,
@@ -46,18 +49,31 @@ type GpuFrame {
     glass: gfx.Buffer,
 }
 
+/// The pipelines that draw into the scene target, built for its sample count.
+type ScenePipelines {
+    voxel_opaque: gfx.Pipeline,
+    meshes: gfx.Pipeline,
+    sky: gfx.Pipeline,
+    cloud: gfx.Pipeline,
+    water: gfx.Pipeline,
+    fx_solid: gfx.Pipeline,
+    fx_alpha: gfx.Pipeline,
+    glass: gfx.Pipeline,
+}
+
 type Gpu {
     surface: gfx.SurfaceInfo,
     headless: bool,
+    metal: bool,
+    video: client_render.VideoPasses,
     targets: TargetSize,
     frames: List[GpuFrame],
     frame_slot: u64,
     quad_pool: gfx.Buffer,
     quad_index: gfx.Buffer,
     mesh_vertex: gfx.Buffer,
-    fx_solid: gfx.Pipeline,
-    fx_alpha: gfx.Pipeline,
-    glass: gfx.Pipeline,
+    passes: ScenePipelines,
+    post: gfx.Pipeline,
     fx: Effects,
     mesh_index: gfx.Buffer,
     palette: gfx.Buffer,
@@ -65,13 +81,8 @@ type Gpu {
     font: gfx.Texture,
     solid: gfx.Texture,
     voxel_cull: gfx.Pipeline,
-    voxel_opaque: gfx.Pipeline,
-    meshes: gfx.Pipeline,
     voxel_sun: gfx.Pipeline,
     mesh_sun: gfx.Pipeline,
-    sky: gfx.Pipeline,
-    cloud: gfx.Pipeline,
-    water: gfx.Pipeline,
     map_seed: Option[u64],
     occupancy: gfx.Buffer,
     has_initial_occupancy: bool,
@@ -116,18 +127,37 @@ fn target_format(headless: bool) -> u32 noalloc {
     }
 }
 
-fn new_targets(mut ctx: gfx.Context, surface: gfx.SurfaceInfo, headless: bool, capture: bool) ->
-    Result[FrameTargets, gfx.GfxError] waits {
+fn new_targets(mut ctx: gfx.Context, surface: gfx.SurfaceInfo, headless: bool, capture: bool,
+    video: client_render.VideoPasses) -> Result[FrameTargets, gfx.GfxError] waits {
     if surface.pixel_w == 0u32 || surface.pixel_h == 0u32 || surface.pixel_w > 65535u32 ||
         surface.pixel_h > 65535u32 {
         return Error(gfx.error_for_code(gfx.ERR_INVALID_ARG))
     }
     let w = surface.pixel_w
     let h = surface.pixel_h
-    let take color = new_texture(mut ctx, w, h, target_format(headless), gfx.TEX_RT |
-        gfx.TEX_MEMORYLESS | gfx.TEX_MSAA_4X, 4u32)?
-    let take depth = new_texture(mut ctx, w, h, gfx.FORMAT_D32_FLOAT, gfx.TEX_DEPTH |
-        gfx.TEX_MEMORYLESS | gfx.TEX_MSAA_4X, 4u32)?
+    let sw: u32 = int.widen(client_render.scene_extent(int.narrow(w), video.scale_pct))
+    let sh: u32 = int.widen(client_render.scene_extent(int.narrow(h), video.scale_pct))
+    let msaa = if video.samples == 4u32 {
+        gfx.TEX_MSAA_4X
+    } else {
+        0u32
+    }
+    let take color = if msaa != 0u32 {
+        let take target = new_texture(mut ctx, sw, sh, target_format(headless), gfx.TEX_RT |
+            gfx.TEX_MEMORYLESS | msaa, video.samples)?
+        Some(take target)
+    } else {
+        None
+    }
+    let take depth = new_texture(mut ctx, sw, sh, gfx.FORMAT_D32_FLOAT, gfx.TEX_DEPTH |
+        gfx.TEX_MEMORYLESS | msaa, video.samples)?
+    let take scene = if client_render.video_post_pass(video) {
+        let take target = new_texture(mut ctx, sw, sh, target_format(headless), gfx.TEX_RT |
+            gfx.TEX_SAMPLED, 1u32)?
+        Some(take target)
+    } else {
+        None
+    }
     let take output = if headless {
         let take resolve = new_texture(mut ctx, w, h, gfx.FORMAT_RGBA8_SRGB, gfx.TEX_RT |
             gfx.TEX_TRANSFER_SRC, 1u32)?
@@ -144,7 +174,7 @@ fn new_targets(mut ctx: gfx.Context, surface: gfx.SurfaceInfo, headless: bool, c
     } else {
         None
     }
-    Ok(FrameTargets(color: take color, depth: take depth, output: take output,
+    Ok(FrameTargets(color: take color, depth: take depth, scene: take scene, output: take output,
         readback: take readback, width: int.narrow(w), height: int.narrow(h)))
 }
 
@@ -156,6 +186,14 @@ fn output_id(t: FrameTargets) -> u32 {
     }
 }
 
+fn optional_texture_id(t: Option[gfx.Texture]) -> u32 {
+    if let Some(texture) = t {
+        gfx.texture_id(texture)
+    } else {
+        client_render.HGFX_TEX_ID_NONE
+    }
+}
+
 fn graphics_pipeline(mut ctx: gfx.Context, vertex: Bytes, fragment: Bytes, color: u32, depth: u32,
     samples: u32, flags: u32, push_bytes: u32) -> Result[gfx.Pipeline, gfx.GfxError] waits {
     gfx.create_graphics_pipeline(mut ctx, vertex, fragment, gfx.GraphicsPipelineDesc(slot_id: 0u32,
@@ -163,9 +201,19 @@ fn graphics_pipeline(mut ctx: gfx.Context, vertex: Bytes, fragment: Bytes, color
         push_const_bytes: push_bytes, vs_entry_len: 0u32, fs_entry_len: 0u32))
 }
 
-fn new_gpu_frame(mut ctx: gfx.Context, surface: gfx.SurfaceInfo, headless: bool, capture: bool) ->
-    Result[GpuFrame, gfx.GfxError] waits {
-    let take targets = new_targets(mut ctx, surface, headless, capture)?
+fn new_shadow_map(mut ctx: gfx.Context, edge: u16) -> Result[gfx.Texture, gfx.GfxError] waits {
+    let px: u32 = int.widen(edge)
+    new_texture(mut ctx, px, px, gfx.FORMAT_R32_FLOAT, gfx.TEX_RT | gfx.TEX_SAMPLED, 1u32)
+}
+
+fn new_shadow_depth(mut ctx: gfx.Context, edge: u16) -> Result[gfx.Texture, gfx.GfxError] waits {
+    let px: u32 = int.widen(edge)
+    new_texture(mut ctx, px, px, gfx.FORMAT_D32_FLOAT, gfx.TEX_DEPTH | gfx.TEX_MEMORYLESS, 1u32)
+}
+
+fn new_gpu_frame(mut ctx: gfx.Context, surface: gfx.SurfaceInfo, headless: bool, capture: bool,
+    video: client_render.VideoPasses) -> Result[GpuFrame, gfx.GfxError] waits {
+    let take targets = new_targets(mut ctx, surface, headless, capture, video)?
     let take blocks = gfx.create_buffer(mut ctx, client_render.BLOCK_DESC_CAP_BLOCKS *
         client_render.BLOCK_DESC_BYTES, STORAGE_UPLOAD)?
     let take visible = gfx.create_buffer(mut ctx, client_render.BLOCK_DESC_CAP_BLOCKS * 32u64,
@@ -188,10 +236,8 @@ fn new_gpu_frame(mut ctx: gfx.Context, surface: gfx.SurfaceInfo, headless: bool,
         STORAGE_UPLOAD)?
     let take ui_index = gfx.create_buffer(mut ctx, client_hud.HUD_QUAD_CAP * 6u64 * 4u64,
         INDEX_UPLOAD)?
-    let take shadow = new_texture(mut ctx, 2048u32, 2048u32, gfx.FORMAT_R32_FLOAT, gfx.TEX_RT |
-        gfx.TEX_SAMPLED, 1u32)?
-    let take shadow_depth = new_texture(mut ctx, 2048u32, 2048u32, gfx.FORMAT_D32_FLOAT,
-        gfx.TEX_DEPTH | gfx.TEX_MEMORYLESS, 1u32)?
+    let take shadow = new_shadow_map(mut ctx, video.shadow_px)?
+    let take shadow_depth = new_shadow_depth(mut ctx, video.shadow_px)?
     let take frame = gfx.create_buffer(mut ctx, 160u64, STORAGE_UPLOAD)?
     let take sun_blocks = gfx.create_buffer(mut ctx, client_render.BLOCK_DESC_CAP_BLOCKS *
         client_render.BLOCK_DESC_BYTES, STORAGE_UPLOAD)?
@@ -226,9 +272,48 @@ fn use_frame_resources(mut ids: client_render.RenderResourceIds, f: GpuFrame) {
     ids.glass_buf_id = gfx.buffer_id(f.glass)
     ids.shadow_tex_id = gfx.texture_id(f.shadow)
     ids.shadow_depth_id = gfx.texture_id(f.shadow_depth)
-    ids.msaa_color_tex_id = gfx.texture_id(f.targets.color)
+    ids.msaa_color_tex_id = optional_texture_id(f.targets.color)
     ids.msaa_depth_tex_id = gfx.texture_id(f.targets.depth)
+    ids.scene_tex_id = optional_texture_id(f.targets.scene)
     ids.output_tex_id = output_id(f.targets)
+}
+
+fn new_scene_pipelines(mut ctx: gfx.Context, metal: bool, format: u32, samples: u32) -> Result[
+    ScenePipelines, gfx.GfxError] waits {
+    let depth_flags = gfx.PSO_DEPTH_TEST | gfx.PSO_DEPTH_WRITE | gfx.PSO_REVERSE_Z
+    let take voxel_opaque = graphics_pipeline(mut ctx, shader_voxel_main_vs(metal),
+        shader_voxel_main_fs(metal), format, gfx.FORMAT_D32_FLOAT, samples, depth_flags, 32u32)?
+    let take meshes = graphics_pipeline(mut ctx, shader_mesh_main_vs(metal),
+        shader_mesh_main_fs(metal), format, gfx.FORMAT_D32_FLOAT, samples, depth_flags, 32u32)?
+    let take sky = graphics_pipeline(mut ctx, shader_sky_vs(metal), shader_sky_fs(metal), format,
+        gfx.FORMAT_D32_FLOAT, samples, 0u32, 32u32)?
+    let take cloud = graphics_pipeline(mut ctx, shader_clouds_vs(metal), shader_clouds_fs(metal),
+        format, gfx.FORMAT_D32_FLOAT, samples, depth_flags, 32u32)?
+    let take water = graphics_pipeline(mut ctx, shader_water_vs(metal), shader_water_fs(metal),
+        format, gfx.FORMAT_D32_FLOAT, samples, depth_flags, 32u32)?
+    let vs_fx = shader_fx_vs(metal)
+    let fs_fx = shader_fx_fs(metal)
+    let take fx_solid = graphics_pipeline(mut ctx, vs_fx, fs_fx, format, gfx.FORMAT_D32_FLOAT,
+        samples, depth_flags, 32u32)?
+    let take fx_alpha = graphics_pipeline(mut ctx, vs_fx, fs_fx, format, gfx.FORMAT_D32_FLOAT,
+        samples, gfx.PSO_DEPTH_TEST | gfx.PSO_REVERSE_Z | gfx.PSO_BLEND_ENABLE, 32u32)?
+    let take glass = graphics_pipeline(mut ctx, shader_glass_vs(metal), shader_glass_fs(metal),
+        format, gfx.FORMAT_D32_FLOAT, samples, gfx.PSO_DEPTH_TEST | gfx.PSO_REVERSE_Z |
+        gfx.PSO_BLEND_ENABLE, 32u32)?
+    Ok(ScenePipelines(voxel_opaque: take voxel_opaque, meshes: take meshes, sky: take sky,
+        cloud: take cloud, water: take water, fx_solid: take fx_solid, fx_alpha: take fx_alpha,
+        glass: take glass))
+}
+
+fn use_scene_pipelines(mut ids: client_render.RenderResourceIds, p: ScenePipelines) {
+    ids.pso_voxel_opaque = gfx.pipeline_id(p.voxel_opaque)
+    ids.pso_instanced_mesh = gfx.pipeline_id(p.meshes)
+    ids.pso_sky = gfx.pipeline_id(p.sky)
+    ids.pso_clouds = gfx.pipeline_id(p.cloud)
+    ids.pso_water = gfx.pipeline_id(p.water)
+    ids.pso_fx_solid = gfx.pipeline_id(p.fx_solid)
+    ids.pso_fx_alpha = gfx.pipeline_id(p.fx_alpha)
+    ids.pso_glass = gfx.pipeline_id(p.glass)
 }
 
 fn new_gpu(grant: Foreign[gfx.Gfx], width: u32, height: u32, headless: bool, capture: bool,
@@ -256,34 +341,18 @@ fn new_gpu(grant: Foreign[gfx.Gfx], width: u32, height: u32, headless: bool, cap
         gfx.load_shader_library(mut ctx, library)?
     }
     let format = target_format(headless)
-    let depth_flags = gfx.PSO_DEPTH_TEST | gfx.PSO_DEPTH_WRITE | gfx.PSO_REVERSE_Z
+    let video = client_render.default_video_passes()
     let take voxel_cull = gfx.create_compute_pipeline(mut ctx, shader_voxel_cull(metal), list.new(),
         32u32)?
-    let take voxel_opaque = graphics_pipeline(mut ctx, shader_voxel_main_vs(metal),
-        shader_voxel_main_fs(metal), format, gfx.FORMAT_D32_FLOAT, 4u32, depth_flags, 32u32)?
-    let take meshes = graphics_pipeline(mut ctx, shader_mesh_main_vs(metal),
-        shader_mesh_main_fs(metal), format, gfx.FORMAT_D32_FLOAT, 4u32, depth_flags, 32u32)?
+    let take passes = new_scene_pipelines(mut ctx, metal, format, video.samples)?
+    let take post = graphics_pipeline(mut ctx, shader_post_vs(metal), shader_post_fs(metal), format,
+        0u32, 1u32, 0u32, 32u32)?
     let take voxel_sun = graphics_pipeline(mut ctx, shader_voxel_sun_vs(metal),
         shader_sun_depth_fs(metal), gfx.FORMAT_R32_FLOAT, gfx.FORMAT_D32_FLOAT, 1u32,
         gfx.PSO_DEPTH_TEST | gfx.PSO_DEPTH_WRITE, 32u32)?
     let take mesh_sun = graphics_pipeline(mut ctx, shader_mesh_sun_vs(metal),
         shader_sun_depth_fs(metal), gfx.FORMAT_R32_FLOAT, gfx.FORMAT_D32_FLOAT, 1u32,
         gfx.PSO_DEPTH_TEST | gfx.PSO_DEPTH_WRITE, 32u32)?
-    let take sky = graphics_pipeline(mut ctx, shader_sky_vs(metal), shader_sky_fs(metal), format,
-        gfx.FORMAT_D32_FLOAT, 4u32, 0u32, 32u32)?
-    let take cloud = graphics_pipeline(mut ctx, shader_clouds_vs(metal), shader_clouds_fs(metal),
-        format, gfx.FORMAT_D32_FLOAT, 4u32, depth_flags, 32u32)?
-    let take water = graphics_pipeline(mut ctx, shader_water_vs(metal), shader_water_fs(metal),
-        format, gfx.FORMAT_D32_FLOAT, 4u32, depth_flags, 32u32)?
-    let vs_fx = shader_fx_vs(metal)
-    let fs_fx = shader_fx_fs(metal)
-    let take fx_solid = graphics_pipeline(mut ctx, vs_fx, fs_fx, format, gfx.FORMAT_D32_FLOAT, 4u32,
-        depth_flags, 32u32)?
-    let take fx_alpha = graphics_pipeline(mut ctx, vs_fx, fs_fx, format, gfx.FORMAT_D32_FLOAT, 4u32,
-        gfx.PSO_DEPTH_TEST | gfx.PSO_REVERSE_Z | gfx.PSO_BLEND_ENABLE, 32u32)?
-    let take glass = graphics_pipeline(mut ctx, shader_glass_vs(metal), shader_glass_fs(metal),
-        format, gfx.FORMAT_D32_FLOAT, 4u32, gfx.PSO_DEPTH_TEST | gfx.PSO_REVERSE_Z |
-        gfx.PSO_BLEND_ENABLE, 32u32)?
     let take occupancy = gfx.create_buffer(mut ctx, 2u64 * client_render.OCC_L0_BYTES,
         STORAGE_UPLOAD)?
     let take roof = gfx.create_buffer(mut ctx, client_render.ROOF_HEIGHTS_BYTES, STORAGE_UPLOAD)?
@@ -322,7 +391,7 @@ fn new_gpu(grant: Foreign[gfx.Gfx], width: u32, height: u32, headless: bool, cap
     }
     let mut frames: List[GpuFrame] = list.with_capacity(slots)
     for _ in 0u64 .. slots {
-        let take f = new_gpu_frame(mut ctx, surface, headless, capture)?
+        let take f = new_gpu_frame(mut ctx, surface, headless, capture, video)?
         list.push(mut frames, take f)
     }
     let targets = TargetSize(width: frames[0u64].targets.width, height: frames[0u64].targets.height)
@@ -331,37 +400,36 @@ fn new_gpu(grant: Foreign[gfx.Gfx], width: u32, height: u32, headless: bool, cap
         camera_ubo_buf_id: 0u32, camera_ubo_offset: 0u32,
         quad_index_buf_id: gfx.buffer_id(quad_index), mesh_vertex_buf_id: gfx.buffer_id(
         mesh_vertex), light_buf_id: 0u32, fx_buf_id: 0u32, fx_indices_id: 0u32,
-        fx_contacts_id: 0u32, pso_fx_solid: gfx.pipeline_id(fx_solid),
-        pso_fx_alpha: gfx.pipeline_id(fx_alpha), pose_buf_id: 0u32, instance_buf_id: 0u32,
-        mesh_index_buf_id: gfx.buffer_id(mesh_index), material_lut_buf_id: gfx.buffer_id(palette),
-        decal_buf_id: 0u32, ui_vertex_buf_id: 0u32, ui_index_buf_id: 0u32, msaa_color_tex_id: 0u32,
-        msaa_depth_tex_id: 0u32, output_tex_id: 0u32,
-        sdf_decal_atlas_tex_id: gfx.texture_id(decal_atlas), ui_font_tex_id: gfx.texture_id(font),
+        fx_contacts_id: 0u32, pso_fx_solid: 0u32, pso_fx_alpha: 0u32, pose_buf_id: 0u32,
+        instance_buf_id: 0u32, mesh_index_buf_id: gfx.buffer_id(mesh_index),
+        material_lut_buf_id: gfx.buffer_id(palette), decal_buf_id: 0u32, ui_vertex_buf_id: 0u32,
+        ui_index_buf_id: 0u32, msaa_color_tex_id: 0u32, msaa_depth_tex_id: 0u32,
+        output_tex_id: 0u32, scene_tex_id: 0u32, sdf_decal_atlas_tex_id: gfx.texture_id(
+        decal_atlas), ui_font_tex_id: gfx.texture_id(font),
     // The UI font slot holds the Inter SDF atlas, which must be sampled linearly; the encoder
     // binds it with `nearest_sampler_id` (`client_render/frame_encoder.hirsel:1135`), so that
     // id names the linear-clamp sampler (`hgfx_vulkan.c`: 0 = linear clamp, 1 = nearest).
     ui_solid_tex_id: gfx.texture_id(solid), linear_sampler_id: 0u32, nearest_sampler_id: 0u32,
-        pso_voxel_cull: gfx.pipeline_id(voxel_cull), pso_voxel_opaque: gfx.pipeline_id(
-        voxel_opaque), pso_instanced_mesh: gfx.pipeline_id(meshes), frame_buf_id: 0u32,
-        sun_blocks_buf_id: 0u32, occupancy_buf_id: gfx.buffer_id(occupancy),
-        roof_buf_id: gfx.buffer_id(roof), sign_masks_buf_id: gfx.buffer_id(sign_masks),
-        clouds_buf_id: gfx.buffer_id(clouds), shadow_tex_id: 0u32, shadow_depth_id: 0u32,
-        pso_voxel_sun: gfx.pipeline_id(voxel_sun), pso_mesh_sun: gfx.pipeline_id(mesh_sun),
-        pso_sky: gfx.pipeline_id(sky), pso_clouds: gfx.pipeline_id(cloud),
-        pso_water: gfx.pipeline_id(water), pso_ui_im: gfx.pipeline_id(ui),
-        pso_glass: gfx.pipeline_id(glass), glass_buf_id: 0u32)
+        pso_voxel_cull: gfx.pipeline_id(voxel_cull), pso_voxel_opaque: 0u32,
+        pso_instanced_mesh: 0u32, frame_buf_id: 0u32, sun_blocks_buf_id: 0u32,
+        occupancy_buf_id: gfx.buffer_id(occupancy), roof_buf_id: gfx.buffer_id(roof),
+        sign_masks_buf_id: gfx.buffer_id(sign_masks), clouds_buf_id: gfx.buffer_id(clouds),
+        shadow_tex_id: 0u32, shadow_depth_id: 0u32, pso_voxel_sun: gfx.pipeline_id(voxel_sun),
+        pso_mesh_sun: gfx.pipeline_id(mesh_sun), pso_sky: 0u32, pso_clouds: 0u32, pso_water: 0u32,
+        pso_ui_im: gfx.pipeline_id(ui), pso_glass: 0u32, glass_buf_id: 0u32,
+        pso_post: gfx.pipeline_id(post))
+    use_scene_pipelines(mut ids, passes)
     use_frame_resources(mut ids, frames[0u64])
     let mut latch: List[f32] = list.with_capacity(64u64)
     list.fill(mut latch, 64u64, 0.0f32)
-    Ok(Gpu(surface: surface, headless: headless, targets: targets, frames: take frames,
-        frame_slot: 0u64, quad_pool: take quad_pool, quad_index: take quad_index,
-        mesh_vertex: take mesh_vertex, fx_solid: take fx_solid, fx_alpha: take fx_alpha,
-        glass: take glass, fx: new_effects(), mesh_index: take mesh_index, palette: take palette,
+    Ok(Gpu(surface: surface, headless: headless, metal: metal, video: video, targets: targets,
+        frames: take frames, frame_slot: 0u64, quad_pool: take quad_pool,
+        quad_index: take quad_index, mesh_vertex: take mesh_vertex, passes: take passes,
+        post: take post, fx: new_effects(), mesh_index: take mesh_index, palette: take palette,
         decal_atlas: take decal_atlas, font: take font, solid: take solid,
-        voxel_cull: take voxel_cull, voxel_opaque: take voxel_opaque, meshes: take meshes,
-        voxel_sun: take voxel_sun, mesh_sun: take mesh_sun, sky: take sky, cloud: take cloud,
-        water: take water, map_seed: None, occupancy: take occupancy, has_initial_occupancy: false,
-        roof: take roof, sign_masks: take sign_masks, clouds: take clouds, ui: take ui,
+        voxel_cull: take voxel_cull, voxel_sun: take voxel_sun, mesh_sun: take mesh_sun,
+        map_seed: None, occupancy: take occupancy, has_initial_occupancy: false, roof: take roof,
+        sign_masks: take sign_masks, clouds: take clouds, ui: take ui,
         encoder: client_render.new_frame_encoder(ids), scene: take scene, latch: take latch,
         uploads: list.with_capacity(client_render.PAGE_BYTES), frame_in_flight: false,
         eye_delta_m: 0.0f32, uploaded_pages: 0u64, display: GpuDisplay(vsync: false,
@@ -447,14 +515,54 @@ fn gpu_begin(mut gpu: Gpu) -> Result[bool, gfx.GfxError] waits {
         Resized => {
             gpu_wait_for_shared_uploads(mut gpu)?
             gpu.surface = gfx.get_surface_info(mut gpu.ctx)?
-            for i in 0u64 .. list.len(gpu.frames) {
-                gpu.frames[i].targets = new_targets(mut gpu.ctx, gpu.surface, false, false)?
-            }
-            gpu.targets = TargetSize(width: gpu.frames[0u64].targets.width,
-                height: gpu.frames[0u64].targets.height)
+            rebuild_targets(mut gpu)?
             Ok(false)
         },
     }
+}
+
+/// Remakes every slot's targets for the current surface and video passes, keeping each slot's
+/// capture readback. Callers have retired every frame that used the old targets.
+fn rebuild_targets(mut gpu: Gpu) -> Result[(), gfx.GfxError] waits {
+    for i in 0u64 .. list.len(gpu.frames) {
+        let capture = option.is_some(gpu.frames[i].targets.readback)
+        gpu.frames[i].targets = new_targets(mut gpu.ctx, gpu.surface, gpu.headless, capture,
+            gpu.video)?
+    }
+    gpu.targets = TargetSize(width: gpu.frames[0u64].targets.width,
+        height: gpu.frames[0u64].targets.height)
+    use_frame_resources(mut gpu.encoder.res, gpu.frames[gpu.frame_slot])
+    Ok(())
+}
+
+/// Applies the Video tab's scene passes between frames. Changing the sample count rebuilds the
+/// scene pipelines; changing the shadow edge remakes each slot's shadow map; any change remakes
+/// the targets. The GPU is idled first because gfx frees replaced objects at once.
+fn apply_video_passes(mut gpu: Gpu, v: client_render.VideoPasses) -> Result[(),
+    gfx.GfxError] waits {
+    let old = gpu.video
+    if old.samples == v.samples && old.shadow_px == v.shadow_px && old.scale_pct == v.scale_pct &&
+        float.eq(old.brightness, v.brightness) {
+        return Ok(())
+    }
+    if gpu.frame_in_flight {
+        gfx.wait_idle(mut gpu.ctx)?
+        gpu.frame_in_flight = false
+    }
+    if old.samples != v.samples {
+        gpu.passes = new_scene_pipelines(mut gpu.ctx, gpu.metal, target_format(gpu.headless),
+            v.samples)?
+        use_scene_pipelines(mut gpu.encoder.res, gpu.passes)
+    }
+    if old.shadow_px != v.shadow_px {
+        for i in 0u64 .. list.len(gpu.frames) {
+            gpu.frames[i].shadow = new_shadow_map(mut gpu.ctx, v.shadow_px)?
+            gpu.frames[i].shadow_depth = new_shadow_depth(mut gpu.ctx, v.shadow_px)?
+        }
+    }
+    gpu.video = v
+    gpu.encoder.video = v
+    rebuild_targets(mut gpu)
 }
 
 fn gpu_encode(mut gpu: Gpu, pool: client_render.ChunkPagePool, base_cam: client_render.CameraParams,

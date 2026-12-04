@@ -37,6 +37,8 @@ GAME_STAGES = {
     "glass_vs": ("glass.slang", "vertex", "vs_glass"),
     "glass_fs": ("glass.slang", "fragment", "fs_glass"),
     "ui_srgb_fs": ("ui_srgb.slang", "fragment", "fs_ui_srgb"),
+    "post_vs": ("post.slang", "vertex", "vs_post"),
+    "post_fs": ("post.slang", "fragment", "fs_post"),
 }
 
 # Crisp geometric 7x9 Industrial Works Swiss-grotesk glyph bitmaps.

@@ -159,6 +159,8 @@ pub type RenderResourceIds: cross {
     msaa_color_tex_id: u32,
     msaa_depth_tex_id: u32,
     output_tex_id: u32,
+    // Single-sample scene target the post pass samples; `HGFX_TEX_ID_NONE` without a post pass.
+    scene_tex_id: u32,
     sdf_decal_atlas_tex_id: u32,
     ui_font_tex_id: u32,
     ui_solid_tex_id: u32,
@@ -184,6 +186,7 @@ pub type RenderResourceIds: cross {
     pso_ui_im: u32,
     pso_glass: u32,
     glass_buf_id: u32,
+    pso_post: u32,
 }
 
 pub fn default_resource_ids() -> RenderResourceIds noalloc {
@@ -213,6 +216,7 @@ pub fn default_resource_ids() -> RenderResourceIds noalloc {
         msaa_color_tex_id: 1u32,
         msaa_depth_tex_id: 2u32,
         output_tex_id: HGFX_TEX_ID_SWAPCHAIN,
+        scene_tex_id: HGFX_TEX_ID_NONE,
         sdf_decal_atlas_tex_id: 3u32,
         ui_font_tex_id: 4u32,
         ui_solid_tex_id: 5u32,
@@ -237,6 +241,7 @@ pub fn default_resource_ids() -> RenderResourceIds noalloc {
         pso_ui_im: 5u32,
         pso_glass: 41u32,
         glass_buf_id: 42u32,
+        pso_post: 43u32,
     )
 }
 
@@ -256,8 +261,40 @@ pub type CameraParams: cross {
     cull_widen_rad: f32,
 }
 
+/// What the Video tab sets for the scene passes: scene sample count (1 or 4), sun shadow map edge
+/// in texels, scene render scale in percent of the output, and display brightness as a gamma
+/// (1 leaves pixels as rendered). `default_video_passes` is the fixed pipeline it replaced.
+pub type VideoPasses: cross {
+    samples: u32,
+    shadow_px: u16,
+    scale_pct: u8,
+    brightness: f32,
+}
+
+pub fn default_video_passes() -> VideoPasses noalloc {
+    VideoPasses(samples: 4u32, shadow_px: 2048u16, scale_pct: 100u8, brightness: 1.0f32)
+}
+
+/// A scaled scene or a brightness other than 1 renders the scene offscreen and runs the post pass.
+pub fn video_post_pass(v: VideoPasses) -> bool noalloc {
+    v.scale_pct != 100u8 || !float.eq(v.brightness, 1.0f32)
+}
+
+/// One scene-target edge for an output edge at `scale_pct` percent, rounded, at least one texel.
+pub fn scene_extent(output_px: u16, scale_pct: u8) -> u16 noalloc {
+    let px: u32 = int.widen(output_px)
+    let pct: u32 = int.widen(scale_pct)
+    let scaled = (px * pct + 50u32) / 100u32
+    if scaled == 0u32 {
+        1u16
+    } else {
+        int.narrow(scaled)
+    }
+}
+
 pub type FrameEncoderState {
     res: RenderResourceIds,
+    video: VideoPasses,
     // Binary `hgfx_frame_encode` command stream (8-byte aligned packets).
     cmd_buf: Bytes,
     // Camera-chunk-relative 48-byte `BlockDesc` array for `cs_voxel_cull`.
@@ -304,6 +341,7 @@ pub fn new_frame_encoder(res: RenderResourceIds) -> FrameEncoderState {
     list.fill(mut cull_bytes, CULL_UBO_BYTES, 0u8)
     FrameEncoderState(
         res: res,
+        video: default_video_passes(),
         cmd_buf: list.with_capacity(CMD_STREAM_CAP_BYTES),
         block_desc_bytes: list.with_capacity(BLOCK_DESC_CAP_BLOCKS * BLOCK_DESC_BYTES),
         block_count: 0u32,
@@ -455,7 +493,8 @@ fn write_frame(mut fe: FrameEncoderState, light: math3d.Vec3, scene: SceneBuffer
     let u = math3d.vec3.cross(light, r)
     let center = math3d.vec3.new(64.0f32, 44.0f32, 64.0f32)
     let origin = fe.cam_chunk_origin_m
-    let texel = 224.0f32 / 2048.0f32
+    let shadow_px: f32 = float.from_int(fe.video.shadow_px)
+    let texel = 224.0f32 / shadow_px
     let rx = float.round(math3d.vec3.dot(center, r) / texel) * texel
     let uy = float.round(math3d.vec3.dot(center, u) / texel) * texel
     let mut half_span = 128.0f32
@@ -488,7 +527,7 @@ fn write_frame(mut fe: FrameEncoderState, light: math3d.Vec3, scene: SceneBuffer
     put_basis(mut fe.frame_bytes, origin, fe.scene_time)
     put_basis(mut fe.frame_bytes, light, span)
     put_basis(mut fe.frame_bytes, math3d.vec3.new(1.0f32, 0.92f32, 0.78f32), 1.05f32)
-    put_basis(mut fe.frame_bytes, math3d.vec3.new(128.0f32, 1.0f32 / 2048.0f32, 0.5f32), 0.0014f32)
+    put_basis(mut fe.frame_bytes, math3d.vec3.new(128.0f32, 1.0f32 / shadow_px, 0.5f32), 0.0014f32)
     let ids: Inline[u32, 8] = [fe.res.shadow_tex_id, fe.res.light_buf_id,
         fe.res.material_lut_buf_id, fe.res.sdf_decal_atlas_tex_id, fe.light_count,
         fe.res.occupancy_buf_id, fe.res.roof_buf_id, fe.res.decal_buf_id]
@@ -887,6 +926,29 @@ fn depth_band(mut buf: Bytes, w: u16, h: u16, lo: f32, hi: f32) noalloc {
     put_f32_le_within(mut buf, hi)
 }
 
+/// Upscales the scene target over the whole output and applies the brightness gamma; the HUD
+/// pass then loads this output, so the player's brightness never touches the HUD.
+fn encode_post_pass(mut fe: FrameEncoderState, render_w: u16, render_h: u16) {
+    let r = fe.res
+    cmd_barrier(mut fe.cmd_buf, HGFX_BARRIER_RENDER_TO_SAMPLED, 0u32, 0u32, 0u32, 0u32)
+    cmd_begin_render(mut fe.cmd_buf, r.output_tex_id, HGFX_TEX_ID_NONE, HGFX_TEX_ID_NONE,
+        pack_render_flags(HGFX_LOAD_DONT_CARE, HGFX_STORE_STORE, HGFX_LOAD_DONT_CARE,
+        HGFX_STORE_DONT_CARE, 1u32), 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, render_w, render_h)
+    depth_band(mut fe.cmd_buf, render_w, render_h, 0.0f32, 1.0f32)
+    cmd_bind_graphics(mut fe.cmd_buf, r.pso_post)
+    let words: Inline[u32, 8] = [0u32, 0u32, r.scene_tex_id, 0u32, 0u32, 0u32, r.linear_sampler_id,
+        float.to_bits32(1.0f32 / fe.video.brightness)]
+    list.clear(mut fe.push_scratch)
+    for i in 0u64 .. 8u64 {
+        put_u32_le_within(mut fe.push_scratch, words[i])
+    }
+    let _ = cmd_push_const(mut fe.cmd_buf, HGFX_STAGE_VERTEX | HGFX_STAGE_FRAGMENT, 0u8,
+        fe.push_scratch)
+    cmd_bind_index(mut fe.cmd_buf, r.quad_index_buf_id, 0u64, HGFX_INDEX_U16)
+    cmd_draw_indexed(mut fe.cmd_buf, 3u32, 1u32, 0u32, 0i32, 0u32)
+    cmd_end_render(mut fe.cmd_buf)
+}
+
 fn bind_game(mut fe: FrameEncoderState, pso: u32, a: u32, b: u32, c: u32, mode: u32) {
     cmd_bind_graphics(mut fe.cmd_buf, pso)
     let words: Inline[u32, 8] = [fe.res.camera_ubo_buf_id, fe.res.frame_buf_id, a, b, c, mode,
@@ -1103,10 +1165,11 @@ pub fn encode_prepared_frame(
         cmd_dispatch(mut fe.cmd_buf, groups_x, 1u32, 1u32)
         cmd_barrier(mut fe.cmd_buf, HGFX_BARRIER_COMPUTE_TO_DRAW, 0u32, 0u32, 0u32, 0u32)
     }
+    let video = fe.video
     cmd_begin_render(mut fe.cmd_buf, r.shadow_tex_id, HGFX_TEX_ID_NONE, r.shadow_depth_id,
         pack_render_flags(HGFX_LOAD_CLEAR, HGFX_STORE_STORE, HGFX_LOAD_CLEAR, HGFX_STORE_DONT_CARE,
-        1u32), 1.0f32, 1.0f32, 1.0f32, 1.0f32, 1.0f32, 2048u16, 2048u16)
-    depth_band(mut fe.cmd_buf, 2048u16, 2048u16, 0.0f32, 1.0f32)
+        1u32), 1.0f32, 1.0f32, 1.0f32, 1.0f32, 1.0f32, video.shadow_px, video.shadow_px)
+    depth_band(mut fe.cmd_buf, video.shadow_px, video.shadow_px, 0.0f32, 1.0f32)
     if sun_count > 0u32 {
         bind_game(mut fe, r.pso_voxel_sun, r.sun_blocks_buf_id, r.quad_pool_buf_id, 0u32, 1u32)
         cmd_bind_index(mut fe.cmd_buf, r.quad_index_buf_id, 0u64, HGFX_INDEX_U16)
@@ -1115,18 +1178,33 @@ pub fn encode_prepared_frame(
     draw_actors(mut fe, sb, r.pso_mesh_sun, 1u32)
     cmd_end_render(mut fe.cmd_buf)
     cmd_barrier(mut fe.cmd_buf, HGFX_BARRIER_RENDER_TO_SAMPLED, 0u32, 0u32, 0u32, 0u32)
+    // The scene lands in the output unless the post pass scales or grades it from `scene_tex_id`.
+    let post = video_post_pass(video)
+    let scene_w = scene_extent(render_w, video.scale_pct)
+    let scene_h = scene_extent(render_h, video.scale_pct)
+    let scene_out = if post {
+        r.scene_tex_id
+    } else {
+        r.output_tex_id
+    }
+    let multisampled = video.samples == 4u32
+    let (scene_color, scene_resolve, scene_store) = if multisampled {
+        (r.msaa_color_tex_id, scene_out, HGFX_STORE_RESOLVE)
+    } else {
+        (scene_out, HGFX_TEX_ID_NONE, HGFX_STORE_STORE)
+    }
     let flags_3d = pack_render_flags(
         HGFX_LOAD_CLEAR,
-        HGFX_STORE_RESOLVE,
+        scene_store,
         HGFX_LOAD_CLEAR,
         HGFX_STORE_DONT_CARE,
-        4u32,
+        video.samples,
     )
     // Industrial Works sunlit Nordic sky clear (`#D8E4EE`), reverse-Z far clear `0.0`.
     cmd_begin_render(
         mut fe.cmd_buf,
-        r.msaa_color_tex_id,
-        r.output_tex_id,
+        scene_color,
+        scene_resolve,
         r.msaa_depth_tex_id,
         flags_3d,
         0.847f32,
@@ -1134,16 +1212,16 @@ pub fn encode_prepared_frame(
         0.933f32,
         1.0f32,
         0.0f32,
-        render_w,
-        render_h,
+        scene_w,
+        scene_h,
     )
-    depth_band(mut fe.cmd_buf, render_w, render_h, 0.0f32, 0.009f32)
+    depth_band(mut fe.cmd_buf, scene_w, scene_h, 0.0f32, 0.009f32)
     bind_game(mut fe, r.pso_sky, 0u32, 0u32, 0u32, 0u32)
     cmd_bind_index(mut fe.cmd_buf, r.quad_index_buf_id, 0u64, HGFX_INDEX_U16)
     cmd_draw_indexed(mut fe.cmd_buf, 3u32, 1u32, 0u32, 0i32, 0u32)
     bind_game(mut fe, r.pso_clouds, r.clouds_buf_id, 0u32, 0u32, 0u32)
     cmd_draw_indexed(mut fe.cmd_buf, 6u32, 768u32, 0u32, 0i32, 0u32)
-    depth_band(mut fe.cmd_buf, render_w, render_h, 0.01f32, 0.88f32)
+    depth_band(mut fe.cmd_buf, scene_w, scene_h, 0.01f32, 0.88f32)
     cmd_bind_index(mut fe.cmd_buf, r.quad_index_buf_id, 0u64, HGFX_INDEX_U16)
     if block_count > 0u32 {
         bind_game(mut fe, r.pso_voxel_opaque, r.visible_buf_id, r.quad_pool_buf_id,
@@ -1167,10 +1245,13 @@ pub fn encode_prepared_frame(
         cmd_draw_indexed(mut fe.cmd_buf, 6u32, fe.fx_alpha_count, 0u32, 0i32, fe.fx_solid_count)
     }
     if fe.draw_viewmodel && sb.viewmodel_count > 0u32 {
-        depth_band(mut fe.cmd_buf, render_w, render_h, 0.90f32, 1.0f32)
+        depth_band(mut fe.cmd_buf, scene_w, scene_h, 0.90f32, 1.0f32)
         draw_actors(mut fe, sb, r.pso_instanced_mesh, 2u32)
     }
     cmd_end_render(mut fe.cmd_buf)
+    if post {
+        encode_post_pass(mut fe, render_w, render_h)
+    }
     // 3c. 2D `client_hud` `ui_im` Overlay Pass (`shaders/ui_im.slang`, `UiPush` 32 B).
     if hud_dl.command_count > 0u32 && fe.ui_vertex_count > 0u32 {
         let flags_ui = pack_render_flags(

@@ -319,7 +319,8 @@ fn law_headless_frame_slot_reuse_and_close(graphics: Foreign[gfx.Gfx], clk: Cloc
 }
 
 // A suspended half-metre cube casts onto the point the camera sees at screen center.
-// Its model is above the camera frustum. Only the light pass can darken this patch.
+// Its model is above the camera frustum. Only the light pass can darken this patch, at every
+// shadow map size the Video tab offers.
 @test
 fn law_world_shadow_and_stationary_output(graphics: Foreign[gfx.Gfx], clk: Clock, out: Stdout) ->
     Result[(), String] waits {
@@ -338,46 +339,210 @@ fn law_world_shadow_and_stationary_output(graphics: Foreign[gfx.Gfx], clk: Clock
         yaw_rad: 0.0f32, pitch_rad: -math3d.PI / 4.0f32, fov_y_deg: 68.0f32, aspect: 16.0f32 /
         9.0f32, z_near: 0.1f32, z_far: 256.0f32, cull_widen_rad: 0.10f32)
     let mut rgba = client_audio.alloc_zero_bytes(640u64 * 360u64 * 4u64)
-    let mut lit: Bytes = list.new()
-    let mut shadow_sum = 0u64
-    let mut lit_sum = 0u64
     iv.rubble[0].x = 8.0f32 + 6.0f32 * 0.48f32 / 0.78f32
     iv.rubble[0].y = 10.0f32
     iv.rubble[0].z = 36.0f32 + 6.0f32 * 0.40f32 / 0.78f32
     iv.rubble[0].rotation = math3d.quat.identity()
     iv.rubble[0].material = conquest_map.MAT_CONCRETE
-    for frame in 0u32 .. 3u32 {
-        iv.rubble[0].live = frame == 1u32
-        iv.rubble_count = if frame == 1u32 {
-            1u8
-        } else {
-            0u8
-        }
-        capture_frame(mut gpu, pool, cam, iv, weapon, map.layout, hud.ctx.draw_list, clk, mut rgba)?
-        let mut green = 0u64
-        for y in 177u64 .. 184u64 {
-            for x in 317u64 .. 324u64 {
-                green += int.widen(rgba[(y * 640u64 + x) * 4u64 + 1u64])
+    let edges: Inline[u16, 3] = [1024u16, 2048u16, 4096u16]
+    for e in 0u64 .. 3u64 {
+        let mut v = client_render.default_video_passes()
+        v.shadow_px = edges[e]
+        gfx_result(apply_video_passes(mut gpu, v))?
+        let mut lit: Bytes = list.new()
+        let mut shadow_sum = 0u64
+        let mut lit_sum = 0u64
+        for frame in 0u32 .. 3u32 {
+            iv.rubble[0].live = frame == 1u32
+            iv.rubble_count = if frame == 1u32 {
+                1u8
+            } else {
+                0u8
+            }
+            capture_frame(mut gpu, pool, cam, iv, weapon, map.layout, hud.ctx.draw_list, clk,
+                mut rgba)?
+            let mut green = 0u64
+            for y in 177u64 .. 184u64 {
+                for x in 317u64 .. 324u64 {
+                    green += int.widen(rgba[(y * 640u64 + x) * 4u64 + 1u64])
+                }
+            }
+            if frame == 0u32 {
+                lit_sum = green
+                list.append(mut lit, rgba)
+            } else if frame == 1u32 {
+                shadow_sum = green
+            } else {
+                require(lit == rgba, "removing the caster must restore every paused output pixel")?
             }
         }
-        if frame == 0u32 {
-            lit_sum = green
-            list.append(mut lit, rgba)
-        } else if frame == 1u32 {
-            shadow_sum = green
-        } else {
-            require(lit == rgba, "removing the caster must restore every paused output pixel")?
+        let mut line = string.with_capacity(100u64)
+        string.push(mut line, "shadow map ")
+        string.push_u64(mut line, int.widen(edges[e]))
+        string.push(mut line, ", receiver green, lit / occluded (49 pixels): ")
+        string.push_u64(mut line, lit_sum)
+        string.push(mut line, " / ")
+        string.push_u64(mut line, shadow_sum)
+        string.push(mut line, "\n")
+        let _ = stdout.write(out, line)
+        require(lit_sum > 49u64 * 70u64 && shadow_sum * 4u64 < lit_sum * 3u64 && shadow_sum >
+            49u64 * 16u64,
+            "an offscreen caster must block sun at every shadow size while preserving indirect light")?
+    }
+    Ok(())
+}
+
+// Offset of the `nth` BEGIN_RENDER packet in a validated hgfx stream (sun 0, scene 1, ...).
+fn begin_render_at(stream: Bytes, nth: u32) -> Result[u64, String] {
+    let mut offset = 0u64
+    let mut seen = 0u32
+    while offset < list.len(stream) {
+        let size: u16 = list.word_le(stream, offset + 2u64)
+        if (list.word_le(stream, offset) : u16) == client_render.HGFX_OP_BEGIN_RENDER {
+            if seen == nth {
+                return Ok(offset)
+            }
+            seen += 1u32
+        }
+        offset += int.widen(size)
+    }
+    Error("frame is missing a render pass")
+}
+
+fn render_extent(stream: Bytes, at: u64) -> (u16, u16) {
+    (list.word_le(stream, at + 40u64), list.word_le(stream, at + 42u64))
+}
+
+fn video_frame(mut gpu: Gpu, pool: client_render.ChunkPagePool, cam: client_render.CameraParams,
+    iv: client_core.InterpView, weapon: game_rules.WeaponStateRow,
+    layout: conquest_map.ConquestMapLayout, dl: ui_im.DrawList, clk: Clock,
+    v: client_render.VideoPasses, passes: u32, mut rgba: Bytes) -> Result[(), String] waits {
+    gfx_result(apply_video_passes(mut gpu, v))?
+    capture_frame(mut gpu, pool, cam, iv, weapon, layout, dl, clk, mut rgba)?
+    let Ok(sv) = client_render.validate_hgfx_stream(gpu.encoder.cmd_buf) else {
+        return Error("video setting broke the hgfx stream")
+    }
+    require(sv.render_passes == passes, "unexpected render pass count for the video setting")
+}
+
+// Compares a frame with the default one: HUD plate bytes must match, scene pixels outside it
+// are counted when they differ.
+fn scene_changes(base: Bytes, rgba: Bytes) -> Result[u64, String] {
+    let mut changed = 0u64
+    for y in 0u64 .. 360u64 {
+        for x in 0u64 .. 640u64 {
+            let at = (y * 640u64 + x) * 4u64
+            let same = (list.word_le(base, at) : u32) == (list.word_le(rgba, at) : u32)
+            if x >= 40u64 && x < 160u64 && y >= 300u64 && y < 340u64 {
+                require(same, "a video setting reached the HUD plate")?
+            } else if !same {
+                changed += 1u64
+            }
         }
     }
-    let mut line = string.with_capacity(100u64)
-    string.push(mut line, "receiver green, lit / occluded (49 pixels): ")
-    string.push_u64(mut line, lit_sum)
-    string.push(mut line, " / ")
-    string.push_u64(mut line, shadow_sum)
-    string.push(mut line, "\n")
-    let _ = stdout.write(out, line)
-    require(lit_sum > 49u64 * 70u64 && shadow_sum * 4u64 < lit_sum * 3u64 && shadow_sum > 49u64 *
-        16u64, "an offscreen caster must block sun while preserving indirect light")
+    Ok(changed)
+}
+
+// Every Video-tab setting changes the frame through the pass it names, the HUD is drawn after
+// all of them, and returning to the defaults restores the default frame byte for byte.
+@test
+fn law_video_passes_change_the_frame_and_return_it(graphics: Foreign[gfx.Gfx], clk: Clock) ->
+    Result[(), String] waits {
+    let map = conquest_map.generate_riverfront_map(MAP_SEED)
+    let mut pool = client_render.new_chunk_page_pool(client_render.DEFAULT_PAGE_CAPACITY,
+        client_render.MAX_CHUNKS_TRACKED)
+    seed_pages(mut pool, map)?
+    let mut gpu = gfx_result(new_gpu(graphics, LAW_WIDTH, LAW_HEIGHT, true, true, pool))?
+    gfx_result(gpu_upload_pages(mut gpu, mut pool))?
+    gpu.encoder.draw_viewmodel = false
+    let mut hud = client_hud.new_hud_renderer()
+    ui_im.begin_frame(mut hud.ctx, 640.0f32, 360.0f32, hud.input)
+    ui_im.draw.rect_filled(mut hud.ctx, ui_im.rect(40.0f32, 300.0f32, 120.0f32, 40.0f32),
+        client_hud.col_plate())
+    ui_im.end_frame(mut hud.ctx)
+    let iv = client_core.new_interp_view()
+    let predictor = client_core.new_weapon_predictor(game_rules.CLASS_ENGINEER, 60u32)
+    let weapon = client_core.weapon_predictor_row(predictor)
+    let (cam, _) = hero_camera(0u32)
+    let defaults = client_render.default_video_passes()
+    let mut base = client_audio.alloc_zero_bytes(640u64 * 360u64 * 4u64)
+    let mut rgba = client_audio.alloc_zero_bytes(list.len(base))
+    video_frame(mut gpu, pool, cam, iv, weapon, map.layout, hud.ctx.draw_list, clk, defaults, 3u32,
+        mut base)?
+    // Brightness b is the display gamma 1/b on encoded values: out/255 = (in/255)^(2/3) at 1.5,
+    // so out^3 = in^2 * 255. `cube_root` holds the floor cube root of in^2 * 255 per input byte.
+    let mut v = defaults
+    v.brightness = 1.5f32
+    video_frame(mut gpu, pool, cam, iv, weapon, map.layout, hud.ctx.draw_list, clk, v, 4u32,
+        mut rgba)?
+    let mut cube_root: List[u64] = list.new()
+    let mut p = 0u64
+    for b in 0u64 .. 256u64 {
+        while (p + 1u64) * (p + 1u64) * (p + 1u64) <= b * b * 255u64 {
+            p += 1u64
+        }
+        list.push(mut cube_root, p)
+    }
+    let mut brighter = 0u64
+    for y in 0u64 .. 360u64 {
+        for x in 0u64 .. 640u64 {
+            if x >= 40u64 && x < 160u64 && y >= 300u64 && y < 340u64 {
+                continue
+            }
+            for c in 0u64 .. 3u64 {
+                let at = (y * 640u64 + x) * 4u64 + c
+                let want = cube_root[int.widen(base[at])]
+                let got: u64 = int.widen(rgba[at])
+                require(got + 2u64 >= want && got <= want + 2u64,
+                    "brightness 1.5 must apply gamma 2/3 to every encoded scene channel")?
+                if got > int.widen(base[at]) {
+                    brighter += 1u64
+                }
+            }
+        }
+    }
+    require(brighter > 100000u64, "brightness 1.5 should lift most scene channels")?
+    let _ = scene_changes(base, rgba)?
+    // Half scale renders the scene at 320x180, then the post and HUD passes cover the output.
+    v = defaults
+    v.scale_pct = 50u8
+    video_frame(mut gpu, pool, cam, iv, weapon, map.layout, hud.ctx.draw_list, clk, v, 4u32,
+        mut rgba)?
+    let scaled = begin_render_at(gpu.encoder.cmd_buf, 1u32)?
+    let post = begin_render_at(gpu.encoder.cmd_buf, 2u32)?
+    let ui = begin_render_at(gpu.encoder.cmd_buf, 3u32)?
+    require(render_extent(gpu.encoder.cmd_buf, scaled) == (320u16, 180u16),
+        "50% scale must render the scene at 320x180")?
+    require(render_extent(gpu.encoder.cmd_buf, post) == (640u16, 360u16) && render_extent(
+        gpu.encoder.cmd_buf, ui) == (640u16, 360u16) && (list.word_le(gpu.encoder.cmd_buf, post +
+        4u64) : u32) == gpu.encoder.res.output_tex_id,
+        "the post and HUD passes must fill the full output")?
+    require(scene_changes(base, rgba)? > 20000u64, "a half-scale scene must look softer")?
+    // One sample renders straight into the output without a resolve.
+    v = defaults
+    v.samples = 1u32
+    video_frame(mut gpu, pool, cam, iv, weapon, map.layout, hud.ctx.draw_list, clk, v, 3u32,
+        mut rgba)?
+    let single = begin_render_at(gpu.encoder.cmd_buf, 1u32)?
+    let flags: u32 = list.word_le(gpu.encoder.cmd_buf, single + 16u64)
+    require((flags >> 8u32) & 15u32 == 1u32 && (list.word_le(gpu.encoder.cmd_buf, single +
+        4u64) : u32) == gpu.encoder.res.output_tex_id && (list.word_le(gpu.encoder.cmd_buf, single +
+        8u64) : u32) == client_render.HGFX_TEX_ID_NONE,
+        "anti-aliasing off must draw single-sample into the output")?
+    require(scene_changes(base, rgba)? > 500u64, "anti-aliasing off must leave aliased edges")?
+    // A 1024 shadow map halves the sun pass and doubles the texel the shader filters with.
+    v = defaults
+    v.shadow_px = 1024u16
+    video_frame(mut gpu, pool, cam, iv, weapon, map.layout, hud.ctx.draw_list, clk, v, 3u32,
+        mut rgba)?
+    let sun = begin_render_at(gpu.encoder.cmd_buf, 0u32)?
+    require(render_extent(gpu.encoder.cmd_buf, sun) == (1024u16, 1024u16) && (list.word_le(
+        gpu.encoder.frame_bytes, 116u64) : u32) == float.to_bits32(1.0f32 / 1024.0f32),
+        "low shadows must render and sample a 1024 sun map")?
+    require(scene_changes(base, rgba)? > 50u64, "a coarser sun map must move shadow edges")?
+    video_frame(mut gpu, pool, cam, iv, weapon, map.layout, hud.ctx.draw_list, clk, defaults, 3u32,
+        mut rgba)?
+    require(base == rgba, "restoring the default video settings must restore the default frame")
 }
 
 // Exercise the painted bridge and water on the same captured frames. The glyph ROI
