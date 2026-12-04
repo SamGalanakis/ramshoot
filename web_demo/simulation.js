@@ -111,8 +111,8 @@ async function simulate(data) {
     }
     wasm.call(
       'advance',
-      [dt, data.input | (i === 0 ? data.once : 0), data.yaw, data.pitch, data.walk],
-      [1, 4],
+      [dt, data.input | (i === 0 ? data.once : 0), data.yaw, data.pitch, data.walk, Number(data.online)],
+      [1, 4, 5],
     );
     if (blasts.length) {
       const { vx, vy, vz, r, w } = blasts[0];
@@ -159,7 +159,7 @@ async function simulate(data) {
       if (r) {
         const blast = { t: 'blast', vx, vy, vz, r, w };
         if (data.online) {
-          if (w === 1) events.push(blast);
+          events.push(blast);
         } else if (blasts.length < 256) blasts.push(blast);
         else events.push({ t: 'blast_refused', reason: 'busy' });
       }

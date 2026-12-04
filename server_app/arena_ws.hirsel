@@ -8,7 +8,12 @@ const PRIVATE_ROOMS_PER_IP: u64 = 2u64
 
 const ARENA_BLASTS_PER_SEAT: u64 = 8u64
 
-const ARENA_BLASTS: u64 = MAX_PLAYERS_PER_ROOM * ARENA_BLASTS_PER_SEAT
+// Keep the full ordered terrain history in one welcome message. A full history refuses
+// terrain-changing requests before touching the world; the room owner can reset it.
+const ARENA_TERRAIN_EDITS: u64 = 4096u64
+
+// Account for one lazily constructed terrain authority per room, in addition to the hub.
+const ARENA_TASK_BYTES: u64 = 16777216u64 + MAX_ROOMS * 16777216u64
 
 const ARENA_TICK_NS: u64 = 50000000u64
 
@@ -107,11 +112,17 @@ type ArenaMember: send {
     out: Sender[Arc[Bytes]],
 }
 
+type ArenaTerrain: send {
+    map: conquest_map.GeneratedMap,
+    destruction: conquest_map.DestructionState,
+}
+
 type ArenaRoom: send {
     code: String,
     members: List[Option[ArenaMember]],
     online: u64,
     blasts: List[ArenaBlast],
+    terrain: Option[ArenaTerrain],
     blasts_by_seat: Inline[u64, 30],
 }
 
@@ -278,7 +289,8 @@ fn arena_join(mut hub: ArenaHub, requested: String, ip: Ip, take out: Sender[Arc
             list.push(mut members, None)
         }
         hub.rooms[i] = Some(ArenaRoom(code: take code, members: take members, online: 0u64,
-            blasts: list.with_capacity(ARENA_BLASTS), blasts_by_seat: [0u64; 30]))
+            blasts: list.with_capacity(ARENA_TERRAIN_EDITS), terrain: None,
+            blasts_by_seat: [0u64; 30]))
     }
     hub.serial += 1u64
     if let Some(mut room) = hub.rooms[i] {
@@ -683,6 +695,7 @@ fn arena_reset(mut room: ArenaRoom, seat: ArenaSeat) {
         }
     }
     list.clear(mut room.blasts)
+    room.terrain = None
     room.blasts_by_seat = [0u64; 30]
     for i in 0u64 .. MAX_PLAYERS_PER_ROOM {
         if let Some(mut player) = room.members[i] {
@@ -690,6 +703,124 @@ fn arena_reset(mut room: ArenaRoom, seat: ArenaSeat) {
         }
     }
     arena_relay(mut room, 0u64, arena_event("reset", seat.id))
+}
+
+fn arena_prepare_terrain(mut room: ArenaRoom) -> bool {
+    if option.is_none(room.terrain) {
+        let built = bound bytes 16777216u64 {
+            let map = conquest_map.generate_browser_map()
+            let destruction = conquest_map.new_browser_destruction_state(map.world, map.mats)
+            ArenaTerrain(map: take map, destruction: take destruction)
+        }
+        let Ok(take terrain) = take built else {
+            return false
+        }
+        room.terrain = Some(take terrain)
+    }
+    true
+}
+
+fn arena_finish_terrain_edit(mut terrain: ArenaTerrain) {
+    loop {
+        let step = conquest_map.step_destruction(mut terrain.map.world, mut terrain.destruction,
+            conquest_map.BROWSER_COLLAPSE_STEP_BUDGET)
+        assert(!step.occurrence_exhausted)
+        if step.converged {
+            break
+        }
+    }
+}
+
+fn arena_fire_wall(room: ArenaRoom, slot: u64, f: ArenaFire) -> Option[voxel.VoxelCoord] {
+    let Some(terrain) = view room.terrain else {
+        return None
+    }
+    let origin = math3d.vec3.new(float.narrow(f.ox), float.narrow(f.oy), float.narrow(f.oz))
+    let dir = math3d.vec3.new(float.narrow(f.dx), float.narrow(f.dy), float.narrow(f.dz))
+    let scale = 1.0f32 / conquest_map.VOXEL_SIZE_M
+    let ray = voxel.ray_fp_from_f32(origin.x * scale, origin.y * scale, origin.z * scale, dir.x,
+        dir.y, dir.z, conquest_map.BROWSER_RIFLE_RANGE_M * scale)
+    let hit = voxel.dda_raycast_ballistic(terrain.map.world, ray)
+    if !hit.hit {
+        return None
+    }
+    let distance = (float.from_int(hit.t_fp) : f32) * conquest_map.VOXEL_SIZE_M / 65536.0f32
+    let end = math3d.vec3.add(origin, math3d.vec3.scale(dir, distance))
+    for i in 0u64 .. MAX_PLAYERS_PER_ROOM {
+        if i == slot {
+            continue
+        }
+        let Some(other) = view room.members[i] else {
+            continue
+        }
+        if other.pose.m != 1u64 || other.respawn_at != 0u64 {
+            continue
+        }
+        let x = float.narrow(other.pose.x)
+        let y = float.narrow(other.pose.y)
+        let z = float.narrow(other.pose.z)
+        let height = if other.pose.st == 0u64 {
+            1.50f32
+        } else {
+            0.98f32
+        }
+        let capsule = math3d.Capsule(a: math3d.vec3.new(x, y + 0.29f32, z),
+            b: math3d.vec3.new(x, y + height, z), radius: 0.29f32)
+        if let Some((t, _)) = physics.ballistics.ray_vs_capsule(origin, end, capsule) {
+            if float.lt(t, 1.0f32) {
+                return None
+            }
+        }
+    }
+    Some(voxel.VoxelCoord(x: hit.vx, y: hit.vy, z: hit.vz))
+}
+
+fn arena_publish_edit(mut room: ArenaRoom, id: u64, edit: ArenaBlast) {
+    assert(list.push_within(mut room.blasts, edit))
+    let mut out = arena_event("blast", id)
+    string.push(mut out, ",")
+    json_number(mut out, "seq", list.len(room.blasts))
+    string.push(mut out, ",")
+    arena_blast_fields(mut out, edit)
+    arena_relay(mut room, 0u64, take out)
+}
+
+fn arena_chip(mut room: ArenaRoom, seat: ArenaSeat, f: ArenaFire) {
+    let slot = seat.id - 1u64
+    if list.len(room.blasts) == ARENA_TERRAIN_EDITS {
+        arena_refuse_blast(mut room, slot, "terrain_limit")
+        return
+    }
+    if !arena_prepare_terrain(mut room) {
+        arena_refuse_blast(mut room, slot, "terrain_capacity")
+        return
+    }
+    let Some(cell) = arena_fire_wall(room, slot, f) else {
+        return
+    }
+    if let Some(mut terrain) = room.terrain {
+        let outcome = conquest_map.chip_cell(mut terrain.map.world, mut terrain.destruction,
+            terrain.map.mats, cell.x, cell.y, cell.z)
+        let ChipRemoval(edit) = outcome else {
+            return
+        }
+        assert(edit.carved && !edit.deferred && !edit.refused)
+        arena_finish_terrain_edit(mut terrain)
+    }
+    arena_publish_edit(mut room, seat.id, ArenaBlast(vx: int.narrow(cell.x), vy: int.narrow(cell.y),
+        vz: int.narrow(cell.z), r: 0u64, w: 0u64))
+}
+
+fn arena_carve_blast(mut room: ArenaRoom, blast: ArenaBlast) {
+    if let Some(mut terrain) = room.terrain {
+        let cmd = voxel.VoxelCarveCmd(op: voxel.CMD_SPHERE_CARVE, param: int.narrow(blast.r),
+            flags: 0u16, x: int.narrow(blast.vx), y: int.narrow(blast.vy), z: int.narrow(blast.vz),
+            seq: 0u16)
+        let edit = conquest_map.apply_terrain_edit(mut terrain.map.world, mut terrain.destruction,
+            terrain.map.mats, cmd)
+        assert(!edit.deferred && !edit.refused)
+        arena_finish_terrain_edit(mut terrain)
+    }
 }
 
 fn arena_input(mut room: ArenaRoom, seat: ArenaSeat, take command: ArenaInput, now: u64) {
@@ -730,6 +861,9 @@ fn arena_input(mut room: ArenaRoom, seat: ArenaSeat, take command: ArenaInput, n
             string.push(mut out, ",")
             arena_json_float(mut out, "dz", f.dz)
             arena_relay(mut room, seat.id, take out)
+            if f.w == 0u64 {
+                arena_chip(mut room, seat, f)
+            }
         },
         Blast(blast) => {
             if !arena_can_blast(room, slot, blast, now) {
@@ -740,18 +874,21 @@ fn arena_input(mut room: ArenaRoom, seat: ArenaSeat, take command: ArenaInput, n
                 arena_refuse_blast(mut room, slot, "seat_limit")
                 return
             }
+            if list.len(room.blasts) == ARENA_TERRAIN_EDITS {
+                arena_refuse_blast(mut room, slot, "terrain_limit")
+                return
+            }
+            if !arena_prepare_terrain(mut room) {
+                arena_refuse_blast(mut room, slot, "terrain_capacity")
+                return
+            }
             if !arena_spend_rocket(mut room, slot, now) {
                 arena_refuse_blast(mut room, slot, "rate_limit")
                 return
             }
             room.blasts_by_seat[slot] += 1u64
-            assert(list.push_within(mut room.blasts, blast))
-            let mut out = arena_event("blast", seat.id)
-            string.push(mut out, ",")
-            json_number(mut out, "seq", list.len(room.blasts))
-            string.push(mut out, ",")
-            arena_blast_fields(mut out, blast)
-            arena_relay(mut room, 0u64, take out)
+            arena_carve_blast(mut room, blast)
+            arena_publish_edit(mut room, seat.id, blast)
         },
         Hit(target, w) => arena_hit(mut room, seat.id, target, w, now),
         Reset => arena_reset(mut room, seat),
@@ -946,7 +1083,7 @@ fn start_arena(clk: Clock, tasks: Tasks, activity: Sender[()]) -> (ArenaService,
     let (inbox, requests): (Sender[ArenaRequest], Receiver[ArenaRequest]) = channel.new(1024u64)
     let summary = latest.new(arc.new(ArenaSummary(total_online: 0u64,
         json: b"{\"cap\":30,\"total_online\":0,\"rooms\":[],\"private_rooms\":0}")))
-    let job = task.spawn(tasks, bytes 16777216u64, ArenaJob(requests: take requests,
+    let job = task.spawn(tasks, bytes ARENA_TASK_BYTES, ArenaJob(requests: take requests,
         summary: latest.handle(summary), activity: channel.sender(activity), clock: clk),
         arena_serve)
     (ArenaService(inbox: take inbox, summary: take summary), take job)

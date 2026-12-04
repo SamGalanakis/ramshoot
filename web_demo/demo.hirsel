@@ -51,8 +51,6 @@ pub type Demo {
     rocket_pos: math3d.Vec3,
     rocket_vel: math3d.Vec3,
     flight_ticks: u32,
-    chip: voxel.VoxelCoord,
-    chip_count: u32,
     collapsing: bool,
     impact_pos: math3d.Vec3,
     down_until: Inline[f32, 4],
@@ -64,23 +62,9 @@ fn spawn_player() -> physics.character.Character {
     server.default_player_capsule(math3d.vec3.new(46.75f32, 4.05f32, 40.0f32), 0.0f32)
 }
 
-// Concrete gate at the south bridge entrance. All pieces share the world's
-// occupancy, so the lettering, the supports and their shadows erode together.
-fn box(mut w: voxel.World, x: i32, y: i32, z: i32, width: i32, height: i32, depth: i32) {
-    let _ = voxel.world_fill_box(mut w, voxel.VoxelCoord(x: x, y: y, z: z), voxel.VoxelCoord(x: x +
-        width, y: y + height, z: z + depth), conquest_map.MAT_CONCRETE)
-}
-
-fn monument(mut w: voxel.World) {
-    box(mut w, 122, 8, 157, 3, 11, 3)
-    box(mut w, 144, 8, 157, 3, 11, 3)
-    box(mut w, 122, 17, 157, 25, 4, 3)
-}
-
 pub fn init() -> Demo {
-    let mut m = conquest_map.generate_riverfront_map(1337)
-    monument(mut m.world)
-    let destruction = conquest_map.new_destruction_state(m.world, m.mats)
+    let m = conquest_map.generate_browser_map()
+    let destruction = conquest_map.new_browser_destruction_state(m.world, m.mats)
     let mut cfg = vehicles.physics_world_config()
     cfg.body_capacity = vehicles.MAX_RUBBLE_CUBES
     cfg.solver.gravity.y = -18.0f32
@@ -105,9 +89,9 @@ pub fn init() -> Demo {
         fx: client_app.main.new_effects(), time: 0.0, eye: 1.55, ads: 0.0, recoil: 0.0,
         weapon: game_rules.WPN_ASSAULT_RIFLE, shots: 0, hits: 0, blasts: 0, cooldown: [0u16; 2],
         rounds: [30u16, 1u16], reload_ticks: 0, rocket: false, rocket_pos: math3d.vec3.zero(),
-        rocket_vel: math3d.vec3.zero(), flight_ticks: 0, chip: voxel.VoxelCoord(x: -1, y: -1,
-        z: -1), chip_count: 0, collapsing: false, impact_pos: math3d.vec3.zero(),
-        down_until: [0.0f32; 4], health: [100.0f32; 4], bot_pos: [math3d.vec3.zero(); 4])
+        rocket_vel: math3d.vec3.zero(), flight_ticks: 0, collapsing: false,
+        impact_pos: math3d.vec3.zero(), down_until: [0.0f32; 4], health: [100.0f32; 4],
+        bot_pos: [math3d.vec3.zero(); 4])
 }
 
 pub fn mesh(mut d: Demo, x: i32, y: i32, z: i32) -> Bytes {
@@ -151,7 +135,6 @@ pub fn respawn(mut d: Demo, x: f32, y: f32, z: f32) {
     d.rounds = [30u16, 1u16]
     d.reload_ticks = 0u16
     d.cooldown = [0u16; 2]
-    d.chip_count = 0u32
     d.rocket = false
     d.eye = 1.55
     d.ads = 0.0
@@ -232,8 +215,13 @@ pub fn peer_blast(mut d: Demo, vx: i32, vy: i32, vz: i32, radius: u32, w: u32) -
     let p = math3d.vec3.add(conquest_map.voxel_to_meters(vx, vy, vz),
         math3d.vec3.new(0.25, 0.25, 0.25))
     let mat = voxel.world_material(d.map.world, vx, vy, vz)
-    let cmd = voxel.VoxelCarveCmd(op: voxel.CMD_SPHERE_CARVE, param: int.narrow(radius), flags: 0,
-        x: int.truncate(vx), y: int.truncate(vy), z: int.truncate(vz), seq: 0)
+    let cmd = if w == 0u32 {
+        voxel.make_voxel_set_cmd(int.truncate(vx), int.truncate(vy), int.truncate(vz),
+            voxel.MAT_AIR, 0u16)
+    } else {
+        voxel.VoxelCarveCmd(op: voxel.CMD_SPHERE_CARVE, param: int.narrow(radius), flags: 0,
+            x: int.truncate(vx), y: int.truncate(vy), z: int.truncate(vz), seq: 0)
+    }
     let out = conquest_map.apply_terrain_edit(mut d.map.world, mut d.destruction, d.map.mats, cmd)
     assert(!out.deferred && !out.refused)
     d.collapsing = true
@@ -292,7 +280,8 @@ fn detonate(mut d: Demo, p: math3d.Vec3) {
     d.contacts[1] = impact
 }
 
-fn trace(mut d: Demo, p: math3d.Vec3, dir: math3d.Vec3, range: f32, explosive: bool) -> bool {
+fn trace(mut d: Demo, p: math3d.Vec3, dir: math3d.Vec3, range: f32, explosive: bool,
+    online: bool) -> bool {
     let ray = voxel.ray_fp_from_f32(p.x * 2.0f32, p.y * 2.0f32, p.z * 2.0f32, dir.x, dir.y, dir.z,
         range * 2.0f32)
     let hit = voxel.dda_raycast_ballistic(d.map.world, ray)
@@ -374,19 +363,18 @@ fn trace(mut d: Demo, p: math3d.Vec3, dir: math3d.Vec3, range: f32, explosive: b
     if !hit.hit {
         return false
     }
-    let cell = voxel.VoxelCoord(x: hit.vx, y: hit.vy, z: hit.vz)
     if explosive {
         detonate(mut d, math3d.vec3.add(conquest_map.voxel_to_meters(hit.vx, hit.vy, hit.vz),
             math3d.vec3.new(0.25, 0.25, 0.25)))
     } else {
-        if d.chip != cell {
-            d.chip_count = 0
-        }
-        d.chip = cell
-        d.chip_count += 1u32
-        if d.chip_count >= 4u32 {
-            d.contacts[0] = Contact(target: 0, vx: hit.vx, vy: hit.vy, vz: hit.vz, radius: 1)
-            d.chip_count = 0
+        flecks(mut d.fx, impact, d.time, false)
+        if !online {
+            if let ChipRemoval(out) = conquest_map.chip_cell(mut d.map.world, mut d.destruction,
+                d.map.mats, hit.vx, hit.vy, hit.vz) {
+                assert(out.carved && !out.deferred && !out.refused)
+                d.collapsing = true
+                d.impact_pos = impact
+            }
         }
     }
     true
@@ -400,7 +388,8 @@ pub fn blast_ray(mut d: Demo, ox: f32, oy: f32, oz: f32, dx: f32, dy: f32, dz: f
     d.flight_ticks = 0
 }
 
-pub fn advance(mut d: Demo, dt: f32, keys: u32, yaw: f32, pitch: f32, mode: u32) {
+pub fn advance(mut d: Demo, dt: f32, keys: u32, yaw: f32, pitch: f32, mode: u32, connected: u32) {
+    let online = connected != 0u32
     d.contacts = [empty_contact(); 2]
     d.time += dt
     for i in 0u64 .. bot_count(d) {
@@ -474,7 +463,7 @@ pub fn advance(mut d: Demo, dt: f32, keys: u32, yaw: f32, pitch: f32, mode: u32)
         }) - d.ads) * 0.24f32
         d.recoil *= 0.83f32
         if keys & 128u32 != 0u32 && d.reload_ticks == 0u16 && d.rounds[slot] > 0u16 &&
-            d.cooldown[slot] == 0u16 && (slot == 0u64 || !d.rocket) {
+            d.cooldown[slot] == 0u16 && (slot == 0u64 || !d.rocket) && (online || !d.collapsing) {
             d.rounds[slot] -= 1u16
             d.shots += 1u32
             d.cooldown[slot] = game_rules.weapon_fire_interval_ticks(weapon, 60)
@@ -486,7 +475,7 @@ pub fn advance(mut d: Demo, dt: f32, keys: u32, yaw: f32, pitch: f32, mode: u32)
             if weapon == game_rules.WPN_RPG7 {
                 blast_ray(mut d, origin.x, origin.y, origin.z, dir.x, dir.y, dir.z)
             } else {
-                let _ = trace(mut d, origin, dir, 128.0f32, false)
+                let _ = trace(mut d, origin, dir, conquest_map.BROWSER_RIFLE_RANGE_M, false, online)
             }
             d.recoil += game_rules.weapon_shot_recoil(weapon, d.shots).pitch_deg * 0.0174533f32
         }
@@ -498,7 +487,7 @@ pub fn advance(mut d: Demo, dt: f32, keys: u32, yaw: f32, pitch: f32, mode: u32)
         let dir = math3d.vec3.normalize(d.rocket_vel)
         let range = math3d.vec3.length(d.rocket_vel) * dt
         let start = d.rocket_pos
-        if trace(mut d, start, dir, range, true) || d.flight_ticks >= 160u32 {
+        if trace(mut d, start, dir, range, true, online) || d.flight_ticks >= 160u32 {
             d.rocket = false
         } else {
             client_app.main.fx_store(mut d.fx, client_app.main.fx_particle(client_app.main.FX_SMOKE,
@@ -511,7 +500,8 @@ pub fn advance(mut d: Demo, dt: f32, keys: u32, yaw: f32, pitch: f32, mode: u32)
 
 pub fn collapse(mut d: Demo) {
     if d.collapsing {
-        let res = conquest_map.step_destruction(mut d.map.world, mut d.destruction, 1800u64)
+        let res = conquest_map.step_destruction(mut d.map.world, mut d.destruction,
+            conquest_map.BROWSER_COLLAPSE_STEP_BUDGET)
         if res.occurrence_exhausted {
             fail("terrain collapse occurrence IDs exhausted")
         }

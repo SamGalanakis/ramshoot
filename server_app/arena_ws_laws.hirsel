@@ -282,3 +282,60 @@ fn law_arena_cap_tracks_promoted_sockets(network: Net, clk: Clock, rnd: Random, 
     stop_status_http(take http)
     Ok(())
 }
+
+fn law_arena_rifle(mut ws: std.websocket.Session, clk: Clock, rnd: Random, x: f64) -> Result[(),
+    String] waits {
+    let mut shot = string.from("{\"t\":\"fire\",\"w\":0,")
+    arena_json_float(mut shot, "ox", x)
+    string.push(mut shot, ",\"oy\":5.75,\"oz\":49.25,\"dx\":0,\"dy\":0,\"dz\":-1}")
+    law_arena_send(mut ws, clk, rnd, string.into_bytes(take shot))
+}
+
+@test
+fn law_arena_shares_wall_chips_and_replays_glass(network: Net, clk: Clock, rnd: Random,
+    tasks: Tasks, err: Stderr) -> Result[(), String] waits {
+    let http = law_http_start(network, clk, rnd, tasks, err, b"arena-chip-fixture")?
+    let path = "/ws/arena?room=CHIP-LAW"
+    let mut a = law_arena_connect(network, clk, rnd, http.addr, path)?
+    let mut b = law_arena_connect(network, clk, rnd, http.addr, path)?
+    let _ = law_arena_message(mut a, clk, rnd, "welcome", "\"id\":1", "")?
+    let _ = law_arena_message(mut b, clk, rnd, "welcome", "\"id\":2", "")?
+    // Walk the admitted poses to the west hall. The south wall is two cells thick
+    // and has a glass inset at x=44, while x=46 and x=47 are masonry.
+    let pose =
+        b"{\"t\":\"state\",\"m\":0,\"x\":23.25,\"y\":4.05,\"z\":49.25,\"yaw\":0,\"pitch\":0,\"st\":0,\"sp\":0,\"w\":0,\"rl\":0}"
+    for _ in 0u64 .. 7u64 {
+        law_arena_send(mut a, clk, rnd, clone(pose))?
+        law_arena_send(mut b, clk, rnd, clone(pose))?
+    }
+    let _ = law_arena_message(mut a, clk, rnd, "snap",
+        "\"id\":2,\"team\":1,\"cls\":1,\"m\":0,\"x\":23.25", "blast")?
+    law_arena_rifle(mut a, clk, rnd, 23.25)?
+    let _ = law_arena_message(mut b, clk, rnd, "fire", "\"id\":1", "blast")?
+    law_arena_rifle(mut b, clk, rnd, 23.75)?
+    let _ = law_arena_message(mut a, clk, rnd, "fire", "\"id\":2", "blast")?
+    law_arena_rifle(mut a, clk, rnd, 23.25)?
+    let _ = law_arena_message(mut b, clk, rnd, "fire", "\"id\":1", "blast")?
+    law_arena_rifle(mut b, clk, rnd, 23.25)?
+    let _ = law_arena_message(mut a, clk, rnd, "fire", "\"id\":2", "blast")?
+    law_arena_rifle(mut a, clk, rnd, 23.25)?
+    let _ = law_arena_message(mut b, clk, rnd, "fire", "\"id\":1", "blast")?
+    let cut = "\"vx\":46,\"vy\":11,\"vz\":91,\"r\":0,\"w\":0"
+    let chip_a = law_arena_message(mut a, clk, rnd, "blast", cut, "blast_refused")?
+    let chip_b = law_arena_message(mut b, clk, rnd, "blast", cut, "blast_refused")?
+    assert(law_number(chip_a, "seq") == 1u64 && law_number(chip_b, "seq") == 1u64)
+    law_arena_rifle(mut b, clk, rnd, 22.25)?
+    let glass = "\"vx\":44,\"vy\":11,\"vz\":90,\"r\":0,\"w\":0"
+    let glass_a = law_arena_message(mut a, clk, rnd, "blast", glass, "blast_refused")?
+    let glass_b = law_arena_message(mut b, clk, rnd, "blast", glass, "blast_refused")?
+    assert(law_number(glass_a, "seq") == 2u64 && law_number(glass_b, "seq") == 2u64)
+    let mut late = law_arena_connect(network, clk, rnd, http.addr, path)?
+    let welcome = law_arena_message(mut late, clk, rnd, "welcome", "CHIP-LAW", "")?
+    assert(option.unwrap(map.get(welcome, "blasts")) ==
+        "[{\"vx\":46,\"vy\":11,\"vz\":91,\"r\":0,\"w\":0},{\"vx\":44,\"vy\":11,\"vz\":90,\"r\":0,\"w\":0}]")
+    law_arena_close(mut late, clk, rnd)?
+    law_arena_close(mut b, clk, rnd)?
+    law_arena_close(mut a, clk, rnd)?
+    stop_status_http(take http)
+    Ok(())
+}

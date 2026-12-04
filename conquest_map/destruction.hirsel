@@ -78,6 +78,7 @@ pub type DestructionState: send {
     // The table the solver was built with; a rebuild reuses it.
     solver_mats: voxel.MaterialTable,
     solver_nodes: u64,
+    output_nodes: Option[u64],
     // Increments on every rebuild. A cluster's identity is (epoch, occurrence).
     occurrence_epoch: u32,
     collapse_occurrence_exhausted: bool,
@@ -116,23 +117,43 @@ const CHIP_CELLS: u64 = 256u64 * 64u64 * 256u64
 // exhaustion, so a smaller pool only moves the cost to the first rebuild.
 pub fn new_destruction_state_with_nodes(w: voxel.World, mats: voxel.MaterialTable,
     max_nodes: u64) -> DestructionState {
+    new_destruction_state_sized(w, mats, max_nodes, None)
+}
+
+// The browser and room drain output between solver steps. Each work unit can emit at most
+// one component, so the step budget also bounds the output lists without reducing support.
+pub fn new_browser_destruction_state(w: voxel.World, mats: voxel.MaterialTable) ->
+    DestructionState {
+    // The browser's fixed starting map fits the smaller pool. If cuts split enough components
+    // to exhaust it, the same exact solver rebuild used by the native match grows the pool.
+    new_destruction_state_sized(w, mats, 16384u64, Some(BROWSER_COLLAPSE_STEP_BUDGET))
+}
+
+fn new_destruction_state_sized(w: voxel.World, mats: voxel.MaterialTable, max_nodes: u64,
+    output_nodes: Option[u64]) -> DestructionState {
     let solver = voxel.collapse_solver_new(w, GROUND_ANCHOR_Y, DEFAULT_COLLAPSE_MAX_DEPTH,
         max_nodes, max_nodes, mats)
+    let output = match output_nodes {
+        Some(n) => n,
+        None => max_nodes,
+    }
     let mut chip_counts: List[u8] = list.with_capacity(CHIP_CELLS / 4u64)
     list.fill(mut chip_counts, CHIP_CELLS / 4u64, 0u8)
     DestructionState(
         solver: solver,
         solver_mats: clone(mats),
         solver_nodes: max_nodes,
+        output_nodes: output_nodes,
         occurrence_epoch: 0u32,
         collapse_occurrence_exhausted: false,
         last_collapse_occurrence: 0u64,
         collapse_rubble_spawned: 0u32,
         dirty_chunks: [zero_chunk_coord(); 128],
         dirty_count: 0u8,
-        collapse_spawns: list.with_capacity(collapse_spawn_capacity(max_nodes)),
-        out_carves: collapse_carve_list(max_nodes),
-        out_debris: collapse_debris_list(max_nodes),
+        // A step can start partway through a cluster and emit its first cleared brick.
+        collapse_spawns: list.with_capacity(collapse_spawn_capacity(output) + 1u64),
+        out_carves: collapse_carve_list(output),
+        out_debris: collapse_debris_list(output),
         air_scratch: voxel.air_flood_scratch_new(),
         mesher_scratch: voxel.mesher_scratch_new(),
         pending_edits: list.with_capacity(MAX_PENDING_TERRAIN_EDITS),
@@ -408,6 +429,12 @@ pub fn apply_terrain_edit(
     )
 }
 
+// Each browser journal entry gets a separate support pass. Use the same step budget in the room
+// and in the replaying worker so admission order is independent of packet and frame timing.
+pub const BROWSER_COLLAPSE_STEP_BUDGET: u64 = 1800u64
+
+pub const BROWSER_RIFLE_RANGE_M: f32 = 128.0f32
+
 pub type ChipOutcome: cross =
 // Air, outside the map, or protected (grounded) terrain.
     ChipIgnored
@@ -479,9 +506,11 @@ fn rebuild_exhausted_solver(w: voxel.World, mut d: DestructionState) {
     d.last_collapse_occurrence = 0u64
     d.collapse_occurrence_exhausted = false
     d.collapse_rubble_spawned = 0u32
-    d.out_carves = collapse_carve_list(nodes)
-    d.out_debris = collapse_debris_list(nodes)
-    d.collapse_spawns = list.with_capacity(collapse_spawn_capacity(nodes))
+    if option.is_none(d.output_nodes) {
+        d.out_carves = collapse_carve_list(nodes)
+        d.out_debris = collapse_debris_list(nodes)
+        d.collapse_spawns = list.with_capacity(collapse_spawn_capacity(nodes))
+    }
 }
 
 // Advances the A2 structural support-forest collapse solver within `step_budget` work units.
