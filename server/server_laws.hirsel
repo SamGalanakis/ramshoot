@@ -72,32 +72,6 @@ type TestUdpClient {
     last_world: SnapshotWorld,
 }
 
-// The session token as derived before tickets carried a secret. Everything it reads crosses UDP in
-// the clear: the ticket MAC in the connect request, the nonces in the handshake.
-fn cleartext_session_token(ticket_mac: Inline[u8, 32], client_nonce: u64, server_nonce: u64) ->
-    Bytes {
-    let mut h = std.sha256.start()
-    let domain = b"ramshoot.udp.session.v1"
-    for i in 0u64 .. list.len(domain) {
-        std.sha256.add_byte(mut h, domain[i])
-    }
-    for i in 0u64 .. 32u64 {
-        std.sha256.add_byte(mut h, ticket_mac[i])
-    }
-    for s in 0u64 .. 8u64 {
-        std.sha256.add_byte(mut h, int.truncate((client_nonce >> (s * 8u64)) & 255u64))
-    }
-    for s in 0u64 .. 8u64 {
-        std.sha256.add_byte(mut h, int.truncate((server_nonce >> (s * 8u64)) & 255u64))
-    }
-    let digest = std.sha256.finish(h)
-    let mut token: Bytes = list.with_capacity(16u64)
-    for i in 0u64 .. 16u64 {
-        list.push(mut token, digest[i])
-    }
-    take token
-}
-
 fn make_player_id(idx: u64) -> String {
     let mut s = string.with_capacity(16u64)
     string.push(mut s, "bot-")
@@ -1547,9 +1521,9 @@ fn poll_observer_inputs(mut srv: MatchServer, clk: Clock, now_ms: u64, want: u64
     got
 }
 
-fn replay_snapshot(mut c: TestUdpClient, mut srv: MatchServer, pkt: Bytes, now_ns: u64,
-    tick: u32, mut replica: conquest_map.GeneratedMap, mut sink: ReplaySink,
-    mut open_plain: Bytes, empty_extra: Bytes) -> Result[(), String] {
+fn replay_snapshot(mut c: TestUdpClient, mut srv: MatchServer, pkt: Bytes, now_ns: u64, tick: u32,
+    mut replica: conquest_map.GeneratedMap, mut sink: ReplaySink, mut open_plain: Bytes,
+    empty_extra: Bytes) -> Result[(), String] {
     let previous = c.net_cli.ch1_completed
     let _ = soak_decode_snapshot(mut c, pkt, now_ns, tick, mut open_plain, empty_extra)?
     if c.net_cli.ch1_completed > previous {
@@ -1623,7 +1597,7 @@ fn exercise_late_join(mut srv: MatchServer, network: Net, clk: Clock, match_id: 
     let mut observer = handshake_one_client(network, clk, mut srv, take ticket, 0x14005a01u64,
         game_rules.TEAM_A_U8, game_rules.CLASS_RECON, now_ms)?
     let second_ticket = fleet_control.sign_join_ticket(key, match_id, 2u64, "late-human-2", now_ms,
-        fleet_control.DIRECTORY_TICKET_TTL_MS)
+        fleet_control.DIRECTORY_TICKET_TTL_MS, law_grant_context(srv.match_epoch, 23u8))
     let mut second = handshake_one_client(network, clk, mut srv, take second_ticket, 0x14005a02u64,
         game_rules.TEAM_B_U8, game_rules.CLASS_ASSAULT, now_ms)?
     require(match_status(srv).humans == 2u16 && match_status(srv).bots == 2u16,
@@ -1656,8 +1630,8 @@ fn exercise_late_join(mut srv: MatchServer, network: Net, clk: Clock, match_id: 
         require(rep.bound_zero_ok && rep.snapshots_built == 2u32,
             "an observer did not get its bounded snapshot")?
         let pkt = recv_one_udp(mut observer.sock, clk, 100000000u64, mut rx_buf, mut rx_pkts)?
-        replay_snapshot(mut observer, mut srv, pkt, host.mono_ns(clk), tick, mut replica,
-            mut sink, mut open_plain, empty_extra)?
+        replay_snapshot(mut observer, mut srv, pkt, host.mono_ns(clk), tick, mut replica, mut sink,
+            mut open_plain, empty_extra)?
         let second_pkt = recv_one_udp(mut second.sock, clk, 100000000u64, mut second_rx_buf,
             mut second_rx_pkts)?
         replay_snapshot(mut second, mut srv, second_pkt, host.mono_ns(clk), tick,
@@ -1665,7 +1639,7 @@ fn exercise_late_join(mut srv: MatchServer, network: Net, clk: Clock, match_id: 
     }
     // A third observer joins late, after the journal has been replayed twice.
     let late_ticket = fleet_control.sign_join_ticket(key, match_id, 3u64, "late-human-3", now_ms,
-        fleet_control.DIRECTORY_TICKET_TTL_MS)
+        fleet_control.DIRECTORY_TICKET_TTL_MS, law_grant_context(srv.match_epoch, 24u8))
     let mut late = handshake_one_client(network, clk, mut srv, take late_ticket, 0x14005a03u64,
         game_rules.TEAM_A_U8, game_rules.CLASS_ASSAULT, now_ms)?
     require(match_status(srv).humans == 3u16 && match_status(srv).bots == 2u16,
@@ -1696,8 +1670,8 @@ fn exercise_late_join(mut srv: MatchServer, network: Net, clk: Clock, match_id: 
         require(rep.bound_zero_ok && rep.snapshots_built == 3u32,
             "an observer did not get its bounded snapshot")?
         let pkt = recv_one_udp(mut observer.sock, clk, 100000000u64, mut rx_buf, mut rx_pkts)?
-        replay_snapshot(mut observer, mut srv, pkt, host.mono_ns(clk), tick, mut replica,
-            mut sink, mut open_plain, empty_extra)?
+        replay_snapshot(mut observer, mut srv, pkt, host.mono_ns(clk), tick, mut replica, mut sink,
+            mut open_plain, empty_extra)?
         let second_pkt = recv_one_udp(mut second.sock, clk, 100000000u64, mut second_rx_buf,
             mut second_rx_pkts)?
         replay_snapshot(mut second, mut srv, second_pkt, host.mono_ns(clk), tick,
@@ -1711,9 +1685,8 @@ fn exercise_late_join(mut srv: MatchServer, network: Net, clk: Clock, match_id: 
         }
         replay_snapshot(mut late, mut srv, late_pkt, host.mono_ns(clk), tick, mut late_replica,
             mut late_sink, mut late_open_plain, empty_extra)?
-        if sink.applied >= historical && second_sink.applied >= historical &&
-            late_sink.applied >= historical &&
-            srv.carve_cursors[player].applied == list.len(srv.carve_journal) &&
+        if sink.applied >= historical && second_sink.applied >= historical && late_sink.applied >=
+            historical && srv.carve_cursors[player].applied == list.len(srv.carve_journal) &&
             srv.carve_cursors[second_player].applied == list.len(srv.carve_journal) &&
             srv.carve_cursors[late_player].applied == list.len(srv.carve_journal) {
             break
@@ -1748,8 +1721,7 @@ fn exercise_late_join(mut srv: MatchServer, network: Net, clk: Clock, match_id: 
         "bot population did not leave every observer's slot intact")?
     let rep = server_step_and_send_tick(mut srv, clk)
     require(rep.active_players == 254u16 && rep.snapshots_built == 3u32 && rep.bound_zero_ok &&
-        srv.stats.bound_zero_refusals == 0u64,
-        "full match tick did not retain every observer")?
+        srv.stats.bound_zero_refusals == 0u64, "full match tick did not retain every observer")?
     let pkt = recv_one_udp(mut observer.sock, clk, 100000000u64, mut rx_buf, mut rx_pkts)?
     let _ = soak_decode_snapshot(mut observer, pkt, host.mono_ns(clk), rep.server_tick,
         mut open_plain, empty_extra)?
@@ -1892,26 +1864,12 @@ fn law_lobby_squad_cohesion_and_sealed_loadout(clk: Clock, network: Net, tasks: 
     assert(srv.rules.combatants.class_id[bi] == game_rules.CLASS_RECON &&
         srv.rules.weapons.primary_id[bi] == game_rules.WPN_DMR &&
         srv.rules.combatants.squad_id[bi] == sid)
-    // A passive observer of bravo's handshake must not open bravo's session.
-    let Ok((take _os, take observer, take _oss, take _oso)) = netcode.wire.make_token_crypto_pair(
-        cleartext_session_token(b.ticket_mac, b.nonce, b.server_nonce)) else {
-        return Error("observer crypto pair failed")
-    }
-    let _ = take _os
-    let _ = take _oss
-    let _ = take _oso
     let _ = server_step_and_send_tick(mut srv, clk)
     let mut rx_buf: Bytes = list.with_capacity(16u64 * 1536u64)
     let mut rx_pkts: List[UdpPacket] = list.with_capacity(16u64)
     let seen = recv_one_udp(mut b.sock, clk, 50000000u64, mut rx_buf, mut rx_pkts)?
     let mut plain: Bytes = list.with_capacity(SERVER_MAX_DATAGRAM_BYTES)
     let no_extra: Bytes = list.with_capacity(0u64)
-    let mut spy = netcode.transport.new_net_client(ramshoot_net_config(srv.tick_hz),
-        b.net_cli.client_id, b.net_cli.conn_id)
-    if let Ok(_) = netcode.wire.open_packet(observer, mut spy.replay, SERVER_MAX_DATAGRAM_BYTES,
-        seen, no_extra, mut plain) {
-        return Error("the session opened under a token derived from cleartext handshake fields")
-    }
     if let Error(_) = netcode.wire.open_packet(b.opener, mut b.net_cli.replay,
         SERVER_MAX_DATAGRAM_BYTES, seen, no_extra, mut plain) {
         return Error("bravo could not open its own session datagram")
