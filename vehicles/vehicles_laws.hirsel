@@ -769,6 +769,65 @@ fn sleeping_rubble_falls_at(hz: u32) -> Result[(), String] {
     Ok(())
 }
 
+// A tank brakes to rest with its bumper on the ledge edge. All eight wheels stand on the slab;
+// removing the cells under the whole footprint must leave it with no wheel support and moving
+// down on the very next step (Physics re-queries voxels for awake bodies and the edit notification
+// wakes the chassis). At 60 and 120 Hz the first step's vertical velocity is bounded by gravity.
+@test
+fn law_tank_on_an_edge_falls_when_its_last_wheel_support_is_carved() -> Result[(), String] {
+    tank_edge_falls_at(60u32)?
+    tank_edge_falls_at(120u32)
+}
+
+fn tank_edge_falls_at(hz: u32) -> Result[(), String] {
+    let mut w = voxel.world_new()
+    let _ = voxel.world_ensure_mixed_chunk(mut w, voxel.ChunkCoord(x: 0i32, y: 0i32, z: 0i32))
+    let _ = voxel.world_ensure_mixed_chunk(mut w, voxel.ChunkCoord(x: 1i32, y: 0i32, z: 0i32))
+    // An 8 m square slab whose top face is at 4.5 m; its z = 12 m face is the ledge edge.
+    for x in 20i32 .. 36i32 {
+        for z in 8i32 .. 24i32 {
+            for y in 4i32 .. 9i32 {
+                let _ = voxel.world_set_voxel(mut w, x, y, z, conquest_map.MAT_CONCRETE)
+            }
+        }
+    }
+    let mats = conquest_map.conquest_material_table()
+    let mut d = conquest_map.new_destruction_state(w, mats)
+    let mut bf = new_battlefield()
+    let dt: f32 = 1.0f32 / float.from_int(hz)
+    let ledge_z = 12.0f32
+    let center = v3(14.0f32, 4.5f32 + 1.7f32, ledge_z - kind_half_extents_m(Tank).z)
+    let tank = spawn_vehicle_at(mut bf, Tank, TeamA, center, 0.0f32)
+    require(enter_seat(mut bf, tank, 0u16, 0u64) == Seated, "tank driver seat must be occupied")?
+    let braking = drive(0.0f32, 0.0f32, 1.0f32)
+    for _ in 0u32 .. 2u32 * hz {
+        require(set_drive_input(mut bf, tank, 0u16, braking), "the driver must brake")?
+        law_step(mut bf, w, mut d, dt)
+    }
+    let resting = vehicle_position_m(bf, tank)
+    let still = vehicle_velocity_mps(bf, tank)
+    require(float.gt(resting.y, 5.9f32) && float.lt(physics.math.v3_len(still), 0.25f32),
+        fail_at("the tank must brake to rest on the ledge", resting, bf.tick))?
+    require(grounded_wheel_count(bf, tank) == 8u32,
+        "every wheel must stand on the ledge before the carve")?
+    // One journaled sphere carve takes the last support from under all eight wheels.
+    let cmd = voxel.VoxelCarveCmd(op: voxel.CMD_SPHERE_CARVE, param: 10u8, flags: 0u16, x: 28i16,
+        y: 8i16, z: 17i16, seq: 0u16)
+    let out = conquest_map.apply_terrain_edit(mut w, mut d, mats, cmd)
+    require(out.carved && !voxel.world_is_solid(w, 25i32, 8i32, 12i32) &&
+        !voxel.world_is_solid(w, 31i32, 8i32, 23i32),
+        "the carve must take the cells under every wheel")?
+    let before = vehicle_position_m(bf, tank)
+    law_step(mut bf, w, mut d, dt)
+    let after = vehicle_position_m(bf, tank)
+    let falling = vehicle_velocity_mps(bf, tank)
+    require(grounded_wheel_count(bf, tank) == 0u32,
+        "the carved tank must have no wheel support")?
+    require(float.lt(falling.y, -0.05f32) && float.lt(after.y, before.y),
+        fail_at("the tank must move down on the next step", after, bf.tick))?
+    Ok(())
+}
+
 // The server's tick order: terrain edits wake Box3D sleepers, then the battlefield steps.
 // Launches one accepted shot at client-seen `rewind_tick` and flies it to its end: through the
 // rewound frames to the present, then on against voxels only (no later frames are recorded).

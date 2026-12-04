@@ -1481,18 +1481,76 @@ fn exercise_bot_match(mut srv: MatchServer, clk: Clock, out: Stdout) -> Result[(
     Ok(())
 }
 
+// A client-side replay of the authoritative carve journal. `applied` counts the commands this
+// replica has decoded, `expected_block` is the next Ch 1 block id in journal order, and `removed`
+// counts the cells the replica cleared, so a fixture can prove it saw real terrain edits.
+type ReplaySink {
+    applied: u64,
+    expected_block: u16,
+    removed: u64,
+}
+
+// The sharded intake can leave queued datagrams for a later poll, so accumulate batches until
+// every observer input of this tick is in.
+fn poll_observer_inputs(mut srv: MatchServer, clk: Clock, now_ms: u64, want: u64) -> u64 waits {
+    let mut got = 0u64
+    for _ in 0u64 .. 8u64 {
+        got += server_poll_udp(mut srv, clk, now_ms, 20000000u64, 4u64)
+        if got >= want {
+            break
+        }
+    }
+    got
+}
+
+fn replay_snapshot(mut c: TestUdpClient, mut srv: MatchServer, pkt: Bytes, now_ns: u64,
+    tick: u32, mut replica: conquest_map.GeneratedMap, mut sink: ReplaySink,
+    mut open_plain: Bytes, empty_extra: Bytes) -> Result[(), String] {
+    let previous = c.net_cli.ch1_completed
+    let _ = soak_decode_snapshot(mut c, pkt, now_ns, tick, mut open_plain, empty_extra)?
+    if c.net_cli.ch1_completed > previous {
+        let re = c.net_cli.reassembler
+        require(re.active_block_id == sink.expected_block,
+            "historical carve block arrived out of order")?
+        let total: u64 = int.widen(re.total_bytes)
+        let count = total / VOXEL_CARVE_WIRE_BYTES
+        require(count > 0u64 && count <= CH1_CARVES_PER_BLOCK && total % VOXEL_CARVE_WIRE_BYTES ==
+            0u64, "invalid carve block length")?
+        for i in 0u64 .. count {
+            let Some(cmd) = decode_voxel_carve_cmd(re.buf, re.total_bytes, i *
+                VOXEL_CARVE_WIRE_BYTES) else {
+                return Error("late client could not decode a Ch 1 carve")
+            }
+            require(encode_voxel_carve_cmd(cmd) == encode_voxel_carve_cmd(
+                srv.carve_journal[sink.applied]),
+                "late client received a different carve from the authoritative journal")?
+            sink.removed += int.widen(voxel.apply_carve_cmd(mut replica.world, cmd))
+            sink.applied += 1u64
+        }
+        sink.expected_block += 1u16
+    }
+    Ok(())
+}
+
+// Two authenticated native observers replay the authoritative carve journal side by side, then a
+// third viewer joins late and discards its first snapshot, so its opening Ch 1 block only arrives
+// by retransmission. All three replicas must match the live server's occupancy and materials,
+// chunk for chunk, at 60 and 120 Hz.
 @test
 fn law_late_join_carve_sync(clk: Clock, network: Net, tasks: Tasks) -> Result[(), String] waits {
-    let match_id = 14006u64
-    let seed = 0x14001a03u64
-    let now_ms = 30000u64
-    let mut cfg = default_test_server_cfg(match_id, seed, false)
-    cfg.tick_hz = 120u32
-    cfg.shards = 2u64
-    let mut srv = result.unwrap(new_match_server(network, clk, tasks, cfg))
-    let checked = exercise_late_join(mut srv, network, clk, match_id, seed, now_ms)
-    close_match_server(take srv)
-    checked
+    for hz in [60u32, 120u32] {
+        let match_id = 14006u64
+        let seed = 0x14001a03u64
+        let now_ms = 30000u64
+        let mut cfg = default_test_server_cfg(match_id, seed, false)
+        cfg.tick_hz = hz
+        cfg.shards = 2u64
+        let mut srv = result.unwrap(new_match_server(network, clk, tasks, cfg))
+        let checked = exercise_late_join(mut srv, network, clk, match_id, seed, now_ms)
+        close_match_server(take srv)
+        checked?
+    }
+    Ok(())
 }
 
 fn exercise_late_join(mut srv: MatchServer, network: Net, clk: Clock, match_id: u64, seed: u64,
@@ -1520,80 +1578,145 @@ fn exercise_late_join(mut srv: MatchServer, network: Net, clk: Clock, match_id: 
         fleet_control.DIRECTORY_TICKET_TTL_MS)
     let mut observer = handshake_one_client(network, clk, mut srv, take ticket, 0x14005a01u64,
         game_rules.TEAM_A_U8, game_rules.CLASS_RECON, now_ms)?
-    require(match_status(srv).humans == 1u16 && match_status(srv).bots == 2u16,
-        "late authenticated client did not enter the running match")?
+    let second_ticket = fleet_control.sign_join_ticket(key, match_id, 2u64, "late-human-2", now_ms,
+        fleet_control.DIRECTORY_TICKET_TTL_MS)
+    let mut second = handshake_one_client(network, clk, mut srv, take second_ticket, 0x14005a02u64,
+        game_rules.TEAM_B_U8, game_rules.CLASS_ASSAULT, now_ms)?
+    require(match_status(srv).humans == 2u16 && match_status(srv).bots == 2u16,
+        "both native observers did not enter the running match")?
     let mut replica = conquest_map.generate_riverfront_map(seed)
+    let mut second_replica = conquest_map.generate_riverfront_map(seed)
     let mut tx_meta: List[UdpTx] = list.with_capacity(1u64)
     let mut rx_buf: Bytes = list.with_capacity(16u64 * 1536u64)
     let mut rx_pkts: List[UdpPacket] = list.with_capacity(16u64)
     let mut open_plain: Bytes = list.with_capacity(SERVER_MAX_DATAGRAM_BYTES)
+    let mut second_rx_buf: Bytes = list.with_capacity(16u64 * 1536u64)
+    let mut second_rx_pkts: List[UdpPacket] = list.with_capacity(16u64)
+    let mut second_open_plain: Bytes = list.with_capacity(SERVER_MAX_DATAGRAM_BYTES)
     let empty_extra: Bytes = list.new()
-    let mut applied = 0u64
-    let mut expected_block = 1u16
-    let mut removed = 0u64
+    let mut sink = ReplaySink(applied: 0u64, expected_block: 1u16, removed: 0u64)
+    let mut second_sink = ReplaySink(applied: 0u64, expected_block: 1u16, removed: 0u64)
     let player: u64 = int.widen(observer.net_cli.client_id)
-    for elapsed in 0u32 .. 320u32 {
+    let second_player: u64 = int.widen(second.net_cli.client_id)
+    // The two observers replay the history that already exists while the match keeps running.
+    for _ in 0u32 .. 40u32 {
         let tick = srv.server_tick + 1u32
         let sent = soak_send_input(mut observer, srv.bound_addr, host.mono_ns(clk),
             netcode.types.empty_input_cmd(tick), mut tx_meta)?
-        require(sent == 1u64 && server_poll_udp(mut srv, clk, now_ms, 50000000u64, 4u64) == 1u64,
-            "late client input did not arrive")?
+        let second_sent = soak_send_input(mut second, srv.bound_addr, host.mono_ns(clk),
+            netcode.types.empty_input_cmd(tick), mut tx_meta)?
+        require(sent == 1u64 && second_sent == 1u64, "an observer input did not send")?
+        require(poll_observer_inputs(mut srv, clk, now_ms, 2u64) == 2u64,
+            "both observer inputs did not arrive")?
         let rep = server_step_and_send_tick(mut srv, clk)
-        require(rep.bound_zero_ok && rep.snapshots_built == 1u32,
-            "late client did not get its bounded snapshot")?
+        require(rep.bound_zero_ok && rep.snapshots_built == 2u32,
+            "an observer did not get its bounded snapshot")?
         let pkt = recv_one_udp(mut observer.sock, clk, 100000000u64, mut rx_buf, mut rx_pkts)?
-        // Discard the first snapshot before opening it, so its Ch 1 block needs retransmission.
+        replay_snapshot(mut observer, mut srv, pkt, host.mono_ns(clk), tick, mut replica,
+            mut sink, mut open_plain, empty_extra)?
+        let second_pkt = recv_one_udp(mut second.sock, clk, 100000000u64, mut second_rx_buf,
+            mut second_rx_pkts)?
+        replay_snapshot(mut second, mut srv, second_pkt, host.mono_ns(clk), tick,
+            mut second_replica, mut second_sink, mut second_open_plain, empty_extra)?
+    }
+    // A third observer joins late, after the journal has been replayed twice.
+    let late_ticket = fleet_control.sign_join_ticket(key, match_id, 3u64, "late-human-3", now_ms,
+        fleet_control.DIRECTORY_TICKET_TTL_MS)
+    let mut late = handshake_one_client(network, clk, mut srv, take late_ticket, 0x14005a03u64,
+        game_rules.TEAM_A_U8, game_rules.CLASS_ASSAULT, now_ms)?
+    require(match_status(srv).humans == 3u16 && match_status(srv).bots == 2u16,
+        "the dropped-packet late join did not enter the running match")?
+    let mut late_replica = conquest_map.generate_riverfront_map(seed)
+    let mut late_rx_buf: Bytes = list.with_capacity(16u64 * 1536u64)
+    let mut late_rx_pkts: List[UdpPacket] = list.with_capacity(16u64)
+    let mut late_open_plain: Bytes = list.with_capacity(SERVER_MAX_DATAGRAM_BYTES)
+    let mut late_sink = ReplaySink(applied: 0u64, expected_block: 1u16, removed: 0u64)
+    let late_player: u64 = int.widen(late.net_cli.client_id)
+    for elapsed in 0u32 .. 400u32 {
+        let tick = srv.server_tick + 1u32
+        let sent = soak_send_input(mut observer, srv.bound_addr, host.mono_ns(clk),
+            netcode.types.empty_input_cmd(tick), mut tx_meta)?
+        let second_sent = soak_send_input(mut second, srv.bound_addr, host.mono_ns(clk),
+            netcode.types.empty_input_cmd(tick), mut tx_meta)?
+        let late_sent = soak_send_input(mut late, srv.bound_addr, host.mono_ns(clk),
+            netcode.types.empty_input_cmd(tick), mut tx_meta)?
+        require(sent == 1u64 && second_sent == 1u64 && late_sent == 1u64,
+            "an observer input did not send")?
+        let arrived = poll_observer_inputs(mut srv, clk, now_ms, 3u64)
+        if arrived != 3u64 {
+            let mut why = string.from("observer inputs that arrived: ")
+            string.push_u64(mut why, arrived)
+            return Error(take why)
+        }
+        let rep = server_step_and_send_tick(mut srv, clk)
+        require(rep.bound_zero_ok && rep.snapshots_built == 3u32,
+            "an observer did not get its bounded snapshot")?
+        let pkt = recv_one_udp(mut observer.sock, clk, 100000000u64, mut rx_buf, mut rx_pkts)?
+        replay_snapshot(mut observer, mut srv, pkt, host.mono_ns(clk), tick, mut replica,
+            mut sink, mut open_plain, empty_extra)?
+        let second_pkt = recv_one_udp(mut second.sock, clk, 100000000u64, mut second_rx_buf,
+            mut second_rx_pkts)?
+        replay_snapshot(mut second, mut srv, second_pkt, host.mono_ns(clk), tick,
+            mut second_replica, mut second_sink, mut second_open_plain, empty_extra)?
+        let late_pkt = recv_one_udp(mut late.sock, clk, 100000000u64, mut late_rx_buf,
+            mut late_rx_pkts)?
+        // Discard the late joiner's first snapshot before opening it, so its Ch 1 block needs
+        // retransmission.
         if elapsed == 0u32 {
             continue
         }
-        let previous = observer.net_cli.ch1_completed
-        let _ = soak_decode_snapshot(mut observer, pkt, host.mono_ns(clk), tick, mut open_plain,
-            empty_extra)?
-        if observer.net_cli.ch1_completed > previous {
-            let re = observer.net_cli.reassembler
-            require(re.active_block_id == expected_block,
-                "historical carve block arrived out of order")?
-            let total: u64 = int.widen(re.total_bytes)
-            let count = total / VOXEL_CARVE_WIRE_BYTES
-            require(count > 0u64 && count <= CH1_CARVES_PER_BLOCK && total %
-                VOXEL_CARVE_WIRE_BYTES == 0u64, "invalid carve block length")?
-            for i in 0u64 .. count {
-                let Some(cmd) = decode_voxel_carve_cmd(re.buf, re.total_bytes, i *
-                    VOXEL_CARVE_WIRE_BYTES) else {
-                    return Error("late client could not decode a Ch 1 carve")
-                }
-                require(encode_voxel_carve_cmd(cmd) == encode_voxel_carve_cmd(
-                    srv.carve_journal[applied]),
-                    "late client received a different carve from the authoritative journal")?
-                removed += int.widen(voxel.apply_carve_cmd(mut replica.world, cmd))
-                applied += 1u64
-            }
-            expected_block += 1u16
-        }
-        if applied >= historical && srv.carve_cursors[player].applied == list.len(
-            srv.carve_journal) {
+        replay_snapshot(mut late, mut srv, late_pkt, host.mono_ns(clk), tick, mut late_replica,
+            mut late_sink, mut late_open_plain, empty_extra)?
+        if sink.applied >= historical && second_sink.applied >= historical &&
+            late_sink.applied >= historical &&
+            srv.carve_cursors[player].applied == list.len(srv.carve_journal) &&
+            srv.carve_cursors[second_player].applied == list.len(srv.carve_journal) &&
+            srv.carve_cursors[late_player].applied == list.len(srv.carve_journal) {
             break
         }
     }
-    require(applied == list.len(srv.carve_journal) && applied >= historical &&
-        srv.carve_cursors[player].applied == applied && removed > 20u64,
-        "late client did not receive and acknowledge the full carve history")?
+    require(sink.applied == list.len(srv.carve_journal) && sink.applied >= historical &&
+        srv.carve_cursors[player].applied == sink.applied && sink.removed > 20u64,
+        "the first observer did not receive and acknowledge the full carve history")?
+    require(second_sink.applied == sink.applied && second_sink.removed == sink.removed &&
+        srv.carve_cursors[second_player].applied == second_sink.applied,
+        "the second observer did not replay the same carve history")?
+    require(late_sink.applied == sink.applied && late_sink.removed == sink.removed &&
+        srv.carve_cursors[late_player].applied == late_sink.applied,
+        "the dropped-packet late join did not replay the same carve history")?
     for i in 0u64 .. voxel.world_chunk_count(replica.world) {
         let client = replica.world.chunks[i]
+        let second_client = second_replica.world.chunks[i]
+        let late_client = late_replica.world.chunks[i]
         let authoritative = srv.map.world.chunks[i]
         require(client.occ_l0 == authoritative.occ_l0 && client.homogeneous_mat ==
             authoritative.homogeneous_mat && client.materials == authoritative.materials,
-            "replayed late client voxel occupancy or materials differ from the live server")?
+            "a replayed observer's voxel occupancy or materials differ from the live server")?
+        require(second_client.occ_l0 == client.occ_l0 && second_client.homogeneous_mat ==
+            client.homogeneous_mat && second_client.materials == client.materials,
+            "the two native observers reconstructed different cells")?
+        require(late_client.occ_l0 == authoritative.occ_l0 && late_client.homogeneous_mat ==
+            authoritative.homogeneous_mat && late_client.materials == authoritative.materials,
+            "the late join's occupancy or materials differ from the live server")?
     }
-    let _ = result.unwrap(fill_bots(mut srv, 253u16))
-    require(match_status(srv).humans == 1u16 && match_status(srv).bots == 253u16,
-        "bot population did not leave the authenticated client's slot intact")?
+    let _ = result.unwrap(fill_bots(mut srv, 251u16))
+    require(match_status(srv).humans == 3u16 && match_status(srv).bots == 251u16,
+        "bot population did not leave every observer's slot intact")?
     let rep = server_step_and_send_tick(mut srv, clk)
-    require(rep.active_players == 254u16 && rep.snapshots_built == 1u32 && rep.bound_zero_ok &&
-        srv.stats.bound_zero_refusals == 0u64, "full match tick did not retain the late client")?
+    require(rep.active_players == 254u16 && rep.snapshots_built == 3u32 && rep.bound_zero_ok &&
+        srv.stats.bound_zero_refusals == 0u64,
+        "full match tick did not retain every observer")?
     let pkt = recv_one_udp(mut observer.sock, clk, 100000000u64, mut rx_buf, mut rx_pkts)?
     let _ = soak_decode_snapshot(mut observer, pkt, host.mono_ns(clk), rep.server_tick,
         mut open_plain, empty_extra)?
+    let second_pkt = recv_one_udp(mut second.sock, clk, 100000000u64, mut second_rx_buf,
+        mut second_rx_pkts)?
+    let _ = soak_decode_snapshot(mut second, second_pkt, host.mono_ns(clk), rep.server_tick,
+        mut second_open_plain, empty_extra)?
+    let late_pkt = recv_one_udp(mut late.sock, clk, 100000000u64, mut late_rx_buf,
+        mut late_rx_pkts)?
+    let _ = soak_decode_snapshot(mut late, late_pkt, host.mono_ns(clk), rep.server_tick,
+        mut late_open_plain, empty_extra)?
     Ok(())
 }
 
