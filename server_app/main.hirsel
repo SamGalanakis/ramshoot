@@ -196,18 +196,15 @@ fn run_server(opts: Options, network: Net, clk: Clock, rnd: Random, tasks: Tasks
     err: Stderr) -> Result[server.MatchStatus, String] waits {
     let mut entropy: Bytes = list.with_capacity(16u64)
     host.random(rnd, mut entropy)
-    let key = if option.is_some(opts.http_bind) {
-        let mut secret: Bytes = list.with_capacity(32u64)
-        host.random(rnd, mut secret)
-        take secret
-    } else {
-        fleet_control.directory_signing_key()
-    }
+    // Tickets are signed with a key random to this boot; only this server's lobby can mint them.
+    let mut key: Bytes = list.with_capacity(32u64)
+    host.random(rnd, mut key)
     let config = server.MatchServerConfig(match_id: opts.match_id, seed: opts.seed,
         zone: clone(opts.site_region), tick_hz: opts.tick_hz, shards: opts.shards,
         bind_addr: opts.bind_addr, udp_buffer_bytes: opts.udp_buffer_bytes,
         cookie_k0: list.word_be(entropy, 0u64), cookie_k1: list.word_be(entropy, 8u64),
-        ticket_key: clone(key), enable_fow: opts.enable_fow)
+        ticket_key: clone(key), enable_fow: opts.enable_fow,
+        max_slots_per_source: server.DEFAULT_MAX_SLOTS_PER_SOURCE)
     let mut srv = match server.new_match_server(network, clk, tasks, config) {
         Ok(take opened) => take opened,
         Error(cause) => {
@@ -219,9 +216,6 @@ fn run_server(opts: Options, network: Net, clk: Clock, rnd: Random, tasks: Tasks
     if let Error(_) = server.fill_bots(mut srv, opts.bots) {
         server.close_match_server(take srv)
         return Error("could not populate the requested bots")
-    }
-    if option.is_some(opts.http_bind) {
-        server.enable_direct_playtest(mut srv)
     }
     let heartbeat = server.build_directory_heartbeat(srv, host.wall_ms(clk))
     let http = if let Some(addr) = opts.http_bind {

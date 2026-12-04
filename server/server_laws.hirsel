@@ -15,6 +15,22 @@ fn no_predict(_cmd: netcode.types.InputCmd) {}
 
 fn no_reconcile(_own: netcode.types.OwnPlayerState, _ring: netcode.input.ClientInputRing) {}
 
+// Signs every law ticket. Production keys are random per boot.
+fn law_ticket_key() -> Bytes {
+    b"ramshoot-server-law-ticket-key"
+}
+
+// "admitted", or the handshake's error.
+fn handshake_refusal(take attempt: Result[TestUdpClient, String]) -> String {
+    match take attempt {
+        Ok(take client) => {
+            let _ = take client
+            "admitted"
+        },
+        Error(take why) => take why,
+    }
+}
+
 fn default_test_server_cfg(match_id: u64, seed: u64, enable_fow: bool) -> MatchServerConfig {
     MatchServerConfig(
         match_id: match_id,
@@ -26,8 +42,9 @@ fn default_test_server_cfg(match_id: u64, seed: u64, enable_fow: bool) -> MatchS
         udp_buffer_bytes: DEFAULT_UDP_KERNEL_BUFFER_BYTES,
         cookie_k0: 0x14001a1122334455u64,
         cookie_k1: 0x99aabbccddeeff14u64,
-        ticket_key: fleet_control.directory_signing_key(),
+        ticket_key: law_ticket_key(),
         enable_fow: enable_fow,
+        max_slots_per_source: 254u16,
     )
 }
 
@@ -146,7 +163,10 @@ fn handshake_one_client(
     let resp = decode_connect_response(conn_resp_pkt)?
     if !resp.accepted {
         let _ = take sock
-        return Error("ConnectResponse rejected")
+        let mut why = string.with_capacity(48u64)
+        string.push(mut why, "ConnectResponse rejected: ")
+        string.push_u64(mut why, int.widen(resp.reject_reason))
+        return Error(take why)
     }
     if resp.map_seed != srv.map_seed {
         let _ = take sock
@@ -213,7 +233,7 @@ fn law_1_ticket_handshake_and_replay_security_udp(clk: Clock, network: Net, task
     let mut tx_meta: List[UdpTx] = list.with_capacity(1u64)
     let mut rx_buf: Bytes = list.with_capacity(16u64 * 1536u64)
     let mut rx_pkts: List[UdpPacket] = list.with_capacity(16u64)
-    let key = fleet_control.directory_signing_key()
+    let key = law_ticket_key()
     // 1. Forged SipHash cookie must be rejected with zero slot allocation.
     let valid_ticket_for_bad_cookie = fleet_control.sign_join_ticket(key, match_id, 1u64, "badc",
         now_ms, fleet_control.DIRECTORY_TICKET_TTL_MS)
@@ -369,7 +389,7 @@ fn law_2_combat_ch0_events_and_ch1_destruction_udp(clk: Clock, network: Net, tas
         return Error("failed to bind MatchServer for Law 2")
     }
     let mut srv = take srv_r
-    let key = fleet_control.directory_signing_key()
+    let key = law_ticket_key()
     // Admit Team A Engineer (client 0: RPG-7 in SLOT_GADGET) and Team B Recon (client 1: C4 in SLOT_GADGET).
     let t0 = fleet_control.sign_join_ticket(key, match_id, 1u64, "eng-alpha", now_ms,
         fleet_control.DIRECTORY_TICKET_TTL_MS)
@@ -602,7 +622,7 @@ fn law_vehicle_clock_matches_published_match_time(clk: Clock, network: Net, task
 fn observe_vehicle_clock(mut srv: MatchServer, network: Net, clk: Clock, match_id: u64, hz: u32) ->
     Result[(f32, f32), String] waits {
     let now_ms = 30000u64
-    let key = fleet_control.directory_signing_key()
+    let key = law_ticket_key()
     let ticket = fleet_control.sign_join_ticket(key, match_id, 1u64, "vehicle-observer", now_ms,
         fleet_control.DIRECTORY_TICKET_TTL_MS)
     let mut observer = handshake_one_client(network, clk, mut srv, take ticket, 0x14022001u64,
@@ -777,7 +797,7 @@ fn law_3_254_bot_loopback_udp_soak(clk: Clock, network: Net, tasks: Tasks, out: 
         return Error("failed to bind MatchServer for 254-bot soak")
     }
     let mut srv = take srv_r
-    let key = fleet_control.directory_signing_key()
+    let key = law_ticket_key()
     let mut bots: List[TestUdpClient] = list.with_capacity(bot_count)
     for bi in 0u64 .. bot_count {
         let ticket = fleet_control.sign_join_ticket(key, match_id, (bi >> 3u64) + 1u64,
@@ -1049,7 +1069,7 @@ fn exercise_late_join(mut srv: MatchServer, network: Net, clk: Clock, match_id: 
     let historical = list.len(srv.carve_journal)
     require(srv.stats.tank_shells_fired > 0u64 && historical > CH1_CARVES_PER_BLOCK,
         "Tank HE must leave more than one historical Ch 1 block before the client connects")?
-    let key = fleet_control.directory_signing_key()
+    let key = law_ticket_key()
     let ticket = fleet_control.sign_join_ticket(key, match_id, 1u64, "late-human", now_ms,
         fleet_control.DIRECTORY_TICKET_TTL_MS)
     let mut observer = handshake_one_client(network, clk, mut srv, take ticket, 0x14005a01u64,
@@ -1197,11 +1217,12 @@ fn law_lobby_squad_cohesion_and_sealed_loadout(clk: Clock, network: Net, tasks: 
     let key = b"ramshoot-lobby-ticket-fixture"
     let mut cfg = default_test_server_cfg(17u64, 49u64, false)
     cfg.ticket_key = clone(key)
+    cfg.max_slots_per_source = 3u16
     let mut srv = result.unwrap(new_match_server(network, clk, tasks, cfg))
-    enable_direct_playtest(mut srv)
     result.unwrap(fill_bots(mut srv, 16u16))
     let now = host.wall_ms(clk)
     let alpha = fleet_control.sign_join_ticket(key, 17u64, 975u64, "alpha", now, 30000u64)
+    let replay: fleet_control.JoinTicket = clone(alpha)
     let bravo = fleet_control.sign_join_ticket(key, 17u64, 975u64, "bravo", now, 30000u64)
     let a = handshake_one_client(network, clk, mut srv, take alpha, 23u64, game_rules.TEAM_B_U8,
         game_rules.CLASS_ASSAULT, now)?
@@ -1213,11 +1234,29 @@ fn law_lobby_squad_cohesion_and_sealed_loadout(clk: Clock, network: Net, tasks: 
     assert(sid >= 32u8 && sid < 64u8 && srv.lobby_squad_map[int.widen(sid)] == 975u64 &&
         srv.rules.combatants.squad_id[bi] == sid && srv.rules.combatants.team[bi] ==
         game_rules.TEAM_B_U8)
-    let desktop = fleet_control.sign_join_ticket(fleet_control.directory_signing_key(), 17u64,
+    // The retired public desktop key, in the shape the old direct-playtest path admitted.
+    let desktop = fleet_control.sign_join_ticket(b"ramshoot-wave1-directory-ticket-key-v1", 17u64,
         975u64, "desktop", now, 30000u64)
-    let direct = handshake_one_client(network, clk, mut srv, take desktop, 975u64,
-        game_rules.TEAM_B_U8, game_rules.CLASS_ASSAULT, now)?
-    assert(srv.rules.combatants.squad_id[int.widen(direct.net_cli.client_id)] != sid)
+    let forged = handshake_one_client(network, clk, mut srv, take desktop, 975u64,
+        game_rules.TEAM_B_U8, game_rules.CLASS_ASSAULT, now)
+    require(handshake_refusal(take forged) == "ConnectResponse rejected: 2" &&
+        srv.stats.tickets_rejected == 1u64,
+        "a ticket signed with the published desktop key was admitted")?
+    let replayed = handshake_one_client(network, clk, mut srv, take replay, 31u64,
+        game_rules.TEAM_B_U8, game_rules.CLASS_ASSAULT, now)
+    require(handshake_refusal(take replayed) == "ConnectResponse rejected: 2" &&
+        srv.stats.tickets_rejected == 2u64, "a spent ticket admitted a second player")?
+    // Bots split 8/8 and the squad sits on B, so a request for B would stack it to 11 against 8.
+    let charlie = fleet_control.sign_join_ticket(key, 17u64, 0u64, "charlie", now, 30000u64)
+    let c = handshake_one_client(network, clk, mut srv, take charlie, 32u64, game_rules.TEAM_B_U8,
+        game_rules.CLASS_ASSAULT, now)?
+    require(srv.rules.combatants.team[int.widen(c.net_cli.client_id)] == game_rules.TEAM_A_U8,
+        "desired_team stacked the larger team")?
+    let delta = fleet_control.sign_join_ticket(key, 17u64, 0u64, "delta", now, 30000u64)
+    let crowded = handshake_one_client(network, clk, mut srv, take delta, 33u64,
+        game_rules.TEAM_A_U8, game_rules.CLASS_ASSAULT, now)
+    require(handshake_refusal(take crowded) == "ConnectResponse rejected: 6",
+        "one source address held more slots than max_slots_per_source")?
     let mut payload: Bytes = list.with_capacity(LOADOUT_WIRE_BYTES)
     assert(encode_loadout_request(mut payload, LoadoutRequest(class_id: game_rules.CLASS_RECON,
         primary_weapon_id: game_rules.WPN_DMR, spawn_kind: 0u8, spawn_target_id: 0u16, flags: 0u8),
@@ -1266,7 +1305,7 @@ fn law_reload_completion_shot_reaches_the_match_resolver(clk: Clock, network: Ne
 fn observe_dated_udp(mut srv: MatchServer, clk: Clock, network: Net, match_id: u64) -> Result[(),
     String] waits {
     let now_ms = 30000u64
-    let key = fleet_control.directory_signing_key()
+    let key = law_ticket_key()
     let gunman_ticket = fleet_control.sign_join_ticket(key, match_id, 1u64, "gunman", now_ms,
         fleet_control.DIRECTORY_TICKET_TTL_MS)
     let target_ticket = fleet_control.sign_join_ticket(key, match_id, 2u64, "target", now_ms,

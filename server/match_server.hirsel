@@ -40,7 +40,19 @@ pub type MatchServerConfig: send {
     cookie_k1: u64,
     ticket_key: Bytes,
     enable_fow: bool,
+    // Admitted human slots one source IP may hold at once. A connect beyond it is refused with
+    // REJECT_SOURCE_FULL.
+    max_slots_per_source: u16,
 }
+
+// Admitted slots per source IP in the deployed server: room for a household or LAN behind one
+// NAT, far below the 254 slots one host could otherwise take.
+pub const DEFAULT_MAX_SLOTS_PER_SOURCE: u16 = 8u16
+
+// Spent tickets are remembered until they expire. A ticket is spent only by an admission, so the
+// table is bounded by admissions per ticket lifetime; when it is full, connects are refused with
+// REJECT_MATCH_FULL rather than letting a ticket be reused.
+pub const SERVER_SPENT_TICKET_CAPACITY: u64 = 4096u64
 
 pub type HotTickReport: key + send + cross {
     server_tick: u32,
@@ -133,6 +145,11 @@ type PeerAdmission {
     ticket_mac: Inline[u8, 32],
 }
 
+type SpentTicket {
+    mac: Inline[u8, 32],
+    expires_ms: u64,
+}
+
 pub type MatchServer {
     match_id: u64,
     match_epoch: u64,
@@ -144,7 +161,8 @@ pub type MatchServer {
     match_start_ns: u64,
     bound_addr: Addr,
     ticket_key: Bytes,
-    direct_playtest: bool,
+    max_slots_per_source: u16,
+    spent_tickets: List[SpentTicket],
     server_nonce_seq: u64,
     sock: UdpSocket,
     shard_sockets: List[Option[UdpSocket]],
@@ -406,7 +424,8 @@ pub fn new_match_server(
         match_start_ns: host.mono_ns(clk),
         bound_addr: bound_addr,
         ticket_key: clone(cfg.ticket_key),
-        direct_playtest: false,
+        max_slots_per_source: cfg.max_slots_per_source,
+        spent_tickets: list.with_capacity(SERVER_SPENT_TICKET_CAPACITY),
         server_nonce_seq: cfg.cookie_k1,
         sock: take sock,
         shard_sockets: take shard_sockets,
@@ -647,14 +666,14 @@ fn squad_base(team: u8) -> u64 noalloc {
     }
 }
 
-fn choose_admission_team(srv: MatchServer, requested: u8) -> u8 noalloc {
-    if requested == game_rules.TEAM_A_U8 || requested == game_rules.TEAM_B_U8 {
-        return requested
-    }
+// A requested team is honoured only while it keeps the teams within one player of each other;
+// otherwise the smaller team is chosen. `leaving` is a bot the admission will evict, so the
+// balance is judged on the roster after the swap.
+fn choose_admission_team(srv: MatchServer, requested: u8, leaving: Option[u16]) -> u8 noalloc {
     let mut a = 0u16
     let mut b = 0u16
     for i in 0u64 .. SERVER_MAX_PLAYERS {
-        if player_present(srv, i) {
+        if player_present(srv, i) && leaving != Some(int.truncate(i)) {
             if srv.rules.combatants.team[i] == game_rules.TEAM_A_U8 {
                 a += 1u16
             } else {
@@ -662,11 +681,58 @@ fn choose_admission_team(srv: MatchServer, requested: u8) -> u8 noalloc {
             }
         }
     }
+    if requested == game_rules.TEAM_A_U8 && a <= b {
+        return game_rules.TEAM_A_U8
+    }
+    if requested == game_rules.TEAM_B_U8 && b <= a {
+        return game_rules.TEAM_B_U8
+    }
     if a <= b {
         game_rules.TEAM_A_U8
     } else {
         game_rules.TEAM_B_U8
     }
+}
+
+fn find_bot_on_team(srv: MatchServer, team: u8) -> Option[u16] noalloc {
+    for i in 0u64 .. SERVER_MAX_PLAYERS {
+        if let Some(_) = srv.bots[i] {
+            if srv.rules.combatants.team[i] == team {
+                return Some(int.truncate(i))
+            }
+        }
+    }
+    None
+}
+
+fn source_slots(srv: MatchServer, ip: Ip) -> u16 noalloc {
+    let mut n = 0u16
+    for i in 0u64 .. SERVER_MAX_PLAYERS {
+        if srv.peers[i].active && srv.peers[i].peer_addr.ip == ip {
+            n += 1u16
+        }
+    }
+    n
+}
+
+// Forgets expired tickets and reports whether `mac` was already spent. An expired ticket fails
+// verification before it gets here, so forgetting it cannot allow a reuse.
+fn ticket_spent(mut srv: MatchServer, mac: Inline[u8, 32], now_ms: u64) -> bool noalloc {
+    let mut i = 0u64
+    let mut spent = false
+    while i < list.len(srv.spent_tickets) {
+        if srv.spent_tickets[i].expires_ms < now_ms {
+            let last = list.len(srv.spent_tickets) - 1u64
+            srv.spent_tickets[i] = srv.spent_tickets[last]
+            list.truncate(mut srv.spent_tickets, last)
+            continue
+        }
+        if srv.spent_tickets[i].mac == mac {
+            spent = true
+        }
+        i += 1u64
+    }
+    spent
 }
 
 fn find_lobby_squad(srv: MatchServer, lobby_id: u64, team: u8) -> Option[u64] noalloc {
@@ -857,12 +923,6 @@ fn send_connect_reject(mut srv: MatchServer, peer: Addr, client_nonce: u64, reas
     }
 }
 
-// The shipped desktop CLI can connect directly by UDP. Its public signing key grants
-// open playtest admission only. Lobby membership requires the server's ticket key.
-pub fn enable_direct_playtest(mut srv: MatchServer) {
-    srv.direct_playtest = true
-}
-
 fn handle_connect_req(mut srv: MatchServer, peer: Addr, now_ns: u64, now_ms: u64) waits {
     if list.len(srv.rx_pkt_scratch) < 17u64 {
         return
@@ -884,11 +944,7 @@ fn handle_connect_req(mut srv: MatchServer, peer: Addr, now_ns: u64, now_ms: u64
         send_connect_reject(mut srv, peer, nonce, REJECT_BAD_PACKET)
         return
     }
-    let signed = fleet_control.verify_join_ticket(srv.ticket_key, clone(req.ticket), srv.match_id,
-        now_ms)
-    if !signed && !(srv.direct_playtest && req.ticket.player_id == "desktop" &&
-        req.ticket.squad_id == req.client_nonce && fleet_control.verify_join_ticket(
-        fleet_control.directory_signing_key(), clone(req.ticket), srv.match_id, now_ms)) {
+    if !fleet_control.verify_join_ticket(srv.ticket_key, clone(req.ticket), srv.match_id, now_ms) {
         srv.stats.tickets_rejected += 1u64
         send_connect_reject(mut srv, peer, req.client_nonce, REJECT_INVALID_TICKET)
         return
@@ -906,14 +962,24 @@ fn handle_connect_req(mut srv: MatchServer, peer: Addr, now_ns: u64, now_ms: u64
             }
         }
     }
-    let mut team = choose_admission_team(srv, req.desired_team)
+    // A ticket admits once. The lost-response resend above is the only replay it is good for.
+    if ticket_spent(mut srv, req.ticket.mac, now_ms) {
+        srv.stats.tickets_rejected += 1u64
+        send_connect_reject(mut srv, peer, req.client_nonce, REJECT_INVALID_TICKET)
+        return
+    }
+    if list.len(srv.spent_tickets) >= SERVER_SPENT_TICKET_CAPACITY {
+        send_connect_reject(mut srv, peer, req.client_nonce, REJECT_MATCH_FULL)
+        return
+    }
+    if source_slots(srv, peer.ip) >= srv.max_slots_per_source {
+        send_connect_reject(mut srv, peer, req.client_nonce, REJECT_SOURCE_FULL)
+        return
+    }
+    let mut team = choose_admission_team(srv, req.desired_team, None)
     let mut lobby_squad: Option[u64] = None
     let mut evict: Option[u16] = None
-    let lobby_id = if signed {
-        req.ticket.squad_id
-    } else {
-        0u64
-    }
+    let lobby_id = req.ticket.squad_id
     if lobby_id != 0u64 {
         let Some(sid) = find_lobby_squad(srv, lobby_id, team) else {
             send_connect_reject(mut srv, peer, req.client_nonce, REJECT_MATCH_FULL)
@@ -946,6 +1012,15 @@ fn handle_connect_req(mut srv: MatchServer, peer: Addr, now_ns: u64, now_ms: u64
         if option.is_none(evict) {
             if let Some(sid) = lobby_squad {
                 evict = bot_in_squad(srv, sid)
+            }
+        }
+        if option.is_none(lobby_squad) {
+            // Replace a bot on the chosen team, so the swap keeps the team sizes. When that team
+            // has none, re-judge the team on the roster without the evicted bot.
+            evict = find_bot_on_team(srv, team)
+            if option.is_none(evict) {
+                evict = find_bot(srv)
+                team = choose_admission_team(srv, req.desired_team, evict)
             }
         }
         if option.is_none(evict) {
@@ -1019,6 +1094,8 @@ fn handle_connect_req(mut srv: MatchServer, peer: Addr, now_ns: u64, now_ms: u64
         class_id: srv.rules.combatants.class_id[slot],
     )
     srv.peer_admission[slot] = Some(PeerAdmission(response: resp, ticket_mac: req.ticket.mac))
+    list.push(mut srv.spent_tickets,
+        SpentTicket(mac: req.ticket.mac, expires_ms: req.ticket.expires_ms))
     if let Ok(_) = encode_connect_response(mut srv.ctrl_tx_buf, resp) {
         let _ = send_control_datagram(mut srv, peer)
     }
