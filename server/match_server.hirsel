@@ -203,6 +203,7 @@ pub type MatchServer {
     active_players: u16,
     bot_count: u16,
     bots: Inline[Option[MatchBot], 254],
+    bot_nav: BotNav,
     peer_yaw: Inline[u16, 254],
     peer_pitch: Inline[i16, 254],
     peer_fire_action: Inline[DatedFireAction, 254],
@@ -480,6 +481,7 @@ pub fn new_match_server(
         active_players: 0u16,
         bot_count: 0u16,
         bots: [None; 254],
+        bot_nav: new_bot_nav(),
         peer_yaw: [0u16; 254],
         peer_pitch: [0i16; 254],
         peer_fire_action: [DatedFireAction(input_sequence: 0u32, tick: 0u32, tick_fraction: 0u8,
@@ -589,6 +591,10 @@ pub fn fill_bots(mut srv: MatchServer, count: u16) -> Result[(), NetError] {
     if count >= 254u16 || humans + count > 254u16 {
         return Error(Refused)
     }
+    if count > 0u16 {
+        build_bot_nav(mut srv.bot_nav, srv.map.world, srv.map.layout.flags,
+            list.len(srv.carve_journal))
+    }
     while srv.bot_count > count {
         for slot in 0u64 .. SERVER_MAX_PLAYERS {
             if let Some(_) = srv.bots[slot] {
@@ -612,17 +618,8 @@ pub fn fill_bots(mut srv: MatchServer, count: u16) -> Result[(), NetError] {
         } else {
             game_rules.TEAM_B_U8
         }
-        place_admitted_player(mut srv, slot, team, int.truncate((rank / 2u64) % 4u64), None)
-        let home_flag = bot_home_flag(rank, team_a)
-        let crew = bot_crew(rank)
-        if let Some(assigned) = crew {
-            let _ = vehicles.enter_seat(mut srv.battlefield, assigned.vehicle, int.truncate(slot),
-                assigned.seat)
-        } else if let Some(pos) = bot_deploy(srv.map, rank, team_a, home_flag) {
-            game_rules.set_player_position(mut srv.rules, slot, pos.x, pos.y, pos.z)
-        }
-        srv.bots[slot] = Some(MatchBot(home_flag: home_flag, crew: crew,
-            command: idle_bot_input(srv.server_tick, srv.peer_yaw[slot]), jeep_waypoint: 0u8))
+        place_admitted_player(mut srv, slot, team, bot_class(rank), None)
+        srv.bots[slot] = Some(new_match_bot(srv, slot, rank))
         srv.bot_count += 1u16
         srv.active_players += 1u16
     }
@@ -1486,15 +1483,25 @@ fn ingest_peer_input(mut srv: MatchServer, slot: u64, addr: Addr, now_ns: u64, s
             session: srv.peer_session[slot], ack: ack, nack_count: bundle.nack_count,
             nack_ids: bundle.nack_ids))
     }
-    if let Ok(_) = netcode.input.ingest_bundle(mut srv.peers[slot].input_ring, srv.server_tick,
-        bundle) {
-        store_dated_presses(mut srv, slot, input_aim)
-        acknowledge_shot_receipt(mut srv.shot_receipts[slot], input_aim.receipt_ack)
+    if deliver_input(mut srv, slot, bundle, input_aim) {
         srv.stats.inputs_ingested += 1u64
         if srv.carve_cursors[slot].sent_bits != 0u32 {
             acknowledge_carves(mut srv.carve_cursors[slot], ack)
         }
     }
+}
+
+// Every player's input enters here, a network peer's after its packet is opened and a bot's
+// straight from its brain, so both are consumed by the same tick of the same simulation.
+fn deliver_input(mut srv: MatchServer, slot: u64, bundle: netcode.types.InputBundle,
+    input_aim: InputAim) -> bool noalloc {
+    let Ok(_) = netcode.input.ingest_bundle(mut srv.peers[slot].input_ring, srv.server_tick,
+        bundle) else {
+        return false
+    }
+    store_dated_presses(mut srv, slot, input_aim)
+    acknowledge_shot_receipt(mut srv.shot_receipts[slot], input_aim.receipt_ack)
+    true
 }
 
 fn try_recv_group(mut srv: MatchServer) -> u64 waits {
@@ -2086,10 +2093,11 @@ fn player_seat(bf: vehicles.Battlefield, player: u16, occupied: bool) -> (u32, u
 }
 
 fn prepare_movement(mut srv: MatchServer) {
+    // Bots read the world as it stands and deliver next tick's input like any client.
+    drive_bots(mut srv)
     srv.server_tick = int.wrapping_add(srv.server_tick, 1u32)
     let tick = srv.server_tick
-    // Bot input generation may board a vehicle.
-    let mut occupied = srv.bot_count > 0u16 || any_vehicle_crew(srv.battlefield)
+    let mut occupied = any_vehicle_crew(srv.battlefield)
     // Reset vehicle drive inputs so unoccupied vehicles brake cleanly.
     for vi in 0u64 .. SERVER_MAX_VEHICLES {
         srv.battlefield.veh_inputs[vi] = physics.vehicle.VEHICLE_INPUT_ZERO
@@ -2102,7 +2110,7 @@ fn prepare_movement(mut srv: MatchServer) {
         srv.peer_fired_this_tick[pid] = false
         let pid16: u16 = int.truncate(pid)
         let mut press: Option[FireSample] = None
-        let cmd = if srv.peers[pid].active {
+        let cmd = if srv.peers[pid].active || option.is_some(srv.bots[pid]) {
             let cons = netcode.input.consume_server_tick(mut srv.peers[pid].input_ring, tick)
             netcode.clock.record_queue_depth(mut srv.peers[pid].queue_mon, cons.queue_depth_ticks)
             if !cons.starved {
@@ -2121,11 +2129,6 @@ fn prepare_movement(mut srv: MatchServer) {
                 }
             }
             cons.cmd
-        } else if let Some(state) = srv.bots[pid] {
-            let mut bot = state
-            let next = step_bot(mut srv, pid, mut bot)
-            srv.bots[pid] = Some(bot)
-            next
         } else {
             game_rules.set_weapon_cmd(mut srv.rules, pid, game_rules.idle_weapon_cmd())
             continue
@@ -2214,12 +2217,8 @@ fn prepare_movement(mut srv: MatchServer) {
             let weapon = weapon_for_command(option.unwrap(columns.get(srv.rules.weapons, pid)),
                 cmd.weapon_slot)
             let fire_held = cmd.buttons & netcode.types.BTN_FIRE != 0u16
-            let fire = if srv.peers[pid].active {
-                srv.shot_receipts[pid].count < SHOT_RECEIPT_CAPACITY && (option.is_some(press) ||
-                    (fire_held && automatic_weapon(weapon)))
-            } else {
-                fire_held
-            }
+            let fire = srv.shot_receipts[pid].count < SHOT_RECEIPT_CAPACITY && (option.is_some(
+                press) || (fire_held && automatic_weapon(weapon)))
             game_rules.set_weapon_cmd(
                 mut srv.rules,
                 pid,
@@ -3013,8 +3012,8 @@ fn empty_hot_tick_report(srv: MatchServer) -> HotTickReport noalloc {
         snapshot_last_shard: None, udp_ns: 0u64)
 }
 
-fn inner_hot_tick(mut srv: MatchServer, clk: Clock, sim_now_ns: u64, start_ns: u64) ->
-    HotTickReport {
+// One unsharded simulation step: commands are consumed, capsules move, gameplay resolves.
+fn simulate_movement(mut srv: MatchServer) {
     prepare_movement(mut srv)
     let gravity = player_gravity()
     for pid in 0u64 .. SERVER_MAX_PLAYERS {
@@ -3024,6 +3023,11 @@ fn inner_hot_tick(mut srv: MatchServer, clk: Clock, sim_now_ns: u64, start_ns: u
             merge_capsule(mut srv, pid, next)
         }
     }
+}
+
+fn inner_hot_tick(mut srv: MatchServer, clk: Clock, sim_now_ns: u64, start_ns: u64) ->
+    HotTickReport {
+    simulate_movement(mut srv)
     let moved_ns = host.mono_ns(clk)
     let mut report = finish_gameplay(mut srv, sim_now_ns)
     let gameplay_ns = host.mono_ns(clk)

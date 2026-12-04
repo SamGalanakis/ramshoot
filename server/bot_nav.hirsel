@@ -1,0 +1,599 @@
+// Bot navigation over the carved voxel world: one-metre cells, each with the highest standing
+// surface at or below the bridge decks, and breadth-first distance fields toward every flag for
+// infantry and for ground vehicles. A carve marks the cells around it for a height refresh and
+// restarts the fields, so a breach becomes a route within about a second. All refresh work is
+// amortised per tick and allocation-free; only the first build in `fill_bots` allocates.
+const NAV_SIDE: u64 = 128u64
+
+const NAV_CELLS: u64 = 16384u64
+
+const NAV_BLOCKED: u8 = 255u8
+
+const NAV_UNREACHED: u16 = 65535u16
+
+const NAV_FLAGS: u64 = 5u64
+
+// Fields 0..4 lead infantry to flags 0..4, fields 5..9 lead ground vehicles there.
+const NAV_FIELDS: u64 = 10u64
+
+const NAV_TOP_SURFACE_VOXEL: i32 = 15i32
+
+const NAV_SCAN_TOP_VOXEL: i32 = 20i32
+
+const NAV_HEADROOM_VOXELS: i32 = 4i32
+
+const NAV_CLIMB_VOXELS: i32 = 2i32
+
+const NAV_DROP_VOXELS: i32 = 3i32
+
+// Ground vehicles need a 5 x 5 cell footprint within one voxel of the cell's own height.
+const NAV_VEHICLE_REACH: i64 = 2i64
+
+// Refresh radius around a carve, in cells: the blast plus any collapse it starts nearby.
+const NAV_CARVE_REACH_CELLS: i64 = 8i64
+
+const NAV_HEIGHT_CELLS_PER_TICK: u64 = 96u64
+
+const NAV_CLEAR_CELLS_PER_TICK: u64 = 384u64
+
+const NAV_BFS_CELLS_PER_TICK: u64 = 2048u64
+
+const NAV_PHASE_HEIGHT: u64 = 0u64
+
+const NAV_PHASE_CLEAR: u64 = 1u64
+
+const NAV_PHASE_FIELD0: u64 = 2u64
+
+const NAV_PHASE_IDLE: u64 = 12u64
+
+type BotNav {
+    ready: bool,
+    // Standing voxel height per cell, or NAV_BLOCKED.
+    height: List[u8],
+    vehicle_ok: List[bool],
+    fields: List[u16],
+    stage: List[u16],
+    queue: List[u16],
+    head: u64,
+    tail: u64,
+    phase: u64,
+    cursor: u64,
+    seeded: bool,
+    journal_seen: u64,
+    // Cells awaiting a height refresh, inclusive; empty when x0 > x1.
+    dirty_x0: i64,
+    dirty_x1: i64,
+    dirty_z0: i64,
+    dirty_z1: i64,
+    // The rectangle the running refresh covers.
+    work_x0: i64,
+    work_x1: i64,
+    work_z0: i64,
+    work_z1: i64,
+}
+
+fn new_bot_nav() -> BotNav noalloc {
+    BotNav(ready: false, height: list.new(), vehicle_ok: list.new(), fields: list.new(),
+        stage: list.new(), queue: list.new(), head: 0u64, tail: 0u64, phase: NAV_PHASE_IDLE,
+        cursor: 0u64, seeded: false, journal_seen: 0u64, dirty_x0: 1i64, dirty_x1: 0i64,
+        dirty_z0: 1i64, dirty_z1: 0i64, work_x0: 1i64, work_x1: 0i64, work_z0: 1i64, work_z1: 0i64)
+}
+
+fn nav_cell(x: i64, z: i64) -> u64 noalloc {
+    int.narrow(z * 128i64 + x)
+}
+
+fn nav_in_grid(x: i64, z: i64) -> bool noalloc {
+    x >= 0i64 && z >= 0i64 && x < 128i64 && z < 128i64
+}
+
+fn nav_cell_x(cell: u64) -> i64 noalloc {
+    int.narrow(cell % NAV_SIDE)
+}
+
+fn nav_cell_z(cell: u64) -> i64 noalloc {
+    int.narrow(cell / NAV_SIDE)
+}
+
+fn nav_cell_of(x: f32, z: f32) -> Option[u64] noalloc {
+    let cx: Result[i64, FloatError] = float.to_int(float.floor(x))
+    let cz: Result[i64, FloatError] = float.to_int(float.floor(z))
+    let Ok(ix) = cx else {
+        return None
+    }
+    let Ok(iz) = cz else {
+        return None
+    }
+    if !nav_in_grid(ix, iz) {
+        return None
+    }
+    Some(nav_cell(ix, iz))
+}
+
+fn nav_cell_center(nav: BotNav, cell: u64) -> math3d.Vec3 noalloc {
+    let fx: f32 = float.from_int(nav_cell_x(cell))
+    let fz: f32 = float.from_int(nav_cell_z(cell))
+    let h = nav.height[cell]
+    let fy: f32 = if h == NAV_BLOCKED {
+        0.0f32
+    } else {
+        float.from_int(h)
+    }
+    math3d.vec3.new(fx + 0.5f32, fy * conquest_map.VOXEL_SIZE_M, fz + 0.5f32)
+}
+
+// The highest voxel a player can stand on in one column: solid below, four voxels of air above,
+// and no higher than the bridge decks. None when the column has no such surface.
+fn nav_column_surface(world: voxel.World, vx: i32, vz: i32) -> Option[i32] noalloc {
+    let mut air: i32 = 0i32
+    let mut y = NAV_SCAN_TOP_VOXEL
+    while y >= 0i32 {
+        if voxel.world_is_solid(world, vx, y, vz) {
+            if air >= NAV_HEADROOM_VOXELS && y + 1i32 <= NAV_TOP_SURFACE_VOXEL {
+                return Some(y + 1i32)
+            }
+            air = 0i32
+        } else {
+            air += 1i32
+        }
+        y -= 1i32
+    }
+    None
+}
+
+// A cell stands at the highest of its four columns; it is blocked when any column is or when
+// the columns differ by more than one voxel.
+fn nav_cell_surface(world: voxel.World, x: i64, z: i64) -> u8 noalloc {
+    let vx0: i32 = int.narrow(x * 2i64)
+    let vz0: i32 = int.narrow(z * 2i64)
+    let mut lo: i32 = 1000i32
+    let mut hi: i32 = -1i32
+    for dz in 0i32 .. 2i32 {
+        for dx in 0i32 .. 2i32 {
+            let Some(s) = nav_column_surface(world, vx0 + dx, vz0 + dz) else {
+                return NAV_BLOCKED
+            }
+            lo = order.min(lo, s)
+            hi = order.max(hi, s)
+        }
+    }
+    if hi - lo > 1i32 {
+        return NAV_BLOCKED
+    }
+    int.narrow(hi)
+}
+
+fn nav_height(nav: BotNav, x: i64, z: i64) -> i32 noalloc {
+    if !nav_in_grid(x, z) {
+        return -1i32
+    }
+    let h = nav.height[nav_cell(x, z)]
+    if h == NAV_BLOCKED {
+        -1i32
+    } else {
+        int.widen(h)
+    }
+}
+
+fn nav_vehicle_clear(nav: BotNav, x: i64, z: i64) -> bool noalloc {
+    let h = nav_height(nav, x, z)
+    if h < 0i32 {
+        return false
+    }
+    let mut dz = -NAV_VEHICLE_REACH
+    while dz <= NAV_VEHICLE_REACH {
+        let mut dx = -NAV_VEHICLE_REACH
+        while dx <= NAV_VEHICLE_REACH {
+            let n = nav_height(nav, x + dx, z + dz)
+            if n < 0i32 || n - h > 1i32 || h - n > 1i32 {
+                return false
+            }
+            dx += 1i64
+        }
+        dz += 1i64
+    }
+    true
+}
+
+// Whether a mover may step from cell (ux, uz) to the neighbouring cell (vx, vz).
+fn nav_step_ok(nav: BotNav, vehicle: bool, ux: i64, uz: i64, vx: i64, vz: i64) -> bool noalloc {
+    let hu = nav_height(nav, ux, uz)
+    let hv = nav_height(nav, vx, vz)
+    if hu < 0i32 || hv < 0i32 {
+        return false
+    }
+    if vehicle {
+        if !nav.vehicle_ok[nav_cell(vx, vz)] || !nav.vehicle_ok[nav_cell(ux, uz)] || hv - hu >
+            1i32 || hu - hv > 1i32 {
+            return false
+        }
+        if ux != vx && uz != vz {
+            return nav.vehicle_ok[nav_cell(vx, uz)] && nav.vehicle_ok[nav_cell(ux, vz)]
+        }
+        return true
+    }
+    if hv - hu > NAV_CLIMB_VOXELS || hu - hv > NAV_DROP_VOXELS {
+        return false
+    }
+    if ux != vx && uz != vz {
+        // Cut a corner only when both side cells are walkable at this height.
+        let ha = nav_height(nav, vx, uz)
+        let hb = nav_height(nav, ux, vz)
+        if ha < 0i32 || hb < 0i32 || ha - hu > NAV_CLIMB_VOXELS || hb - hu > NAV_CLIMB_VOXELS ||
+            hu - ha > NAV_DROP_VOXELS || hu - hb > NAV_DROP_VOXELS {
+            return false
+        }
+    }
+    true
+}
+
+fn nav_mark_dirty(mut nav: BotNav, cx: i64, cz: i64, reach: i64) noalloc {
+    let x0 = order.max(0i64, cx - reach)
+    let x1 = order.min(127i64, cx + reach)
+    let z0 = order.max(0i64, cz - reach)
+    let z1 = order.min(127i64, cz + reach)
+    if nav.dirty_x0 > nav.dirty_x1 {
+        nav.dirty_x0 = x0
+        nav.dirty_x1 = x1
+        nav.dirty_z0 = z0
+        nav.dirty_z1 = z1
+    } else {
+        nav.dirty_x0 = order.min(nav.dirty_x0, x0)
+        nav.dirty_x1 = order.max(nav.dirty_x1, x1)
+        nav.dirty_z0 = order.min(nav.dirty_z0, z0)
+        nav.dirty_z1 = order.max(nav.dirty_z1, z1)
+    }
+}
+
+fn nav_field_sources(mut nav: BotNav, flags: Inline[conquest_map.FlagSpec, 5], field: u64) noalloc {
+    let vehicle = field >= NAV_FLAGS
+    let flag = flags[field % NAV_FLAGS]
+    let reach = if vehicle {
+        flag.radius_m + 4.0f32
+    } else {
+        flag.radius_m - 1.0f32
+    }
+    let fx: Result[i64, FloatError] = float.to_int(float.floor(flag.pos.x))
+    let fz: Result[i64, FloatError] = float.to_int(float.floor(flag.pos.z))
+    let Ok(cx) = fx else {
+        return
+    }
+    let Ok(cz) = fz else {
+        return
+    }
+    let span: i64 = 15i64
+    let mut z = cz - span
+    while z <= cz + span {
+        let mut x = cx - span
+        while x <= cx + span {
+            if nav_in_grid(x, z) {
+                let cell = nav_cell(x, z)
+                let center = nav_cell_center(nav, cell)
+                let ddx = center.x - flag.pos.x
+                let ddz = center.z - flag.pos.z
+                let near = float.le(ddx * ddx + ddz * ddz, reach * reach)
+                let level = vehicle || float.le(float.abs(center.y - flag.pos.y), 2.0f32)
+                let open = if vehicle {
+                    nav.vehicle_ok[cell]
+                } else {
+                    nav.height[cell] != NAV_BLOCKED
+                }
+                if near && level && open && nav.stage[cell] == NAV_UNREACHED {
+                    nav.stage[cell] = 0u16
+                    nav.queue[nav.tail] = int.narrow(cell)
+                    nav.tail += 1u64
+                }
+            }
+            x += 1i64
+        }
+        z += 1i64
+    }
+}
+
+// Expand up to `budget` cells of the field under construction. True when it is complete.
+fn nav_expand(mut nav: BotNav, vehicle: bool, budget: u64) -> bool noalloc {
+    let mut done = 0u64
+    while nav.head < nav.tail && done < budget {
+        let v: u64 = int.widen(nav.queue[nav.head])
+        nav.head += 1u64
+        done += 1u64
+        let vx = nav_cell_x(v)
+        let vz = nav_cell_z(v)
+        let next = nav.stage[v] + 1u16
+        for k in 0u64 .. 8u64 {
+            let (dx, dz) = nav_neighbour(k)
+            let ux = vx + dx
+            let uz = vz + dz
+            if !nav_in_grid(ux, uz) {
+                continue
+            }
+            let u = nav_cell(ux, uz)
+            // Distances flow backwards: u is one step from v when a mover may go u -> v.
+            if nav.stage[u] == NAV_UNREACHED && nav_step_ok(nav, vehicle, ux, uz, vx, vz) {
+                nav.stage[u] = next
+                nav.queue[nav.tail] = int.narrow(u)
+                nav.tail += 1u64
+            }
+        }
+    }
+    nav.head >= nav.tail
+}
+
+fn nav_neighbour(k: u64) -> (i64, i64) noalloc {
+    match k {
+        0u64 => (1i64, 0i64),
+        1u64 => (-1i64, 0i64),
+        2u64 => (0i64, 1i64),
+        3u64 => (0i64, -1i64),
+        4u64 => (1i64, 1i64),
+        5u64 => (1i64, -1i64),
+        6u64 => (-1i64, 1i64),
+        _ => (-1i64, -1i64),
+    }
+}
+
+fn nav_rect_cell(nav: BotNav, index: u64) -> Option[(i64, i64)] noalloc {
+    if nav.work_x0 > nav.work_x1 {
+        return None
+    }
+    let width: u64 = int.narrow(nav.work_x1 - nav.work_x0 + 1i64)
+    let depth: u64 = int.narrow(nav.work_z1 - nav.work_z0 + 1i64)
+    if index >= width * depth {
+        return None
+    }
+    let ox: i64 = int.narrow(index % width)
+    let oz: i64 = int.narrow(index / width)
+    Some((nav.work_x0 + ox, nav.work_z0 + oz))
+}
+
+// Advance the refresh by one tick's budget.
+fn nav_work(mut nav: BotNav, world: voxel.World, flags: Inline[conquest_map.FlagSpec, 5],
+    height_budget: u64, clear_budget: u64, bfs_budget: u64) noalloc {
+    if nav.phase == NAV_PHASE_IDLE {
+        if nav.dirty_x0 > nav.dirty_x1 {
+            return
+        }
+        nav.work_x0 = nav.dirty_x0
+        nav.work_x1 = nav.dirty_x1
+        nav.work_z0 = nav.dirty_z0
+        nav.work_z1 = nav.dirty_z1
+        nav.dirty_x0 = 1i64
+        nav.dirty_x1 = 0i64
+        nav.phase = NAV_PHASE_HEIGHT
+        nav.cursor = 0u64
+    }
+    if nav.phase == NAV_PHASE_HEIGHT {
+        for _ in 0u64 .. height_budget {
+            let Some((x, z)) = nav_rect_cell(nav, nav.cursor) else {
+                // Clearance looks two cells out, so refresh it over the grown rectangle.
+                if nav.work_x0 <= nav.work_x1 {
+                    nav.work_x0 = order.max(0i64, nav.work_x0 - NAV_VEHICLE_REACH)
+                    nav.work_x1 = order.min(127i64, nav.work_x1 + NAV_VEHICLE_REACH)
+                    nav.work_z0 = order.max(0i64, nav.work_z0 - NAV_VEHICLE_REACH)
+                    nav.work_z1 = order.min(127i64, nav.work_z1 + NAV_VEHICLE_REACH)
+                }
+                nav.phase = NAV_PHASE_CLEAR
+                nav.cursor = 0u64
+                return
+            }
+            nav.height[nav_cell(x, z)] = nav_cell_surface(world, x, z)
+            nav.cursor += 1u64
+        }
+        return
+    }
+    if nav.phase == NAV_PHASE_CLEAR {
+        for _ in 0u64 .. clear_budget {
+            let Some((x, z)) = nav_rect_cell(nav, nav.cursor) else {
+                nav.phase = NAV_PHASE_FIELD0
+                nav.seeded = false
+                return
+            }
+            nav.vehicle_ok[nav_cell(x, z)] = nav_vehicle_clear(nav, x, z)
+            nav.cursor += 1u64
+        }
+        return
+    }
+    let field = nav.phase - NAV_PHASE_FIELD0
+    if !nav.seeded {
+        list.fill_slice(mut nav.stage, 0u64, NAV_CELLS, NAV_UNREACHED)
+        nav.head = 0u64
+        nav.tail = 0u64
+        nav_field_sources(mut nav, flags, field)
+        nav.seeded = true
+        return
+    }
+    if nav_expand(mut nav, field >= NAV_FLAGS, bfs_budget) {
+        list.copy_from_slice(mut nav.fields, field * NAV_CELLS, nav.stage)
+        nav.seeded = false
+        nav.phase += 1u64
+    }
+}
+
+// Note carves that landed since the last tick and spend this tick's refresh budget.
+fn step_bot_nav(mut nav: BotNav, world: voxel.World, flags: Inline[conquest_map.FlagSpec, 5],
+    journal: List[voxel.VoxelCarveCmd]) noalloc {
+    if !nav.ready {
+        return
+    }
+    let count = list.len(journal)
+    while nav.journal_seen < count {
+        let cmd = journal[nav.journal_seen]
+        let cx: i64 = int.widen(cmd.x)
+        let cz: i64 = int.widen(cmd.z)
+        nav_mark_dirty(mut nav, cx / 2i64, cz / 2i64, NAV_CARVE_REACH_CELLS)
+        nav.journal_seen += 1u64
+    }
+    nav_work(mut nav, world, flags, NAV_HEIGHT_CELLS_PER_TICK, NAV_CLEAR_CELLS_PER_TICK,
+        NAV_BFS_CELLS_PER_TICK)
+}
+
+// First build, outside the frame loop: allocate every table and run the refresh to completion.
+fn build_bot_nav(mut nav: BotNav, world: voxel.World, flags: Inline[conquest_map.FlagSpec, 5],
+    journal_len: u64) {
+    if nav.ready {
+        return
+    }
+    list.fill(mut nav.height, NAV_CELLS, NAV_BLOCKED)
+    list.fill(mut nav.vehicle_ok, NAV_CELLS, false)
+    list.fill(mut nav.fields, NAV_FIELDS * NAV_CELLS, NAV_UNREACHED)
+    list.fill(mut nav.stage, NAV_CELLS, NAV_UNREACHED)
+    list.fill(mut nav.queue, NAV_CELLS, 0u16)
+    nav.journal_seen = journal_len
+    nav.dirty_x0 = 0i64
+    nav.dirty_x1 = 127i64
+    nav.dirty_z0 = 0i64
+    nav.dirty_z1 = 127i64
+    nav.phase = NAV_PHASE_IDLE
+    nav_work(mut nav, world, flags, 0u64, 0u64, 0u64)
+    while nav.phase != NAV_PHASE_IDLE {
+        nav_work(mut nav, world, flags, NAV_CELLS, NAV_CELLS, NAV_CELLS)
+    }
+    nav.ready = true
+}
+
+fn nav_distance(nav: BotNav, field: u64, cell: u64) -> u16 noalloc {
+    nav.fields[field * NAV_CELLS + cell]
+}
+
+// Walk `steps` cells down the field from `cell`. Returns the cell reached, or `cell` itself when
+// it has no route.
+fn nav_follow(nav: BotNav, field: u64, cell: u64, steps: u64) -> u64 noalloc {
+    let vehicle = field >= NAV_FLAGS
+    let mut at = cell
+    for _ in 0u64 .. steps {
+        let d = nav_distance(nav, field, at)
+        if d == 0u16 || d == NAV_UNREACHED {
+            break
+        }
+        let ax = nav_cell_x(at)
+        let az = nav_cell_z(at)
+        let mut best = at
+        let mut best_d = d
+        for k in 0u64 .. 8u64 {
+            let (dx, dz) = nav_neighbour(k)
+            let nx = ax + dx
+            let nz = az + dz
+            if !nav_in_grid(nx, nz) {
+                continue
+            }
+            let n = nav_cell(nx, nz)
+            let nd = nav_distance(nav, field, n)
+            if nd < best_d && nav_step_ok(nav, vehicle, ax, az, nx, nz) {
+                best = n
+                best_d = nd
+            }
+        }
+        if best == at {
+            break
+        }
+        at = best
+    }
+    at
+}
+
+// The nearest cell within `reach` that has a route on `field`, for a mover standing off-grid
+// (on a rooftop, in the river, or pressed into a wall).
+fn nav_nearest_routed(nav: BotNav, field: u64, x: f32, z: f32, reach: i64) -> Option[u64] noalloc {
+    let Some(center) = nav_cell_of(x, z) else {
+        return None
+    }
+    if nav_distance(nav, field, center) != NAV_UNREACHED {
+        return Some(center)
+    }
+    let cx = nav_cell_x(center)
+    let cz = nav_cell_z(center)
+    let mut ring = 1i64
+    while ring <= reach {
+        let mut best: Option[u64] = None
+        let mut best_d = NAV_UNREACHED
+        let mut dz = -ring
+        while dz <= ring {
+            let mut dx = -ring
+            while dx <= ring {
+                let edge = dx == -ring || dx == ring || dz == -ring || dz == ring
+                if edge && nav_in_grid(cx + dx, cz + dz) {
+                    let n = nav_cell(cx + dx, cz + dz)
+                    let d = nav_distance(nav, field, n)
+                    if d < best_d {
+                        best = Some(n)
+                        best_d = d
+                    }
+                }
+                dx += 1i64
+            }
+            dz += 1i64
+        }
+        if let Some(found) = best {
+            return Some(found)
+        }
+        ring += 1i64
+    }
+    None
+}
+
+const NAV_ESCAPE_SIDE: i64 = 17i64
+
+// For a mover in a cell with no route (a crater, a ditch, a carved pit): breadth-first search the
+// cells within eight of it for a walkable way to one that has a route on `field`, and return the
+// first cell of that way. `feet_voxel` stands in for the start cell's height, which a ragged
+// crater floor often leaves blocked. None when no walkable way out exists nearby.
+fn nav_escape(nav: BotNav, field: u64, x: f32, z: f32, feet_voxel: i32) -> Option[u64] noalloc {
+    let Some(center) = nav_cell_of(x, z) else {
+        return None
+    }
+    let ox = nav_cell_x(center) - 8i64
+    let oz = nav_cell_z(center) - 8i64
+    let mut first: Inline[u16, 289] = [65535u16; 289]
+    let mut queue: Inline[u16, 289] = [0u16; 289]
+    let start: u64 = 8u64 * 17u64 + 8u64
+    first[start] = int.narrow(start)
+    queue[0u64] = int.narrow(start)
+    let mut head = 0u64
+    let mut tail = 1u64
+    while head < tail {
+        let at: u64 = int.widen(queue[head])
+        head += 1u64
+        let lx: i64 = int.narrow(at % 17u64)
+        let lz: i64 = int.narrow(at / 17u64)
+        let ax = ox + lx
+        let az = oz + lz
+        for k in 0u64 .. 8u64 {
+            let (dx, dz) = nav_neighbour(k)
+            let nlx = lx + dx
+            let nlz = lz + dz
+            if nlx < 0i64 || nlz < 0i64 || nlx >= NAV_ESCAPE_SIDE || nlz >= NAV_ESCAPE_SIDE {
+                continue
+            }
+            let nx = ax + dx
+            let nz = az + dz
+            if !nav_in_grid(nx, nz) {
+                continue
+            }
+            let local: u64 = int.narrow(nlz * NAV_ESCAPE_SIDE + nlx)
+            if first[local] != 65535u16 {
+                continue
+            }
+            let ok = if at == start {
+                let hv = nav_height(nav, nx, nz)
+                hv >= 0i32 && hv - feet_voxel <= NAV_CLIMB_VOXELS && feet_voxel - hv <=
+                    NAV_DROP_VOXELS && (dx == 0i64 || dz == 0i64)
+            } else {
+                nav_step_ok(nav, false, ax, az, nx, nz)
+            }
+            if !ok {
+                continue
+            }
+            first[local] = if at == start {
+                int.narrow(nav_cell(nx, nz))
+            } else {
+                first[at]
+            }
+            if nav_distance(nav, field, nav_cell(nx, nz)) != NAV_UNREACHED {
+                return Some(int.widen(first[local]))
+            }
+            queue[tail] = int.narrow(local)
+            tail += 1u64
+        }
+    }
+    None
+}

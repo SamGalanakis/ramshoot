@@ -1005,79 +1005,454 @@ fn law_3_254_bot_loopback_udp_soak(clk: Clock, network: Net, tasks: Tasks, out: 
     Ok(())
 }
 
+// One unsharded server step without a socket, at a simulation time both arms share.
+fn law_sim_tick(mut srv: MatchServer) {
+    let tick: u64 = int.widen(srv.server_tick)
+    simulate_movement(mut srv)
+    let _ = finish_gameplay(mut srv, 1000000000u64 + (tick + 1u64) * srv.tick_dt_ns)
+    list.clear(mut srv.snapshot.feedback)
+}
+
+// An empty heli lifts off its pad on ground effect before a pilot can walk to it from the HQ
+// (vehicles: VEHICLE_INPUT_ZERO is collective 0, which hovers), so laws that fly helis start
+// each crew bot at its vehicle's exit point. Boarding still goes through BTN_USE_SEAT.
+fn law_stage_crew(mut srv: MatchServer, slot: u64, vehicle: u32) {
+    let exit = vehicles.exit_point_m(srv.battlefield, vehicle)
+    srv.peer_chars[slot] = default_player_capsule(exit, srv.peer_chars[slot].yaw)
+    game_rules.set_player_position(mut srv.rules, slot, exit.x, exit.y, exit.z)
+    srv.peer_last_px[slot] = exit.x
+    srv.peer_last_py[slot] = exit.y
+    srv.peer_last_pz[slot] = exit.z
+}
+
+fn law_stage_pilots(mut a: MatchServer, mut b: MatchServer) {
+    for pid in 0u64 .. SERVER_MAX_PLAYERS {
+        if let Some(bot) = a.bots[pid] {
+            if bot.role == BOT_ROLE_PILOT {
+                law_stage_crew(mut a, pid, bot.vehicle)
+                law_stage_crew(mut b, pid, bot.vehicle)
+            }
+        }
+    }
+}
+
+// A bot has no path into the world but its command. Arm A runs bots; arm B is the same match
+// with every bot slot turned into a human peer that is handed, through the network peer's
+// ingest and loadout entry points, exactly the command and deploy request A's brain submitted.
+// Any write a bot makes outside its command (a heli velocity, a teleport, a seat) splits the
+// arms.
 @test
-fn law_objective_bot_ai_battle(clk: Clock, network: Net, tasks: Tasks) -> Result[(), String] waits {
-    let mut cfg = default_test_server_cfg(14005u64, 0x14001a03u64, false)
+fn law_bot_commands_replay_through_human_slots(clk: Clock, network: Net, tasks: Tasks) -> Result[(),
+    String] waits {
+    let mut cfg = default_test_server_cfg(14046u64, 0x14046a01u64, false)
     cfg.tick_hz = 120u32
-    cfg.shards = 8u64
+    cfg.shards = 0u64
+    let mut a = result.unwrap(new_match_server(network, clk, tasks, cfg))
+    let mut b = result.unwrap(new_match_server(network, clk, tasks, cfg))
+    let checked = exercise_bot_replay(mut a, mut b)
+    close_match_server(take a)
+    close_match_server(take b)
+    checked
+}
+
+fn exercise_bot_replay(mut a: MatchServer, mut b: MatchServer) -> Result[(), String] {
+    let _ = result.unwrap(fill_bots(mut a, 16u16))
+    let _ = result.unwrap(fill_bots(mut b, 16u16))
+    for pid in 0u64 .. SERVER_MAX_PLAYERS {
+        if option.is_some(b.bots[pid]) {
+            b.bots[pid] = None
+            b.peers[pid].active = true
+        }
+    }
+    law_stage_pilots(mut a, mut b)
+    let heli_start = vehicles.vehicle_position_m(a.battlefield, 2u32)
+    let mut heli_flown = false
+    for tick in 0u32 .. 25u32 * a.tick_hz {
+        law_sim_tick(mut a)
+        for pid in 0u64 .. SERVER_MAX_PLAYERS {
+            let Some(bot) = a.bots[pid] else {
+                continue
+            }
+            if let Some(req) = bot.last_deploy {
+                let _ = apply_loadout(mut b, pid, req)
+            }
+            let ack = match pending_shot_receipt(b.shot_receipts[pid]) {
+                Some(receipt) => receipt.launch.identity.shot_sequence,
+                None => 0u32,
+            }
+            let (bundle, aim) = bot_input_packet(b, pid, bot.last_cmd, ack)
+            require(deliver_input(mut b, pid, bundle, aim),
+                "a bot's command was refused at the human ingest")?
+        }
+        law_sim_tick(mut b)
+        require(game_rules.conquest_state_hash(a.rules) == game_rules.conquest_state_hash(b.rules),
+            "a bot changed combat state that its command alone does not")?
+        require(
+            vehicles.battlefield_digest(a.battlefield) == vehicles.battlefield_digest(b.battlefield),
+            "a bot changed vehicle state that its command alone does not")?
+        for pid in 0u64 .. SERVER_MAX_PLAYERS {
+            require(a.peer_yaw[pid] == b.peer_yaw[pid] && float.eq(a.rules.combatants.py[pid],
+                b.rules.combatants.py[pid]), "a bot's view or height diverged from its replay")?
+        }
+        let heli = vehicles.vehicle_position_m(a.battlefield, 2u32)
+        heli_flown = heli_flown || (float.gt(heli.y, heli_start.y + 6.0f32) && float.gt(
+            horizontal_distance_sq(heli, heli_start), 100.0f32))
+        let _ = tick
+    }
+    for pid in 0u64 .. SERVER_MAX_PLAYERS {
+        if option.is_some(a.bots[pid]) {
+            require(a.peers[pid].input_ring.total_starved == 0u64,
+                "a bot tick was simulated without a command from its brain")?
+        }
+    }
+    require(heli_flown, "the bot pilot never flew the heli, so the replay checked no flight")?
+    require(a.rules.total_shots_fired > 0u64, "no bot fired, so the replay checked no shots")?
+    Ok(())
+}
+
+// No bot view snaps: between two consumed commands of one life the view turns and pitches at
+// most BOT_MAX_TURN_DEG_PER_S for one tick, plus quantisation.
+@test
+fn law_bot_view_never_snaps(clk: Clock, network: Net, tasks: Tasks) -> Result[(), String] waits {
+    let mut cfg = default_test_server_cfg(14047u64, 0x14046a02u64, false)
+    cfg.tick_hz = 120u32
+    cfg.shards = 0u64
     let mut srv = result.unwrap(new_match_server(network, clk, tasks, cfg))
-    let checked = exercise_bot_battle(mut srv, clk)
+    let checked = exercise_bot_turn_bound(mut srv)
     close_match_server(take srv)
     checked
 }
 
-fn exercise_bot_battle(mut srv: MatchServer, clk: Clock) -> Result[(), String] waits {
-    let _ = result.unwrap(fill_bots(mut srv, 64u16))
-    let mut start = [math3d.vec3.zero(); 254]
-    for pid in 190u64 .. SERVER_MAX_PLAYERS {
-        start[pid] = bot_position(srv, pid)
-    }
-    let heli = vehicles.vehicle_position_m(srv.battlefield, 2u32)
-    let jeep = vehicles.vehicle_position_m(srv.battlefield, 0u32)
-    let mut foot_moved = 0u64
-    let mut bridge_contested = false
-    for _ in 0u32 .. 120u32 {
-        let rep = server_step_and_send_tick(mut srv, clk)
-        require(rep.bound_zero_ok, "bot battle tick refused its zero-byte allocation bound")?
-        require(rep.snapshots_built == 0u32, "server tried to send snapshots to internal bots")?
-        let bridge = srv.rules.conquest.points[2]
-        bridge_contested = bridge_contested || (bridge.team_a_count > 0u16 && bridge.team_b_count >
-            0u16)
-    }
-    for pid in 190u64 .. 246u64 {
-        if float.gt(horizontal_distance_sq(bot_position(srv, pid), start[pid]), 4.0f32) {
-            foot_moved += 1u64
+fn exercise_bot_turn_bound(mut srv: MatchServer) -> Result[(), String] {
+    let _ = result.unwrap(fill_bots(mut srv, 48u16))
+    let hz: f32 = float.from_int(srv.tick_hz)
+    let bound = BOT_MAX_TURN_DEG_PER_S / 360.0f32 * 65536.0f32 / hz + 2.0f32
+    // Yaw spans 65536 steps per turn; pitch spans 32768 steps per quarter turn.
+    let pitch_bound = BOT_MAX_TURN_DEG_PER_S / 90.0f32 * 32768.0f32 / hz + 2.0f32
+    let mut prev_yaw = [0u16; 254]
+    let mut prev_pitch = [0i16; 254]
+    let mut prev_life = [0u32; 254]
+    let mut prev_alive = [false; 254]
+    let mut widest = 0.0f32
+    for _ in 0u32 .. 20u32 * srv.tick_hz {
+        law_sim_tick(mut srv)
+        for pid in 0u64 .. SERVER_MAX_PLAYERS {
+            if option.is_none(srv.bots[pid]) {
+                continue
+            }
+            let alive = srv.rules.combatants.life_state[pid] == game_rules.LIFE_ALIVE
+            let life = srv.rules.combatants.life_sequence[pid]
+            if alive && prev_alive[pid] && life == prev_life[pid] {
+                let raw: i32 = int.widen(srv.peer_yaw[pid])
+                let old: i32 = int.widen(prev_yaw[pid])
+                let mut d = raw - old
+                if d > 32768i32 {
+                    d -= 65536i32
+                } else if d < -32768i32 {
+                    d += 65536i32
+                }
+                let step: f32 = float.from_int(if d < 0i32 {
+                    -d
+                } else {
+                    d
+                })
+                require(float.le(step, bound), "a bot view turned faster than its bound")?
+                widest = physics.math.max_f32(widest, step)
+                let p_new: i32 = int.widen(srv.peer_pitch[pid])
+                let p_old: i32 = int.widen(prev_pitch[pid])
+                let p_step: f32 = float.from_int(if p_new > p_old {
+                    p_new - p_old
+                } else {
+                    p_old - p_new
+                })
+                require(float.le(p_step, pitch_bound), "a bot view pitched faster than its bound")?
+            }
+            prev_yaw[pid] = srv.peer_yaw[pid]
+            prev_pitch[pid] = srv.peer_pitch[pid]
+            prev_life[pid] = life
+            prev_alive[pid] = alive
         }
     }
-    require(foot_moved >= 24u64, "fewer than 24 infantry advanced two meters")?
-    require(srv.rules.total_shots_fired > 16u64, "infantry did not engage enemies")?
-    require(float.gt(srv.rules.conquest.points[0].progress, 0.0f32) && float.lt(
-        srv.rules.conquest.points[4].progress, 0.0f32),
-        "both teams must advance capture progress in their opening sectors")?
-    require(bridge_contested, "both teams must reach the Rivet Field capture radius")?
-    require(srv.stats.tank_shells_fired >= 2u64 && srv.destruction.total_carved_voxels > 20u64 &&
-        srv.stats.rubble_cubes_spawned >= 3u64,
-        "bot Tank HE did not carve masonry and spawn rubble")?
-    require(float.gt(vehicles.vehicle_position_m(srv.battlefield, 2u32).y, heli.y + 3.0f32),
-        "crewed Heli did not lift off")?
-    let bridge = srv.map.layout.flags[2].pos
-    let mut crossed = false
-    let mut heli_orbit = false
-    // Keep the crossing and orbit due within their original 30 seconds of vehicle motion.
-    for tick in 121u32 ..= (30u32 * srv.tick_hz) {
-        require(server_step_and_send_tick(mut srv, clk).bound_zero_ok,
-            "sustained bot battle refused its zero-byte allocation bound")?
-        let jl = vehicles.vehicle_position_m(srv.battlefield, 0u32)
-        // The original 120 battlefield steps advanced two seconds of vehicle motion.
-        if tick == 2u32 * srv.tick_hz {
-            require(float.gt(horizontal_distance_sq(jl, jeep), 4.0f32),
-                "crewed Jeep did not drive toward the bridge within two seconds")?
+    require(float.gt(widest, 0.5f32 * bound), "no bot turned hard enough to test the bound")?
+    Ok(())
+}
+
+// Perception reads the carved world: an enemy behind a wall is not seen, and the same enemy
+// is seen once an explosion opens the wall between them.
+@test
+fn law_bot_sees_through_a_carved_wall(clk: Clock, network: Net, tasks: Tasks) -> Result[(),
+    String] waits {
+    let mut cfg = default_test_server_cfg(14048u64, 0x14046a03u64, false)
+    cfg.shards = 0u64
+    let mut srv = result.unwrap(new_match_server(network, clk, tasks, cfg))
+    let checked = exercise_bot_wall_carve(mut srv)
+    close_match_server(take srv)
+    checked
+}
+
+fn law_open_column(world: voxel.World, x: i32, z: i32) -> bool {
+    let g = conquest_map.GROUND_TOP_Y
+    if !voxel.world_is_solid(world, x, g - 1i32, z) {
+        return false
+    }
+    for y in g .. g + 6i32 {
+        if voxel.world_is_solid(world, x, y, z) {
+            return false
         }
-        crossed = crossed || (float.gt(jl.z, 71.0f32) && float.lt(float.abs(jl.x - bridge.x),
-            6.0f32))
-        let hl = vehicles.vehicle_position_m(srv.battlefield, 2u32)
-        let hv = vehicles.vehicle_velocity_mps(srv.battlefield, 2u32)
-        let r2 = horizontal_distance_sq(hl, bridge)
-        let tangent = (hl.x - bridge.x) * hv.z - (hl.z - bridge.z) * hv.x
-        heli_orbit = heli_orbit || (float.gt(hl.y, 13.0f32) && float.gt(r2, 256.0f32) && float.lt(
-            r2, 1024.0f32) && float.gt(tangent, 80.0f32))
-        if crossed && heli_orbit {
+    }
+    true
+}
+
+fn exercise_bot_wall_carve(mut srv: MatchServer) -> Result[(), String] {
+    let _ = result.unwrap(fill_bots(mut srv, 2u16))
+    let mut watcher = SERVER_MAX_PLAYERS
+    let mut enemy = SERVER_MAX_PLAYERS
+    for pid in 0u64 .. SERVER_MAX_PLAYERS {
+        if option.is_some(srv.bots[pid]) {
+            if srv.rules.combatants.team[pid] == game_rules.TEAM_A_U8 {
+                watcher = pid
+            } else {
+                enemy = pid
+            }
+        }
+    }
+    require(watcher < SERVER_MAX_PLAYERS && enemy < SERVER_MAX_PLAYERS,
+        "fill_bots did not place one bot per team")?
+    // A strip of open ground 9 m long and 3 m wide.
+    let mut found: Option[(i32, i32)] = None
+    for z in 8i32 .. conquest_map.MAP_SIZE_Z - 8i32 {
+        for x in 8i32 .. conquest_map.MAP_SIZE_X - 26i32 {
+            let mut open = true
+            for dx in 0i32 .. 18i32 {
+                for dz in -3i32 ..= 3i32 {
+                    open = open && law_open_column(srv.map.world, x + dx, z + dz)
+                }
+                if !open {
+                    break
+                }
+            }
+            if open {
+                found = Some((x, z))
+                break
+            }
+        }
+        if option.is_some(found) {
             break
         }
     }
-    require(crossed, "north Jeep did not cross the Rivet Field road bridge")?
-    require(heli_orbit, "north Heli did not fly the canal orbit")?
-    require(srv.stats.bound_zero_refusals == 0u64, "bot battle recorded a bound refusal")?
+    let Some((x0, z0)) = found else {
+        return Error("the map has no open strip for the perception law")
+    }
+    let g = conquest_map.GROUND_TOP_Y
+    let wall_x = x0 + 8i32
+    for dx in 0i32 .. 2i32 {
+        for dz in -3i32 ..= 3i32 {
+            for y in g .. g + 6i32 {
+                let _ = voxel.world_set_voxel(mut srv.map.world, wall_x + dx, y, z0 + dz,
+                    conquest_map.MAT_CONCRETE)
+            }
+        }
+    }
+    let half: f32 = conquest_map.VOXEL_SIZE_M
+    let ground: f32 = float.from_int(g)
+    let zf: f32 = float.from_int(z0)
+    let wx: f32 = float.from_int(x0 + 2i32)
+    let ex: f32 = float.from_int(x0 + 16i32)
+    let feet = ground * half
+    let z_m = (zf + 0.5f32) * half
+    game_rules.set_player_position(mut srv.rules, watcher, (wx + 0.5f32) * half, feet, z_m)
+    game_rules.set_player_position(mut srv.rules, enemy, (ex + 0.5f32) * half, feet, z_m)
+    let Some(start) = srv.bots[watcher] else {
+        return Error("watcher bot vanished")
+    }
+    let mut blind = start
+    blind.yaw = 0.0f32
+    let eye = bot_eye(srv, watcher)
+    let mut los = BOT_LOS_PER_TICK
+    bot_perceive(srv, watcher, mut blind, eye, 60.0f32, mut los)
+    require(blind.target == BOT_NO_TARGET, "a bot saw an enemy through a solid wall")?
+    let wall_m: f32 = float.from_int(wall_x + 1i32)
+    let hole = math3d.vec3.new(wall_m * half, eye.y, z_m)
+    let outcome = conquest_map.apply_weapon_explosion(mut srv.map.world, mut srv.destruction,
+        srv.map.mats, game_rules.WPN_RPG7, hole)
+    require(outcome.carved, "the RPG did not carve the wall")?
+    record_explosion(mut srv, outcome, NoImpactRubble)
+    let mut seeing = start
+    seeing.yaw = 0.0f32
+    let mut budget = BOT_LOS_PER_TICK
+    bot_perceive(srv, watcher, mut seeing, eye, 60.0f32, mut budget)
+    require(int.widen(seeing.target) == enemy,
+        "a bot did not see an enemy through the hole carved in the wall")?
+    Ok(())
+}
+
+// A full 64-bot, ten-minute match: bots fight, every flag changes hands, nobody stands still
+// outside a seat or a hold, and the bot crews fly both helis and drive a jeep.
+@test
+fn law_bot_match_plays_out(clk: Clock, network: Net, tasks: Tasks, out: Stdout) -> Result[(),
+    String] waits {
+    let mut cfg = default_test_server_cfg(14049u64, 0x14046a04u64, false)
+    cfg.shards = 0u64
+    let mut srv = result.unwrap(new_match_server(network, clk, tasks, cfg))
+    let checked = exercise_bot_match(mut srv, clk, out)
+    close_match_server(take srv)
+    checked
+}
+
+fn exercise_bot_match(mut srv: MatchServer, clk: Clock, out: Stdout) -> Result[(), String] waits {
+    let _ = result.unwrap(fill_bots(mut srv, 64u16))
+    for pid in 0u64 .. SERVER_MAX_PLAYERS {
+        if let Some(bot) = srv.bots[pid] {
+            if bot.role == BOT_ROLE_PILOT {
+                law_stage_crew(mut srv, pid, bot.vehicle)
+            }
+        }
+    }
+    let hz = srv.tick_hz
+    let window = 10u32 * hz
+    let n_points: u64 = int.widen(srv.rules.conquest.point_count)
+    let mut owners: Inline[u8, 8] = [0u8; 8]
+    let mut flips: Inline[u32, 8] = [0u32; 8]
+    for i in 0u64 .. n_points {
+        owners[i] = game_rules.team_to_u8(srv.rules.conquest.points[i].owner)
+    }
+    let mut prev_hp = [0i32; 254]
+    let mut prev_life = [0u32; 254]
+    let mut anchor = [math3d.vec3.zero(); 254]
+    let mut anchor_ok = [false; 254]
+    // The farthest each bot has been from its anchor during the current window: a bot that
+    // fights back and forth over one spot is moving, one that never leaves a metre of it is stuck.
+    let mut reach = [0.0f32; 254]
+    let mut fell = [false; 254]
+    let mut hits = 0u64
+    let mut stuck = 0u64
+    let mut fallen = 0u64
+    let mut heli_up: Inline[bool, 2] = [false; 2]
+    let mut heli_far: Inline[bool, 2] = [false; 2]
+    let heli_start: Inline[math3d.Vec3, 2] = [vehicles.vehicle_position_m(srv.battlefield, 2u32),
+        vehicles.vehicle_position_m(srv.battlefield, 5u32)]
+    let jeep_start: Inline[math3d.Vec3, 2] = [vehicles.vehicle_position_m(srv.battlefield, 0u32),
+        vehicles.vehicle_position_m(srv.battlefield, 3u32)]
+    let mut jeep_far = false
+    for tick in 1u32 ..= 600u32 * hz {
+        let rep = server_step_and_send_tick(mut srv, clk)
+        require(rep.bound_zero_ok, "a bot match tick refused its zero-byte allocation bound")?
+        require(rep.snapshots_built == 0u32, "the server built snapshots for internal bots")?
+        for i in 0u64 .. n_points {
+            let owner = game_rules.team_to_u8(srv.rules.conquest.points[i].owner)
+            if owner != owners[i] {
+                flips[i] += 1u32
+                owners[i] = owner
+            }
+        }
+        for pid in 0u64 .. SERVER_MAX_PLAYERS {
+            if option.is_none(srv.bots[pid]) {
+                continue
+            }
+            let hp = srv.rules.combatants.hp[pid]
+            let life = srv.rules.combatants.life_sequence[pid]
+            if life == prev_life[pid] && prev_hp[pid] - hp >
+                game_rules.BLEED_DAMAGE_PER_TICK_INTERVAL {
+                hits += 1u64
+            }
+            prev_hp[pid] = hp
+            prev_life[pid] = life
+            let alive = srv.rules.combatants.life_state[pid] == game_rules.LIFE_ALIVE
+            let at = bot_position(srv, pid)
+            if alive && float.lt(at.y, 0.0f32) && !fell[pid] {
+                // Below the bottom of the map, where a carve opened the floor.
+                fallen += 1u64
+                fell[pid] = true
+            }
+            if anchor_ok[pid] {
+                let d2 = horizontal_distance_sq(at, anchor[pid])
+                if float.gt(d2, reach[pid] * reach[pid]) {
+                    reach[pid] = float.sqrt(d2)
+                }
+            }
+            if !alive {
+                // A death clears the anchor so a respawn is not measured as a walk.
+                anchor_ok[pid] = false
+                fell[pid] = false
+            }
+        }
+        for k in 0u64 .. 2u64 {
+            let slot: u32 = int.truncate(2u64 + 3u64 * k)
+            let at = vehicles.vehicle_position_m(srv.battlefield, slot)
+            heli_up[k] = heli_up[k] || float.gt(at.y, heli_start[k].y + 8.0f32)
+            heli_far[k] = heli_far[k] || float.gt(horizontal_distance_sq(at, heli_start[k]),
+                900.0f32)
+            let jeep = vehicles.vehicle_position_m(srv.battlefield, int.truncate(3u64 * k))
+            jeep_far = jeep_far || float.gt(horizontal_distance_sq(jeep, jeep_start[k]), 900.0f32)
+        }
+        if tick % window == 0u32 {
+            for pid in 0u64 .. SERVER_MAX_PLAYERS {
+                let Some(bot) = srv.bots[pid] else {
+                    continue
+                }
+                let free = srv.rules.combatants.life_state[pid] == game_rules.LIFE_ALIVE &&
+                    !bot_seated(srv, pid) && !bot.hold
+                // The first window starts at deployment, not at a settled anchor.
+                if free && anchor_ok[pid] && float.lt(reach[pid], 1.0f32) && tick > window {
+                    stuck += 1u64
+                }
+                anchor[pid] = bot_position(srv, pid)
+                anchor_ok[pid] = free
+                reach[pid] = 0.0f32
+            }
+        }
+    }
+    let mut kills = 0u64
+    for pid in 0u64 .. SERVER_MAX_PLAYERS {
+        kills += int.widen(srv.rules.combatants.kills[pid])
+    }
+    let mut line = "bot match: shots="
+    string.push_u64(mut line, srv.rules.total_shots_fired)
+    string.push(mut line, " hits=")
+    string.push_u64(mut line, hits)
+    string.push(mut line, " kills=")
+    string.push_u64(mut line, kills)
+    string.push(mut line, " deaths=")
+    string.push_u64(mut line, srv.rules.total_deaths)
+    string.push(mut line, " stuck=")
+    string.push_u64(mut line, stuck)
+    string.push(mut line, " fallen=")
+    string.push_u64(mut line, fallen)
+    string.push(mut line, " flips=")
+    for i in 0u64 .. n_points {
+        string.push_u64(mut line, int.widen(flips[i]))
+        string.push(mut line, ",")
+    }
+    string.push(mut line, " heli_up=")
+    string.push(mut line, if heli_up[0] && heli_up[1] {
+        "both"
+    } else {
+        "no"
+    })
+    string.push(mut line, " heli_far=")
+    string.push(mut line, if heli_far[0] && heli_far[1] {
+        "both"
+    } else {
+        "no"
+    })
+    string.push(mut line, " jeep_far=")
+    string.push(mut line, if jeep_far {
+        "yes"
+    } else {
+        "no"
+    })
+    string.push(mut line, "\n")
+    let _ = stdout.write(out, line)
+    require(srv.rules.total_shots_fired > 0u64 && hits > 0u64 && kills > 0u64 &&
+        srv.rules.total_deaths > 0u64, "bots did not fire, hit, kill and die")?
+    for i in 0u64 .. n_points {
+        require(flips[i] > 0u32, "a flag was never captured")?
+    }
+    require(stuck == 0u64, "a free bot stayed within a metre of one spot for ten seconds")?
+    require(heli_up[0] && heli_up[1] && heli_far[0] && heli_far[1],
+        "the bot pilots did not fly both helis")?
+    require(jeep_far, "no bot drove a jeep")?
+    require(srv.stats.bound_zero_refusals == 0u64, "the bot match recorded a bound refusal")?
     Ok(())
 }
 
@@ -1098,16 +1473,23 @@ fn law_late_join_carve_sync(clk: Clock, network: Net, tasks: Tasks) -> Result[()
 fn exercise_late_join(mut srv: MatchServer, network: Net, clk: Clock, match_id: u64, seed: u64,
     now_ms: u64) -> Result[(), String] waits {
     let _ = result.unwrap(fill_bots(mut srv, 8u16))
+    // Blow a row of holes in the SWISS WORKS West Hall wall (x = 23 m, z = 45.5 m) so more than
+    // one Ch 1 block of carve history exists before the client connects.
+    for i in 0u32 .. 12u32 {
+        let along: f32 = float.from_int(i)
+        let outcome = conquest_map.apply_weapon_explosion(mut srv.map.world, mut srv.destruction,
+            srv.map.mats, game_rules.WPN_RPG7, math3d.vec3.new(17.0f32 + along, 5.5f32, 45.5f32))
+        record_explosion(mut srv, outcome, NoImpactRubble)
+    }
     for _ in 0u32 .. 24u32 {
         let rep = server_step_and_send_tick(mut srv, clk)
-        require(rep.bound_zero_ok,
-            "opening Tank engagement refused its zero-byte allocation bound")?
+        require(rep.bound_zero_ok, "opening bot ticks refused their zero-byte allocation bound")?
     }
     // Retire the crews so the observer can catch up while the existing collapse settles.
     let _ = result.unwrap(fill_bots(mut srv, 2u16))
     let historical = list.len(srv.carve_journal)
-    require(srv.stats.tank_shells_fired > 0u64 && historical > CH1_CARVES_PER_BLOCK,
-        "Tank HE must leave more than one historical Ch 1 block before the client connects")?
+    require(historical > CH1_CARVES_PER_BLOCK,
+        "the wall carves must leave more than one historical Ch 1 block before the client connects")?
     let key = law_ticket_key()
     let ticket = fleet_control.sign_join_ticket(key, match_id, 1u64, "late-human", now_ms,
         fleet_control.DIRECTORY_TICKET_TTL_MS)
