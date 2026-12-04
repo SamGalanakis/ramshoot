@@ -33,9 +33,8 @@ type InputState {
     movement: u16,
     buttons: u16,
     taps: u16,
-    crouch_keys: u16,
-    sprint_keys: u16,
-    ads_down: bool,
+    /// One bit per binding slot whose key or button is down (`slot = action * 2 + n`).
+    held: u64,
     weapon_slot: u8,
     yaw: i64,
     pitch: i64,
@@ -45,17 +44,170 @@ type InputState {
     optic_gain: f32,
     scoreboard: bool,
     telemetry: bool,
-    telemetry_down: bool,
     closed: bool,
     fires: NativeFireQueue,
 }
 
 fn new_input() -> InputState {
-    InputState(movement: 0u16, buttons: 0u16, taps: 0u16, crouch_keys: 0u16, sprint_keys: 0u16,
-        ads_down: false, weapon_slot: game_rules.SLOT_PRIMARY, yaw: 0i64, pitch: 0i64,
-        yaw_remainder: 0.0f64, pitch_remainder: 0.0f64, settings: default_desktop_settings(),
-        optic_gain: 1.0f32, scoreboard: false, telemetry: false, telemetry_down: false,
-        closed: false, fires: empty_native_fire_queue())
+    InputState(movement: 0u16, buttons: 0u16, taps: 0u16, held: 0u64,
+        weapon_slot: game_rules.SLOT_PRIMARY, yaw: 0i64, pitch: 0i64, yaw_remainder: 0.0f64,
+        pitch_remainder: 0.0f64, settings: default_desktop_settings(), optic_gain: 1.0f32,
+        scoreboard: false, telemetry: false, closed: false, fires: empty_native_fire_queue())
+}
+
+// ---------------------------------------------------------------------------------------------
+// Bindings
+// ---------------------------------------------------------------------------------------------
+/// Actions a player can bind, in the order the Controls tab lists them. Each has two slots.
+const ACTION_COUNT: u64 = 19u64
+
+const BINDING_SLOTS: u64 = 38u64
+
+const ACT_FIRE: u64 = 8u64
+
+/// A binding is an evdev key code in 2..128 (Escape, 1, stays the pause key) or `BIND_MOUSE` plus
+/// one of the first eight pointer buttons; 0 is an empty slot.
+const BIND_MOUSE: u16 = 512u16
+
+const BIND_MOUSE_BUTTONS: u16 = 8u16
+
+fn default_bindings() -> Inline[u16, 38] noalloc {
+    [
+        17u16,
+        0u16, // Forward: W
+        31u16,
+        0u16, // Back: S
+        30u16,
+        0u16, // Left: A
+        32u16,
+        0u16, // Right: D
+        57u16,
+        0u16, // Jump: Space
+        42u16,
+        54u16, // Sprint: Shift, right Shift
+        29u16,
+        46u16, // Crouch: Ctrl, C
+        44u16,
+        0u16, // Prone: Z
+        512u16,
+        0u16, // Fire: left button
+        513u16,
+        0u16, // Aim: right button
+        19u16,
+        0u16, // Reload: R
+        18u16,
+        0u16, // Interact: E
+        48u16,
+        0u16, // Bandage: B
+        5u16,
+        0u16, // Grenade: 4
+        2u16,
+        0u16, // Primary: 1
+        3u16,
+        0u16, // Secondary: 2
+        4u16,
+        0u16, // Gadget: 3
+        15u16,
+        0u16, // Scoreboard: Tab
+        61u16,
+        0u16, // Net stats: F3
+    ]
+}
+
+fn action_name(action: u64) -> String noalloc {
+    match action {
+        0u64 => "Forward",
+        1u64 => "Back",
+        2u64 => "Left",
+        3u64 => "Right",
+        4u64 => "Jump",
+        5u64 => "Sprint",
+        6u64 => "Crouch",
+        7u64 => "Prone",
+        8u64 => "Fire",
+        9u64 => "Aim",
+        10u64 => "Reload",
+        11u64 => "Interact",
+        12u64 => "Bandage",
+        13u64 => "Grenade",
+        14u64 => "Primary",
+        15u64 => "Secondary",
+        16u64 => "Gadget",
+        17u64 => "Scoreboard",
+        _ => "Net stats",
+    }
+}
+
+fn bindable_code(code: u16) -> bool noalloc {
+    (code >= 2u16 && code < 128u16) || (code >= BIND_MOUSE && code < BIND_MOUSE +
+        BIND_MOUSE_BUTTONS)
+}
+
+/// Every slot empty or bindable, and no key or button in two slots.
+fn valid_bindings(b: Inline[u16, 38]) -> bool noalloc {
+    for i in 0u64 .. BINDING_SLOTS {
+        if b[i] == 0u16 {
+            continue
+        }
+        if !bindable_code(b[i]) {
+            return false
+        }
+        for j in (i + 1u64) .. BINDING_SLOTS {
+            if b[j] == b[i] {
+                return false
+            }
+        }
+    }
+    true
+}
+
+/// Binds `code` to `slot`, taking it from whichever slot held it. Returns false for a slot or code
+/// that cannot be bound.
+fn bind_slot(mut b: Inline[u16, 38], slot: u8, code: u16) -> bool noalloc {
+    let s: u64 = int.widen(slot)
+    if s >= BINDING_SLOTS || !bindable_code(code) {
+        return false
+    }
+    for j in 0u64 .. BINDING_SLOTS {
+        if b[j] == code {
+            b[j] = 0u16
+        }
+    }
+    b[s] = code
+    true
+}
+
+/// The slot other than `slot` that holds `code`, if any: the binding a rebind takes over.
+fn binding_owner(b: Inline[u16, 38], slot: u8, code: u16) -> Option[u64] noalloc {
+    let s: u64 = int.widen(slot)
+    for j in 0u64 .. BINDING_SLOTS {
+        if j != s && b[j] == code {
+            return Some(j)
+        }
+    }
+    None
+}
+
+fn key_binding(key: u32) -> u16 noalloc {
+    if key >= 2u32 && key < 128u32 {
+        int.narrow(key)
+    } else {
+        0u16
+    }
+}
+
+/// Pointer buttons: Cocoa numbers them from 0, Wayland from BTN_LEFT (0x110).
+fn mouse_binding(backend: u32, code: u32) -> u16 noalloc {
+    let first = if backend == gfx.BACKEND_METAL {
+        0u32
+    } else {
+        0x110u32
+    }
+    if code >= first && code < first + 8u32 {
+        BIND_MOUSE + (int.narrow(code - first) : u16)
+    } else {
+        0u16
+    }
 }
 
 fn set_bit(bits: u16, mask: u16, down: bool) -> u16 noalloc {
@@ -85,127 +237,211 @@ fn hold_or_toggle(buttons: u16, button: u16, held: bool, pressed: bool, toggle: 
     }
 }
 
-fn input_crouch(mut input: InputState, bit: u16, down: bool) noalloc {
-    let pressed = down && input.crouch_keys & bit == 0u16
-    input.crouch_keys = set_bit(input.crouch_keys, bit, down)
-    input.buttons = hold_or_toggle(input.buttons, netcode.types.BTN_CROUCH, input.crouch_keys !=
-        0u16, pressed, input.settings.crouch_toggle)
+/// Applies one action's level (either slot down) and its fresh press. Returns true for a fresh
+/// fire press, which the desktop queues with its aim for subtick fire.
+fn input_action(mut input: InputState, action: u64, held: bool, pressed: bool) -> bool noalloc {
+    match action {
+        0u64 => {
+            input.movement = set_bit(input.movement, KEY_FORWARD, held)
+        },
+        1u64 => {
+            input.movement = set_bit(input.movement, KEY_BACK, held)
+        },
+        2u64 => {
+            input.movement = set_bit(input.movement, KEY_LEFT, held)
+        },
+        3u64 => {
+            input.movement = set_bit(input.movement, KEY_RIGHT, held)
+        },
+        4u64 => input_button(mut input, netcode.types.BTN_JUMP, held),
+        5u64 => {
+            input.buttons = hold_or_toggle(input.buttons, netcode.types.BTN_SPRINT, held, pressed,
+                input.settings.sprint_toggle)
+        },
+        6u64 => {
+            input.buttons = hold_or_toggle(input.buttons, netcode.types.BTN_CROUCH, held, pressed,
+                input.settings.crouch_toggle)
+        },
+        7u64 => {
+            input.buttons = set_bit(input.buttons, netcode.types.BTN_PRONE, held)
+        },
+        8u64 => {
+            input_button(mut input, netcode.types.BTN_FIRE, held)
+            return pressed
+        },
+        9u64 => {
+            input.buttons = hold_or_toggle(input.buttons, netcode.types.BTN_ADS, held, pressed,
+                input.settings.ads_toggle)
+        },
+        10u64 => input_button(mut input, netcode.types.BTN_RELOAD, held),
+        11u64 => input_button(mut input, netcode.types.BTN_USE_SEAT, held),
+        12u64 => input_button(mut input, server.BTN_BANDAGE, held),
+        13u64 => input_button(mut input, netcode.types.BTN_GRENADE, held),
+        14u64 => {
+            if pressed {
+                input.weapon_slot = game_rules.SLOT_PRIMARY
+            }
+        },
+        15u64 => {
+            if pressed {
+                input.weapon_slot = game_rules.SLOT_SECONDARY
+            }
+        },
+        16u64 => {
+            if pressed {
+                input.weapon_slot = game_rules.SLOT_GADGET
+            }
+        },
+        17u64 => {
+            input.scoreboard = held
+        },
+        _ => {
+            if pressed {
+                input.telemetry = !input.telemetry
+            }
+        },
+    }
+    false
 }
 
-fn input_sprint(mut input: InputState, bit: u16, down: bool) noalloc {
-    let pressed = down && input.sprint_keys & bit == 0u16
-    input.sprint_keys = set_bit(input.sprint_keys, bit, down)
-    input.buttons = hold_or_toggle(input.buttons, netcode.types.BTN_SPRINT, input.sprint_keys !=
-        0u16, pressed, input.settings.sprint_toggle)
+/// Feeds one key or button edge through the player's bindings. An action stays down while either
+/// of its slots is down. Returns true for a fresh fire press.
+fn input_bound(mut input: InputState, code: u16, down: bool) -> bool noalloc {
+    if code == 0u16 {
+        return false
+    }
+    let mut fired = false
+    for slot in 0u64 .. BINDING_SLOTS {
+        if input.settings.bindings[slot] != code {
+            continue
+        }
+        let action = slot / 2u64
+        let both: u64 = 3u64 << (2u64 * action)
+        let was = input.held & both != 0u64
+        let bit: u64 = 1u64 << slot
+        input.held = if down {
+            input.held | bit
+        } else {
+            input.held & ~bit
+        }
+        let now = input.held & both != 0u64
+        if input_action(mut input, action, now, now && !was) {
+            fired = true
+        }
+    }
+    fired
 }
 
 fn input_key(mut input: InputState, key: u32, down: bool) noalloc {
-    match key {
-        17u32 => {
-            input.movement = set_bit(input.movement, KEY_FORWARD, down)
-        },
-        31u32 => {
-            input.movement = set_bit(input.movement, KEY_BACK, down)
-        },
-        30u32 => {
-            input.movement = set_bit(input.movement, KEY_LEFT, down)
-        },
-        32u32 => {
-            input.movement = set_bit(input.movement, KEY_RIGHT, down)
-        },
-        57u32 => {
-            input_button(mut input, netcode.types.BTN_JUMP, down)
-        },
-        42u32 => {
-            input_sprint(mut input, 1u16, down)
-        },
-        54u32 => {
-            input_sprint(mut input, 2u16, down)
-        },
-        29u32 => {
-            input_crouch(mut input, 1u16, down)
-        },
-        97u32 => {
-            input_crouch(mut input, 2u16, down)
-        },
-        46u32 => {
-            input_crouch(mut input, 4u16, down)
-        },
-        44u32 => {
-            input.buttons = set_bit(input.buttons, netcode.types.BTN_PRONE, down)
-        },
-        48u32 => {
-            input_button(mut input, server.BTN_BANDAGE, down)
-        },
-        19u32 => {
-            input_button(mut input, netcode.types.BTN_RELOAD, down)
-        },
-        18u32 => {
-            input_button(mut input, netcode.types.BTN_USE_SEAT, down)
-        },
-        15u32 => {
-            input.scoreboard = down
-        },
-        1u32 => {
-            if down {
-                input.closed = true
-            }
-        },
-        61u32 => {
-            if down && !input.telemetry_down {
-                input.telemetry = !input.telemetry
-            }
-            input.telemetry_down = down
-        },
-        2u32 => {
-            if down {
-                input.weapon_slot = int.narrow(key - 2u32)
-            }
-        },
-        3u32 => {
-            if down {
-                input.weapon_slot = int.narrow(key - 2u32)
-            }
-        },
-        4u32 => {
-            if down {
-                input.weapon_slot = int.narrow(key - 2u32)
-            }
-        },
-        5u32 => {
-            input_button(mut input, netcode.types.BTN_GRENADE, down)
-        },
-        _ => {},
-    }
+    let _ = input_bound(mut input, key_binding(key), down)
 }
 
-// Wayland supplies evdev keycodes. Cocoa supplies the macOS hardware keycodes.
+fn input_mouse_button(mut input: InputState, backend: u32, code: u32, down: bool) noalloc {
+    let _ = input_bound(mut input, mouse_binding(backend, code), down)
+}
+
+/// A bound desktop edge. A fresh fire press queues its aim and host time for subtick fire; a full
+/// queue drops the capture instead.
+fn desktop_bound_edge(mut input: DesktopInput, code: u16, down: bool, host_time_ns: Option[
+    u64]) noalloc {
+    if !input_bound(mut input.game, code, down) {
+        return
+    }
+    if input.game.fires.count == NATIVE_FIRE_CAPACITY {
+        reset_desktop_game_capture(mut input)
+        return
+    }
+    enqueue_native_fire(mut input.game.fires, Some(NativeFirePress(host_time_ns: host_time_ns,
+        yaw_q16: int.narrow(input.game.yaw), pitch_q16: int.narrow(input.game.pitch))))
+}
+
+// Wayland supplies evdev keycodes. Cocoa supplies macOS virtual keycodes (ANSI layout), mapped to
+// the evdev codes bindings store; a key with no evdev counterpart is 0 and cannot be bound.
 fn input_keycode(backend: u32, key: u32) -> u32 noalloc {
     if backend != gfx.BACKEND_METAL {
         return key
     }
     match key {
-        13u32 => 17u32,
-        1u32 => 31u32,
         0u32 => 30u32,
+        1u32 => 31u32,
         2u32 => 32u32,
-        49u32 => 57u32,
-        56u32 => 42u32,
-        60u32 => 54u32,
-        59u32 => 29u32,
-        62u32 => 97u32,
-        8u32 => 46u32,
+        3u32 => 33u32,
+        4u32 => 35u32,
+        5u32 => 34u32,
         6u32 => 44u32,
+        7u32 => 45u32,
+        8u32 => 46u32,
+        9u32 => 47u32,
         11u32 => 48u32,
-        15u32 => 19u32,
+        12u32 => 16u32,
+        13u32 => 17u32,
         14u32 => 18u32,
-        48u32 => 15u32,
-        53u32 => 1u32,
-        99u32 => 61u32,
+        15u32 => 19u32,
+        16u32 => 21u32,
+        17u32 => 20u32,
         18u32 => 2u32,
         19u32 => 3u32,
         20u32 => 4u32,
         21u32 => 5u32,
+        22u32 => 7u32,
+        23u32 => 6u32,
+        24u32 => 13u32,
+        25u32 => 10u32,
+        26u32 => 8u32,
+        27u32 => 12u32,
+        28u32 => 9u32,
+        29u32 => 11u32,
+        30u32 => 27u32,
+        31u32 => 24u32,
+        32u32 => 22u32,
+        33u32 => 26u32,
+        34u32 => 23u32,
+        35u32 => 25u32,
+        36u32 => 28u32,
+        37u32 => 38u32,
+        38u32 => 36u32,
+        39u32 => 40u32,
+        40u32 => 37u32,
+        41u32 => 39u32,
+        42u32 => 43u32,
+        43u32 => 51u32,
+        44u32 => 53u32,
+        45u32 => 49u32,
+        46u32 => 50u32,
+        47u32 => 52u32,
+        48u32 => 15u32,
+        49u32 => 57u32,
+        50u32 => 41u32,
+        51u32 => 14u32,
+        53u32 => 1u32,
+        56u32 => 42u32,
+        57u32 => 58u32,
+        58u32 => 56u32,
+        59u32 => 29u32,
+        60u32 => 54u32,
+        61u32 => 100u32,
+        62u32 => 97u32,
+        96u32 => 63u32,
+        97u32 => 64u32,
+        98u32 => 65u32,
+        99u32 => 61u32,
+        100u32 => 66u32,
+        101u32 => 67u32,
+        103u32 => 87u32,
+        109u32 => 68u32,
+        111u32 => 88u32,
+        115u32 => 102u32,
+        116u32 => 104u32,
+        117u32 => 111u32,
+        118u32 => 62u32,
+        119u32 => 107u32,
+        120u32 => 60u32,
+        121u32 => 109u32,
+        122u32 => 59u32,
+        123u32 => 105u32,
+        124u32 => 106u32,
+        125u32 => 108u32,
+        126u32 => 103u32,
         _ => 0u32,
     }
 }
@@ -237,38 +473,15 @@ fn input_mouse(mut input: InputState, dx_fp16: i64, dy_fp16: i64) noalloc {
     }
 }
 
-fn input_mouse_button(mut input: InputState, backend: u32, code: u32, down: bool) noalloc {
-    let metal = backend == gfx.BACKEND_METAL
-    if code == (if metal {
-        0u32
-    } else {
-        272u32
-    }) {
-        input_button(mut input, netcode.types.BTN_FIRE, down)
-    } else if code == (if metal {
-        1u32
-    } else {
-        273u32
-    }) {
-        let pressed = down && !input.ads_down
-        input.ads_down = down
-        input.buttons = hold_or_toggle(input.buttons, netcode.types.BTN_ADS, down, pressed,
-            input.settings.ads_toggle)
-    }
-}
-
 fn reset_game_buttons(mut input: InputState) noalloc {
     input.buttons = 0u16
     input.movement = 0u16
     input.taps = 0u16
     input.fires = empty_native_fire_queue()
-    input.crouch_keys = 0u16
-    input.sprint_keys = 0u16
-    input.ads_down = false
+    input.held = 0u64
     input.yaw_remainder = 0.0f64
     input.pitch_remainder = 0.0f64
     input.scoreboard = false
-    input.telemetry_down = false
 }
 
 fn axis(movement: u16, positive: u16, negative: u16) -> i8 noalloc {

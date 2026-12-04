@@ -34,6 +34,9 @@ pub type LobbyTabKeys: cross {
     tab_servers: bool,
     tab_squad: bool,
     space: bool,
+    /// The first key or pointer button pressed this poll as a binding code (`input_map`), 0 for
+    /// none: what a binding cell that is listening takes.
+    bind: u16,
 }
 
 pub type LobbyAction: cross =
@@ -115,6 +118,11 @@ pub type LobbyOverlay {
     u: f32,
     settings_tab: SettingsTab,
     palette: client_hud.TeamPalette,
+    /// The binding slot listening for its next key or button.
+    bind_slot: Option[u8],
+    /// The last rebind took this code from `bind_moved_from`'s action; 0 for none.
+    bind_moved: u16,
+    bind_moved_from: u64,
 }
 
 pub fn empty_lobby_model() -> LobbyOverlayModel {
@@ -143,11 +151,11 @@ pub fn new_lobby_overlay() -> LobbyOverlay {
         list_first: 0u64, list_last: 0u64, list_more_above: false, list_more_below: false,
         confirm_leave: false, clipped: 0u64, probe: "", probe_hit: None,
         face: client_hud.new_typeface(), ui_scale: 1.0f32, u: 1.0f32, settings_tab: ControlsTab,
-        palette: client_hud.StandardTeams)
+        palette: client_hud.StandardTeams, bind_slot: None, bind_moved: 0u16, bind_moved_from: 0u64)
 }
 
 pub fn empty_lobby_keys() -> LobbyTabKeys noalloc {
-    LobbyTabKeys(tab_quick: false, tab_servers: false, tab_squad: false, space: false)
+    LobbyTabKeys(tab_quick: false, tab_servers: false, tab_squad: false, space: false, bind: 0u16)
 }
 
 pub fn lobby_pointer_locked(screen: LobbyScreen) -> bool noalloc {
@@ -942,6 +950,205 @@ fn menu_mode_row(mut ui: LobbyOverlay, mut f: Flow, label: String, toggle: bool)
     }
 }
 
+/// A binding's name as the keyboard prints it; evdev codes, Cocoa keys arrive translated.
+fn menu_key_name(code: u16) -> String noalloc {
+    match code {
+        2u16 => "1",
+        3u16 => "2",
+        4u16 => "3",
+        5u16 => "4",
+        6u16 => "5",
+        7u16 => "6",
+        8u16 => "7",
+        9u16 => "8",
+        10u16 => "9",
+        11u16 => "0",
+        12u16 => "-",
+        13u16 => "=",
+        14u16 => "Backspace",
+        15u16 => "Tab",
+        16u16 => "Q",
+        17u16 => "W",
+        18u16 => "E",
+        19u16 => "R",
+        20u16 => "T",
+        21u16 => "Y",
+        22u16 => "U",
+        23u16 => "I",
+        24u16 => "O",
+        25u16 => "P",
+        26u16 => "[",
+        27u16 => "]",
+        28u16 => "Enter",
+        29u16 => "Ctrl",
+        30u16 => "A",
+        31u16 => "S",
+        32u16 => "D",
+        33u16 => "F",
+        34u16 => "G",
+        35u16 => "H",
+        36u16 => "J",
+        37u16 => "K",
+        38u16 => "L",
+        39u16 => ";",
+        40u16 => "'",
+        41u16 => "`",
+        42u16 => "Shift",
+        43u16 => "\\",
+        44u16 => "Z",
+        45u16 => "X",
+        46u16 => "C",
+        47u16 => "V",
+        48u16 => "B",
+        49u16 => "N",
+        50u16 => "M",
+        51u16 => ",",
+        52u16 => ".",
+        53u16 => "/",
+        54u16 => "Right Shift",
+        56u16 => "Alt",
+        57u16 => "Space",
+        58u16 => "Caps Lock",
+        59u16 => "F1",
+        60u16 => "F2",
+        61u16 => "F3",
+        62u16 => "F4",
+        63u16 => "F5",
+        64u16 => "F6",
+        65u16 => "F7",
+        66u16 => "F8",
+        67u16 => "F9",
+        68u16 => "F10",
+        87u16 => "F11",
+        88u16 => "F12",
+        97u16 => "Right Ctrl",
+        100u16 => "Right Alt",
+        102u16 => "Home",
+        103u16 => "Up",
+        104u16 => "Page Up",
+        105u16 => "Left",
+        106u16 => "Right",
+        107u16 => "End",
+        108u16 => "Down",
+        109u16 => "Page Down",
+        110u16 => "Insert",
+        111u16 => "Delete",
+        _ => "",
+    }
+}
+
+/// Appends a binding's label: the key's name, "Mouse N", "Key N" for an unnamed key, or "None".
+fn menu_binding_text(mut out: Bytes, code: u16) {
+    if code == 0u16 {
+        menu_append(mut out, "None")
+    } else if code >= BIND_MOUSE {
+        menu_append(mut out, "Mouse ")
+        menu_number(mut out, int.widen(code - BIND_MOUSE + 1u16))
+    } else if menu_key_name(code) != "" {
+        menu_append(mut out, menu_key_name(code))
+    } else {
+        menu_append(mut out, "Key ")
+        menu_number(mut out, int.widen(code))
+    }
+}
+
+/// One binding slot: its key in an ink-ruled cell, or Swiss blue "Press a key" while listening.
+/// Probed as "<action> <n>", e.g. "Fire 1".
+fn menu_binding_cell(mut ui: LobbyOverlay, bounds: ui_im.Rect, row: String, n: String, code: u16,
+    listening: bool) -> bool {
+    let id = menu_next_control(mut ui)
+    let r = client_hud.snap_rect(bounds)
+    menu_probe_in(mut ui, row, n, r)
+    let hit = menu_activate(mut ui, id, r, true)
+    let u = ui.u
+    let t = client_hud.rule_px(u)
+    if listening {
+        ui_im.draw.rect_filled(mut ui.ctx, r, client_hud.col_swiss_blue())
+    } else if menu_hovered(ui, r) {
+        ui_im.draw.rect_filled(mut ui.ctx, r, ui_im.color_with_alpha(client_hud.col_ink(), 20u8))
+    }
+    client_hud.draw_frame(mut ui.ctx, r, t, if listening {
+        client_hud.col_swiss_blue()
+    } else {
+        client_hud.col_ink()
+    })
+    list.clear(mut ui.text)
+    if listening {
+        menu_append(mut ui.text, "Press a key")
+    } else {
+        menu_binding_text(mut ui.text, code)
+    }
+    let fg = if listening {
+        client_hud.col_paper()
+    } else if code == 0u16 {
+        client_hud.col_ink_muted()
+    } else {
+        client_hud.col_ink()
+    }
+    menu_text(mut ui, client_hud.ts_body(u), menu_inset_x(r, us(u, 8.0f32)),
+        client_hud.ALIGN_CENTER, fg, true)
+    menu_focus_ring(mut ui, id, r)
+    hit
+}
+
+/// An action's two binding cells; returns the slot chosen to listen for a new key.
+fn menu_binding_row(mut ui: LobbyOverlay, mut f: Flow, action: u64, b: Inline[u16, 38]) -> Option[
+    u8] {
+    let name = action_name(action)
+    let cells = menu_setting_row(mut ui, mut f, name)
+    let u = ui.u
+    let gap = us(u, 8.0f32)
+    let pair_w = std.float.min_f32(us(u, 2.0f32 * 136.0f32) + gap, cells.control.w)
+    let pair = menu_band(ui_im.rect(cells.control.x + cells.control.w - pair_w, cells.control.y,
+        pair_w, cells.control.h), us(u, CONTROL_H))
+    let labels: Inline[String, 2] = ["1", "2"]
+    let mut chosen: Option[u8] = None
+    for n in 0u64 .. 2u64 {
+        let slot = action * 2u64 + n
+        let listening = ui.bind_slot == Some(int.narrow(slot))
+        if menu_binding_cell(mut ui, menu_column(pair, n, 2u64, gap), name, labels[n], b[slot],
+            listening) {
+            chosen = Some(int.narrow(slot))
+        }
+    }
+    chosen
+}
+
+/// While a binding cell listens, this poll's key or button belongs to it: a bindable one becomes
+/// the edit, Escape stops listening, and no control underneath sees the press.
+fn menu_bind_capture(mut ui: LobbyOverlay, model: LobbyOverlayModel, keys: LobbyTabKeys) -> Option[
+    DesktopSettingsEdit] {
+    let Some(slot) = ui.bind_slot else {
+        return None
+    }
+    let mut edit: Option[DesktopSettingsEdit] = None
+    if !ui.settings_open {
+        ui.bind_slot = None
+    } else if ui.ctx.input.key_escape {
+        ui.bind_slot = None
+    } else if bindable_code(keys.bind) {
+        ui.bind_slot = None
+        let b = model.desktop_settings.bindings
+        if let Some(owner) = binding_owner(b, slot, keys.bind) {
+            ui.bind_moved = keys.bind
+            ui.bind_moved_from = owner / 2u64
+        }
+        edit = Some(Bind(slot, keys.bind))
+    }
+    ui.ctx.input.pointer_pressed = false
+    ui.ctx.input.pointer_released = false
+    ui.ctx.input.scroll_delta = math3d.vec2.zero()
+    ui.ctx.input.key_up = false
+    ui.ctx.input.key_down = false
+    ui.ctx.input.key_left = false
+    ui.ctx.input.key_right = false
+    ui.ctx.input.key_enter = false
+    ui.ctx.input.key_escape = false
+    ui.ctx.input.key_tab = false
+    ui.ctx.input.key_backspace = false
+    edit
+}
+
 // ---------------------------------------------------------------------------------------------
 // Sheets and modals
 // ---------------------------------------------------------------------------------------------
@@ -1011,6 +1218,8 @@ fn menu_confirm_leave(mut ui: LobbyOverlay, vw: f32, vh: f32) -> LobbyAction {
 fn menu_open_settings(mut ui: LobbyOverlay) -> LobbyAction {
     ui.settings_open = true
     ui.settings_tab = ControlsTab
+    ui.bind_slot = None
+    ui.bind_moved = 0u16
     ui.dragging_setting = None
     ui.dragging_volume = None
     ui.focus = 0u64
@@ -1147,7 +1356,7 @@ fn menu_settings_tab_name(tab: SettingsTab) -> String noalloc {
 /// Rows each tab lists, for paging when the modal is shorter than the tab.
 fn menu_settings_tab_rows(tab: SettingsTab) -> u64 noalloc {
     match tab {
-        ControlsTab => 6u64,
+        ControlsTab => 6u64 + ACTION_COUNT,
         VideoTab => 4u64,
         AudioTab => 4u64,
         HudTab => 6u64,
@@ -1235,6 +1444,7 @@ fn menu_settings(mut ui: LobbyOverlay, model: LobbyOverlayModel, vw: f32, vh: f3
             ui.dragging_setting = None
             ui.dragging_volume = None
             ui.first_row = 0u64
+            ui.bind_moved = 0u16
         }
     }
     if float.gt(tabs.x - us(u, 4.0f32), f.x + f.w + 0.5f32) {
@@ -1301,6 +1511,14 @@ fn menu_settings(mut ui: LobbyOverlay, model: LobbyOverlayModel, vw: f32, vh: f3
             if menu_row_shown(mut ui, mut rows) {
                 if let Some(v) = menu_mode_row(mut ui, mut f, "Sprint", current.sprint_toggle) {
                     edit = Some(SetSprintToggle(v))
+                }
+            }
+            for action in 0u64 .. ACTION_COUNT {
+                if menu_row_shown(mut ui, mut rows) {
+                    if let Some(slot) = menu_binding_row(mut ui, mut f, action, current.bindings) {
+                        ui.bind_slot = Some(slot)
+                        ui.bind_moved = 0u16
+                    }
                 }
             }
         },
@@ -1417,7 +1635,15 @@ fn menu_settings(mut ui: LobbyOverlay, model: LobbyOverlayModel, vw: f32, vh: f3
     let (left, save_box) = menu_split_right(ui_im.rect(f.x, footer_y, f.w, footer_h),
         us(u, 104.0f32), us(u, 8.0f32))
     let (notice_box, reset_box) = menu_split_right(left, us(u, 168.0f32), us(u, 16.0f32))
-    if model.desktop_settings_notice != "" {
+    if ui.bind_moved != 0u16 {
+        // A rebind that took a key from another action says so, in ink, until the next change.
+        list.clear(mut ui.text)
+        menu_binding_text(mut ui.text, ui.bind_moved)
+        menu_append(mut ui.text, " moved from ")
+        menu_append(mut ui.text, action_name(ui.bind_moved_from))
+        menu_text(mut ui, client_hud.ts_small(u), notice_box, client_hud.ALIGN_LEFT,
+            client_hud.col_ink(), true)
+    } else if model.desktop_settings_notice != "" {
         menu_name(mut ui, client_hud.ts_small(u), notice_box, model.desktop_settings_notice,
             client_hud.ALIGN_LEFT, client_hud.col_ink_muted())
     }
@@ -1427,6 +1653,8 @@ fn menu_settings(mut ui: LobbyOverlay, model: LobbyOverlayModel, vw: f32, vh: f3
         ui.settings_open = false
         ui.dragging_setting = None
         ui.dragging_volume = None
+        ui.bind_slot = None
+        ui.bind_moved = 0u16
         ui.first_row = 0u64
         ui.focus = 0u64
         return LobbyIdle
@@ -1435,6 +1663,8 @@ fn menu_settings(mut ui: LobbyOverlay, model: LobbyOverlayModel, vw: f32, vh: f3
         return EditDesktopSettings(e)
     }
     if reset {
+        ui.bind_moved = 0u16
+        ui.bind_slot = None
         return EditDesktopSettings(ResetTab(ui.settings_tab))
     }
     if save {
@@ -2263,6 +2493,7 @@ fn menu_begin(mut ui: LobbyOverlay, screen: LobbyScreen) {
         ui.dragging_volume = None
         ui.settings_open = false
         ui.dragging_setting = None
+        ui.bind_slot = None
         ui.list_first = 0u64
         ui.list_last = 0u64
         ui.list_more_above = false
@@ -2311,6 +2542,7 @@ fn menu_end(mut ui: LobbyOverlay) {
 fn menu_frame(mut ui: LobbyOverlay, mut screen: LobbyScreen, model: LobbyOverlayModel,
     input: ui_im.InputState, keys: LobbyTabKeys, width: f32, height: f32) -> LobbyAction {
     ui_im.begin_frame(mut ui.ctx, width, height, input)
+    let rebind = menu_bind_capture(mut ui, model, keys)
     menu_begin(mut ui, screen)
     ui.ui_scale = model.desktop_settings.interface_scale
     ui.palette = settings_palette(model.desktop_settings)
@@ -2337,7 +2569,10 @@ fn menu_frame(mut ui: LobbyOverlay, mut screen: LobbyScreen, model: LobbyOverlay
     }
     menu_end(mut ui)
     ui_im.end_frame(mut ui.ctx)
-    action
+    match rebind {
+        Some(edit) => EditDesktopSettings(edit),
+        None => action,
+    }
 }
 
 /// Draws over the caller's viewport. The returned intent is handled outside the frame budget.

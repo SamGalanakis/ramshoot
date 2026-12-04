@@ -836,10 +836,13 @@ fn desktop_key(mut input: DesktopInput, backend: u32, code: u32, down: bool, loc
         input.escape_down = down
     } else if locked {
         if !blocked {
-            input_key(mut input.game, key, down)
+            desktop_bound_edge(mut input, key_binding(key), down, None)
         }
     } else if down {
         let metal = backend == gfx.BACKEND_METAL
+        if input.keys.bind == 0u16 {
+            input.keys.bind = key_binding(key)
+        }
         input.keys.tab_quick = input.keys.tab_quick || key == 2u32
         input.keys.tab_servers = input.keys.tab_servers || key == 3u32
         input.keys.tab_squad = input.keys.tab_squad || key == 4u32
@@ -893,19 +896,11 @@ fn desktop_pointer_sample(mut input: DesktopInput, backend: u32, sample: gfx.Poi
             input_mouse(mut input.game, sample.dx_fp16, sample.dy_fp16)
         }
     } else if sample.kind == gfx.POINTER_BUTTON {
-        let first = if backend == gfx.BACKEND_METAL {
-            0u32
-        } else {
-            272u32
-        }
-        if sample.code < first || sample.code >= first + 2u32 {
+        let code = mouse_binding(backend, sample.code)
+        if code == 0u16 {
             return
         }
-        let mask = if sample.code == first {
-            1i64
-        } else {
-            2i64
-        }
+        let mask = 1i64 << (int.widen(code - BIND_MOUSE) : i64)
         let down = sample.value != 0u32
         if down {
             input.held_mouse_buttons |= mask
@@ -914,22 +909,12 @@ fn desktop_pointer_sample(mut input: DesktopInput, backend: u32, sample: gfx.Poi
             input.blocked_mouse_buttons &= ~mask
         }
         if active && input.blocked_mouse_buttons & mask == 0i64 {
-            if mask == 1i64 && down && input.game.buttons & netcode.types.BTN_FIRE == 0u16 {
-                if input.game.fires.count == NATIVE_FIRE_CAPACITY {
-                    reset_desktop_game_capture(mut input)
-                    return
-                }
-                // Wayland compositor timestamps have no established mapping to the session clock.
-                let host_time_ns = match gfx.pointer_clock(sample) {
-                    UnspecifiedClock => Some(sample.time_ns),
-                        WaylandRelativeClock
-                        | WaylandButtonClock => None,
-                }
-                enqueue_native_fire(mut input.game.fires, Some(NativeFirePress(
-                    host_time_ns: host_time_ns, yaw_q16: int.narrow(input.game.yaw),
-                    pitch_q16: int.narrow(input.game.pitch))))
+            // Wayland compositor timestamps have no established mapping to the session clock.
+            let host_time_ns = match gfx.pointer_clock(sample) {
+                UnspecifiedClock => Some(sample.time_ns),
+                WaylandRelativeClock | WaylandButtonClock => None,
             }
-            input_mouse_button(mut input.game, backend, sample.code, down)
+            desktop_bound_edge(mut input, code, down, host_time_ns)
         }
     }
 }
@@ -939,7 +924,7 @@ fn desktop_pointer_cut(mut input: DesktopInput, poll: gfx.PointerPoll, backend: 
     if poll.dropped_total != input.pointer_dropped {
         input.pointer_dropped = poll.dropped_total
         input.pointer_epoch = poll.epoch
-        input.held_mouse_buttons = physical_buttons & 3i64
+        input.held_mouse_buttons = physical_buttons & 255i64
         reset_desktop_game_capture(mut input)
         return
     }
@@ -1054,15 +1039,19 @@ fn poll_desktop(mut gpu: Gpu, mut input: DesktopInput, locked: bool) -> Result[(
             if kind == gfx.EVENT_MOUSE_POS {
                 input.logical_pointer.x = float.from_int((int.truncate(ev.code) : i32))
                 input.logical_pointer.y = float.from_int((int.truncate(ev.value) : i32))
-            } else if kind == gfx.EVENT_MOUSE_BUTTON && ev.code == (if backend ==
-                gfx.BACKEND_METAL {
-                0u32
-            } else {
-                272u32
-            }) {
-                input.ui.pointer_down = ev.value != 0u32
-                input.ui.pointer_pressed = input.ui.pointer_pressed || ev.value != 0u32
-                input.ui.pointer_released = input.ui.pointer_released || ev.value == 0u32
+            } else if kind == gfx.EVENT_MOUSE_BUTTON {
+                if ev.value != 0u32 && input.keys.bind == 0u16 {
+                    input.keys.bind = mouse_binding(backend, ev.code)
+                }
+                if ev.code == (if backend == gfx.BACKEND_METAL {
+                    0u32
+                } else {
+                    272u32
+                }) {
+                    input.ui.pointer_down = ev.value != 0u32
+                    input.ui.pointer_pressed = input.ui.pointer_pressed || ev.value != 0u32
+                    input.ui.pointer_released = input.ui.pointer_released || ev.value == 0u32
+                }
             } else if kind == gfx.EVENT_TEXT_CHAR && ev.value < 128u32 {
                 let _ = list.push_within(mut input.ui.text_input, int.narrow(ev.value))
             }

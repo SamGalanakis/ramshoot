@@ -1035,6 +1035,7 @@ fn law_desktop_config_restores_angular_gain_and_replaces_bad_record(config: Dir,
     require(edit_desktop_settings(mut settings, SetCrosshairColour(3u8)), "colour rejected")?
     require(edit_desktop_settings(mut settings, SetMinimap(false)), "minimap rejected")?
     require(edit_desktop_settings(mut settings, SetColourSafe(true)), "palette rejected")?
+    require(edit_desktop_settings(mut settings, Bind(16u8, 33u16)), "rebind rejected")?
     require(!edit_desktop_settings(mut settings, SetFrameCap(75u16)), "an unoffered cap accepted")?
     require(!edit_desktop_settings(mut settings, SetCrosshair(3u8)),
         "an unknown crosshair accepted")?
@@ -1052,7 +1053,17 @@ fn law_desktop_config_restores_angular_gain_and_replaces_bad_record(config: Dir,
     require(loaded.sprint_toggle && !loaded.crouch_toggle && loaded.frame_cap_hz == 144u16 &&
         loaded.volumes.music == 25u8 && loaded.volumes.voice == 90u8 && float.eq(
         loaded.interface_scale, 1.5f32) && loaded.crosshair_colour == 3u8 && !loaded.minimap &&
-        loaded.colour_safe, "the config must restore every tab's values")?
+        loaded.colour_safe && loaded.bindings[16u64] == 33u16,
+        "the config must restore every tab's values")?
+    // A record that binds one key to two actions is refused.
+    let mut doubled: Bytes = list.with_capacity(SETTINGS_V3_BYTES)
+    if let Error(_) = std.file.read_bounded(config, mut doubled, SETTINGS_FILE, SETTINGS_V3_BYTES) {
+        return Error("could not read the saved settings")
+    }
+    doubled[SETTINGS_BINDINGS_AT + 2u64] = doubled[SETTINGS_BINDINGS_AT]
+    doubled[SETTINGS_BINDINGS_AT + 3u64] = doubled[SETTINGS_BINDINGS_AT + 1u64]
+    require(option.is_none(decode_desktop_settings(doubled)),
+        "a key bound to two actions must be refused")?
     let mut reset = loaded
     require(edit_desktop_settings(mut reset, ResetTab(AudioTab)), "audio reset refused")?
     require(reset.volumes.music == default_mixer_volumes().music && reset.frame_cap_hz == 144u16 &&
@@ -1262,7 +1273,33 @@ fn law_desktop_capture_requires_fresh_buttons() -> Result[(), String] {
     desktop_key(mut input, gfx.BACKEND_METAL, 11u32, true, true)
     let posture = consume_input_command(mut input.game, false)
     require(posture.buttons & netcode.types.BTN_PRONE != 0u16 && posture.buttons &
-        server.BTN_BANDAGE != 0u16, "the native prone and bandage keys must arrive in the command")
+        server.BTN_BANDAGE != 0u16, "the native prone and bandage keys must arrive in the command")?
+    // A rebind moves the action. Fire on F: the left button stops firing and F queues the press.
+    // Jump on A: A is taken from Left, so A jumps without strafing and Space does nothing. Aim on
+    // the fourth button: the right button stops aiming.
+    let mut rebound = new_desktop_input()
+    require(edit_desktop_settings(mut rebound.game.settings, Bind(16u8, 33u16)) &&
+        edit_desktop_settings(mut rebound.game.settings, Bind(8u8, 30u16)) && edit_desktop_settings(
+        mut rebound.game.settings, Bind(18u8, BIND_MOUSE + 3u16)),
+        "bindable keys and buttons must be accepted")?
+    require(!edit_desktop_settings(mut rebound.game.settings, Bind(16u8, 1u16)),
+        "Escape must stay the pause key")?
+    desktop_pointer_sample(mut rebound, backend, law_pointer_button(272u32, 1u32, 0u64, 5u64), true,
+        0u64)
+    desktop_pointer_sample(mut rebound, backend, law_pointer_button(273u32, 1u32, 0u64, 6u64), true,
+        0u64)
+    desktop_key(mut rebound, backend, 57u32, true, true)
+    require(rebound.game.fires.count == 0u64 && consume_input_command(mut rebound.game,
+        false).buttons == 0u16, "the old fire, aim and jump inputs must do nothing after a rebind")?
+    desktop_key(mut rebound, backend, 33u32, true, true)
+    desktop_key(mut rebound, backend, 30u32, true, true)
+    desktop_pointer_sample(mut rebound, backend, law_pointer_button(275u32, 1u32, 0u64, 7u64), true,
+        0u64)
+    require(rebound.game.fires.count == 1u64, "a key bound to Fire must queue its press")?
+    let moved = consume_input_command(mut rebound.game, false)
+    require(moved.buttons & netcode.types.BTN_FIRE != 0u16 && moved.buttons &
+        netcode.types.BTN_JUMP != 0u16 && moved.buttons & netcode.types.BTN_ADS != 0u16 &&
+        moved.move_x == 0i8, "the rebound inputs must fire, jump and aim, and A must not strafe")
 }
 
 fn law_pointer_button(code: u32, value: u32, epoch: u64, time: u64) -> gfx.PointerSample noalloc {
