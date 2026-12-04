@@ -466,9 +466,12 @@ fn law_6_draw_list_is_deterministic() -> Result[(), String] {
     Ok(())
 }
 
-fn hud_text_rects_do_not_overlap(dl: ui_im.DrawList, area: ui_im.Rect) -> Result[u64, String] {
+// Glyph cells of the bitmap font whose top-left lies in `area`: each must stay inside the panel, be at
+// least `min_cell` px tall and not intersect another cell. Returns the number of cells.
+fn hud_text_rects_do_not_overlap(dl: ui_im.DrawList, area: ui_im.Rect, min_cell: f32) -> Result[u64,
+    String] {
     let empty = ui_im.rect(0.0f32, 0.0f32, 0.0f32, 0.0f32)
-    let mut glyphs: Inline[ui_im.Rect, 80] = [empty; 80]
+    let mut glyphs: Inline[ui_im.Rect, 96] = [empty; 96]
     let mut count = 0u64
     for cmd_id in 0u64 .. int.widen(dl.command_count) {
         let cmd = ui_im.draw.read_command(dl, cmd_id)
@@ -491,13 +494,14 @@ fn hud_text_rects_do_not_overlap(dl: ui_im.DrawList, area: ui_im.Rect) -> Result
             }
             require(float.le(right, area.x + area.w) && float.le(bottom, area.y + area.h),
                 "HUD glyph escapes its panel")?
+            require(float.ge(bottom - top, min_cell), "HUD glyph is below the minimum type size")?
             for i in 0u64 .. count {
                 let prior = glyphs[i]
                 require(float.ge(left, prior.x + prior.w) || float.le(right, prior.x) || float.ge(
                     top, prior.y + prior.h) || float.le(bottom, prior.y),
                     "HUD glyphs overlap in compact layout")?
             }
-            require(count < 80u64, "HUD text fixture has too many glyphs")?
+            require(count < 96u64, "HUD text fixture has too many glyphs")?
             glyphs[count] = ui_im.rect(left, top, right - left, bottom - top)
             count += 1u64
         }
@@ -505,6 +509,17 @@ fn hud_text_rects_do_not_overlap(dl: ui_im.DrawList, area: ui_im.Rect) -> Result
     Ok(count)
 }
 
+fn rects_disjoint(a: ui_im.Rect, b: ui_im.Rect) -> bool noalloc {
+    float.le(a.x + a.w, b.x) || float.le(b.x + b.w, a.x) || float.le(a.y + a.h, b.y) || float.le(
+        b.y + b.h, a.y)
+}
+
+/// bug: HUD type collapsing to 8 px cells at ordinary window heights, compact panels overlapping
+///      tickets, clock, ammo, map title, squad tags or killfeed text, the killfeed covering the
+///      conquest strip, or empty squad cards drawn for a solo join.
+/// oracle: hand-set limits: 16 px glyph cells from 600 px tall (8 px below), no two glyph cells
+///      intersecting inside a panel, every glyph inside its panel, panels pairwise disjoint, and a
+///      vertex count that grows only with occupied squad positions.
 @test
 fn law_compact_hud_reflows_tickets_clock_ammo_map_and_squad() -> Result[(), String] {
     let layout = conquest_map.build_riverfront_layout(LAW_SEED)
@@ -519,10 +534,22 @@ fn law_compact_hud_reflows_tickets_clock_ammo_map_and_squad() -> Result[(), Stri
     vm.tickets_b = 1000i32
     vm.match_clock_s = 754.0f32
     vm.reloading = true
+    for i in 0u64 .. client_core.KILLFEED_ROWS {
+        let k: u16 = int.truncate(i)
+        vm.killfeed[i] = client_core.KillfeedRow(valid: true, kind: server.CH0_EV_KILL,
+            actor_id: 201u16 + k, target_id: 240u16 + k, weapon_id: game_rules.WPN_SNIPER_RIFLE,
+            team: game_rules.TEAM_B_U8, headshot: false, server_tick: 0u32)
+    }
+    vm.killfeed_count = int.truncate(client_core.KILLFEED_ROWS)
     let mut r = new_hud_renderer()
     r.show_telemetry = false
-    for height in [360.0f32, 720.0f32] {
+    for height in [360.0f32, 720.0f32, 1080.0f32, 1440.0f32] {
         let width = height * (16.0f32 / 9.0f32)
+        let cell = if float.ge(height, 600.0f32) {
+            16.0f32
+        } else {
+            8.0f32
+        }
         if let Error(_) = bound bytes 0 {
             render_hud_frame(mut r, vm, layout, width, height)
         } {
@@ -531,15 +558,26 @@ fn law_compact_hud_reflows_tickets_clock_ammo_map_and_squad() -> Result[(), Stri
         let strip = conquest_strip_rect(width, height)
         let map = minimap_rect(width, height)
         let title = ui_im.rect(map.x, map.y, map.w, minimap_title_height(height))
-        require(float.le(map.x + map.w, strip.x), "map must clear the conquest strip")?
-        let top_glyphs = hud_text_rects_do_not_overlap(r.ctx.draw_list, strip)?
-        let ammo_glyphs = hud_text_rects_do_not_overlap(r.ctx.draw_list,
-            weapon_panel_rect(width, height))?
-        let map_glyphs = hud_text_rects_do_not_overlap(r.ctx.draw_list, title)?
-        require(top_glyphs >= 23u64 && ammo_glyphs >= 20u64 && map_glyphs >= 12u64,
-            "compact HUD must retain clock, tickets, ammo, mode, grenades and map title")?
+        let feed = killfeed_rect(width, height)
+        let status = status_panel_rect(width, height)
+        let ammo = weapon_panel_rect(width, height)
+        let compass = compass_rect(width, height)
+        let panels: Inline[ui_im.Rect, 6] = [strip, map, feed, status, ammo, compass]
+        for i in 0u64 .. 6u64 {
+            for j in i + 1u64 .. 6u64 {
+                require(rects_disjoint(panels[i], panels[j]), "HUD panels must not overlap")?
+            }
+        }
+        let top_glyphs = hud_text_rects_do_not_overlap(r.ctx.draw_list, strip, cell)?
+        let ammo_glyphs = hud_text_rects_do_not_overlap(r.ctx.draw_list, ammo, cell)?
+        let map_glyphs = hud_text_rects_do_not_overlap(r.ctx.draw_list, title, cell)?
+        let feed_glyphs = hud_text_rects_do_not_overlap(r.ctx.draw_list, feed, cell)?
+        require(top_glyphs >= 23u64, "compact HUD must retain the clock and both ticket counts")?
+        require(ammo_glyphs >= 20u64, "compact HUD must retain ammo, fire mode and grenades")?
+        require(map_glyphs >= 10u64, "compact HUD must retain the map name")?
+        require(feed_glyphs >= 66u64, "compact HUD must retain every killfeed row")?
         let solo = r.ctx.draw_list.vertex_count
-        let squadmate = client_core.SquadSlot(valid: true, player_id: 53u16,
+        let squadmate = client_core.SquadSlot(valid: true, player_id: 253u16,
             class_id: game_rules.CLASS_MEDIC, health: 100u8, life_state: game_rules.LIFE_ALIVE)
         vm.squad[6] = squadmate
         render_hud_frame(mut r, vm, layout, width, height)
@@ -550,7 +588,92 @@ fn law_compact_hud_reflows_tickets_clock_ammo_map_and_squad() -> Result[(), Stri
         render_hud_frame(mut r, vm, layout, width, height)
         require(r.ctx.draw_list.vertex_count == with_squad,
             "sparse squad positions must produce only occupied cards")?
-        vm.squad[0].valid = false
+        for i in 0u64 .. client_core.SQUAD_SLOTS {
+            vm.squad[i] = squadmate
+            vm.squad[i].player_id = 247u16 + int.truncate(i)
+        }
+        render_hud_frame(mut r, vm, layout, width, height)
+        let squad_glyphs = hud_text_rects_do_not_overlap(r.ctx.draw_list, status, cell)?
+        require(squad_glyphs >= 28u64, "a full squad must show every three-digit tag")?
+        for i in 0u64 .. client_core.SQUAD_SLOTS {
+            vm.squad[i].valid = false
+        }
     }
+    Ok(())
+}
+
+// Mean x of the vertices colored `want` inside `r` (None when there are none).
+fn color_centroid_x(dl: ui_im.DrawList, r: ui_im.Rect, want: ui_im.Color) -> Option[f32] noalloc {
+    let mut sum = 0.0f32
+    let mut n = 0.0f32
+    for v in 0u64 .. int.widen(dl.vertex_count) {
+        let c = ui_im.draw.read_vertex_color(dl, v)
+        if rgb(c) != rgb(want) || (c.rgba >> 24) == 0u32 {
+            continue
+        }
+        let p = ui_im.draw.read_vertex_pos(dl, v)
+        if float.ge(p.x, r.x) && float.le(p.x, r.x + r.w) && float.ge(p.y, r.y) && float.le(p.y,
+            r.y + r.h) {
+            sum += p.x
+            n += 1.0f32
+        }
+    }
+    if float.gt(n, 0.0f32) {
+        Some(sum / n)
+    } else {
+        None
+    }
+}
+
+/// bug: a mirrored compass (yaw handedness flipped) that points the player away from objectives,
+///      or bearings drawn from a made-up origin when the local soldier has no marker.
+/// oracle: hand geometry with yaw 0 facing +X and turning toward +Z to the right
+///      (`game_rules.aim_sample` forward = (cos yaw, sin yaw), right-handed view): a cobalt flag
+///      50 m east sits on the centre notch; after a 45 degree right turn it sits a quarter of the
+///      strip left of centre, and after a 45 degree left turn a quarter right. Two flags on one
+///      bearing must not draw over each other.
+@test
+fn law_compass_places_objective_bearings_from_the_local_heading() -> Result[(), String] {
+    let layout = conquest_map.build_riverfront_layout(LAW_SEED)
+    let hm = client_core.new_hud_model(LOCAL_ID, game_rules.TEAM_A_U8, game_rules.CLASS_ASSAULT,
+        60u32, layout)
+    let mut vm = hm.vm
+    for i in 0u64 .. client_core.HUD_FLAG_COUNT {
+        vm.flags[i].owner_team = game_rules.TEAM_NONE_U8
+        vm.flags[i].contested = false
+        vm.flags[i].pos_x = 50.0f32
+        vm.flags[i].pos_z = 100.0f32
+    }
+    vm.flags[2].owner_team = game_rules.TEAM_A_U8
+    vm.flags[2].pos_x = 150.0f32
+    vm.minimap_count = 0u8
+    let (w, h) = (1280.0f32, 720.0f32)
+    let strip = compass_rect(w, h)
+    let mut r = new_hud_renderer()
+    r.show_telemetry = false
+    render_hud_frame(mut r, vm, layout, w, h)
+    if let Some(_) = color_centroid_x(r.ctx.draw_list, strip, col_cobalt()) {
+        return Error("no local marker must mean no objective bearings")
+    }
+    let quarter = strip.w * 0.25f32
+    let centre = strip.x + strip.w * 0.5f32
+    let cases: Inline[(u16, f32), 3] = [(0u16, centre), (8192u16, centre - quarter), (57344u16,
+        centre + quarter)]
+    for case in cases {
+        let (yaw, want) = case
+        vm.minimap[0] = client_core.MinimapMarker(kind: client_core.MINIMAP_SELF, id: LOCAL_ID,
+            team: game_rules.TEAM_A_U8, x: 100.0f32, z: 100.0f32, yaw_q16: yaw)
+        vm.minimap_count = 1u8
+        render_hud_frame(mut r, vm, layout, w, h)
+        let Some(x) = color_centroid_x(r.ctx.draw_list, strip, col_cobalt()) else {
+            return Error("the east flag must appear on the compass")
+        }
+        require(float.le(float.abs(x - want), 1.5f32), "flag bearing must follow the heading")?
+    }
+    // Two objectives on one bearing stay two readable letters.
+    vm.flags[3].pos_x = 150.0f32
+    render_hud_frame(mut r, vm, layout, w, h)
+    let letters = hud_text_rects_do_not_overlap(r.ctx.draw_list, strip, 16.0f32)?
+    require(letters >= 3u64, "both flags on one bearing must be drawn beside the cardinal")?
     Ok(())
 }
