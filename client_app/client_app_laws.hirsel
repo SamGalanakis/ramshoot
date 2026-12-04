@@ -795,3 +795,58 @@ fn law_practice_server_deadlines_survive_a_stalled_presenter(network: Net, clk: 
     }
     Ok(())
 }
+
+@test
+fn law_shared_aim_samples_accepted_phase_and_pre_kick_recoil() -> Result[(), String] {
+    let mut weapons = game_rules.new_weapon_columns()
+    let class_id = game_rules.CLASS_ASSAULT
+    game_rules.init_player_weapons(mut weapons, 0u64, class_id)
+    let mut cmd = game_rules.idle_weapon_cmd()
+    cmd.ads = true
+    cmd.fire = true
+    weapons.ads_blend[0u64] = 0.35f32
+    weapons.recoil_pitch[0u64] = 0.75f32
+    weapons.recoil_yaw[0u64] = -0.5f32
+    weapons.burst_shot_index[0u64] = 7u32
+    let dt = 1.0f32 / 60.0f32
+    let stance = game_rules.STANCE_CROUCH
+    let outcome = game_rules.step_player_weapon(mut weapons, 0u64, class_id, cmd, 2.0f32, stance,
+        60u32, dt)
+    let Some(pre_kick) = outcome.aim_before_kick else {
+        return Error("accepted shot has no pre-kick aim state")
+    }
+    let spec = game_rules.weapon_spec(outcome.weapon_id)
+    let expected_phase = 0.35f32 + dt / spec.ads_time_s * game_rules.class_spec(
+        class_id).ads_speed_mult
+    let recovery = spec.recoil_recovery_dps * dt
+    require(pre_kick.burst_index == 7u32 && weapons.burst_shot_index[0u64] == 8u32 && float.eq(
+        pre_kick.ads_phase, expected_phase) && float.eq(pre_kick.recoil_pitch_deg, 0.75f32 -
+        recovery) && float.eq(pre_kick.recoil_yaw_deg, -0.5f32 + recovery) && float.gt(
+        weapons.recoil_pitch[0u64], pre_kick.recoil_pitch_deg),
+        "accepted aim must sample recovered recoil and phase before applying the shot kick")?
+    let mut input = game_rules.AimInput(tick: 37u32, tick_fraction: 128u8, tick_hz: 60u32,
+        raw_yaw_q16: 16384u16, raw_pitch_q16: 0i16, weapon_id: outcome.weapon_id, stance: stance,
+        move_speed_mps: 2.0f32, ads_phase: pre_kick.ads_phase, life_seed: 134u64,
+        burst_index: pre_kick.burst_index, recoil_pitch_deg: pre_kick.recoil_pitch_deg,
+        recoil_yaw_deg: pre_kick.recoil_yaw_deg)
+    let first = game_rules.aim_sample(input)
+    input.tick = 75u32
+    input.tick_fraction = 0u8
+    input.tick_hz = 120u32
+    let second = game_rules.aim_sample(input)
+    let norm = first.forward_x * first.forward_x + first.forward_y * first.forward_y +
+        first.forward_z * first.forward_z
+    require(float.eq(first.yaw_rad, second.yaw_rad) && float.eq(first.pitch_rad,
+        second.pitch_rad) && float.lt(float.abs(norm - 1.0f32), 0.00001f32) && float.gt(
+        first.forward_z, 0.99f32),
+        "the same dated aim must produce the same unit vector at 60 and 120 Hz")?
+    input.ads_phase = 1.0f32
+    let kick = game_rules.aim_shot_kick(input)
+    let base_kick = game_rules.weapon_shot_recoil(input.weapon_id, input.burst_index)
+    require(float.eq(kick.pitch_deg, base_kick.pitch_deg * 0.70f32) && float.eq(kick.yaw_deg,
+        base_kick.yaw_deg * 0.70f32), "ADS must scale the next shot's kick")?
+    let blocked = game_rules.step_player_weapon(mut weapons, 0u64, class_id, cmd, 2.0f32, stance,
+        60u32, dt)
+    require(!blocked.fired && option.is_none(blocked.aim_before_kick),
+        "a cadence refusal must not report a fired aim sample")
+}

@@ -154,6 +154,13 @@ pub type WeaponCmd: cross {
     switch_slot: u8,
 }
 
+pub type AimWeaponState: cross {
+    ads_phase: f32,
+    burst_index: u32,
+    recoil_pitch_deg: f32,
+    recoil_yaw_deg: f32,
+}
+
 pub type FireOutcome: cross {
     fired: bool,
     weapon_id: u8,
@@ -162,6 +169,7 @@ pub type FireOutcome: cross {
     spread_deg: f32,
     kick_pitch_deg: f32,
     kick_yaw_deg: f32,
+    aim_before_kick: Option[AimWeaponState],
 }
 
 pub fn idle_weapon_cmd() -> WeaponCmd {
@@ -228,7 +236,7 @@ pub fn class_spec(class_id: u8) -> ClassSpec {
     }
 }
 
-fn no_carve() -> CarveParams {
+fn no_carve() -> CarveParams noalloc {
     CarveParams(
         op: CARVE_OP_NONE,
         radius_voxels: 0u8,
@@ -238,7 +246,7 @@ fn no_carve() -> CarveParams {
     )
 }
 
-pub fn weapon_spec(weapon_id: u8) -> WeaponSpec {
+pub fn weapon_spec(weapon_id: u8) -> WeaponSpec noalloc {
     if weapon_id == WPN_SMG {
         WeaponSpec(
             id: WPN_SMG,
@@ -550,7 +558,7 @@ pub fn weapon_effective_spread_deg(
     ads_blend: f32,
     move_speed_mps: f32,
     stance: u8,
-) -> f32 {
+) -> f32 noalloc {
     let spec = weapon_spec(weapon_id)
     let clamped_ads = if float.lt(ads_blend, 0.0f32) {
         0.0f32
@@ -579,7 +587,7 @@ pub fn weapon_effective_spread_deg(
 }
 
 // Deterministic per-shot recoil pattern: pure integer mix of (weapon_id, shot_index).
-pub fn weapon_shot_recoil(weapon_id: u8, shot_index: u32) -> RecoilKick {
+pub fn weapon_shot_recoil(weapon_id: u8, shot_index: u32) -> RecoilKick noalloc {
     let spec = weapon_spec(weapon_id)
     let seed: u64 = int.wrapping_add(
         int.wrapping_mul(int.widen(shot_index) + 1u64, 0x9e3779b97f4a7c15u64),
@@ -860,6 +868,8 @@ pub fn step_player_weapon(
             spread_deg: spread,
             kick_pitch_deg: kick.pitch_deg,
             kick_yaw_deg: kick.yaw_deg,
+            aim_before_kick: Some(AimWeaponState(ads_phase: ads, burst_index: shot_idx,
+                recoil_pitch_deg: rp, recoil_yaw_deg: ry)),
         )
     }
     if !cmd.fire && ws.fire_cooldown_ticks[pid] == 0u16 {
@@ -873,5 +883,85 @@ pub fn step_player_weapon(
         spread_deg: weapon_effective_spread_deg(wpn_id, ads, move_speed_mps, stance),
         kick_pitch_deg: 0.0f32,
         kick_yaw_deg: 0.0f32,
+        aim_before_kick: None,
     )
+}
+
+pub type AimInput: cross {
+    tick: u32,
+    tick_fraction: u8,
+    tick_hz: u32,
+    raw_yaw_q16: u16,
+    raw_pitch_q16: i16,
+    weapon_id: u8,
+    stance: u8,
+    move_speed_mps: f32,
+    ads_phase: f32,
+    life_seed: u64,
+    burst_index: u32,
+    recoil_pitch_deg: f32,
+    recoil_yaw_deg: f32,
+}
+
+pub type AimSample: cross {
+    yaw_rad: f32,
+    pitch_rad: f32,
+    forward_x: f32,
+    forward_y: f32,
+    forward_z: f32,
+}
+
+const AIM_TAU: f32 = 6.283185307179586f32
+
+const AIM_RAD_PER_DEG: f32 = 0.017453292519943295f32
+
+pub fn aim_phase_blend(phase: f32) -> f32 noalloc {
+    let p = std.float.clamp_f32(phase, 0.0f32, 1.0f32)
+    p * p * (3.0f32 - 2.0f32 * p)
+}
+
+fn spread_target(seed: u64, index: u64) -> (f32, f32) noalloc {
+    let k = int.wrapping_add(seed, int.wrapping_mul(index + 1u64, 0x9e3779b97f4a7c15u64))
+    let a = int.wrapping_mul(k ^ (k >> 30u64), 0xbf58476d1ce4e5b9u64)
+    let b = int.wrapping_mul(a ^ (a >> 27u64), 0x94d049bb133111ebu64)
+    let h = b ^ (b >> 31u64)
+    let angle = (float.from_int(h & 0x00ffffffu64) : f32) * (AIM_TAU / 16777216.0f32)
+    let radius = float.sqrt((float.from_int((h >> 24u64) & 0x00ffffffu64) : f32) / 16777216.0f32)
+    let (s, c) = std.float.sin_cos_f32(angle)
+    (radius * c, radius * s)
+}
+
+// The caller supplies accepted pre-shot state. Burst index affects the kick applied after this sample.
+pub fn aim_sample(input: AimInput) -> AimSample noalloc {
+    let mut spread_yaw = 0.0f32
+    let mut spread_pitch = 0.0f32
+    if input.weapon_id != WPN_FRAG_GRENADE && input.weapon_id != WPN_C4_CHARGE {
+        let hz: u64 = int.widen(input.tick_hz)
+        assert(hz > 0u64)
+        let denominator = 256u64 * hz
+        let phase = ((int.widen(input.tick) : u64) * 256u64 + (int.widen(
+            input.tick_fraction) : u64)) * 4u64
+        let segment = phase / denominator
+        let (ax, ay) = spread_target(input.life_seed, segment)
+        let (bx, by) = spread_target(input.life_seed, segment + 1u64)
+        let t = aim_phase_blend(
+            (float.from_int(phase % denominator) : f32) / (float.from_int(denominator) : f32))
+        let radius = weapon_effective_spread_deg(input.weapon_id, aim_phase_blend(input.ads_phase),
+            input.move_speed_mps, input.stance)
+        spread_yaw = (ax + (bx - ax) * t) * radius
+        spread_pitch = (ay + (by - ay) * t) * radius
+    }
+    let yaw = (float.from_int(input.raw_yaw_q16) : f32) * (AIM_TAU / 65536.0f32) + (spread_yaw +
+        input.recoil_yaw_deg) * AIM_RAD_PER_DEG
+    let pitch = std.float.clamp_f32((float.from_int(input.raw_pitch_q16) : f32) * (AIM_TAU /
+        131072.0f32) + (spread_pitch + input.recoil_pitch_deg) * AIM_RAD_PER_DEG, -1.55f32, 1.55f32)
+    let (sy, cy) = std.float.sin_cos_f32(yaw)
+    let (sp, cp) = std.float.sin_cos_f32(pitch)
+    AimSample(yaw_rad: yaw, pitch_rad: pitch, forward_x: cy * cp, forward_y: sp, forward_z: sy * cp)
+}
+
+pub fn aim_shot_kick(input: AimInput) -> RecoilKick noalloc {
+    let kick = weapon_shot_recoil(input.weapon_id, input.burst_index)
+    let scale = 1.0f32 - 0.30f32 * aim_phase_blend(input.ads_phase)
+    RecoilKick(pitch_deg: kick.pitch_deg * scale, yaw_deg: kick.yaw_deg * scale)
 }
