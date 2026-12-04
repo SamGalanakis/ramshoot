@@ -26,21 +26,10 @@ struct UiVsOut {
     nointerpolation float px_range : TEXCOORD2;
 };
 
-// Bitmap glyphs sample their atlas texel's centre. With a linear sampler, the last pixel column
-// of a whole-scale glyph would otherwise blend in the first column of the next atlas cell.
-static const uint UI_MODE_BITMAP_TEXT = 2u;
-
 [shader("fragment")]
 float4 fs_ui_srgb(UiVsOut i) : SV_Target0 {
-    float2 uv = i.uv;
-    if (i.mode == UI_MODE_BITMAP_TEXT) {
-        uint w, h;
-        g_heap.textures[NonUniformResourceIndex(g_pc.texture_id)].GetDimensions(w, h);
-        float2 size = float2(float(w), float(h));
-        uv = (floor(uv * size) + 0.5) / size;
-    }
     float4 s = g_heap.textures[NonUniformResourceIndex(g_pc.texture_id)]
-                   .Sample(g_heap.samplers[NonUniformResourceIndex(g_pc.sampler_id)], uv);
+                   .Sample(g_heap.samplers[NonUniformResourceIndex(g_pc.sampler_id)], i.uv);
     float3 c_lin = srgb_decode(i.color.rgb);
     if (i.mode != 1u) {
         return float4(c_lin * srgb_decode(s.rgb), i.color.a * s.a);
