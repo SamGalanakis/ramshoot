@@ -226,6 +226,27 @@ fn law_headless_live_udp_solo_60_frames(graphics: Foreign[gfx.Gfx], playback: Fo
         "live carve must replace and upload resident pages")?
     require(audio.frames_played > 0u64, "mixed audio must feed the playback device")?
     close_audio_bridge(take audio)
+    // Snapshots stop while the client keeps polling and rendering: the stale-world notice comes on
+    // once the newest snapshot is STALE_WORLD_MS old and goes off with the first snapshot after.
+    let last = game.session.clock_est.newest_recv_ns
+    require(!client_core.world_stale(game.session.hud.vm.net),
+        "a live match must not show the stale-world notice")?
+    let threshold_ns = client_core.STALE_WORLD_MS * 1000000u64
+    while !client_core.world_stale(game.session.hud.vm.net) {
+        let _ = client_core.session_poll(mut game.session, clk, 5000000u64)?
+        client_core.session_render(mut game.session, clk)
+        require(host.mono_ns(clk) - last < threshold_ns + 50000000u64,
+            "the stale-world notice must come on within its threshold")?
+    }
+    require(game.session.clock_est.newest_recv_ns == last,
+        "no snapshot may arrive while the server is paused")?
+    let mut resumed = 0u64
+    while game.session.clock_est.newest_recv_ns == last && resumed < 8u64 {
+        advance_match(mut game, clk, netcode.types.empty_input_cmd(0u32))?
+        resumed += 1u64
+    }
+    require(!client_core.world_stale(game.session.hud.vm.net),
+        "the stale-world notice must clear when snapshots resume")?
     // Stop the real UDP server and advance the presentation clock across the timeout.
     let Some(take srv) = replace(mut game.solo, None) else {
         return Error("missing loopback server to stop")

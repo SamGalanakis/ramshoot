@@ -98,7 +98,8 @@ fn busy_model(layout: conquest_map.ConquestMapLayout) -> client_core.HudModel {
     h.vm.minimap_count = int.truncate(n)
     h.vm.net = client_core.NetTelemetry(synced: true, rtt_ms: 48.4f32, jitter_ms: 3.2f32,
         loss_pct: 0.6f32, clock_slew_pct: -0.4f32, target_depth_ticks: 2.0f32, duel_count: 16u8,
-        entity_count: 64u8, reconcile_snaps: 3u64, last_reconcile_error_m: 0.02f32)
+        entity_count: 64u8, reconcile_snaps: 3u64, last_reconcile_error_m: 0.02f32,
+        snapshot_age_ms: 16u64)
     h
 }
 
@@ -370,6 +371,29 @@ fn law_3_crosshair_follows_cone_and_hides_in_ads() -> Result[(), String] {
     render_hud_frame(mut r, hm.vm, layout, 1920.0f32, 1080.0f32)
     require(float.gt(reticle_right_extent(r.ctx.draw_list, c), hip_ext + 4.0f32),
         "movement spread must widen the crosshair")?
+    Ok(())
+}
+
+/// bug: snapshots stop and the HUD keeps presenting a live-looking world, or the notice stays up
+///      on a fresh world.
+/// oracle: `STALE_WORLD_MS` (the brief's threshold, under the desktop 128-input kick); signal red
+///      rule from 14045/DESIGN-SYSTEM.md.
+@test
+fn law_stale_world_notice_follows_snapshot_age() -> Result[(), String] {
+    let layout = conquest_map.build_riverfront_layout(LAW_SEED)
+    let mut hm = client_core.new_hud_model(LOCAL_ID, game_rules.TEAM_A_U8, game_rules.CLASS_ASSAULT,
+        60u32, layout)
+    let mut r = new_hud_renderer()
+    let c = reticle_center(1920.0f32, 1080.0f32)
+    let above = ui_im.rect(c.x - 400.0f32, c.y - 300.0f32, 800.0f32, 200.0f32)
+    let red = solid(200u32, 62u32, 43u32)
+    for (age, shown) in [(client_core.STALE_WORLD_MS - 1u64, false), (client_core.STALE_WORLD_MS,
+        true)] {
+        hm.vm.net.snapshot_age_ms = age
+        render_hud_frame(mut r, hm.vm, layout, 1920.0f32, 1080.0f32)
+        require((count_color_in(r.ctx.draw_list, above, red) > 0u64) == shown,
+            "the connection-interrupted plate must follow the snapshot age threshold")?
+    }
     Ok(())
 }
 
