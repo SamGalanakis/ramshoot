@@ -581,7 +581,7 @@ const GAME_POINTER_FLAGS: u32 = gfx.POINTER_FOCUSED | gfx.POINTER_CAPTURED
 type DesktopInput {
     game: client_core.ControlState,
     ui: ui_im.InputState,
-    keys: LobbyTabKeys,
+    keys: client_hud.LobbyTabKeys,
     escape_down: bool,
     pointer_epoch: u64,
     pointer_dropped: u64,
@@ -601,7 +601,7 @@ fn new_desktop_input() -> DesktopInput {
     for _ in 0u64 .. 3u64 {
         list.push(mut pointer_meta, 0u64)
     }
-    DesktopInput(game: client_core.new_controls(), ui: take ui, keys: empty_lobby_keys(),
+    DesktopInput(game: client_core.new_controls(), ui: take ui, keys: client_hud.empty_lobby_keys(),
         escape_down: false, pointer_epoch: 0u64, pointer_dropped: 0u64,
         pointer_samples: client_audio.alloc_zero_bytes(POINTER_CAPACITY * gfx.POINTER_SAMPLE_BYTES),
         pointer_meta: take pointer_meta, prefetched_pointer: None,
@@ -723,7 +723,7 @@ fn clear_desktop_ui_events(mut input: DesktopInput) {
         key_up: false, key_down: false, key_left: false, key_right: false, key_enter: false,
         key_escape: false, key_tab: false, key_backspace: false, text_input: take text)
     list.clear(mut input.ui.text_input)
-    input.keys = empty_lobby_keys()
+    input.keys = client_hud.empty_lobby_keys()
 }
 
 fn preview_desktop_pointer(input: DesktopInput, poll: gfx.PointerPoll, cull_margin: f32) -> Option[(
@@ -817,7 +817,7 @@ fn poll_desktop(mut gpu: Gpu, mut input: DesktopInput, locked: bool) -> Result[(
 
 type LobbyHandshake {
     session: DesktopSession,
-    choice: DeployChoice,
+    choice: client_hud.DeployChoice,
 }
 
 type PendingDeploy = AwaitSpawn(u8, u64) | AwaitRedeployDeath(u64)
@@ -828,7 +828,7 @@ const RESPAWN_DELAY_NS: u64 = 3000000000u64
 
 type DesktopLobby {
     flow: LobbyFlow,
-    overlay: LobbyOverlay,
+    overlay: client_hud.LobbyOverlay,
     handshake: Option[LobbyHandshake],
     game: Option[LiveMatch],
     deploying: Option[PendingDeploy],
@@ -838,8 +838,9 @@ type DesktopLobby {
 }
 
 fn new_desktop_lobby(take flow: LobbyFlow, take game: Option[LiveMatch]) -> DesktopLobby {
-    DesktopLobby(flow: take flow, overlay: new_lobby_overlay(), handshake: None, game: take game,
-        deploying: None, respawn_at: 0u64, round_ended: false, previous_life: game_rules.LIFE_DEAD)
+    DesktopLobby(flow: take flow, overlay: client_hud.new_lobby_overlay(), handshake: None,
+        game: take game, deploying: None, respawn_at: 0u64, round_ended: false,
+        previous_life: game_rules.LIFE_DEAD)
 }
 
 fn start_lobby_handshake(network: Net, rnd: Random, clk: Clock, tasks: Tasks,
@@ -851,7 +852,7 @@ fn start_lobby_handshake(network: Net, rnd: Random, clk: Clock, tasks: Tasks,
     let session = start_desktop_session(network, clk, tasks, SessionConnect(endpoint: address,
         grant: fleet_control.ClientGrant(ticket: take sealed, traffic: take traffic),
         nonce: list.word_be(entropy, 0u64), team: team, class_id: class_id, choose_deploy: true))
-    let mut choice = initial_deploy_choice()
+    let mut choice = client_hud.initial_deploy_choice()
     choice.class_id = class_id
     choice.weapon_id = weapon_id
     Ok(LobbyHandshake(session: take session, choice: choice))
@@ -883,7 +884,8 @@ fn poll_lobby_handshake(mut lobby: DesktopLobby, mut gpu: Gpu,
             let LobbyHandshake(session: take session, choice) = take handshake
             let game = new_live_match(take session, None, take picture)
             prepare_lobby_match(mut gpu, mut pool, game)?
-            lobby_deploy_targets(mut lobby.flow.model, game.shown.view.vm, game.shown.view.iv)
+            client_hud.lobby_deploy_targets(mut lobby.flow.model, game.shown.view.vm,
+                game.shown.view.iv)
             lobby.game = Some(take game)
             lobby_flow_connected(mut lobby.flow, choice)
         },
@@ -938,7 +940,7 @@ fn lobby_host_action(mut lobby: DesktopLobby, mut gpu: Gpu, mut pool: client_ren
                 headless: false, null_audio: false, capture_dir: None, capture_ui: false)
             match open_live_match(network, clk, rnd, tasks, options, SOLO_HZ) {
                 Ok(take game) => {
-                    let mut choice = initial_deploy_choice()
+                    let mut choice = client_hud.initial_deploy_choice()
                     choice.class_id = game_rules.CLASS_ENGINEER
                     choice.weapon_id = game_rules.class_spec(choice.class_id).primary_weapon
                     close_lobby_match(mut lobby)
@@ -993,7 +995,7 @@ fn request_desktop_loadout(mut lobby: DesktopLobby, request: server.LoadoutReque
 fn begin_desktop_deploy(mut lobby: DesktopLobby, request: server.LoadoutRequest, life: u8,
     sequence: u8, now: u64) {
     let deadline = now + DEPLOY_TIMEOUT_NS
-    lobby.flow.last_deploy = DeployChoice(spawn_kind: request.spawn_kind,
+    lobby.flow.last_deploy = client_hud.DeployChoice(spawn_kind: request.spawn_kind,
         spawn_target: request.spawn_target_id, class_id: request.class_id,
         weapon_id: request.primary_weapon_id, redeploy: false)
     lobby.deploying = if request.flags == server.LOADOUT_VOLUNTARY_REDEPLOY && life ==
@@ -1071,7 +1073,8 @@ fn update_deploy_state(mut lobby: DesktopLobby, life: u8, seq: u8, ended: bool, 
 fn tick_lobby_match(mut lobby: DesktopLobby, mut gpu: Gpu, now: u64) -> Result[(), String] waits {
     let state = if let Some(mut game) = lobby.game {
         refresh_live_match(mut game, mut gpu)?
-        lobby_deploy_targets(mut lobby.flow.model, game.shown.view.vm, game.shown.view.iv)
+        client_hud.lobby_deploy_targets(mut lobby.flow.model, game.shown.view.vm,
+            game.shown.view.iv)
         if game.shown.view.clock_est.valid {
             let vm = view game.shown.view.vm
             let ended = game.shown.view.clock_est.newest_tick >= game_rules.DEFAULT_ROUND_TICKS ||
@@ -1097,6 +1100,15 @@ fn lobby_camera(gpu: Gpu, now: u64) -> client_render.CameraParams noalloc {
     client_render.CameraParams(pos_m: math3d.vec3.new(64.0f32 - c * 47.0f32, 29.0f32, 32.0f32 - s *
         47.0f32), yaw_rad: phase, pitch_rad: -0.36f32, fov_y_deg: 68.0f32, aspect: w / h,
         z_near: 0.1f32, z_far: 256.0f32, cull_widen_rad: 0.20f32)
+}
+
+fn lobby_audio_mode(screen: client_hud.LobbyScreen) -> client_audio.AudioMode noalloc {
+    match screen {
+        DeploySelect(_) => DeployMusic,
+        Playing => MatchMusic,
+        Pause => PausedMusic,
+        _ => LobbyMusic,
+    }
 }
 
 fn run_desktop_lobby(mut lobby: DesktopLobby, worker: LobbyNetwork, mut gpu: Gpu, mut audio: Option[
@@ -1131,7 +1143,7 @@ fn run_desktop_lobby(mut lobby: DesktopLobby, worker: LobbyNetwork, mut gpu: Gpu
         if let Some(take notice) = desktop_settings_save_notice(mut saver) {
             lobby.flow.model.desktop_settings_notice = take notice
         }
-        let desired = lobby_pointer_locked(lobby.flow.screen)
+        let desired = client_hud.lobby_pointer_locked(lobby.flow.screen)
         if desired != locked {
             clear_desktop_ui_events(mut input)
             reset_desktop_pointer(mut input)
@@ -1168,7 +1180,7 @@ fn run_desktop_lobby(mut lobby: DesktopLobby, worker: LobbyNetwork, mut gpu: Gpu
             lobby.flow.next_refresh_ns = now
             lobby_flow_connection_failed(mut lobby.flow, take message)
         }
-        if locked && !lobby_pointer_locked(lobby.flow.screen) {
+        if locked && !client_hud.lobby_pointer_locked(lobby.flow.screen) {
             let _ = gfx.set_cursor_locked(mut gpu.ctx, false)
             reset_desktop_pointer(mut input)
             client_core.reset_capture(mut input.game)
@@ -1212,13 +1224,13 @@ fn run_desktop_lobby(mut lobby: DesktopLobby, worker: LobbyNetwork, mut gpu: Gpu
             hud.self_talking = false
             lobby.flow.model.audio_notice = take message
         }
-        let mut action: LobbyAction = LobbyIdle
+        let mut action: client_hud.LobbyAction = LobbyIdle
         if gfx_result(gpu_begin(mut gpu))? {
             let scale = (float.from_int(gpu.surface.scale_x120) : f32) / 120.0f32
             input.ui.pointer = math3d.Vec2(x: input.logical_pointer.x * scale,
                 y: input.logical_pointer.y * scale)
-            action = render_overlay(mut lobby.overlay, mut lobby.flow.screen, lobby.flow.model,
-                input.ui, input.keys, float.from_int(gpu.targets.width),
+            action = client_hud.render_overlay(mut lobby.overlay, mut lobby.flow.screen,
+                lobby.flow.model, input.ui, input.keys, float.from_int(gpu.targets.width),
                 float.from_int(gpu.targets.height))
             clear_desktop_ui_events(mut input)
             if let Some(mut game) = lobby.game {
@@ -1268,8 +1280,8 @@ fn run_desktop_lobby(mut lobby: DesktopLobby, worker: LobbyNetwork, mut gpu: Gpu
         } else {
             std.clock.sleep_ns(clk, 2000000u64)
         }
-        let host_action = tick_lobby_flow(mut lobby.flow, worker, lobby_quick_loadout(
-            lobby.overlay), action, now)
+        let host_action = tick_lobby_flow(mut lobby.flow, worker,
+            client_hud.lobby_quick_loadout(lobby.overlay), action, now)
         lobby_host_action(mut lobby, mut gpu, mut pool, mut input.game, mut saver, take host_action,
             network, rnd, clk, tasks, out, now)?
         poll_lobby_handshake(mut lobby, mut gpu, mut pool)?

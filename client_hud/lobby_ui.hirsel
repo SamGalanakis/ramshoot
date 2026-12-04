@@ -1,3 +1,45 @@
+// The lobby, deploy and settings overlay shared by every client shell: the screens and their
+// model, and their ui_im drawing and hit testing. Shells feed it pointer and key input and act
+// on the LobbyAction it returns; requests, tickets and the match itself stay with the shell.
+// Server list, squad and deploy order as the lobby reports them.
+pub type LobbyServer: send {
+    match_id: u64,
+    name: String,
+    zone: String,
+    map_name: String,
+    address: Addr,
+    players: u64,
+    humans: Option[u64],
+    bots: Option[u64],
+    max_players: u64,
+    tick_hz: u64,
+    sleeping: bool,
+    accepting: bool,
+    rtt_ms: Option[u64],
+}
+
+pub type LobbyMember: send {
+    player_id: String,
+    class_id: u8,
+    weapon_id: u8,
+    ready: bool,
+}
+
+pub type LobbyDeployOrder: send {
+    match_id: u64,
+    epoch: u64,
+    address: Addr,
+    tick_hz: u64,
+}
+
+pub type LobbySquad: send {
+    squad_id: u64,
+    invite_code: String,
+    leader_id: String,
+    members: List[LobbyMember],
+    order: Option[LobbyDeployOrder],
+}
+
 pub type LobbyTab: key + cross = QuickPlay | Servers | Squad
 
 pub type WakeStatus: cross = StartingServer | MintingJoinTicket | ConnectingUdp
@@ -113,11 +155,11 @@ pub type LobbyOverlay {
     clipped: u64,
     probe: String,
     probe_hit: Option[ui_im.Rect],
-    face: client_hud.Typeface,
+    face: Typeface,
     ui_scale: f32,
     u: f32,
     settings_tab: client_core.SettingsTab,
-    palette: client_hud.TeamPalette,
+    palette: TeamPalette,
     /// The binding slot listening for its next key or button.
     bind_slot: Option[u8],
     /// The last rebind took this code from `bind_moved_from`'s action; 0 for none.
@@ -141,7 +183,7 @@ pub fn initial_deploy_choice() -> DeployChoice noalloc {
 
 pub fn new_lobby_overlay() -> LobbyOverlay {
     let mut ctx = ui_im.new_context(16384u64, 24576u64, 1024u64, 8u64, 8u64)
-    ctx.theme = client_hud.kit_theme()
+    ctx.theme = kit_theme()
     ctx.input.text_input = list.with_capacity(24u64)
     LobbyOverlay(ctx: take ctx, text: list.with_capacity(128u64),
         quick_choice: initial_deploy_choice(), code: InviteInput(letters: [0u8; 6], count: 0u64),
@@ -149,9 +191,9 @@ pub fn new_lobby_overlay() -> LobbyOverlay {
         dragging_volume: None, settings_open: false, dragging_setting: None, screen_key: 0u8,
         next_id: 0u64, control_count: 0u64, focus: 0u64, keyboard: false, armed: 0u64,
         list_first: 0u64, list_last: 0u64, list_more_above: false, list_more_below: false,
-        confirm_leave: false, clipped: 0u64, probe: "", probe_hit: None,
-        face: client_hud.new_typeface(), ui_scale: 1.0f32, u: 1.0f32, settings_tab: ControlsTab,
-        palette: client_hud.StandardTeams, bind_slot: None, bind_moved: 0u16, bind_moved_from: 0u64)
+        confirm_leave: false, clipped: 0u64, probe: "", probe_hit: None, face: new_typeface(),
+        ui_scale: 1.0f32, u: 1.0f32, settings_tab: ControlsTab, palette: StandardTeams,
+        bind_slot: None, bind_moved: 0u16, bind_moved_from: 0u64)
 }
 
 pub fn empty_lobby_keys() -> LobbyTabKeys noalloc {
@@ -165,17 +207,8 @@ pub fn lobby_pointer_locked(screen: LobbyScreen) -> bool noalloc {
     }
 }
 
-pub fn lobby_audio_mode(screen: LobbyScreen) -> client_audio.AudioMode noalloc {
-    match screen {
-        DeploySelect(_) => DeployMusic,
-        Playing => MatchMusic,
-        Pause => PausedMusic,
-        _ => LobbyMusic,
-    }
-}
-
 /// The one world-to-map transform shared by flags, squad spawns and the river.
-fn lobby_map_point(x_m: f32, z_m: f32) -> MapPoint noalloc {
+pub fn lobby_map_point(x_m: f32, z_m: f32) -> MapPoint noalloc {
     let x_voxels: f32 = float.from_int(conquest_map.MAP_SIZE_X)
     let z_voxels: f32 = float.from_int(conquest_map.MAP_SIZE_Z)
     MapPoint(x_fraction: x_m / (x_voxels * conquest_map.VOXEL_SIZE_M), z_fraction: z_m / (z_voxels *
@@ -284,7 +317,7 @@ const SETTING_ROW_H: f32 = 48.0f32
 const MODAL_W: f32 = 360.0f32
 
 fn us(u: f32, v: f32) -> f32 noalloc {
-    client_hud.sp(u, v)
+    sp(u, v)
 }
 
 fn flow_row(mut f: Flow, h: f32) -> ui_im.Rect noalloc {
@@ -329,7 +362,7 @@ fn menu_cell(r: ui_im.Rect, i: u64, n: u64, t: f32) -> ui_im.Rect noalloc {
 
 /// A band `h` tall, vertically centred in `r`.
 fn menu_band(r: ui_im.Rect, h: f32) -> ui_im.Rect noalloc {
-    ui_im.rect(r.x, client_hud.px(r.y + (r.h - h) * 0.5f32), r.w, h)
+    ui_im.rect(r.x, px(r.y + (r.h - h) * 0.5f32), r.w, h)
 }
 
 fn menu_inset_x(r: ui_im.Rect, d: f32) -> ui_im.Rect noalloc {
@@ -337,15 +370,15 @@ fn menu_inset_x(r: ui_im.Rect, d: f32) -> ui_im.Rect noalloc {
 }
 
 fn menu_hair() -> ui_im.Color noalloc {
-    ui_im.color_with_alpha(client_hud.col_ink(), 72u8)
+    ui_im.color_with_alpha(col_ink(), 72u8)
 }
 
 fn menu_hline(mut ui: LobbyOverlay, x: f32, y: f32, w: f32) {
-    client_hud.draw_hline(mut ui.ctx, x, y, w, client_hud.rule_px(ui.u), menu_hair())
+    draw_hline(mut ui.ctx, x, y, w, rule_px(ui.u), menu_hair())
 }
 
 fn menu_scrim(mut ui: LobbyOverlay, w: f32, h: f32) {
-    ui_im.draw.rect_filled(mut ui.ctx, ui_im.rect(0.0f32, 0.0f32, w, h), client_hud.col_scrim())
+    ui_im.draw.rect_filled(mut ui.ctx, ui_im.rect(0.0f32, 0.0f32, w, h), col_scrim())
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -400,17 +433,17 @@ fn menu_decimal(mut out: Bytes, value: f32, decimals: u64) {
 
 /// Fits `ui.text` into `w`. Player-supplied text is elided with an ellipsis; a fixed label that
 /// does not fit is counted in `ui.clipped`.
-fn menu_fit(mut ui: LobbyOverlay, st: client_hud.TextStyle, w: f32, elide: bool) {
-    if !float.gt(client_hud.text_width(ui.face, st, ui.text), w + 0.5f32) {
+fn menu_fit(mut ui: LobbyOverlay, st: TextStyle, w: f32, elide: bool) {
+    if !float.gt(text_width(ui.face, st, ui.text), w + 0.5f32) {
         return
     }
     if !elide {
         ui.clipped += 1u64
         return
     }
-    let dots = client_hud.str_width(ui.face, st, "…")
-    while list.len(ui.text) > 0u64 && float.gt(client_hud.text_width(ui.face, st, ui.text) + dots,
-        w + 0.5f32) {
+    let dots = str_width(ui.face, st, "…")
+    while list.len(ui.text) > 0u64 && float.gt(text_width(ui.face, st, ui.text) + dots, w +
+        0.5f32) {
         list.truncate(mut ui.text, list.len(ui.text) - 1u64)
         while list.len(ui.text) > 0u64 && (ui.text[list.len(ui.text) - 1u64] & 0xC0u8) == 0x80u8 {
             list.truncate(mut ui.text, list.len(ui.text) - 1u64)
@@ -420,9 +453,9 @@ fn menu_fit(mut ui: LobbyOverlay, st: client_hud.TextStyle, w: f32, elide: bool)
 }
 
 /// Draws `ui.text` optically centred in `bounds`, aligned by `align` (0 left, 0.5 centre, 1 right).
-fn menu_text(mut ui: LobbyOverlay, st: client_hud.TextStyle, bounds: ui_im.Rect, align: f32,
+fn menu_text(mut ui: LobbyOverlay, st: TextStyle, bounds: ui_im.Rect, align: f32,
     color: ui_im.Color, elide: bool) {
-    if float.gt(client_hud.cap_height(st), bounds.h + 0.5f32) {
+    if float.gt(cap_height(st), bounds.h + 0.5f32) {
         ui.clipped += 1u64
         return
     }
@@ -430,19 +463,19 @@ fn menu_text(mut ui: LobbyOverlay, st: client_hud.TextStyle, bounds: ui_im.Rect,
     if list.len(ui.text) == 0u64 {
         return
     }
-    let _ = client_hud.draw_text(mut ui.ctx, ui.face, st, ui.text, bounds.x + bounds.w * align,
-        client_hud.baseline_in(bounds.y, bounds.h, st), align, color)
+    let _ = draw_text(mut ui.ctx, ui.face, st, ui.text, bounds.x + bounds.w * align,
+        baseline_in(bounds.y, bounds.h, st), align, color)
 }
 
-fn menu_label(mut ui: LobbyOverlay, st: client_hud.TextStyle, bounds: ui_im.Rect, text: String,
-    align: f32, color: ui_im.Color) {
+fn menu_label(mut ui: LobbyOverlay, st: TextStyle, bounds: ui_im.Rect, text: String, align: f32,
+    color: ui_im.Color) {
     list.clear(mut ui.text)
     menu_append(mut ui.text, text)
     menu_text(mut ui, st, bounds, align, color, false)
 }
 
-fn menu_name(mut ui: LobbyOverlay, st: client_hud.TextStyle, bounds: ui_im.Rect, text: String,
-    align: f32, color: ui_im.Color) {
+fn menu_name(mut ui: LobbyOverlay, st: TextStyle, bounds: ui_im.Rect, text: String, align: f32,
+    color: ui_im.Color) {
     list.clear(mut ui.text)
     menu_append(mut ui.text, text)
     menu_text(mut ui, st, bounds, align, color, true)
@@ -450,14 +483,13 @@ fn menu_name(mut ui: LobbyOverlay, st: client_hud.TextStyle, bounds: ui_im.Rect,
 
 fn menu_caption(mut ui: LobbyOverlay, mut f: Flow, text: String) {
     let u = ui.u
-    menu_label(mut ui, client_hud.ts_caption(u), flow_row(mut f, us(u, LINE_CAPTION)), text,
-        client_hud.ALIGN_LEFT, client_hud.col_ink_muted())
+    menu_label(mut ui, ts_caption(u), flow_row(mut f, us(u, LINE_CAPTION)), text, ALIGN_LEFT,
+        col_ink_muted())
 }
 
 /// End (exclusive) of the line of `chars` that starts at `start` and fits `w`, broken at a space.
 /// A single word wider than `w` is returned whole; `menu_text` elides it.
-fn menu_wrap(mut ui: LobbyOverlay, st: client_hud.TextStyle, chars: Bytes, start: u64, w: f32) ->
-    u64 {
+fn menu_wrap(mut ui: LobbyOverlay, st: TextStyle, chars: Bytes, start: u64, w: f32) -> u64 {
     let n = list.len(chars)
     let mut best = start
     let mut at = start
@@ -473,7 +505,7 @@ fn menu_wrap(mut ui: LobbyOverlay, st: client_hud.TextStyle, chars: Bytes, start
         for i in start .. k {
             let _ = list.push_within(mut ui.text, chars[i])
         }
-        if float.gt(client_hud.text_width(ui.face, st, ui.text), w) {
+        if float.gt(text_width(ui.face, st, ui.text), w) {
             if best == start {
                 best = k
             }
@@ -499,7 +531,7 @@ fn menu_notice_lines(mut ui: LobbyOverlay, notice: String, w: f32) -> u64 {
     if list.len(chars) == 0u64 {
         return 0u64
     }
-    let st = client_hud.ts_small(ui.u)
+    let st = ts_small(ui.u)
     let first = menu_wrap(mut ui, st, chars, 0u64, w)
     if menu_skip_spaces(chars, first) < list.len(chars) {
         2u64
@@ -515,12 +547,12 @@ fn menu_notice(mut ui: LobbyOverlay, mut f: Flow, notice: String) {
         return
     }
     let u = ui.u
-    let st = client_hud.ts_small(u)
+    let st = ts_small(u)
     let mark = us(u, 8.0f32)
     let indent = us(u, 16.0f32)
     let line_h = us(u, LINE_SMALL)
-    ui_im.draw.rect_filled(mut ui.ctx, ui_im.rect(f.x, client_hud.px(f.y + (line_h - mark) *
-        0.5f32), mark, mark), client_hud.col_red_deep())
+    ui_im.draw.rect_filled(mut ui.ctx,
+        ui_im.rect(f.x, px(f.y + (line_h - mark) * 0.5f32), mark, mark), col_red_deep())
     let w = f.w - indent
     let mut start = 0u64
     for _ in 0u64 .. 2u64 {
@@ -533,8 +565,8 @@ fn menu_notice(mut ui: LobbyOverlay, mut f: Flow, notice: String) {
             let _ = list.push_within(mut ui.text, chars[i])
         }
         let row = flow_row(mut f, line_h)
-        menu_text(mut ui, st, ui_im.rect(row.x + indent, row.y, w, row.h), client_hud.ALIGN_LEFT,
-            client_hud.col_ink(), true)
+        menu_text(mut ui, st, ui_im.rect(row.x + indent, row.y, w, row.h), ALIGN_LEFT, col_ink(),
+            true)
         start = menu_skip_spaces(chars, end)
     }
 }
@@ -621,11 +653,11 @@ fn menu_focus_ring(mut ui: LobbyOverlay, id: u64, r: ui_im.Rect) {
     if !(ui.keyboard && ui.focus == id) {
         return
     }
-    let t = 2.0f32 * client_hud.rule_px(ui.u)
+    let t = 2.0f32 * rule_px(ui.u)
     let ring = ui_im.rect_intersect(
         ui_im.rect(r.x - 2.0f32 * t, r.y - 2.0f32 * t, r.w + 4.0f32 * t, r.h + 4.0f32 * t),
         ui.ctx.viewport)
-    client_hud.draw_frame(mut ui.ctx, ring, t, client_hud.col_swiss_blue())
+    draw_frame(mut ui.ctx, ring, t, col_swiss_blue())
 }
 
 fn menu_hovered(ui: LobbyOverlay, r: ui_im.Rect) -> bool {
@@ -637,50 +669,49 @@ fn menu_hovered(ui: LobbyOverlay, r: ui_im.Rect) -> bool {
 fn menu_button(mut ui: LobbyOverlay, bounds: ui_im.Rect, label: String, look: Look,
     enabled: bool) -> bool {
     let id = menu_next_control(mut ui)
-    let r = client_hud.snap_rect(bounds)
+    let r = snap_rect(bounds)
     menu_probe(mut ui, label, r)
     let hit = menu_activate(mut ui, id, r, enabled)
     let u = ui.u
-    let t = client_hud.rule_px(u)
+    let t = rule_px(u)
     let hover = enabled && menu_hovered(ui, r)
     let pressed = hover && ui.armed == id && ui.ctx.input.pointer_down
     let fg = if !enabled {
-        client_hud.col_ink_muted()
+        col_ink_muted()
     } else {
         match look {
-            Secondary => client_hud.col_ink(),
-            _ => client_hud.col_paper(),
+            Secondary => col_ink(),
+            _ => col_paper(),
         }
     }
     if !enabled {
-        client_hud.draw_frame(mut ui.ctx, r, t, client_hud.col_ink_muted())
+        draw_frame(mut ui.ctx, r, t, col_ink_muted())
     } else {
         match look {
             Primary => ui_im.draw.rect_filled(mut ui.ctx, r, if hover && !pressed {
-                client_hud.col_ink_hover()
+                col_ink_hover()
             } else {
-                client_hud.col_ink()
+                col_ink()
             }),
             Destructive => ui_im.draw.rect_filled(mut ui.ctx, r, if hover {
-                client_hud.col_red_deep_hover()
+                col_red_deep_hover()
             } else {
-                client_hud.col_red_deep()
+                col_red_deep()
             }),
             Secondary => {
                 if hover {
-                    ui_im.draw.rect_filled(mut ui.ctx, r, ui_im.color_with_alpha(
-                        client_hud.col_ink(), if pressed {
+                    ui_im.draw.rect_filled(mut ui.ctx, r, ui_im.color_with_alpha(col_ink(),
+                        if pressed {
                         40u8
                     } else {
                         20u8
                     }))
                 }
-                client_hud.draw_frame(mut ui.ctx, r, t, client_hud.col_ink())
+                draw_frame(mut ui.ctx, r, t, col_ink())
             },
         }
     }
-    menu_label(mut ui, client_hud.ts_body_bold(u), menu_inset_x(r, us(u, 12.0f32)), label,
-        client_hud.ALIGN_CENTER, fg)
+    menu_label(mut ui, ts_body_bold(u), menu_inset_x(r, us(u, 12.0f32)), label, ALIGN_CENTER, fg)
     menu_focus_ring(mut ui, id, r)
     hit
 }
@@ -689,30 +720,29 @@ fn menu_button(mut ui: LobbyOverlay, bounds: ui_im.Rect, label: String, look: Lo
 fn menu_choice(mut ui: LobbyOverlay, bounds: ui_im.Rect, label: String, row: String, selected: bool,
     enabled: bool) -> bool {
     let id = menu_next_control(mut ui)
-    let r = client_hud.snap_rect(bounds)
+    let r = snap_rect(bounds)
     menu_probe_in(mut ui, row, label, r)
     let hit = menu_activate(mut ui, id, r, enabled)
     let u = ui.u
-    let t = client_hud.rule_px(u)
+    let t = rule_px(u)
     if selected {
-        ui_im.draw.rect_filled(mut ui.ctx, r, client_hud.col_ink())
+        ui_im.draw.rect_filled(mut ui.ctx, r, col_ink())
     } else if enabled && menu_hovered(ui, r) {
-        ui_im.draw.rect_filled(mut ui.ctx, r, ui_im.color_with_alpha(client_hud.col_ink(), 20u8))
+        ui_im.draw.rect_filled(mut ui.ctx, r, ui_im.color_with_alpha(col_ink(), 20u8))
     }
-    client_hud.draw_frame(mut ui.ctx, r, t, if enabled {
-        client_hud.col_ink()
+    draw_frame(mut ui.ctx, r, t, if enabled {
+        col_ink()
     } else {
-        client_hud.col_ink_muted()
+        col_ink_muted()
     })
     let fg = if selected {
-        client_hud.col_paper()
+        col_paper()
     } else if enabled {
-        client_hud.col_ink()
+        col_ink()
     } else {
-        client_hud.col_ink_muted()
+        col_ink_muted()
     }
-    menu_label(mut ui, client_hud.ts_body(u), menu_inset_x(r, us(u, 8.0f32)), label,
-        client_hud.ALIGN_CENTER, fg)
+    menu_label(mut ui, ts_body(u), menu_inset_x(r, us(u, 8.0f32)), label, ALIGN_CENTER, fg)
     menu_focus_ring(mut ui, id, r)
     hit
 }
@@ -721,25 +751,24 @@ fn menu_choice(mut ui: LobbyOverlay, bounds: ui_im.Rect, label: String, row: Str
 /// underline; inactive: ink-muted.
 fn menu_tab(mut ui: LobbyOverlay, mut f: Flow, h: f32, label: String, active: bool) -> bool {
     let u = ui.u
-    let st = client_hud.ts_body_bold(u)
+    let st = ts_body_bold(u)
     let pad = us(u, 12.0f32)
-    let tw = client_hud.px(client_hud.str_width(ui.face, st, label))
+    let tw = px(str_width(ui.face, st, label))
     let r = ui_im.rect(f.x, f.y, tw + 2.0f32 * pad, h)
     f.x = f.x + r.w + us(u, 4.0f32)
     let id = menu_next_control(mut ui)
     menu_probe(mut ui, label, r)
     let hit = menu_activate(mut ui, id, r, true)
     let fg = if active || menu_hovered(ui, r) {
-        client_hud.col_ink()
+        col_ink()
     } else {
-        client_hud.col_ink_muted()
+        col_ink_muted()
     }
-    menu_label(mut ui, st, ui_im.rect(r.x + pad, r.y, tw + 1.0f32, r.h), label,
-        client_hud.ALIGN_LEFT, fg)
+    menu_label(mut ui, st, ui_im.rect(r.x + pad, r.y, tw + 1.0f32, r.h), label, ALIGN_LEFT, fg)
     if active {
-        let t = 2.0f32 * client_hud.rule_px(u)
+        let t = 2.0f32 * rule_px(u)
         ui_im.draw.rect_filled(mut ui.ctx, ui_im.rect(r.x + pad, r.y + r.h - t, tw, t),
-            client_hud.col_signal_red())
+            col_signal_red())
     }
     menu_focus_ring(mut ui, id, r)
     hit
@@ -749,18 +778,18 @@ fn menu_tab(mut ui: LobbyOverlay, mut f: Flow, h: f32, label: String, active: bo
 fn menu_chip(mut ui: LobbyOverlay, bounds: ui_im.Rect, label: String, bg: ui_im.Color,
     fg: ui_im.Color, edge: ui_im.Color, enabled: bool) -> bool {
     let id = menu_next_control(mut ui)
-    let r = client_hud.snap_rect(bounds)
+    let r = snap_rect(bounds)
     menu_probe(mut ui, label, r)
     let hit = menu_activate(mut ui, id, r, enabled)
     let u = ui.u
-    let t = client_hud.rule_px(u)
+    let t = rule_px(u)
     ui_im.draw.rect_filled(mut ui.ctx, r, bg)
-    client_hud.draw_frame(mut ui.ctx, r, if enabled && menu_hovered(ui, r) {
+    draw_frame(mut ui.ctx, r, if enabled && menu_hovered(ui, r) {
         2.0f32 * t
     } else {
         t
     }, edge)
-    menu_label(mut ui, client_hud.ts_caption(u), r, label, client_hud.ALIGN_CENTER, fg)
+    menu_label(mut ui, ts_caption(u), r, label, ALIGN_CENTER, fg)
     menu_focus_ring(mut ui, id, r)
     hit
 }
@@ -768,35 +797,30 @@ fn menu_chip(mut ui: LobbyOverlay, bounds: ui_im.Rect, label: String, bg: ui_im.
 /// Slider track: a 2-rule line in ink at low alpha, the filled run in ink and a 6 x 20 unit thumb.
 fn menu_track(mut ui: LobbyOverlay, track: ui_im.Rect, fraction: f32) {
     let u = ui.u
-    let t = 2.0f32 * client_hud.rule_px(u)
+    let t = 2.0f32 * rule_px(u)
     let f = std.float.clamp_f32(fraction, 0.0f32, 1.0f32)
-    let mid = client_hud.px(track.y + track.h * 0.5f32)
+    let mid = px(track.y + track.h * 0.5f32)
     ui_im.draw.rect_filled(mut ui.ctx, ui_im.rect(track.x, mid - t * 0.5f32, track.w, t),
-        ui_im.color_with_alpha(client_hud.col_ink(), 60u8))
-    let run = client_hud.px(track.w * f)
+        ui_im.color_with_alpha(col_ink(), 60u8))
+    let run = px(track.w * f)
     if float.gt(run, 0.0f32) {
-        ui_im.draw.rect_filled(mut ui.ctx, ui_im.rect(track.x, mid - t * 0.5f32, run, t),
-            client_hud.col_ink())
+        ui_im.draw.rect_filled(mut ui.ctx, ui_im.rect(track.x, mid - t * 0.5f32, run, t), col_ink())
     }
     let tw = us(u, 6.0f32)
     let th = std.float.min_f32(us(u, 20.0f32), track.h)
-    let tx = std.float.clamp_f32(client_hud.px(track.x + run - tw * 0.5f32), track.x, track.x +
-        track.w - tw)
-    ui_im.draw.rect_filled(mut ui.ctx, ui_im.rect(tx, client_hud.px(mid - th * 0.5f32), tw, th),
-        client_hud.col_ink())
+    let tx = std.float.clamp_f32(px(track.x + run - tw * 0.5f32), track.x, track.x + track.w - tw)
+    ui_im.draw.rect_filled(mut ui.ctx, ui_im.rect(tx, px(mid - th * 0.5f32), tw, th), col_ink())
 }
 
 /// Numeric field: 1-rule frame, `ui.text` right-aligned in tabular body figures.
 fn menu_field(mut ui: LobbyOverlay, r: ui_im.Rect) {
     let u = ui.u
-    client_hud.draw_frame(mut ui.ctx, client_hud.snap_rect(r), client_hud.rule_px(u),
-        client_hud.col_ink())
-    menu_text(mut ui, client_hud.ts_body(u), menu_inset_x(r, us(u, 8.0f32)), client_hud.ALIGN_RIGHT,
-        client_hud.col_ink(), false)
+    draw_frame(mut ui.ctx, snap_rect(r), rule_px(u), col_ink())
+    menu_text(mut ui, ts_body(u), menu_inset_x(r, us(u, 8.0f32)), ALIGN_RIGHT, col_ink(), false)
 }
 
 fn menu_row_cells(u: f32, r: ui_im.Rect) -> RowCells noalloc {
-    let name_w = client_hud.px(r.w * 0.36f32)
+    let name_w = px(r.w * 0.36f32)
     let control = ui_im.rect(r.x + name_w, r.y, r.w - name_w, r.h)
     let ch = us(u, CONTROL_H)
     let field_w = us(u, 72.0f32)
@@ -812,9 +836,8 @@ fn menu_setting_row(mut ui: LobbyOverlay, mut f: Flow, label: String) -> RowCell
     let u = ui.u
     let row = flow_row(mut f, us(u, SETTING_ROW_H))
     let cells = menu_row_cells(u, row)
-    menu_label(mut ui, client_hud.ts_body(u), cells.name, label, client_hud.ALIGN_LEFT,
-        client_hud.col_ink())
-    menu_hline(mut ui, row.x, row.y + row.h - client_hud.rule_px(u), row.w)
+    menu_label(mut ui, ts_body(u), cells.name, label, ALIGN_LEFT, col_ink())
+    menu_hline(mut ui, row.x, row.y + row.h - rule_px(u), row.w)
     cells
 }
 
@@ -837,7 +860,7 @@ fn menu_volume_row(mut ui: LobbyOverlay, mut f: Flow, i: u64, label: String, val
     } else {
         value
     }
-    menu_track(mut ui, track, client_audio.audio_percent(selected))
+    menu_track(mut ui, track, client_core.volume_fraction(selected))
     list.clear(mut ui.text)
     menu_number(mut ui.text, int.widen(selected))
     menu_append(mut ui.text, "%")
@@ -919,7 +942,7 @@ fn menu_segment_row(mut ui: LobbyOverlay, mut f: Flow, label: String, options: I
     n: u64, selected: u64, cell_w: f32) -> Option[u64] {
     let cells = menu_setting_row(mut ui, mut f, label)
     let u = ui.u
-    let t = client_hud.rule_px(u)
+    let t = rule_px(u)
     let count: f32 = float.from_int(n)
     let seg_w = std.float.min_f32(us(u, cell_w) * count, cells.control.w)
     let seg = menu_band(ui_im.rect(cells.control.x + cells.control.w - seg_w, cells.control.y,
@@ -1059,20 +1082,20 @@ fn menu_binding_text(mut out: Bytes, code: u16) {
 fn menu_binding_cell(mut ui: LobbyOverlay, bounds: ui_im.Rect, row: String, n: String, code: u16,
     listening: bool) -> bool {
     let id = menu_next_control(mut ui)
-    let r = client_hud.snap_rect(bounds)
+    let r = snap_rect(bounds)
     menu_probe_in(mut ui, row, n, r)
     let hit = menu_activate(mut ui, id, r, true)
     let u = ui.u
-    let t = client_hud.rule_px(u)
+    let t = rule_px(u)
     if listening {
-        ui_im.draw.rect_filled(mut ui.ctx, r, client_hud.col_swiss_blue())
+        ui_im.draw.rect_filled(mut ui.ctx, r, col_swiss_blue())
     } else if menu_hovered(ui, r) {
-        ui_im.draw.rect_filled(mut ui.ctx, r, ui_im.color_with_alpha(client_hud.col_ink(), 20u8))
+        ui_im.draw.rect_filled(mut ui.ctx, r, ui_im.color_with_alpha(col_ink(), 20u8))
     }
-    client_hud.draw_frame(mut ui.ctx, r, t, if listening {
-        client_hud.col_swiss_blue()
+    draw_frame(mut ui.ctx, r, t, if listening {
+        col_swiss_blue()
     } else {
-        client_hud.col_ink()
+        col_ink()
     })
     list.clear(mut ui.text)
     if listening {
@@ -1081,14 +1104,13 @@ fn menu_binding_cell(mut ui: LobbyOverlay, bounds: ui_im.Rect, row: String, n: S
         menu_binding_text(mut ui.text, code)
     }
     let fg = if listening {
-        client_hud.col_paper()
+        col_paper()
     } else if code == 0u16 {
-        client_hud.col_ink_muted()
+        col_ink_muted()
     } else {
-        client_hud.col_ink()
+        col_ink()
     }
-    menu_text(mut ui, client_hud.ts_body(u), menu_inset_x(r, us(u, 8.0f32)),
-        client_hud.ALIGN_CENTER, fg, true)
+    menu_text(mut ui, ts_body(u), menu_inset_x(r, us(u, 8.0f32)), ALIGN_CENTER, fg, true)
     menu_focus_ring(mut ui, id, r)
     hit
 }
@@ -1161,11 +1183,10 @@ fn menu_modal(mut ui: LobbyOverlay, vw: f32, vh: f32, content_h: f32) -> (Flow, 
     let pad = us(u, 24.0f32)
     let w = std.float.min_f32(us(u, MODAL_W), vw - 2.0f32 * us(u, 16.0f32))
     let h = us(u, content_h) + 2.0f32 * pad
-    let x = client_hud.px((vw - w) * 0.5f32)
-    let y = std.float.max_f32(client_hud.px((vh - h) * 0.5f32), 0.0f32)
-    let fill = client_hud.open_fill(mut ui.ctx, x, y, w, client_hud.col_paper())
-    ui_im.draw.rect_filled(mut ui.ctx, ui_im.rect(x, y, w, us(u, 4.0f32)),
-        client_hud.col_signal_red())
+    let x = px((vw - w) * 0.5f32)
+    let y = std.float.max_f32(px((vh - h) * 0.5f32), 0.0f32)
+    let fill = open_fill(mut ui.ctx, x, y, w, col_paper())
+    ui_im.draw.rect_filled(mut ui.ctx, ui_im.rect(x, y, w, us(u, 4.0f32)), col_signal_red())
     (Flow(x: x + pad, y: y + pad, w: w - 2.0f32 * pad), fill)
 }
 
@@ -1174,7 +1195,7 @@ fn menu_close_sheet(mut ui: LobbyOverlay, f: Flow, fill: u32, vh: f32) {
     if float.gt(bottom, vh + 0.5f32) {
         ui.clipped += 1u64
     }
-    client_hud.close_fill(mut ui.ctx, fill, bottom)
+    close_fill(mut ui.ctx, fill, bottom)
 }
 
 /// Caption, heading and an optional muted line: the head every modal opens with.
@@ -1183,11 +1204,11 @@ fn menu_modal_head(mut ui: LobbyOverlay, mut f: Flow, caption: String, heading: 
     let u = ui.u
     menu_caption(mut ui, mut f, caption)
     flow_gap(mut f, us(u, 4.0f32))
-    menu_label(mut ui, client_hud.ts_heading(u), flow_row(mut f, us(u, LINE_HEADING)), heading,
-        client_hud.ALIGN_LEFT, client_hud.col_ink())
+    menu_label(mut ui, ts_heading(u), flow_row(mut f, us(u, LINE_HEADING)), heading, ALIGN_LEFT,
+        col_ink())
     if line != "" {
-        menu_label(mut ui, client_hud.ts_small(u), flow_row(mut f, us(u, LINE_SMALL)), line,
-            client_hud.ALIGN_LEFT, client_hud.col_ink_muted())
+        menu_label(mut ui, ts_small(u), flow_row(mut f, us(u, LINE_SMALL)), line, ALIGN_LEFT,
+            col_ink_muted())
     }
 }
 
@@ -1249,8 +1270,8 @@ fn menu_pause(mut ui: LobbyOverlay, model: LobbyOverlayModel, vw: f32, vh: f32) 
     menu_modal_head(mut ui, mut f, "LIVE MATCH", "Paused", "The match keeps running.")
     if has_notice {
         flow_gap(mut f, us(u, 8.0f32))
-        menu_name(mut ui, client_hud.ts_small(u), flow_row(mut f, us(u, LINE_SMALL)), model.notice,
-            client_hud.ALIGN_LEFT, client_hud.col_red_deep())
+        menu_name(mut ui, ts_small(u), flow_row(mut f, us(u, LINE_SMALL)), model.notice, ALIGN_LEFT,
+            col_red_deep())
     }
     flow_gap(mut f, us(u, 24.0f32))
     let gap = us(u, 8.0f32)
@@ -1288,15 +1309,14 @@ fn menu_pause(mut ui: LobbyOverlay, model: LobbyOverlayModel, vw: f32, vh: f32) 
 }
 
 fn menu_audio_line(mut ui: LobbyOverlay, r: ui_im.Rect, model: LobbyOverlayModel) {
-    let st = client_hud.ts_small(ui.u)
+    let st = ts_small(ui.u)
     if model.audio_notice != "" {
-        menu_name(mut ui, st, r, model.audio_notice, client_hud.ALIGN_LEFT,
-            client_hud.col_ink_muted())
+        menu_name(mut ui, st, r, model.audio_notice, ALIGN_LEFT, col_ink_muted())
     } else if model.audio_underruns > 0u64 {
         list.clear(mut ui.text)
         menu_append(mut ui.text, "Audio underrun frames ")
         menu_number(mut ui.text, model.audio_underruns)
-        menu_text(mut ui, st, r, client_hud.ALIGN_LEFT, client_hud.col_ink_muted(), true)
+        menu_text(mut ui, st, r, ALIGN_LEFT, col_ink_muted(), true)
     }
 }
 
@@ -1320,17 +1340,17 @@ fn menu_waking(mut ui: LobbyOverlay, elapsed_ms: u64, status: WakeStatus, model:
     menu_modal_head(mut ui, mut f, "JOINING", title, "")
     flow_gap(mut f, us(u, 16.0f32))
     let progress = ui_im.f32_of(order.min(elapsed_ms, 15000u64)) / 15000.0f32
-    ui_im.draw.progress_bar(mut ui.ctx, client_hud.snap_rect(flow_row(mut f, us(u, 4.0f32))),
-        progress, ui_im.color_with_alpha(client_hud.col_ink(), 40u8), client_hud.col_signal_red())
+    ui_im.draw.progress_bar(mut ui.ctx, snap_rect(flow_row(mut f, us(u, 4.0f32))), progress,
+        ui_im.color_with_alpha(col_ink(), 40u8), col_signal_red())
     flow_gap(mut f, us(u, 8.0f32))
     list.clear(mut ui.text)
     menu_decimal(mut ui.text, ui_im.f32_of(elapsed_ms) / 1000.0f32, 1u64)
     menu_append(mut ui.text, " s")
-    menu_text(mut ui, client_hud.ts_small(u), flow_row(mut f, us(u, LINE_SMALL)),
-        client_hud.ALIGN_LEFT, client_hud.col_ink_muted(), false)
+    menu_text(mut ui, ts_small(u), flow_row(mut f, us(u, LINE_SMALL)), ALIGN_LEFT, col_ink_muted(),
+        false)
     if has_notice {
-        menu_name(mut ui, client_hud.ts_small(u), flow_row(mut f, us(u, LINE_SMALL)), model.notice,
-            client_hud.ALIGN_LEFT, client_hud.col_red_deep())
+        menu_name(mut ui, ts_small(u), flow_row(mut f, us(u, LINE_SMALL)), model.notice, ALIGN_LEFT,
+            col_red_deep())
     }
     flow_gap(mut f, us(u, 24.0f32))
     let cancel = menu_button(mut ui, flow_row(mut f, us(u, BUTTON_H)), "Cancel", Secondary, true)
@@ -1402,9 +1422,9 @@ fn menu_frame_cap_index(hz: u16) -> u64 noalloc {
     0u64
 }
 
-fn menu_shadow_index(px: u16) -> u64 noalloc {
+fn menu_shadow_index(edge: u16) -> u64 noalloc {
     for i in 0u64 .. 3u64 {
-        if client_core.SHADOW_EDGES[i] == px {
+        if client_core.SHADOW_EDGES[i] == edge {
             return i
         }
     }
@@ -1435,12 +1455,11 @@ fn menu_settings(mut ui: LobbyOverlay, model: LobbyOverlayModel, vw: f32, vh: f3
     let margin = us(u, 16.0f32)
     let w = std.float.min_f32(us(u, 760.0f32), vw - 2.0f32 * margin)
     let h = std.float.min_f32(us(u, 600.0f32), vh - 2.0f32 * margin)
-    let x = client_hud.px((vw - w) * 0.5f32)
-    let y = client_hud.px((vh - h) * 0.5f32)
+    let x = px((vw - w) * 0.5f32)
+    let y = px((vh - h) * 0.5f32)
     let modal = ui_im.rect(x, y, w, h)
-    ui_im.draw.rect_filled(mut ui.ctx, modal, client_hud.col_paper())
-    ui_im.draw.rect_filled(mut ui.ctx, ui_im.rect(x, y, w, us(u, 4.0f32)),
-        client_hud.col_signal_red())
+    ui_im.draw.rect_filled(mut ui.ctx, modal, col_paper())
+    ui_im.draw.rect_filled(mut ui.ctx, ui_im.rect(x, y, w, us(u, 4.0f32)), col_signal_red())
     if !ui.ctx.input.pointer_down && !ui.ctx.input.pointer_released {
         ui.dragging_setting = None
     }
@@ -1450,12 +1469,11 @@ fn menu_settings(mut ui: LobbyOverlay, model: LobbyOverlayModel, vw: f32, vh: f3
     let mut f = Flow(x: x + pad, y: y + pad, w: w - 2.0f32 * pad)
     let (title, done_box) = menu_split_right(flow_row(mut f, us(u, 40.0f32)), us(u, 104.0f32),
         0.0f32)
-    menu_label(mut ui, client_hud.ts_heading(u), title, "Settings", client_hud.ALIGN_LEFT,
-        client_hud.col_ink())
+    menu_label(mut ui, ts_heading(u), title, "Settings", ALIGN_LEFT, col_ink())
     let done = menu_button(mut ui, done_box, "Done", Secondary, true)
     flow_gap(mut f, us(u, 12.0f32))
     let tab_h = us(u, 40.0f32)
-    menu_hline(mut ui, f.x, f.y + tab_h - client_hud.rule_px(u), f.w)
+    menu_hline(mut ui, f.x, f.y + tab_h - rule_px(u), f.w)
     let mut tabs = Flow(x: f.x, y: f.y, w: 0.0f32)
     let all: Inline[client_core.SettingsTab, 5] = [ControlsTab, VideoTab, AudioTab, HudTab,
         AccessTab]
@@ -1685,7 +1703,7 @@ fn menu_settings(mut ui: LobbyOverlay, model: LobbyOverlayModel, vw: f32, vh: f3
                 }
             }
             if menu_row_shown(mut ui, mut rows) {
-                menu_team_preview(mut ui, mut f, client_hud.settings_palette(current))
+                menu_team_preview(mut ui, mut f, settings_palette(current))
             }
         },
     }
@@ -1696,8 +1714,8 @@ fn menu_settings(mut ui: LobbyOverlay, model: LobbyOverlayModel, vw: f32, vh: f3
         list.clear(mut ui.text)
         menu_number(mut ui.text, last - ui.first_row)
         menu_append(mut ui.text, " more below")
-        menu_text(mut ui, client_hud.ts_small(u), flow_row(mut f, us(u, LINE_SMALL)),
-            client_hud.ALIGN_LEFT, client_hud.col_ink_muted(), false)
+        menu_text(mut ui, ts_small(u), flow_row(mut f, us(u, LINE_SMALL)), ALIGN_LEFT,
+            col_ink_muted(), false)
     }
     if float.gt(f.y, floor + 0.5f32) {
         ui.clipped += 1u64
@@ -1712,11 +1730,10 @@ fn menu_settings(mut ui: LobbyOverlay, model: LobbyOverlayModel, vw: f32, vh: f3
         menu_binding_text(mut ui.text, ui.bind_moved)
         menu_append(mut ui.text, " moved from ")
         menu_append(mut ui.text, client_core.action_name(ui.bind_moved_from))
-        menu_text(mut ui, client_hud.ts_small(u), notice_box, client_hud.ALIGN_LEFT,
-            client_hud.col_ink(), true)
+        menu_text(mut ui, ts_small(u), notice_box, ALIGN_LEFT, col_ink(), true)
     } else if model.desktop_settings_notice != "" {
-        menu_name(mut ui, client_hud.ts_small(u), notice_box, model.desktop_settings_notice,
-            client_hud.ALIGN_LEFT, client_hud.col_ink_muted())
+        menu_name(mut ui, ts_small(u), notice_box, model.desktop_settings_notice, ALIGN_LEFT,
+            col_ink_muted())
     }
     let reset = menu_button(mut ui, reset_box, "Reset to defaults", Secondary, true)
     let save = menu_button(mut ui, save_box, "Save", Primary, true)
@@ -1752,7 +1769,7 @@ fn menu_rows_in(height: f32, row_h: f32) -> u64 noalloc {
 }
 
 /// The two team plates as the HUD and map will paint them under the chosen palette.
-fn menu_team_preview(mut ui: LobbyOverlay, mut f: Flow, pal: client_hud.TeamPalette) {
+fn menu_team_preview(mut ui: LobbyOverlay, mut f: Flow, pal: TeamPalette) {
     let cells = menu_setting_row(mut ui, mut f, "Preview")
     let u = ui.u
     let seg_w = us(u, 240.0f32)
@@ -1762,10 +1779,9 @@ fn menu_team_preview(mut ui: LobbyOverlay, mut f: Flow, pal: client_hud.TeamPale
     let teams: Inline[u8, 2] = [game_rules.TEAM_A_U8, game_rules.TEAM_B_U8]
     let names: Inline[String, 2] = ["Team A", "Team B"]
     for i in 0u64 .. 2u64 {
-        let r = client_hud.snap_rect(menu_column(seg, i, 2u64, gap))
-        ui_im.draw.rect_filled(mut ui.ctx, r, client_hud.team_plate(pal, teams[i]))
-        menu_label(mut ui, client_hud.ts_body_bold(u), r, names[i], client_hud.ALIGN_CENTER,
-            client_hud.team_on(pal, teams[i]))
+        let r = snap_rect(menu_column(seg, i, 2u64, gap))
+        ui_im.draw.rect_filled(mut ui.ctx, r, team_plate(pal, teams[i]))
+        menu_label(mut ui, ts_body_bold(u), r, names[i], ALIGN_CENTER, team_on(pal, teams[i]))
     }
 }
 
@@ -1833,17 +1849,15 @@ fn menu_server_info(mut ui: LobbyOverlay, row: LobbyServer) {
 /// A keycap and its action, from `f.x`; advances `f.x`.
 fn menu_key_hint(mut ui: LobbyOverlay, mut f: Flow, h: f32, key: String, action: String) {
     let u = ui.u
-    let cap = client_hud.ts_caption(u)
-    let kw = std.float.max_f32(
-        client_hud.px(client_hud.str_width(ui.face, cap, key)) + 2.0f32 * us(u, 8.0f32), h)
+    let cap = ts_caption(u)
+    let kw = std.float.max_f32(px(str_width(ui.face, cap, key)) + 2.0f32 * us(u, 8.0f32), h)
     let r = ui_im.rect(f.x, f.y, kw, h)
-    client_hud.draw_frame(mut ui.ctx, client_hud.snap_rect(r), client_hud.rule_px(u),
-        client_hud.col_ink())
-    menu_label(mut ui, cap, r, key, client_hud.ALIGN_CENTER, client_hud.col_ink())
-    let st = client_hud.ts_small(u)
-    let aw = client_hud.px(client_hud.str_width(ui.face, st, action)) + 1.0f32
-    menu_label(mut ui, st, ui_im.rect(f.x + kw + us(u, 8.0f32), f.y, aw, h), action,
-        client_hud.ALIGN_LEFT, client_hud.col_ink())
+    draw_frame(mut ui.ctx, snap_rect(r), rule_px(u), col_ink())
+    menu_label(mut ui, cap, r, key, ALIGN_CENTER, col_ink())
+    let st = ts_small(u)
+    let aw = px(str_width(ui.face, st, action)) + 1.0f32
+    menu_label(mut ui, st, ui_im.rect(f.x + kw + us(u, 8.0f32), f.y, aw, h), action, ALIGN_LEFT,
+        col_ink())
     f.x = f.x + kw + us(u, 8.0f32) + aw + us(u, 24.0f32)
 }
 
@@ -1853,16 +1867,14 @@ fn menu_play(mut ui: LobbyOverlay, mut f: Flow, model: LobbyOverlayModel, floor:
     menu_caption(mut ui, mut f, "LIVE MATCH")
     let title = flow_row(mut f, us(u, LINE_TITLE))
     if list.len(model.servers) > 0u64 && model.servers[0u64].map_name != "" {
-        menu_name(mut ui, client_hud.ts_title(u), title, model.servers[0u64].map_name,
-            client_hud.ALIGN_LEFT, client_hud.col_ink())
+        menu_name(mut ui, ts_title(u), title, model.servers[0u64].map_name, ALIGN_LEFT, col_ink())
     } else {
-        menu_label(mut ui, client_hud.ts_title(u), title, "Swiss Works", client_hud.ALIGN_LEFT,
-            client_hud.col_ink())
+        menu_label(mut ui, ts_title(u), title, "Swiss Works", ALIGN_LEFT, col_ink())
     }
     if list.len(model.servers) > 0u64 {
         menu_server_info(mut ui, model.servers[0u64])
-        menu_text(mut ui, client_hud.ts_small(u), flow_row(mut f, us(u, LINE_SMALL)),
-            client_hud.ALIGN_LEFT, client_hud.col_ink_muted(), true)
+        menu_text(mut ui, ts_small(u), flow_row(mut f, us(u, LINE_SMALL)), ALIGN_LEFT,
+            col_ink_muted(), true)
     }
     flow_gap(mut f, us(u, 16.0f32))
     let enabled = list.len(model.servers) == 0u64 || menu_server_open(model.servers[0u64])
@@ -1915,20 +1927,19 @@ fn menu_server_row(mut ui: LobbyOverlay, mut f: Flow, row: LobbyServer) -> Lobby
     let r = flow_row(mut f, us(u, 60.0f32))
     let (info, button) = menu_split_right(r, us(u, 88.0f32), us(u, 16.0f32))
     let lines = menu_band(info, us(u, LINE_BODY + LINE_SMALL))
-    menu_name(mut ui, client_hud.ts_body_bold(u),
-        ui_im.rect(lines.x, lines.y, lines.w, us(u, LINE_BODY)), row.name, client_hud.ALIGN_LEFT,
-        client_hud.col_ink())
+    menu_name(mut ui, ts_body_bold(u), ui_im.rect(lines.x, lines.y, lines.w, us(u, LINE_BODY)),
+        row.name, ALIGN_LEFT, col_ink())
     menu_server_info(mut ui, row)
-    menu_text(mut ui, client_hud.ts_small(u),
-        ui_im.rect(lines.x, lines.y + us(u, LINE_BODY), lines.w, us(u, LINE_SMALL)),
-        client_hud.ALIGN_LEFT, client_hud.col_ink_muted(), true)
+    menu_text(mut ui, ts_small(u),
+        ui_im.rect(lines.x, lines.y + us(u, LINE_BODY), lines.w, us(u, LINE_SMALL)), ALIGN_LEFT,
+        col_ink_muted(), true)
     let id = ui.next_id + 1u64
     if ui.list_first == 0u64 {
         ui.list_first = id
     }
     ui.list_last = id
     let joined = menu_button(mut ui, menu_band(button, us(u, 36.0f32)), label, Primary, enabled)
-    menu_hline(mut ui, r.x, r.y + r.h - client_hud.rule_px(u), r.w)
+    menu_hline(mut ui, r.x, r.y + r.h - rule_px(u), r.w)
     if joined {
         JoinListedMatch(row.match_id)
     } else {
@@ -1939,7 +1950,7 @@ fn menu_server_row(mut ui: LobbyOverlay, mut f: Flow, row: LobbyServer) -> Lobby
 fn menu_servers(mut ui: LobbyOverlay, mut f: Flow, model: LobbyOverlayModel, floor: f32) ->
     LobbyAction {
     let u = ui.u
-    let t = client_hud.rule_px(u)
+    let t = rule_px(u)
     let (sort_box, refresh_box) = menu_split_right(flow_row(mut f, us(u, 36.0f32)), us(u, 104.0f32),
         us(u, 16.0f32))
     let sorts: Inline[ServerSort, 3] = [SortPlayers, SortTickRate, SortPing]
@@ -1962,14 +1973,14 @@ fn menu_servers(mut ui: LobbyOverlay, mut f: Flow, model: LobbyOverlayModel, flo
         return RefreshServerList
     }
     flow_gap(mut f, us(u, 8.0f32))
-    menu_label(mut ui, client_hud.ts_small(u), flow_row(mut f, us(u, LINE_SMALL)),
-        "H human · B bot · round trip in ms", client_hud.ALIGN_LEFT, client_hud.col_ink_muted())
+    menu_label(mut ui, ts_small(u), flow_row(mut f, us(u, LINE_SMALL)),
+        "H human · B bot · round trip in ms", ALIGN_LEFT, col_ink_muted())
     flow_gap(mut f, us(u, 4.0f32))
     menu_hline(mut ui, f.x, f.y, f.w)
     let n = order.min(list.len(model.servers), 64u64)
     if n == 0u64 {
-        menu_label(mut ui, client_hud.ts_body(u), flow_row(mut f, us(u, 60.0f32)),
-            "No servers listed", client_hud.ALIGN_LEFT, client_hud.col_ink_muted())
+        menu_label(mut ui, ts_body(u), flow_row(mut f, us(u, 60.0f32)), "No servers listed",
+            ALIGN_LEFT, col_ink_muted())
         return LobbyIdle
     }
     let room = std.float.max_f32(floor - f.y, 0.0f32) / us(u, 60.0f32)
@@ -1998,8 +2009,8 @@ fn menu_servers(mut ui: LobbyOverlay, mut f: Flow, model: LobbyOverlayModel, flo
         list.clear(mut ui.text)
         menu_number(mut ui.text, last - ui.first_row)
         menu_append(mut ui.text, " more below")
-        menu_text(mut ui, client_hud.ts_small(u), flow_row(mut f, us(u, LINE_SMALL)),
-            client_hud.ALIGN_LEFT, client_hud.col_ink_muted(), false)
+        menu_text(mut ui, ts_small(u), flow_row(mut f, us(u, LINE_SMALL)), ALIGN_LEFT,
+            col_ink_muted(), false)
     }
     LobbyIdle
 }
@@ -2017,7 +2028,7 @@ fn menu_update_invite(mut code: InviteInput, input: ui_im.InputState) {
         } else {
             ch
         }
-        for allowed in string.as_bytes(fleet_control.INVITE_ALPHABET) {
+        for allowed in string.as_bytes(client_core.INVITE_ALPHABET) {
             if upper == allowed {
                 code.letters[code.count] = upper
                 code.count += 1u64
@@ -2035,10 +2046,10 @@ fn menu_squad(mut ui: LobbyOverlay, mut f: Flow, model: LobbyOverlayModel, floor
         ui.editing_code = false
         menu_caption(mut ui, mut f, "INVITE CODE")
         flow_gap(mut f, us(u, 4.0f32))
-        let plate = client_hud.snap_rect(flow_row(mut f, us(u, 56.0f32)))
-        ui_im.draw.rect_filled(mut ui.ctx, plate, client_hud.col_ochre())
-        menu_name(mut ui, client_hud.ts_figure(u), menu_inset_x(plate, us(u, 16.0f32)),
-            squad.invite_code, client_hud.ALIGN_LEFT, client_hud.col_ink())
+        let plate = snap_rect(flow_row(mut f, us(u, 56.0f32)))
+        ui_im.draw.rect_filled(mut ui.ctx, plate, col_ochre())
+        menu_name(mut ui, ts_figure(u), menu_inset_x(plate, us(u, 16.0f32)), squad.invite_code,
+            ALIGN_LEFT, col_ink())
         flow_gap(mut f, gap)
         let actions = flow_row(mut f, us(u, 40.0f32))
         if menu_button(mut ui, menu_column(actions, 0u64, 2u64, gap), "Copy code", Secondary,
@@ -2066,26 +2077,22 @@ fn menu_squad(mut ui: LobbyOverlay, mut f: Flow, model: LobbyOverlayModel, floor
             let (name, state) = menu_split_right(r, us(u, 96.0f32), gap)
             let lead_w = us(u, 48.0f32)
             if member.player_id == squad.leader_id {
-                menu_label(mut ui, client_hud.ts_caption(u),
-                    ui_im.rect(name.x, name.y, lead_w, name.h), "LEAD", client_hud.ALIGN_LEFT,
-                    client_hud.col_red_deep())
+                menu_label(mut ui, ts_caption(u), ui_im.rect(name.x, name.y, lead_w, name.h),
+                    "LEAD", ALIGN_LEFT, col_red_deep())
             }
-            menu_name(mut ui, client_hud.ts_body(u), ui_im.rect(name.x + lead_w, name.y, name.w -
-                lead_w, name.h), member.player_id, client_hud.ALIGN_LEFT, client_hud.col_ink())
+            menu_name(mut ui, ts_body(u),
+                ui_im.rect(name.x + lead_w, name.y, name.w - lead_w, name.h), member.player_id,
+                ALIGN_LEFT, col_ink())
             if member.ready {
                 let dot = us(u, 8.0f32)
-                let label_w = client_hud.px(
-                    client_hud.str_width(ui.face, client_hud.ts_body(u), "Ready"))
+                let label_w = px(str_width(ui.face, ts_body(u), "Ready"))
                 ui_im.draw.rect_filled(mut ui.ctx, ui_im.rect(state.x + state.w - label_w - dot -
-                    gap, client_hud.px(state.y + (state.h - dot) * 0.5f32), dot, dot),
-                    client_hud.col_enamel_green())
-                menu_label(mut ui, client_hud.ts_body(u), state, "Ready", client_hud.ALIGN_RIGHT,
-                    client_hud.col_ink())
+                    gap, px(state.y + (state.h - dot) * 0.5f32), dot, dot), col_enamel_green())
+                menu_label(mut ui, ts_body(u), state, "Ready", ALIGN_RIGHT, col_ink())
             } else {
-                menu_label(mut ui, client_hud.ts_body(u), state, "Waiting", client_hud.ALIGN_RIGHT,
-                    client_hud.col_ink_muted())
+                menu_label(mut ui, ts_body(u), state, "Waiting", ALIGN_RIGHT, col_ink_muted())
             }
-            menu_hline(mut ui, r.x, r.y + r.h - client_hud.rule_px(u), r.w)
+            menu_hline(mut ui, r.x, r.y + r.h - rule_px(u), r.w)
         }
         flow_gap(mut f, us(u, 24.0f32))
         let leader = model.player_id == squad.leader_id
@@ -2106,7 +2113,7 @@ fn menu_squad(mut ui: LobbyOverlay, mut f: Flow, model: LobbyOverlayModel, floor
     flow_gap(mut f, us(u, 4.0f32))
     let (field, join_box) = menu_split_right(flow_row(mut f, us(u, 48.0f32)), us(u, 104.0f32), gap)
     let field_id = menu_next_control(mut ui)
-    let box = client_hud.snap_rect(field)
+    let box = snap_rect(field)
     menu_probe(mut ui, "CODE FIELD", box)
     let _ = menu_activate(mut ui, field_id, box, true)
     if ui.ctx.input.key_escape && ui.focus == field_id {
@@ -2116,11 +2123,11 @@ fn menu_squad(mut ui: LobbyOverlay, mut f: Flow, model: LobbyOverlayModel, floor
     if ui.editing_code {
         menu_update_invite(mut ui.code, ui.ctx.input)
     }
-    let t = client_hud.rule_px(u)
+    let t = rule_px(u)
     if ui.editing_code {
-        client_hud.draw_frame(mut ui.ctx, box, 2.0f32 * t, client_hud.col_swiss_blue())
+        draw_frame(mut ui.ctx, box, 2.0f32 * t, col_swiss_blue())
     } else {
-        client_hud.draw_frame(mut ui.ctx, box, t, client_hud.col_ink())
+        draw_frame(mut ui.ctx, box, t, col_ink())
     }
     list.clear(mut ui.text)
     for i in 0u64 .. 6u64 {
@@ -2135,12 +2142,11 @@ fn menu_squad(mut ui: LobbyOverlay, mut f: Flow, model: LobbyOverlayModel, floor
         let _ = list.push_within(mut ui.text, ch)
     }
     let code_color = if ui.code.count == 0u64 {
-        client_hud.col_ink_muted()
+        col_ink_muted()
     } else {
-        client_hud.col_ink()
+        col_ink()
     }
-    menu_text(mut ui, client_hud.ts_title(u), menu_inset_x(box, us(u, 16.0f32)),
-        client_hud.ALIGN_LEFT, code_color, false)
+    menu_text(mut ui, ts_title(u), menu_inset_x(box, us(u, 16.0f32)), ALIGN_LEFT, code_color, false)
     menu_focus_ring(mut ui, field_id, box)
     let complete = ui.code.count == 6u64
     if menu_button(mut ui, join_box, "Join", Primary, complete) || (ui.editing_code &&
@@ -2160,24 +2166,23 @@ fn menu_lobby(mut ui: LobbyOverlay, tab: LobbyTab, model: LobbyOverlayModel, key
     let u = ui.u
     let pad = us(u, 24.0f32)
     let w = std.float.min_f32(us(u, 440.0f32), vw - 2.0f32 * us(u, 16.0f32))
-    let x = std.float.min_f32(us(u, 48.0f32), client_hud.px((vw - w) * 0.5f32))
+    let x = std.float.min_f32(us(u, 48.0f32), px((vw - w) * 0.5f32))
     let top = std.float.min_f32(us(u, 48.0f32), x)
-    let fill = client_hud.open_fill(mut ui.ctx, x, top, w, client_hud.col_paper())
-    ui_im.draw.rect_filled(mut ui.ctx, ui_im.rect(x, top, w, us(u, 4.0f32)),
-        client_hud.col_signal_red())
+    let fill = open_fill(mut ui.ctx, x, top, w, col_paper())
+    ui_im.draw.rect_filled(mut ui.ctx, ui_im.rect(x, top, w, us(u, 4.0f32)), col_signal_red())
     let mut f = Flow(x: x + pad, y: top + pad, w: w - 2.0f32 * pad)
-    menu_label(mut ui, client_hud.ts_display(u), flow_row(mut f, us(u, LINE_DISPLAY)), "Ramshoot",
-        client_hud.ALIGN_LEFT, client_hud.col_ink())
+    menu_label(mut ui, ts_display(u), flow_row(mut f, us(u, LINE_DISPLAY)), "Ramshoot", ALIGN_LEFT,
+        col_ink())
     if model.player_id != "" {
         list.clear(mut ui.text)
         menu_append(mut ui.text, "Playing as ")
         menu_append(mut ui.text, model.player_id)
-        menu_text(mut ui, client_hud.ts_small(u), flow_row(mut f, us(u, LINE_SMALL)),
-            client_hud.ALIGN_LEFT, client_hud.col_ink_muted(), true)
+        menu_text(mut ui, ts_small(u), flow_row(mut f, us(u, LINE_SMALL)), ALIGN_LEFT,
+            col_ink_muted(), true)
     }
     flow_gap(mut f, us(u, 16.0f32))
     let tab_h = us(u, 40.0f32)
-    menu_hline(mut ui, f.x, f.y + tab_h - client_hud.rule_px(u), f.w)
+    menu_hline(mut ui, f.x, f.y + tab_h - rule_px(u), f.w)
     let tabs: Inline[LobbyTab, 3] = [QuickPlay, Servers, Squad]
     let labels: Inline[String, 3] = ["Play", "Servers", "Squad"]
     let shortcut: Inline[bool, 3] = [keys.tab_quick, keys.tab_servers, keys.tab_squad]
@@ -2299,14 +2304,14 @@ fn menu_flag_refusal(model: LobbyOverlayModel, i: u64) -> String noalloc {
 fn menu_deploy_map(mut ui: LobbyOverlay, map: ui_im.Rect, mut choice: DeployChoice,
     model: LobbyOverlayModel) -> String {
     let u = ui.u
-    let t = client_hud.rule_px(u)
-    ui_im.draw.rect_filled(mut ui.ctx, map, ui_im.color_with_alpha(client_hud.col_ink(), 18u8))
+    let t = rule_px(u)
+    ui_im.draw.rect_filled(mut ui.ctx, map, ui_im.color_with_alpha(col_ink(), 18u8))
     for i in 1u64 .. 4u64 {
         let k = ui_im.f32_of(i) * 0.25f32
-        client_hud.draw_vline(mut ui.ctx, map.x + map.w * k, map.y, map.h, t,
-            ui_im.color_with_alpha(client_hud.col_ink(), 28u8))
-        client_hud.draw_hline(mut ui.ctx, map.x, map.y + map.h * k, map.w, t,
-            ui_im.color_with_alpha(client_hud.col_ink(), 28u8))
+        draw_vline(mut ui.ctx, map.x + map.w * k, map.y, map.h, t,
+            ui_im.color_with_alpha(col_ink(), 28u8))
+        draw_hline(mut ui.ctx, map.x, map.y + map.h * k, map.w, t,
+            ui_im.color_with_alpha(col_ink(), 28u8))
     }
     let river_z0: f32 = float.from_int(conquest_map.RIVER_Z_MIN)
     let river_z1: f32 = float.from_int(conquest_map.RIVER_Z_MAX)
@@ -2314,10 +2319,10 @@ fn menu_deploy_map(mut ui: LobbyOverlay, map: ui_im.Rect, mut choice: DeployChoi
     let river_s = lobby_map_point(0.0f32, river_z1 * conquest_map.VOXEL_SIZE_M)
     let river_y = float.floor(map.y + map.h * river_n.z_fraction)
     ui_im.draw.rect_filled(mut ui.ctx, ui_im.rect(map.x, river_y, map.w, float.floor(map.y + map.h *
-        river_s.z_fraction) - river_y), ui_im.color_with_alpha(client_hud.col_swiss_blue(), 150u8))
-    client_hud.draw_frame(mut ui.ctx, map, t, client_hud.col_ink())
+        river_s.z_fraction) - river_y), ui_im.color_with_alpha(col_swiss_blue(), 150u8))
+    draw_frame(mut ui.ctx, map, t, col_ink())
     let names: Inline[String, 5] = ["A3", "B-2", "R-17", "EAST", "S-6"]
-    let cap = client_hud.ts_caption(u)
+    let cap = ts_caption(u)
     let chip_h = us(u, 24.0f32)
     let mut refusal = ""
     for i in 0u64 .. 5u64 {
@@ -2326,20 +2331,18 @@ fn menu_deploy_map(mut ui: LobbyOverlay, map: ui_im.Rect, mut choice: DeployChoi
         let why = menu_flag_refusal(model, i)
         let enabled = why == ""
         let at = model.flag_points[i]
-        let chip_w = client_hud.px(client_hud.str_width(ui.face, cap, names[i])) + 2.0f32 * us(u,
-            8.0f32)
+        let chip_w = px(str_width(ui.face, cap, names[i])) + 2.0f32 * us(u, 8.0f32)
         let chip = menu_map_chip(map, at.x_fraction, at.z_fraction, chip_w, chip_h)
         if !enabled && ui_im.rect_contains(chip, ui.ctx.input.pointer) {
             refusal = why
         }
         let owner = model.flag_owners[i]
         let (bg, fg, edge) = if selected {
-            (client_hud.col_ochre(), client_hud.col_ink(), client_hud.col_ink())
+            (col_ochre(), col_ink(), col_ink())
         } else if enabled {
-            (client_hud.team_plate(ui.palette, owner), client_hud.team_on(ui.palette, owner),
-                client_hud.col_ink())
+            (team_plate(ui.palette, owner), team_on(ui.palette, owner), col_ink())
         } else {
-            (client_hud.col_paper(), client_hud.col_ink_muted(), client_hud.col_ink_muted())
+            (col_paper(), col_ink_muted(), col_ink_muted())
         }
         if menu_chip(mut ui, chip, names[i], bg, fg, edge, enabled) {
             choose_spawn(mut choice, server.SPAWN_FLAG, id)
@@ -2348,11 +2351,11 @@ fn menu_deploy_map(mut ui: LobbyOverlay, map: ui_im.Rect, mut choice: DeployChoi
         if model.flags_contested[i] {
             ui_im.draw.rect_filled(mut ui.ctx, ui_im.rect(chip.x,
                 std.float.min_f32(chip.y + chip.h, map.y + map.h - bar), chip.w, bar),
-                client_hud.col_signal_red())
+                col_signal_red())
         } else if !enabled && owner != game_rules.TEAM_NONE_U8 {
             ui_im.draw.rect_filled(mut ui.ctx,
                 ui_im.rect(chip.x + t, chip.y + chip.h - t - bar, chip.w - 2.0f32 * t, bar),
-                client_hud.team_base(ui.palette, owner))
+                team_base(ui.palette, owner))
         }
     }
     for marker in model.squad_spawns {
@@ -2361,14 +2364,14 @@ fn menu_deploy_map(mut ui: LobbyOverlay, map: ui_im.Rect, mut choice: DeployChoi
             let selected = choice.spawn_kind == server.SPAWN_SQUADMATE && choice.spawn_target ==
                 spawn.entity_id
             if menu_chip(mut ui, chip, "+", if selected {
-                client_hud.col_ochre()
+                col_ochre()
             } else {
-                client_hud.col_ink()
+                col_ink()
             }, if selected {
-                client_hud.col_ink()
+                col_ink()
             } else {
-                client_hud.col_paper()
-            }, client_hud.col_enamel_green(), true) {
+                col_paper()
+            }, col_enamel_green(), true) {
                 choose_spawn(mut choice, server.SPAWN_SQUADMATE, spawn.entity_id)
             }
         }
@@ -2382,7 +2385,7 @@ const DEPLOY_RIGHT_H: f32 = 16.0f32 + 4.0f32 + 79.0f32 + 24.0f32 + 16.0f32 + 4.0
 
 fn menu_loadout(mut ui: LobbyOverlay, mut f: Flow, mut choice: DeployChoice) {
     let u = ui.u
-    let t = client_hud.rule_px(u)
+    let t = rule_px(u)
     menu_caption(mut ui, mut f, "CLASS")
     flow_gap(mut f, us(u, 4.0f32))
     let ch = us(u, 40.0f32)
@@ -2422,8 +2425,8 @@ fn menu_loadout(mut ui: LobbyOverlay, mut f: Flow, mut choice: DeployChoice) {
         choice.weapon_id = game_rules.WPN_DMR
     }
     if choice.class_id == game_rules.CLASS_ENGINEER {
-        menu_label(mut ui, client_hud.ts_small(u), menu_column(row, 1u64, 2u64, us(u, 16.0f32)),
-            "Key 3: RPG-7", client_hud.ALIGN_LEFT, client_hud.col_ink_muted())
+        menu_label(mut ui, ts_small(u), menu_column(row, 1u64, 2u64, us(u, 16.0f32)),
+            "Key 3: RPG-7", ALIGN_LEFT, col_ink_muted())
     }
 }
 
@@ -2454,33 +2457,32 @@ fn menu_deploy(mut ui: LobbyOverlay, mut choice: DeployChoice, model: LobbyOverl
         std.float.max_f32(std.float.min_f32(left_w, max_body - map_extra), us(u, 96.0f32)))
     let body_h = std.float.max_f32(right_h, side + map_extra)
     let h = banner_h + 2.0f32 * pad + head_h + body_h
-    let x = client_hud.px((vw - w) * 0.5f32)
-    let y = std.float.max_f32(client_hud.px((vh - h) * 0.5f32), 0.0f32)
-    ui_im.draw.rect_filled(mut ui.ctx, ui_im.rect(x, y, w, h), client_hud.col_paper())
+    let x = px((vw - w) * 0.5f32)
+    let y = std.float.max_f32(px((vh - h) * 0.5f32), 0.0f32)
+    ui_im.draw.rect_filled(mut ui.ctx, ui_im.rect(x, y, w, h), col_paper())
     if float.gt(banner_h, 0.0f32) {
         let band = ui_im.rect(x, y, w, banner_h)
-        ui_im.draw.rect_filled(mut ui.ctx, band, client_hud.col_ink())
+        ui_im.draw.rect_filled(mut ui.ctx, band, col_ink())
         ui_im.draw.rect_filled(mut ui.ctx, ui_im.rect(x, y, us(u, 8.0f32), banner_h),
-            client_hud.col_signal_red())
-        menu_name(mut ui, client_hud.ts_title(u), menu_inset_x(band, pad), model.notice,
-            client_hud.ALIGN_LEFT, client_hud.col_paper())
+            col_signal_red())
+        menu_name(mut ui, ts_title(u), menu_inset_x(band, pad), model.notice, ALIGN_LEFT,
+            col_paper())
     } else {
-        ui_im.draw.rect_filled(mut ui.ctx, ui_im.rect(x, y, w, us(u, 4.0f32)),
-            client_hud.col_signal_red())
+        ui_im.draw.rect_filled(mut ui.ctx, ui_im.rect(x, y, w, us(u, 4.0f32)), col_signal_red())
     }
     let mut f = Flow(x: x + pad, y: y + banner_h + pad, w: inner_w)
     let head = flow_row(mut f, us(u, 40.0f32))
     flow_gap(mut f, us(u, 16.0f32))
-    menu_label(mut ui, client_hud.ts_heading(u), head, if choice.redeploy {
+    menu_label(mut ui, ts_heading(u), head, if choice.redeploy {
         "Redeploy"
     } else {
         "Deploy"
-    }, client_hud.ALIGN_LEFT, client_hud.col_ink())
+    }, ALIGN_LEFT, col_ink())
     let body_y = f.y
     let mut left = Flow(x: f.x, y: body_y, w: left_w)
     menu_caption(mut ui, mut left, "SPAWN POINT")
     flow_gap(mut left, us(u, 4.0f32))
-    let map = client_hud.snap_rect(ui_im.rect(left.x, left.y, side, side))
+    let map = snap_rect(ui_im.rect(left.x, left.y, side, side))
     flow_gap(mut left, side + us(u, 8.0f32))
     let refusal = menu_deploy_map(mut ui, map, mut choice, model)
     let hq = ui_im.rect(left.x, left.y, side, us(u, 40.0f32))
@@ -2497,11 +2499,9 @@ fn menu_deploy(mut ui: LobbyOverlay, mut choice: DeployChoice, model: LobbyOverl
         menu_append(mut ui.text, "Respawn in ")
         menu_number(mut ui.text, model.deploy_wait)
         menu_append(mut ui.text, " s")
-        menu_text(mut ui, client_hud.ts_body_bold(u), status, client_hud.ALIGN_LEFT,
-            client_hud.col_ink(), false)
+        menu_text(mut ui, ts_body_bold(u), status, ALIGN_LEFT, col_ink(), false)
     } else if refusal != "" {
-        menu_label(mut ui, client_hud.ts_body(u), status, refusal, client_hud.ALIGN_LEFT,
-            client_hud.col_red_deep())
+        menu_label(mut ui, ts_body(u), status, refusal, ALIGN_LEFT, col_red_deep())
     }
     let ready = !model.deploying && model.deploy_wait == 0u64
     let label = if model.deploying {
@@ -2610,14 +2610,14 @@ fn menu_end(mut ui: LobbyOverlay) {
     }
 }
 
-fn menu_frame(mut ui: LobbyOverlay, mut screen: LobbyScreen, model: LobbyOverlayModel,
+pub fn menu_frame(mut ui: LobbyOverlay, mut screen: LobbyScreen, model: LobbyOverlayModel,
     input: ui_im.InputState, keys: LobbyTabKeys, width: f32, height: f32) -> LobbyAction {
     ui_im.begin_frame(mut ui.ctx, width, height, input)
     let rebind = menu_bind_capture(mut ui, model, keys)
     menu_begin(mut ui, screen)
     ui.ui_scale = model.desktop_settings.interface_scale
-    ui.palette = client_hud.settings_palette(model.desktop_settings)
-    ui.u = client_hud.ui_unit(width, height, ui.ui_scale)
+    ui.palette = settings_palette(model.desktop_settings)
+    ui.u = ui_unit(width, height, ui.ui_scale)
     let settings_host = match screen {
         Lobby(_) => true,
         Pause => true,

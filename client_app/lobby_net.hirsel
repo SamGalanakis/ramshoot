@@ -2,44 +2,6 @@ pub const LIVE_LOBBY_URL: String = "https://ramshoot.hirsel.ai"
 
 const LOBBY_HTTP_LIMIT: u64 = 131072u64
 
-pub type LobbyServer: send {
-    match_id: u64,
-    name: String,
-    zone: String,
-    map_name: String,
-    address: Addr,
-    players: u64,
-    humans: Option[u64],
-    bots: Option[u64],
-    max_players: u64,
-    tick_hz: u64,
-    sleeping: bool,
-    accepting: bool,
-    rtt_ms: Option[u64],
-}
-
-pub type LobbyMember: send {
-    player_id: String,
-    class_id: u8,
-    weapon_id: u8,
-    ready: bool,
-}
-
-pub type LobbyDeployOrder: send {
-    match_id: u64,
-    epoch: u64,
-    address: Addr,
-    tick_hz: u64,
-}
-
-pub type LobbySquad: send {
-    squad_id: u64,
-    invite_code: String,
-    leader_id: String,
-    members: List[LobbyMember],
-    order: Option[LobbyDeployOrder],
-}
-
 pub type LobbyCredentials: send {
     player_id: String,
     member_token: String,
@@ -72,12 +34,12 @@ pub type LobbyNetCmd: send =
     | MintTicket(LobbyPlayer, u64, u64, Option[LobbyCredentials])
 
 pub type LobbyNetEvent: send =
-    ServersListed(List[LobbyServer])
+    ServersListed(List[client_hud.LobbyServer])
     | ServerPing(u64, u64, u64)
     | WakeProgress(u64)
     | ServerAwake(u64)
-    | SquadUpdated(LobbySquad, Option[LobbyCredentials])
-    | SquadLaunched(LobbySquad, LobbyTicket)
+    | SquadUpdated(client_hud.LobbySquad, Option[LobbyCredentials])
+    | SquadLaunched(client_hud.LobbySquad, LobbyTicket)
     | SquadLeft
     | TicketMinted(LobbyTicket)
     | LobbyNetFailed(String)
@@ -102,7 +64,7 @@ pub opaque type LobbyNetwork {
 
 type LobbyPingJob: send {
     id: u64,
-    rows: List[LobbyServer],
+    rows: List[client_hud.LobbyServer],
 }
 
 type LobbyNetWorker: send {
@@ -263,16 +225,16 @@ fn lobby_code(raw: String) -> Result[String, String] {
     }
 }
 
-fn lobby_decode_squad(fields: LobbyJson) -> Result[LobbySquad, String] {
+fn lobby_decode_squad(fields: LobbyJson) -> Result[client_hud.LobbySquad, String] {
     let id = lobby_number(fields, "squad_id")?
     let records = lobby_field(fields, "members", lobby_array)?
     if list.len(records) > 8u64 {
         return Error("Invalid squad roster size")
     }
-    let mut members: List[LobbyMember] = list.with_capacity(list.len(records))
+    let mut members: List[client_hud.LobbyMember] = list.with_capacity(list.len(records))
     for member in records {
         let (class, weapon) = lobby_loadout(member)?
-        list.push(mut members, LobbyMember(player_id: lobby_text(member, "player_id")?,
+        list.push(mut members, client_hud.LobbyMember(player_id: lobby_text(member, "player_id")?,
             class_id: class, weapon_id: weapon, ready: lobby_bool(member, "ready")?))
     }
     let order = if let Some(raw) = map.get(fields, "deploy_order") {
@@ -283,14 +245,15 @@ fn lobby_decode_squad(fields: LobbyJson) -> Result[LobbySquad, String] {
             if lobby_number(item, "squad_id")? != id {
                 return Error("Deploy order belongs to a different squad")
             }
-            Some(LobbyDeployOrder(match_id: lobby_number(item, "match_id")?,
+            Some(client_hud.LobbyDeployOrder(match_id: lobby_number(item, "match_id")?,
                 epoch: lobby_number(item, "epoch")?, address: lobby_address(item)?,
                 tick_hz: lobby_number(item, "tick_hz")?))
         }
     } else {
         None
     }
-    Ok(LobbySquad(squad_id: id, invite_code: lobby_code(lobby_text(fields, "invite_code")?)?,
+    Ok(client_hud.LobbySquad(squad_id: id,
+        invite_code: lobby_code(lobby_text(fields, "invite_code")?)?,
         leader_id: lobby_text(fields, "leader_id")?, members: take members, order: order))
 }
 
@@ -302,15 +265,15 @@ fn lobby_optional_count(row: LobbyJson, name: String) -> Result[Option[u64], Str
     }
 }
 
-fn lobby_decode_servers(source: String) -> Result[List[LobbyServer], String] {
+fn lobby_decode_servers(source: String) -> Result[List[client_hud.LobbyServer], String] {
     let fields = lobby_object(source)?
     let rows = lobby_field(fields, "servers", lobby_array)?
     if list.len(rows) > 64u64 {
         return Error("Server list exceeds 64 entries")
     }
-    let mut servers: List[LobbyServer] = list.with_capacity(list.len(rows))
+    let mut servers: List[client_hud.LobbyServer] = list.with_capacity(list.len(rows))
     for row in rows {
-        list.push(mut servers, LobbyServer(match_id: lobby_number(row, "match_id")?,
+        list.push(mut servers, client_hud.LobbyServer(match_id: lobby_number(row, "match_id")?,
             name: lobby_text(row, "name")?, zone: lobby_text(row, "region")?,
             map_name: lobby_text(row, "map")?, address: lobby_address(row)?,
             players: lobby_number(row, "players")?, humans: lobby_optional_count(row, "humans")?,
@@ -740,9 +703,9 @@ pub type LobbyHostAction =
     | SaveDesktopSettings
 
 pub type LobbyFlow {
-    screen: LobbyScreen,
-    model: LobbyOverlayModel,
-    last_deploy: DeployChoice,
+    screen: client_hud.LobbyScreen,
+    model: client_hud.LobbyOverlayModel,
+    last_deploy: client_hud.DeployChoice,
     credentials: Option[LobbyCredentials],
     next_request: u64,
     pending: Option[u64],
@@ -753,19 +716,20 @@ pub type LobbyFlow {
     observed_epoch: u64,
     connection_started_ns: u64,
     target_match: u64,
-    return_tab: LobbyTab,
+    return_tab: client_hud.LobbyTab,
 }
 
 pub fn new_lobby_flow(take player_id: String) -> LobbyFlow {
-    let mut model = empty_lobby_model()
+    let mut model = client_hud.empty_lobby_model()
     model.player_id = take player_id
-    LobbyFlow(screen: Lobby(QuickPlay), model: take model, last_deploy: initial_deploy_choice(),
-        credentials: None, next_request: 1u64, pending: None, pending_read: false,
-        directory_id: 0u64, next_refresh_ns: 0u64, next_roster_ns: 0u64, observed_epoch: 0u64,
-        connection_started_ns: 0u64, target_match: 0u64, return_tab: QuickPlay)
+    LobbyFlow(screen: Lobby(QuickPlay), model: take model,
+        last_deploy: client_hud.initial_deploy_choice(), credentials: None, next_request: 1u64,
+        pending: None, pending_read: false, directory_id: 0u64, next_refresh_ns: 0u64,
+        next_roster_ns: 0u64, observed_epoch: 0u64, connection_started_ns: 0u64, target_match: 0u64,
+        return_tab: QuickPlay)
 }
 
-fn flow_player(flow: LobbyFlow, choice: DeployChoice) -> LobbyPlayer {
+fn flow_player(flow: LobbyFlow, choice: client_hud.DeployChoice) -> LobbyPlayer {
     LobbyPlayer(player_id: clone(flow.model.player_id), class_id: choice.class_id,
         weapon_id: choice.weapon_id)
 }
@@ -844,8 +808,8 @@ fn flow_roster_command(flow: LobbyFlow) -> Option[LobbyNetCmd] {
     }
 }
 
-fn flow_intent(mut flow: LobbyFlow, worker: LobbyNetwork, choice: DeployChoice, action: LobbyAction,
-    now: u64) -> LobbyHostAction {
+fn flow_intent(mut flow: LobbyFlow, worker: LobbyNetwork, choice: client_hud.DeployChoice,
+    action: client_hud.LobbyAction, now: u64) -> LobbyHostAction {
     match action {
         OpenTab(tab) => {
             flow.return_tab = tab
@@ -892,7 +856,8 @@ fn flow_intent(mut flow: LobbyFlow, worker: LobbyNetwork, choice: DeployChoice, 
         },
         JoinByCode(code) => {
             let player = flow_player(flow, choice)
-            let _ = flow_submit(mut flow, worker, JoinSquad(take player, invite_input_text(code)))
+            let _ = flow_submit(mut flow, worker,
+                JoinSquad(take player, client_hud.invite_input_text(code)))
         },
         CopySquadCode => {
             if let Some(squad) = flow.model.squad {
@@ -954,7 +919,7 @@ fn flow_connect(mut flow: LobbyFlow, take ticket: LobbyTicket, now: u64) -> Lobb
     ConnectWithTicket(take ticket)
 }
 
-fn flow_reply(mut flow: LobbyFlow, worker: LobbyNetwork, choice: DeployChoice,
+fn flow_reply(mut flow: LobbyFlow, worker: LobbyNetwork, choice: client_hud.DeployChoice,
     take event: LobbyNetEvent, now: u64) -> LobbyHostAction {
     match take event {
         ServersListed(take rows) => {
@@ -1002,7 +967,7 @@ fn flow_reply(mut flow: LobbyFlow, worker: LobbyNetwork, choice: DeployChoice,
     NoLobbyHostAction
 }
 
-fn flow_pull_command(flow: LobbyFlow, choice: DeployChoice) -> Option[LobbyNetCmd] {
+fn flow_pull_command(flow: LobbyFlow, choice: client_hud.DeployChoice) -> Option[LobbyNetCmd] {
     if let Some(squad) = flow.model.squad {
         if let Some(creds) = flow.credentials {
             if let Some(order) = squad.order {
@@ -1017,8 +982,8 @@ fn flow_pull_command(flow: LobbyFlow, choice: DeployChoice) -> Option[LobbyNetCm
     None
 }
 
-fn flow_try_squad_pull(mut flow: LobbyFlow, worker: LobbyNetwork, choice: DeployChoice, now: u64) ->
-    bool {
+fn flow_try_squad_pull(mut flow: LobbyFlow, worker: LobbyNetwork, choice: client_hud.DeployChoice,
+    now: u64) -> bool {
     if let Some(take command) = flow_pull_command(flow, choice) {
         if flow_submit(mut flow, worker, take command) {
             flow.connection_started_ns = now
@@ -1030,8 +995,8 @@ fn flow_try_squad_pull(mut flow: LobbyFlow, worker: LobbyNetwork, choice: Deploy
 }
 
 /// Advances lobby control on the render thread, with all network I/O in the worker.
-pub fn tick_lobby_flow(mut flow: LobbyFlow, worker: LobbyNetwork, choice: DeployChoice,
-    action: LobbyAction, now: u64) -> LobbyHostAction {
+pub fn tick_lobby_flow(mut flow: LobbyFlow, worker: LobbyNetwork, choice: client_hud.DeployChoice,
+    action: client_hud.LobbyAction, now: u64) -> LobbyHostAction {
     let intent = flow_intent(mut flow, worker, choice, action, now)
     if let NoLobbyHostAction = intent {} else {
         return intent
@@ -1088,7 +1053,7 @@ pub fn tick_lobby_flow(mut flow: LobbyFlow, worker: LobbyNetwork, choice: Deploy
 }
 
 /// Call after the UDP handshake has been accepted.
-pub fn lobby_flow_connected(mut flow: LobbyFlow, choice: DeployChoice) {
+pub fn lobby_flow_connected(mut flow: LobbyFlow, choice: client_hud.DeployChoice) {
     flow.last_deploy = choice
     flow.screen = DeploySelect(choice)
 }
