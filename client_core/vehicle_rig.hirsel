@@ -1,8 +1,7 @@
 // Ramshoot vehicle rig (lane 14049): where each drawn wheel and track support sits on a
 // replicated hull.
-// - Supports come from the server's own wheel rule: `physics.vehicle.pre_step_vehicle` (mount ray
-//   along the hull's down axis, ground-normal limit) run on a scratch copy of the archetype at
-//   the sampled pose, against the client's terrain. Nothing about contacts crosses the wire.
+// - Supports come from the server's wheel ray and ground-normal rule, evaluated at the sampled
+//   hull pose against the client's terrain.
 // - The drawn contact surface (jeep tire bottom, tank belt bottom) sits on that support; the drawn
 //   hub sits one drawn radius above it along the hull's up axis. An unsupported wheel hangs at
 //   full droop.
@@ -32,11 +31,14 @@ pub type VehicleRigPose {
     wheels: Inline[RigWheel, 8],
 }
 
-// Scratch archetypes for the support queries; one per session.
+type RigWheels {
+    count: u64,
+    configs: Inline[physics.vehicle.WheelConfig, 8],
+}
+
 pub type VehicleRig {
-    bf: vehicles.Battlefield,
-    jeep: u32,
-    tank: u32,
+    jeep: RigWheels,
+    tank: RigWheels,
 }
 
 pub fn empty_rig_wheel() -> RigWheel noalloc {
@@ -53,7 +55,13 @@ pub fn new_vehicle_rig() -> VehicleRig {
     let park = math3d.Vec3(x: 0.0f32, y: -100.0f32, z: 0.0f32)
     let jeep = vehicles.spawn_vehicle_at(mut bf, Jeep, TeamNone, park, 0.0f32)
     let tank = vehicles.spawn_vehicle_at(mut bf, Tank, TeamNone, park, 0.0f32)
-    VehicleRig(bf: take bf, jeep: jeep, tank: tank)
+    VehicleRig(jeep: rig_wheels(bf, jeep), tank: rig_wheels(bf, tank))
+}
+
+fn rig_wheels(bf: vehicles.Battlefield, slot: u32) -> RigWheels noalloc {
+    let controller = physics.vehicle.get_vehicle(bf.world.vehicles, bf.slots[slot].phys_index)
+    RigWheels(count: order.min(int.widen(controller.wheel_count), RIG_MAX_WHEELS),
+        configs: controller.wheel_configs)
 }
 
 // The drawn rig's rotation for a hull at body `rotation`.
@@ -79,50 +87,54 @@ fn to_catalog(v: math3d.Vec3) -> math3d.Vec3 noalloc {
 pub fn pose_vehicle_rig(mut rig: VehicleRig, grid: voxel.World, history: TerrainHistory,
     revision: u32, kind: u8, position: math3d.Vec3, rotation: math3d.Quat) ->
     VehicleRigPose noalloc {
-    let mut out = empty_rig_pose()
     if kind > 1u8 {
-        return out
+        return empty_rig_pose()
     }
-    let slot = if kind == 1u8 {
+    let wheels = if kind == 1u8 {
         rig.tank
     } else {
         rig.jeep
     }
-    let body = rig.bf.slots[slot].body
-    let phys = rig.bf.slots[slot].phys_index
-    physics.body.set_transform(mut rig.bf.world.bodies, body, position, rotation)
-    let gravity = rig.bf.world.config.solver.gravity
-    let mut veh = physics.vehicle.get_vehicle(rig.bf.world.vehicles, phys)
-    let stepped = with_terrain_at(grid, history, revision, fn(sw: physics.shape.StaticWorld) ->
-        physics.vehicle.Vehicle noalloc {
-        physics.vehicle.pre_step_vehicle(mut veh, physics.vehicle.VEHICLE_INPUT_ZERO,
-            mut rig.bf.world.bodies, sw, gravity, vehicles.TICK_DT, vehicles.TICK_DT, false)
-    })
-    let xf = physics.body.get_transform(rig.bf.world.bodies, body)
-    let down = math3d.vec3.scale(physics.math.q_rotate(xf.q, physics.math.VEC3_AXIS_Y), -1.0f32)
+    let xf = physics.math.Transform(p: position, q: rotation)
+    let up = physics.math.q_rotate(rotation, physics.math.VEC3_AXIS_Y)
+    let down = physics.math.v3_neg(up)
+    // The rebroadcast hull pose carries no wheel steering angle. Use the neutral axle.
+    let axle = physics.math.q_rotate(rotation, physics.math.v3_neg(physics.math.VEC3_AXIS_X))
     let drawn = drawn_contact_radius(kind)
-    let n: u64 = int.widen(stepped.wheel_count)
-    let count = order.min(n, RIG_MAX_WHEELS)
-    for wi in 0u64 .. count {
-        let wc = stepped.wheel_configs[wi]
-        let tj = stepped.tires[wi]
-        let mount_world = physics.math.tf_point(xf, wc.mount_local)
-        let reach = if tj.grounded {
-            physics.math.clamp_f32(
-                math3d.vec3.dot(math3d.vec3.sub(tj.local_point_a, mount_world), down), 0.0f32,
-                wc.max_length + wc.radius)
-        } else {
-            wc.max_length + wc.radius
+    with_terrain_at(grid, history, revision, fn(sw: physics.shape.StaticWorld) ->
+        VehicleRigPose noalloc {
+        let mut out = empty_rig_pose()
+        for wi in 0u64 .. wheels.count {
+            let wc = wheels.configs[wi]
+            let mount = physics.math.tf_point(xf, wc.mount_local)
+            let limit = wc.max_length + wc.radius
+            let hit = sw.raycast(math3d.Ray(origin: mount, dir: down), limit)
+            let normal = physics.vehicle.wheel_ground_normal(hit, sw, wc.min_ground_ny)
+            let (distance, travel, grounded) = match normal {
+                Some(n) => {
+                    let separation = math3d.vec3.sub(mount, hit.point)
+                    // Hirsel gap: the tire contact radius and travel projection are private to
+                    // the solver, so placement must project the support normal here.
+                    let lean = math3d.vec3.dot(n, axle)
+                    let upright = float.sqrt(physics.math.max_f32(0.0f32, 1.0f32 - lean * lean))
+                    let radius = (wc.radius - wc.half_width) * upright + wc.half_width
+                    let cosine = physics.math.max_f32(math3d.vec3.dot(up, n),
+                        physics.math.TIRE_MIN_COSINE)
+                    let travel = physics.math.clamp_f32((math3d.vec3.dot(separation, n) - radius) /
+                        cosine, 0.0f32, wc.max_length)
+                    (math3d.vec3.dot(separation, up), travel, true)
+                },
+                None => (limit, wc.max_length, false),
+            }
+            let m = wc.mount_local
+            let contact = math3d.Vec3(x: m.x, y: m.y - distance, z: m.z)
+            let hub = math3d.Vec3(x: m.x, y: m.y - distance + drawn, z: m.z)
+            out.wheels[wi] = RigWheel(grounded: grounded, travel_m: travel,
+                contact: to_catalog(contact), hub: to_catalog(hub))
         }
-        let m = wc.mount_local
-        let contact = math3d.Vec3(x: m.x, y: m.y - reach, z: m.z)
-        let hub = math3d.Vec3(x: m.x, y: m.y - reach + drawn, z: m.z)
-        out.wheels[wi] = RigWheel(grounded: tj.grounded,
-            travel_m: physics.math.max_f32(0.0f32, reach - wc.radius), contact: to_catalog(contact),
-            hub: to_catalog(hub))
-    }
-    out.wheel_count = int.truncate(count)
-    out
+        out.wheel_count = int.truncate(wheels.count)
+        out
+    })
 }
 
 // Fills every active vehicle's supports in `iv` from its sampled pose, over the terrain revision
