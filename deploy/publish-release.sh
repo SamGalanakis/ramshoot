@@ -10,7 +10,21 @@ if [[ $# != 1 || ( $1 == -* && $1 != --build-only ) ]]; then
     exit 2
 fi
 tag=$1
-HIRSEL=$(command -v -- "$HIRSEL")
+HIRSEL=$(realpath -- "$(command -v -- "$HIRSEL")")
+release_sha=$(git rev-parse HEAD)
+require_release_source() {
+    local changes
+    changes=$(git status --porcelain --untracked-files=normal)
+    if [[ $(git rev-parse HEAD) != "$release_sha" || -n $changes ]]; then
+        printf 'Release qualification requires a clean checkout of %s\n' "$release_sha" >&2
+        exit 1
+    fi
+}
+if [[ $tag != --build-only ]]; then
+    require_release_source
+fi
+HIRSEL="$HIRSEL" bash deploy/qualify-release.sh
+
 bundle=ramshoot-linux-x86_64
 target=x86_64-unknown-linux-gnu
 mkdir -p target/releases
@@ -56,9 +70,25 @@ mv -- "$stage/$bundle.tar.gz" "$stage/SHA256SUMS.txt" target/releases/
 if [[ $tag == --build-only ]]; then
     exit 0
 fi
+require_release_source
+# An existing tag, including an annotated tag, must point to the qualified source.
+# gh release create ignores --target when the tag already exists.
+tag_ref="refs/tags/$tag"
+git check-ref-format "$tag_ref"
+tag_refs=$(git ls-remote "https://github.com/$repo.git" "$tag_ref" "$tag_ref^{}")
+tag_sha=$(awk -v ref="$tag_ref" '$2 == ref { tag = $1 } $2 == ref "^{}" { peeled = $1 }
+    END { print (peeled ? peeled : tag) }' <<< "$tag_refs")
+if [[ -n $tag_sha && $tag_sha != "$release_sha" ]]; then
+    printf 'Release tag %s points to %s, expected %s\n' "$tag" "$tag_sha" "$release_sha" >&2
+    exit 1
+fi
 assets=("target/releases/$bundle.tar.gz" target/releases/SHA256SUMS.txt)
 if gh release view "$tag" --repo "$repo" >/dev/null 2>&1; then
+    if [[ $tag_sha != "$release_sha" ]]; then
+        printf 'Existing release %s has no tag at %s\n' "$tag" "$release_sha" >&2
+        exit 1
+    fi
     gh release upload "$tag" --repo "$repo" "${assets[@]}"
 else
-    gh release create "$tag" --repo "$repo" --target main --latest --title "$tag" "${assets[@]}"
+    gh release create "$tag" --repo "$repo" --target "$release_sha" --latest --title "$tag" "${assets[@]}"
 fi

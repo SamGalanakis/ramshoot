@@ -28,7 +28,48 @@ defaults:
     shell: bash
 
 jobs:
+  qualify:
+    runs-on: ubuntu-latest
+    outputs:
+      hirsel_version: ${{ steps.release.outputs.version }}
+    steps:
+      - &checkout
+        uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+
+      - name: Install Linux test dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libvulkan-dev libwayland-dev libxkbcommon-dev libpipewire-0.3-dev mesa-vulkan-drivers
+          sudo sysctl -w net.core.rmem_max=4194304 net.core.wmem_max=4194304
+
+      - name: Install Hirsel
+        env:
+          HIRSEL_VERSION: ${{ inputs.hirsel_version }}
+        run: &install_hirsel |
+          if [[ "$HIRSEL_VERSION" == latest ]]; then
+            unset HIRSEL_VERSION
+          fi
+          curl --proto '=https' --tlsv1.2 -fsSL https://hirsel.ai/install.sh -o "$RUNNER_TEMP/install-hirsel.sh"
+          HIRSEL_INSTALL_DIR="$RUNNER_TEMP/hirsel" sh "$RUNNER_TEMP/install-hirsel.sh" --no-modify-path
+          printf '%s\n' "$RUNNER_TEMP/hirsel/bin" >> "$GITHUB_PATH"
+
+      - name: Record installed Hirsel release
+        id: release
+        run: |
+          selected=$(readlink "$RUNNER_TEMP/hirsel/current")
+          printf 'version=%s\n' "${selected##*/}" >> "$GITHUB_OUTPUT"
+
+      # The workspace includes native headless Vulkan laws. Both artifact builds
+      # depend on this Linux run of the same commit and Hirsel release.
+      - name: Qualify release source
+        run: |
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          bash deploy/qualify-release.sh
+
   build:
+    needs: qualify
     strategy:
       fail-fast: false
       matrix:
@@ -37,9 +78,7 @@ jobs:
     env:
       BUNDLE_NAME: ${{ matrix.os == 'ubuntu-latest' && 'ramshoot-linux-x86_64' || 'ramshoot-macos-arm64' }}
     steps:
-      - uses: actions/checkout@v5
-        with:
-          persist-credentials: false
+      - *checkout
 
       - name: Install Linux build dependencies
         if: runner.os == 'Linux'
@@ -58,17 +97,12 @@ jobs:
 
       - name: Install Hirsel
         env:
-          HIRSEL_VERSION: ${{ inputs.hirsel_version }}
-        run: |
-          if [[ "$HIRSEL_VERSION" == latest ]]; then
-            unset HIRSEL_VERSION
-          fi
-          curl --proto '=https' --tlsv1.2 -fsSL https://hirsel.ai/install.sh -o "$RUNNER_TEMP/install-hirsel.sh"
-          HIRSEL_INSTALL_DIR="$RUNNER_TEMP/hirsel" sh "$RUNNER_TEMP/install-hirsel.sh" --no-modify-path
-          printf '%s\n' "$RUNNER_TEMP/hirsel/bin" >> "$GITHUB_PATH"
+          HIRSEL_VERSION: ${{ needs.qualify.outputs.hirsel_version }}
+        run: *install_hirsel
 
       - name: Build client
         run: |
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
           mkdir -p dist
           hirsel build client_app --release --locked -o dist/ramshoot-client
 
