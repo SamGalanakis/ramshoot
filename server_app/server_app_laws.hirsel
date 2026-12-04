@@ -396,3 +396,82 @@ fn law_eight_member_deploy_and_lazy_tickets_on_loopback(network: Net, clk: Clock
     stop_status_http(take http)
     Ok(())
 }
+
+const LAW_SQUAD_CREATE: String =
+    "{\"leader_id\":\"lead\",\"class_id\":2,\"weapon_id\":2,\"zone\":\"ams\"}"
+
+fn law_proxy_op(network: Net, clk: Clock, addr: Addr, source: String, method: String, path: String,
+    body: String) -> Result[LawHttpReply, String] waits {
+    let mut extra = string.from("Fly-Client-IP: ")
+    string.push(mut extra, source)
+    string.push(mut extra, "\r\n")
+    let reply = loopback_wire_with(network, clk, addr, method, path, extra, body, 32768u64)?
+    let LawWireReply(status, headers: take headers, body: take raw) = take reply
+    Ok(LawHttpReply(status: status, headers: take headers,
+        body: result.unwrap(string.from_utf8(take raw))))
+}
+
+@test
+fn law_squad_create_burst_survives_leave(network: Net, clk: Clock, rnd: Random, tasks: Tasks,
+    err: Stderr) -> Result[(), String] waits {
+    let http = law_http_with_proxy(network, clk, rnd, tasks, err, b"create-burst",
+        law_loopback_proxy)?
+    for _ in 0u64 .. 4u64 {
+        let created = law_proxy_op(network, clk, http.addr, "192.0.2.1", "POST", "/api/v1/squads",
+            LAW_SQUAD_CREATE)?
+        assert(created.status == 200u16)
+        let fields = result.unwrap(lobby_fields(created.body))
+        let left = law_proxy_op(network, clk, http.addr, "192.0.2.1", "POST",
+            law_squad_api_path(law_text(fields, "invite_code"), "/leave"),
+            law_member_json("player_id", "lead", law_text(fields, "member_token"), ""))?
+        assert(left.status == 200u16)
+    }
+    let limited = law_proxy_op(network, clk, http.addr, "192.0.2.1", "POST", "/api/v1/squads",
+        LAW_SQUAD_CREATE)?
+    assert(limited.status == 429u16)
+    let other = law_proxy_op(network, clk, http.addr, "192.0.2.2", "POST", "/api/v1/squads",
+        LAW_SQUAD_CREATE)?
+    assert(other.status == 200u16)
+    stop_status_http(take http)
+    Ok(())
+}
+
+@test
+fn law_squad_join_code_budget(network: Net, clk: Clock, rnd: Random, tasks: Tasks, err: Stderr) ->
+    Result[(), String] waits {
+    let http = law_http_with_proxy(network, clk, rnd, tasks, err, b"join-budget",
+        law_loopback_proxy)?
+    let created = law_proxy_op(network, clk, http.addr, "192.0.2.2", "POST", "/api/v1/squads",
+        LAW_SQUAD_CREATE)?
+    let invite = law_text(result.unwrap(lobby_fields(created.body)), "invite_code")
+    let missing = if invite == "222-222" {
+        "222-223"
+    } else {
+        "222-222"
+    }
+    let mut body = string.from("{\"player_id\":\"mate\",\"class_id\":1,\"weapon_id\":1,")
+    json_text(mut body, "invite_code", missing)
+    string.push(mut body, "}")
+    for _ in 0u64 .. 8u64 {
+        let joined = law_proxy_op(network, clk, http.addr, "192.0.2.1", "POST",
+            "/api/v1/squads/join", body)?
+        assert(joined.status == 404u16)
+        let read = law_proxy_op(network, clk, http.addr, "192.0.2.1", "GET",
+            law_squad_api_path(missing, ""), "")?
+        assert(read.status == 404u16)
+    }
+    let read = law_proxy_op(network, clk, http.addr, "192.0.2.1", "GET",
+        law_squad_api_path(invite, ""), "")?
+    assert(read.status == 429u16)
+    let mut valid = string.from("{\"player_id\":\"mate\",\"class_id\":1,\"weapon_id\":1,")
+    json_text(mut valid, "invite_code", invite)
+    string.push(mut valid, "}")
+    let limited = law_proxy_op(network, clk, http.addr, "192.0.2.1", "POST", "/api/v1/squads/join",
+        valid)?
+    assert(limited.status == 429u16)
+    let other = law_proxy_op(network, clk, http.addr, "192.0.2.2", "POST", "/api/v1/squads/join",
+        valid)?
+    assert(other.status == 200u16)
+    stop_status_http(take http)
+    Ok(())
+}

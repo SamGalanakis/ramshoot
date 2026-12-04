@@ -2,16 +2,18 @@ const LOBBY_BODY_MAX: u64 = 4096u64
 
 const LOBBY_QUEUE: u64 = 16u64
 
-// Ticket mints (quick play and squad deploy) per client IP: a burst of MINT_BURST, then one per
-// MINT_INTERVAL_MS. A client mints once per connect and each ticket admits once; the burst covers
-// two full squads sharing one address.
-const MINT_BURST: u64 = 16u64
+type RatePolicy {
+    burst: u64,
+    interval_ms: u64,
+}
 
-const MINT_INTERVAL_MS: u64 = 2000u64
+const MINT_RATE: RatePolicy = RatePolicy(burst: 16u64, interval_ms: 2000u64)
 
-// Client IPs the mint limiter tracks at once. An entry is forgotten once its bucket refills; when
-// every entry is still draining, a mint from a new IP is refused as rate limited.
-const MINT_SOURCES_MAX: u64 = 4096u64
+const CREATE_RATE: RatePolicy = RatePolicy(burst: 4u64, interval_ms: 60000u64)
+
+const INVITE_RATE: RatePolicy = RatePolicy(burst: 8u64, interval_ms: 30000u64)
+
+const RATE_SOURCES_MAX: u64 = 4096u64
 
 type MemberEdit: send =
     Ready(bool)
@@ -130,13 +132,14 @@ fn lobby_transaction(mut tx: store.Tx, input: (fleet_control.SquadTables, LobbyO
 }
 
 // One GCRA bucket per client IP: `ready_ms` is when the bucket is full again.
-type MintSource {
+type RateSource {
     ip: Ip,
     ready_ms: u64,
 }
 
-fn admit_mint(mut sources: List[MintSource], ip: Ip, now_ms: u64) -> bool {
-    let span = (MINT_BURST - 1u64) * MINT_INTERVAL_MS
+fn admit_source(mut sources: List[RateSource], policy: RatePolicy, ip: Ip, now_ms: u64,
+    spend: bool) -> bool {
+    let span = (policy.burst - 1u64) * policy.interval_ms
     let mut i = 0u64
     while i < list.len(sources) {
         if sources[i].ip == ip {
@@ -144,7 +147,9 @@ fn admit_mint(mut sources: List[MintSource], ip: Ip, now_ms: u64) -> bool {
             if ready - now_ms > span {
                 return false
             }
-            sources[i].ready_ms = ready + MINT_INTERVAL_MS
+            if spend {
+                sources[i].ready_ms = ready + policy.interval_ms
+            }
             return true
         }
         if sources[i].ready_ms <= now_ms {
@@ -155,10 +160,12 @@ fn admit_mint(mut sources: List[MintSource], ip: Ip, now_ms: u64) -> bool {
         }
         i += 1u64
     }
-    if list.len(sources) >= MINT_SOURCES_MAX {
+    if list.len(sources) >= RATE_SOURCES_MAX {
         return false
     }
-    list.push(mut sources, MintSource(ip: ip, ready_ms: now_ms + MINT_INTERVAL_MS))
+    if spend {
+        list.push(mut sources, RateSource(ip: ip, ready_ms: now_ms + policy.interval_ms))
+    }
     true
 }
 
@@ -178,7 +185,10 @@ fn serve_lobby(take job: LobbyJob) waits {
     }
     let _ = channel.try_send(ready, Ok(()))
     let _ = take ready
-    let mut mint_sources: List[MintSource] = list.with_capacity(MINT_SOURCES_MAX)
+    let mut mint_sources: List[RateSource] = list.new()
+    let mut create_sources: List[RateSource] = list.new()
+    let mut join_sources: List[RateSource] = list.new()
+    let mut lookup_sources: List[RateSource] = list.new()
     while let Ok(take call) = channel.receive(inbox) {
         let LobbyCall(op: take op, can_join, source, reply: take reply) = take call
         let needs_match = match op {
@@ -186,10 +196,24 @@ fn serve_lobby(take job: LobbyJob) waits {
             Edit(_, _, _, Deploy(..)) => true,
             _ => false
         }
-        let answer: Result[LobbyReply, fleet_control.SquadError] = if needs_match && !can_join {
+        let now = host.mono_ns(clock) / 1000000u64
+        // Reads and member edits also resolve invite codes. Charge misses so normal polling
+        // of a known squad does not spend the lookup budget.
+        let lookup = match op {
+            Read(ref) => option.is_some(fleet_control.normalize_invite_code(ref)),
+            Edit(ref, ..) => option.is_some(fleet_control.normalize_invite_code(ref)),
+            _ => false,
+        }
+        let admitted = match op {
+            Create(_) => admit_source(mut create_sources, CREATE_RATE, source, now, true),
+            JoinCode(_) => admit_source(mut join_sources, INVITE_RATE, source, now, true),
+            _ => !lookup || admit_source(mut lookup_sources, INVITE_RATE, source, now, false),
+        }
+        let answer: Result[LobbyReply, fleet_control.SquadError] = if !admitted {
+            Ok(RateLimited)
+        } else if needs_match && !can_join {
             Error(SquadFull)
-        } else if needs_match && !admit_mint(mut mint_sources, source, host.mono_ns(clock) /
-            1000000u64) {
+        } else if needs_match && !admit_source(mut mint_sources, MINT_RATE, source, now, true) {
             Ok(RateLimited)
         } else {
             match store.run(mut store_db, Some(10000000u64), (store.copy_env(tables), take op,
@@ -197,6 +221,11 @@ fn serve_lobby(take job: LobbyJob) waits {
                 Ok(Committed(done)) => Ok(clone(done.value)),
                 Ok(Aborted(aborted)) => Error(clone(aborted.value)),
                 _ => Error(Storage),
+            }
+        }
+        if lookup {
+            if let Error(NotFound) = answer {
+                let _ = admit_source(mut lookup_sources, INVITE_RATE, source, now, true)
             }
         }
         let _ = channel.try_send(reply, take answer)
