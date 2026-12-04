@@ -998,6 +998,31 @@ fn law_engineer_lmg_ack_cannot_refill_rpg() -> Result[(), String] {
 }
 
 @test
+fn law_unacknowledged_input_keeps_the_session_for_five_seconds_at_both_rates() -> Result[(),
+    String] {
+    // Regression: the desktop worker kicked at 128 unacknowledged ticks, 2.1 s at 60 Hz and 1.1 s
+    // at 120 Hz, before the 5 s rejoin rule.
+    for hz in [60u32, 120u32] {
+        let joined = 4000u32
+        let five_seconds = 5u32 * hz
+        for (client_tick, acked, kept) in [(joined + 128u32, 0u32, true), (joined + five_seconds -
+            1u32, joined, true), (joined + five_seconds, 0u32, false), (joined + five_seconds +
+            40u32, joined + 41u32, true), (joined + five_seconds + 40u32, joined + 40u32, false)] {
+            let unacked = unacked_input_ms(client_tick, acked, true, joined, hz)
+            require(option.is_none(session_timeout_notice(0u64, unacked)) == kept,
+                "unacknowledged input must end the session at 5 s of match time")?
+        }
+        require(unacked_input_ms(joined + five_seconds * 2u32, 0u32, false, joined, hz) == 0u64,
+            "a session with no acknowledgement yet relies on the snapshot timeout")?
+    }
+    let Some(notice) = session_timeout_notice(0u64, 5000u64) else {
+        return Error("5000 ms of unacknowledged input must time out")
+    }
+    require(notice == "INPUT NOT ACKNOWLEDGED (5000 MS). JOIN AGAIN." && option.is_none(
+        session_timeout_notice(4999u64, 4999u64)), "the timeout notice names its direction")
+}
+
+@test
 fn law_clock_slew_uses_rate_in_both_queue_directions() -> Result[(), String] {
     for depth in -1i32 ..= 3i32 {
         if depth != -1i32 && depth != 3i32 {

@@ -499,6 +499,45 @@ pub fn session_snapshot_age_ms(s: ClientSession, now_ns: u64) -> u64 noalloc {
     (order.max(now_ns, since) - since) / 1000000u64
 }
 
+/// A session ends, and the player rejoins, once the server has sent no snapshot or acknowledged no
+/// input for this long, at every match rate.
+pub const SESSION_TIMEOUT_MS: u64 = 5000u64
+
+/// Match time the server has left this session's input unacknowledged. Snapshots acknowledge input
+/// 0 until the server consumes the first command, so the count starts at the join tick at the
+/// earliest.
+pub fn unacked_input_ms(client_tick: u32, acked_tick: u32, has_acked: bool, joined_tick: u32,
+    tick_hz: u32) -> u64 noalloc {
+    if !has_acked {
+        return 0u64
+    }
+    let ack = order.max(acked_tick, joined_tick)
+    let ticks: u64 = int.widen(client_tick - order.min(client_tick, ack))
+    ticks * 1000u64 / (int.widen(tick_hz) : u64)
+}
+
+pub fn session_unacked_input_ms(s: ClientSession, joined_tick: u32) -> u64 noalloc {
+    let ring = view s.net.input_ring
+    unacked_input_ms(s.net.client_tick, ring.last_acked_tick, ring.has_acked, joined_tick,
+        s.tick_hz)
+}
+
+/// The rejoin notice for a session past `SESSION_TIMEOUT_MS` in either direction.
+pub fn session_timeout_notice(snapshot_age_ms: u64, unacked_ms: u64) -> Option[String] {
+    let (label, age) = if snapshot_age_ms >= SESSION_TIMEOUT_MS {
+        ("SERVER TIMEOUT (", snapshot_age_ms)
+    } else if unacked_ms >= SESSION_TIMEOUT_MS {
+        ("INPUT NOT ACKNOWLEDGED (", unacked_ms)
+    } else {
+        return None
+    }
+    let mut notice = string.with_capacity(64u64)
+    string.push(mut notice, label)
+    string.push_u64(mut notice, age)
+    string.push(mut notice, " MS). JOIN AGAIN.")
+    Some(take notice)
+}
+
 pub fn session_next_audio_event(mut s: ClientSession) -> Option[AudioEvent] noalloc {
     audio_event_pop(mut s.audio)
 }
