@@ -797,3 +797,59 @@ fn law_step(mut bf: Battlefield, grid: voxel.World, mut d: conquest_map.Destruct
     notify_terrain_edits(mut bf.world, mut d)
     step_battlefield(mut bf, grid, dt)
 }
+
+@test
+fn law_opposing_heli_pods_contact_before_the_fuselages() -> Result[(), String] {
+    for hz in [60u32, 120u32] {
+        let grid = voxel.world_new()
+        let mut bf = new_battlefield()
+        bf.world.config.solver.gravity = v3(0.0, 0.0, 0.0)
+        let a = spawn_vehicle_at(mut bf, Heli, TeamA, v3(30.0, 20.0, 40.0), physics.math.PI * 0.5)
+        let b = spawn_vehicle_at(mut bf, Heli, TeamB, v3(33.8, 20.0, 40.0), -physics.math.PI * 0.5)
+        physics.body.set_velocity(mut bf.world.bodies, bf.slots[a].body, v3(3.0, 0.0, 0.0),
+            v3(0.0, 0.0, 0.0))
+        physics.body.set_velocity(mut bf.world.bodies, bf.slots[b].body, v3(-3.0, 0.0, 0.0),
+            v3(0.0, 0.0, 0.0))
+        let dt = 1.0f32 / float.from_int(hz)
+        // The relative travel at 6 m/s reaches the 3.38 m pod envelope within 0.1 s.
+        // At that point the old 2.6 m fuselage boxes still have a clear gap.
+        for _ in 0u32 .. hz / 8u32 {
+            step_battlefield(mut bf, grid, dt)
+        }
+        let gap = vehicle_position_m(bf, b).x - vehicle_position_m(bf, a).x
+        let closing = vehicle_velocity_mps(bf, a).x - vehicle_velocity_mps(bf, b).x
+        require(float.gt(gap, 3.10f32) && float.lt(closing, 3.0f32),
+            "opposing airframes crossed the pod envelope without a solver contact")?
+    }
+    Ok(())
+}
+
+@test
+fn law_heli_flight_brakes_before_rotor_crossing_and_sees_voxel_clearance() -> Result[(), String] {
+    for hz in [60u32, 120u32] {
+        let mut grid = voxel.world_new()
+        let _ = voxel.world_ensure_mixed_chunk(mut grid, voxel.ChunkCoord(x: 2, y: 1, z: 2))
+        let mut bf = new_battlefield()
+        bf.world.config.solver.gravity = v3(0.0, 0.0, 0.0)
+        let a = spawn_vehicle_at(mut bf, Heli, TeamA, v3(30.0, 20.0, 40.0), physics.math.PI * 0.5)
+        let b = spawn_vehicle_at(mut bf, Heli, TeamB, v3(40.0, 20.0, 40.0), -physics.math.PI * 0.5)
+        let still = v3(0.0, 0.0, 0.0)
+        let _ = voxel.world_set_voxel(mut grid, 66i32, 42i32, 80i32, conquest_map.MAT_CONCRETE)
+        require(!heli_clearance(bf, grid, a, still, 0.0), "voxel intersects a rotor tip")?
+        let _ = voxel.world_set_voxel(mut grid, 66i32, 42i32, 80i32, voxel.MAT_AIR)
+        require(heli_clearance(bf, grid, a, still, 0.0), "carved rotor space is clear")?
+        require(enter_seat(mut bf, a, 0u16, 0u64) == Seated && enter_seat(mut bf, b, 1u16, 0u64) ==
+            Seated, "both helis have a pilot")?
+        physics.body.set_velocity(mut bf.world.bodies, bf.slots[a].body, v3(4.0, 0.0, 0.0), still)
+        physics.body.set_velocity(mut bf.world.bodies, bf.slots[b].body, v3(-4.0, 0.0, 0.0), still)
+        require(float.lt(heli_avoidance(bf, grid, a, 0.5).x, 0.0) && float.gt(
+            heli_avoidance(bf, grid, b, 0.5).x, 0.0), "both approaching pilots must brake")?
+        let dt = 1.0f32 / float.from_int(hz)
+        for _ in 0u32 .. hz {
+            step_battlefield(mut bf, grid, dt)
+            let gap = vehicle_position_m(bf, b).x - vehicle_position_m(bf, a).x
+            require(float.ge(gap, 7.62f32), "the pilots crossed their 3.81 m rotor discs")?
+        }
+    }
+    Ok(())
+}

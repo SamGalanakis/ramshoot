@@ -1,0 +1,107 @@
+// The rig's rotor tips sweep 3.81 m around the mast, 1.24 m above the hull datum.
+const HELI_ROTOR_RADIUS_M: f32 = 3.81f32
+
+const HELI_ROTOR_HALF_HEIGHT_M: f32 = 0.12f32
+
+const HELI_CLEARANCE_LOOKAHEAD_S: f32 = 0.5f32
+
+fn rotor_axis_radius(up_axis: f32) -> f32 noalloc {
+    HELI_ROTOR_RADIUS_M * float.sqrt(float.max_f32(0.0, 1.0 - up_axis * up_axis)) +
+        HELI_ROTOR_HALF_HEIGHT_M * float.abs(up_axis)
+}
+
+fn heli_rotor_bounds(xf: physics.math.Transform) -> math3d.Aabb noalloc {
+    let up = physics.math.q_rotate(xf.q, physics.math.VEC3_AXIS_Y)
+    let center = physics.math.tf_point(xf, v3(0.0, 1.24, -0.03))
+    let extent = v3(rotor_axis_radius(up.x), rotor_axis_radius(up.y), rotor_axis_radius(up.z))
+    math3d.Aabb(min: physics.math.v3_sub(center, extent), max: physics.math.v3_add(center, extent))
+}
+
+fn sweep_bounds(bounds: math3d.Aabb, travel: math3d.Vec3) -> math3d.Aabb noalloc {
+    let moved = math3d.Aabb(min: physics.math.v3_add(bounds.min, travel),
+        max: physics.math.v3_add(bounds.max, travel))
+    physics.math.aabb_union(bounds, moved)
+}
+
+// Conservative rotor clearance for a proposed translation. Body contacts remain Box3D's job.
+// A tilted rotor uses its own projected extents. Other hulls are tested in relative motion.
+pub fn heli_clearance(bf: Battlefield, grid: voxel.World, slot: u32, travel_m: math3d.Vec3,
+    lookahead_s: f32) -> bool noalloc {
+    if slot >= bf.slot_count || bf.slots[slot].kind != Heli {
+        return false
+    }
+    let rotor = heli_rotor_bounds(vehicle_transform_phys(bf, slot))
+    let swept = sweep_bounds(rotor, travel_m)
+    if physics.voxel_collide.box_has_solid(grid, conquest_map.VOXEL_SIZE_M, swept) {
+        return false
+    }
+    let own_index = bf.slots[slot].body.index
+    for other in 0u32 .. bf.world.config.body_capacity {
+        if other == own_index || !physics.body.is_enabled(bf.world.bodies, other) {
+            continue
+        }
+        let other_motion = physics.math.v3_scale(lookahead_s,
+            bf.world.bodies.states.linear_velocity[other])
+        let relative = sweep_bounds(rotor, physics.math.v3_sub(travel_m, other_motion))
+        if physics.math.aabb_overlaps(relative, bf.world.bodies.metas.aabb[other]) {
+            return false
+        }
+    }
+    for other in 0u32 .. bf.slot_count {
+        if other == slot || bf.slots[other].kind != Heli || bf.slots[other].destroyed {
+            continue
+        }
+        let other_motion = physics.math.v3_scale(lookahead_s, vehicle_velocity_mps(bf, other))
+        let relative = sweep_bounds(rotor, physics.math.v3_sub(travel_m, other_motion))
+        if physics.math.aabb_overlaps(relative,
+            heli_rotor_bounds(vehicle_transform_phys(bf, other))) {
+            return false
+        }
+    }
+    true
+}
+
+// Velocity correction needed to arrest drift into a blocked rotor envelope. A pilot in an
+// already blocked pose stays free to fly out. The rotor never adds a rigid body or solver step.
+pub fn heli_avoidance(bf: Battlefield, grid: voxel.World, slot: u32, lookahead_s: f32) ->
+    math3d.Vec3 noalloc {
+    if slot >= bf.slot_count || bf.slots[slot].kind != Heli {
+        return physics.math.VEC3_ZERO
+    }
+    let velocity = vehicle_velocity_mps(bf, slot)
+    let drift = physics.math.v3_scale(lookahead_s, velocity)
+    if heli_clearance(bf, grid, slot, drift, lookahead_s) || !heli_clearance(bf, grid, slot,
+        physics.math.VEC3_ZERO, 0.0) {
+        physics.math.VEC3_ZERO
+    } else {
+        physics.math.v3_neg(velocity)
+    }
+}
+
+fn guard_heli_pilot(mut bf: Battlefield, grid: voxel.World, slot: u32) noalloc {
+    let id = bf.slots[slot].body
+    let index = bf.slots[slot].phys_index
+    let input = bf.veh_inputs[index]
+    let xf = vehicle_transform_phys(bf, slot)
+    let velocity = vehicle_velocity_mps(bf, slot)
+    let drift = physics.math.v3_scale(HELI_CLEARANCE_LOOKAHEAD_S, velocity)
+    // Project where cyclic and collective request the rotor to go, even before it moves.
+    let intent = physics.math.q_rotate(xf.q,
+        v3(-input.roll, 0.5f32 * input.collective, input.pitch))
+    let travel = physics.math.v3_add(drift, intent)
+    if heli_clearance(bf, grid, slot, travel, HELI_CLEARANCE_LOOKAHEAD_S) || !heli_clearance(bf,
+        grid, slot, physics.math.VEC3_ZERO, 0.0) {
+        return
+    }
+    let mut level = input
+    level.pitch = 0.0
+    level.roll = 0.0
+    level.collective = 0.0
+    bf.veh_inputs[index] = level
+    let speed = physics.math.v3_len(velocity)
+    // Arrest the approach over the lookahead, limited by available control acceleration.
+    let accel = physics.math.min_f32(speed * 8.0f32, 18.0f32)
+    let force = physics.math.v3_scale(-accel * bf.world.bodies.sims.mass[id.index],
+        physics.math.v3_normalize(velocity))
+    physics.body.apply_force(mut bf.world.bodies, id, force)
+}

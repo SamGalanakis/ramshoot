@@ -172,11 +172,69 @@ fn kind_mass_kg(kind: conquest_map.VehicleKind) -> f32 noalloc {
 }
 
 fn chassis_shape(kind: conquest_map.VehicleKind) -> physics.shape.Shape noalloc {
-    let h = kind_half_extents_m(kind)
+    let h = if kind == Heli {
+        v3(1.69, 1.005, 3.5)
+    } else {
+        kind_half_extents_m(kind)
+    }
     let vol = 8.0 * h.x * h.y * h.z
     let density = kind_mass_kg(kind) / vol
-    physics.shape.make_box(h, physics.shape.ShapeMaterial(friction: 0.6, restitution: 0.0,
-        rolling_resistance: 0.0, density: density))
+    let material = physics.shape.ShapeMaterial(friction: 0.6, restitution: 0.0,
+        rolling_resistance: 0.0, density: density)
+    if kind == Heli {
+        physics.shape.Shape(kind: Hull(heli_airframe_hull(h)), material: material)
+    } else {
+        physics.shape.make_box(h, material)
+    }
+}
+
+fn heli_airframe_hull(h: math3d.Vec3) -> physics.shape.SmallHull noalloc {
+    // Convex envelope of the rig's nose, pod mounts, skids and tail. The model's nose is -Z;
+    // physics uses +Z. The pods' 1.46 m offset and 0.228 m radius set the widest stations.
+    // Hirsel gap: Physics exposes SmallHull but only provides a box hull constructor.
+    let footprint = [v3(0.36, 0.0, h.z), v3(-0.36, 0.0, h.z), v3(-h.x, 0.0, 1.03), v3(-h.x, 0.0,
+        -0.22), v3(-0.59, 0.0, -h.z), v3(0.59, 0.0, -h.z), v3(h.x, 0.0, -0.22), v3(h.x, 0.0, 1.03)]
+    let empty_face = physics.shape.HullFace(edge: 0u8, count: 0u8)
+    let empty_edge = physics.shape.HullHalfEdge(origin: 0u8, twin: 0u8, face: 0u8, next: 0u8)
+    let mut hull = physics.shape.SmallHull(vertex_count: 16u8, face_count: 10u8, edge_count: 48u8,
+        centroid: v3(0.0, 0.0, 0.0), min_extent: h.y, max_extent: h, points: [v3(0.0, 0.0,
+        0.0); 16], vertex_edges: [0u8; 16],
+        planes: [physics.math.Plane(normal: v3(0.0, 1.0, 0.0), offset: h.y); 12],
+        faces: [empty_face; 12], edges: [empty_edge; 48])
+    hull.planes[8] = physics.math.Plane(normal: v3(0.0, -1.0, 0.0), offset: h.y)
+    hull.faces[8] = physics.shape.HullFace(edge: 0u8, count: 8u8)
+    hull.faces[9] = physics.shape.HullFace(edge: 3u8, count: 8u8)
+    for i in 0u8 .. 8u8 {
+        let next = (i + 1u8) % 8u8
+        let prev = (i + 7u8) % 8u8
+        let p = footprint[i]
+        let q = footprint[next]
+        let normal = physics.math.v3_normalize(v3(q.z - p.z, 0.0, p.x - q.x))
+        let edge = i * 6u8
+        let ahead = next * 6u8
+        let behind = prev * 6u8
+        hull.points[i] = v3(p.x, -h.y, p.z)
+        hull.points[i + 8u8] = v3(p.x, h.y, p.z)
+        hull.vertex_edges[i] = edge
+        hull.vertex_edges[i + 8u8] = edge + 2u8
+        hull.planes[i] = physics.math.Plane(normal: normal, offset: physics.math.v3_dot(normal, p))
+        hull.faces[i] = physics.shape.HullFace(edge: edge + 1u8, count: 4u8)
+        // Box3D walks undirected edges in pairs. Each station owns the bottom, top and
+        // upright edge and their twins, while each face traverses them in exterior winding.
+        hull.edges[edge] = physics.shape.HullHalfEdge(origin: i, twin: edge + 1u8, face: 8u8,
+            next: ahead)
+        hull.edges[edge + 1u8] = physics.shape.HullHalfEdge(origin: next, twin: edge, face: i,
+            next: edge + 4u8)
+        hull.edges[edge + 2u8] = physics.shape.HullHalfEdge(origin: i + 8u8, twin: edge + 3u8,
+            face: i, next: ahead + 5u8)
+        hull.edges[edge + 3u8] = physics.shape.HullHalfEdge(origin: next + 8u8, twin: edge + 2u8,
+            face: 9u8, next: behind + 3u8)
+        hull.edges[edge + 4u8] = physics.shape.HullHalfEdge(origin: i, twin: edge + 5u8, face: i,
+            next: edge + 2u8)
+        hull.edges[edge + 5u8] = physics.shape.HullHalfEdge(origin: i + 8u8, twin: edge + 4u8,
+            face: prev, next: behind + 1u8)
+    }
+    hull
 }
 
 // Configure one library wheel directly in map meters.
@@ -731,7 +789,21 @@ pub fn notify_terrain_edits(mut world: physics.World,
 // One match tick: vehicle controllers and Box3D Soft Step against the map, then turret reload.
 // Allocation-free, so client prediction steps it in its frame loop.
 pub fn step_battlefield(mut bf: Battlefield, grid: voxel.World, dt: f32) noalloc {
+    let mut pilot_inputs = [physics.vehicle.VEHICLE_INPUT_ZERO; 8]
+    for slot in 0u32 .. bf.slot_count {
+        let v = bf.slots[slot]
+        if v.kind == Heli && v.seats[0] != NO_OCCUPANT && !v.destroyed {
+            pilot_inputs[v.phys_index] = bf.veh_inputs[v.phys_index]
+            guard_heli_pilot(mut bf, grid, slot)
+        }
+    }
     physics.step_world_with_voxels(mut bf.world, grid, bf.char_inputs, bf.veh_inputs, dt)
+    for slot in 0u32 .. bf.slot_count {
+        let v = bf.slots[slot]
+        if v.kind == Heli && v.seats[0] != NO_OCCUPANT && !v.destroyed {
+            bf.veh_inputs[v.phys_index] = pilot_inputs[v.phys_index]
+        }
+    }
     let mut si: u32 = 0u32
     while si < bf.slot_count {
         if bf.slots[si].cannon_cooldown > 0u32 {
