@@ -1106,3 +1106,53 @@ fn law_stance_eye_heights_are_shared_with_infantry_shots() -> Result[(), String]
         stance_eye_height_m(game_rules.STANCE_PRONE), 0.55f32),
         "standing, crouched and prone aim must originate at their own eye height")
 }
+
+@test
+fn law_reload_completion_shot_reaches_the_match_resolver(clk: Clock, network: Net, tasks: Tasks) ->
+    Result[(), String] waits {
+    let match_id = 140220u64
+    let now_ms = 30000u64
+    let mut srv = result.unwrap(new_match_server(network, clk, tasks,
+        default_test_server_cfg(match_id, 0x14001a03u64, false)))
+    let key = fleet_control.directory_signing_key()
+    let gunman_ticket = fleet_control.sign_join_ticket(key, match_id, 1u64, "gunman", now_ms,
+        fleet_control.DIRECTORY_TICKET_TTL_MS)
+    let target_ticket = fleet_control.sign_join_ticket(key, match_id, 2u64, "target", now_ms,
+        fleet_control.DIRECTORY_TICKET_TTL_MS)
+    let mut gunman = handshake_one_client(network, clk, mut srv, take gunman_ticket, 0x14022011u64,
+        game_rules.TEAM_A_U8, game_rules.CLASS_ASSAULT, now_ms)?
+    let mut target = handshake_one_client(network, clk, mut srv, take target_ticket, 0x14022012u64,
+        game_rules.TEAM_B_U8, game_rules.CLASS_ASSAULT, now_ms)?
+    let source: u64 = int.widen(gunman.net_cli.client_id)
+    let victim: u64 = int.widen(target.net_cli.client_id)
+    game_rules.set_player_position(mut srv.rules, source, 49.0f32, 4.0f32, 7.0f32)
+    game_rules.set_player_position(mut srv.rules, victim, 52.0f32, 4.0f32, 7.0f32)
+    srv.rules.weapons.primary_mag[source] = 0u16
+    srv.rules.weapons.reload_ticks_remaining[source] = 1u16
+    let health = srv.rules.combatants.hp[victim]
+    let mut cmd = netcode.types.empty_input_cmd(1u32)
+    cmd.buttons = netcode.types.BTN_FIRE
+    let mut tx_meta: List[UdpTx] = list.with_capacity(1u64)
+    let _ = soak_send_input(mut gunman, srv.bound_addr, host.mono_ns(clk), cmd, mut tx_meta)?
+    require(server_poll_udp(mut srv, clk, now_ms, 50000000u64, 4u64) == 1u64,
+        "fire command did not reach the match")?
+    let report = server_step_and_send_tick(mut srv, clk)
+    require(report.bound_zero_ok && report.snapshots_built == 2u32 && srv.rules.fired_this_tick ==
+        1u32 && srv.rules.weapons.primary_mag[source] > 0u16,
+        "matching weapon step did not admit the shot")?
+    let mut rx_buf: Bytes = list.with_capacity(16u64 * 1536u64)
+    let mut rx_pkts: List[UdpPacket] = list.with_capacity(16u64)
+    let mut open_plain: Bytes = list.with_capacity(SERVER_MAX_DATAGRAM_BYTES)
+    let empty_extra: Bytes = list.new()
+    let packet = recv_one_udp(mut target.sock, clk, 100000000u64, mut rx_buf, mut rx_pkts)?
+    let _ = soak_decode_snapshot(mut target, packet, host.mono_ns(clk), 1u32, mut open_plain,
+        empty_extra)?
+    let received_source = target.net_cli.remotes[source]
+    let latest = received_source.states[((int.widen(received_source.cursor) : u64) + 7u64) & 7u64]
+    let (fired, _, _, weapon) = unpack_player_event_meta(latest.event_seq_type)
+    require(srv.rules.combatants.hp[victim] < health && fired && weapon ==
+        game_rules.WPN_ASSAULT_RIFLE,
+        "accepted reload-completion shot was not resolved and published")?
+    close_match_server(take srv)
+    Ok(())
+}
