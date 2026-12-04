@@ -27,124 +27,265 @@ fn law_poster_vertices(draw: ui_im.DrawList, width: f32, height: f32) {
         let h = float.from_bits32(list.word_le(draw.commands, at + 28u64))
         assert(float.ge(x, 0.0f32) && float.le(x + w, width))
         assert(float.ge(y, 0.0f32) && float.le(y + h, height))
+        if texture == ui_im.TEXTURE_BITMAP_FONT {
+            law_poster_glyphs(draw, int.widen(start), int.widen(count))
+        }
     }
 }
 
-fn law_poster_click(x: f32, y: f32) -> ui_im.InputState {
+/// Each 8x8 atlas glyph must land on whole pixels at a whole multiple of 8, at least 16 pixels:
+/// a fractional scale samples neighbouring glyphs and blurs, and one cell is unreadable.
+fn law_poster_glyphs(draw: ui_im.DrawList, start: u64, count: u64) {
+    for quad in 0u64 .. count / 6u64 {
+        let mut x0 = 1000000.0f32
+        let mut y0 = 1000000.0f32
+        let mut x1 = -1.0f32
+        let mut y1 = -1.0f32
+        for k in 0u64 .. 6u64 {
+            let index: u32 = list.word_le(draw.indices, (start + quad * 6u64 + k) *
+                ui_im.INDEX_STRIDE)
+            let at = (int.widen(index) : u64) * ui_im.VERTEX_STRIDE
+            let x = float.from_bits32(list.word_le(draw.vertices, at))
+            let y = float.from_bits32(list.word_le(draw.vertices, at + 4u64))
+            x0 = std.float.min_f32(x0, x)
+            y0 = std.float.min_f32(y0, y)
+            x1 = std.float.max_f32(x1, x)
+            y1 = std.float.max_f32(y1, y)
+        }
+        let size = x1 - x0
+        assert(float.eq(float.floor(x0), x0) && float.eq(float.floor(y0), y0))
+        assert(float.eq(y1 - y0, size) && float.ge(size, 16.0f32))
+        assert(float.eq(float.floor(size / 8.0f32) * 8.0f32, size))
+    }
+}
+
+fn law_poster_click_at(r: ui_im.Rect, fx: f32) -> ui_im.InputState {
     let mut input = ui_im.empty_input()
-    input.pointer = math3d.Vec2(x: x, y: y)
+    input.pointer = math3d.Vec2(x: r.x + r.w * fx, y: r.y + r.h * 0.5f32)
     input.pointer_pressed = true
-    input.pointer_down = true
+    input.pointer_released = true
     take input
+}
+
+fn law_poster_key(key: u8) -> ui_im.InputState {
+    let mut input = ui_im.empty_input()
+    input.key_tab = key == b't'
+    input.key_enter = key == b'e'
+    input.key_escape = key == b'x'
+    take input
+}
+
+/// Finds a control by the label a player reads on it.
+fn law_poster_find(mut ui: LobbyOverlay, mut screen: LobbyScreen, model: LobbyOverlayModel,
+    label: String, w: f32, h: f32) -> Result[ui_im.Rect, String] {
+    ui.probe = clone(label)
+    let _ = render_overlay(mut ui, mut screen, model, ui_im.empty_input(), empty_lobby_keys(), w, h)
+    ui.probe = ""
+    match ui.probe_hit {
+        Some(r) => Ok(r),
+        None => Error(clone(label)),
+    }
+}
+
+fn law_poster_press(mut ui: LobbyOverlay, mut screen: LobbyScreen, model: LobbyOverlayModel,
+    label: String, w: f32, h: f32) -> Result[LobbyAction, String] {
+    let r = law_poster_find(mut ui, mut screen, model, label, w, h)?
+    Ok(render_overlay(mut ui, mut screen, model, law_poster_click_at(r, 0.5f32), empty_lobby_keys(),
+        w, h))
+}
+
+fn law_poster_input(mut ui: LobbyOverlay, mut screen: LobbyScreen, model: LobbyOverlayModel,
+    input: ui_im.InputState, w: f32, h: f32) -> LobbyAction {
+    render_overlay(mut ui, mut screen, model, input, empty_lobby_keys(), w, h)
 }
 
 const LAW_LOBBY_DIRECTORY: String =
     "{\"servers\":[{\"name\":\"RAMSHOOT OFFICIAL #1\",\"status\":\"online\",\"match_id\":1,\"map\":\"SWISS WORKS\",\"region\":\"fra\",\"udp_endpoint\":\"127.0.0.1:27015\",\"udp_ipv4\":\"127.0.0.1\",\"tick_hz\":120,\"players\":64,\"humans\":0,\"bots\":64,\"max_players\":254,\"accepting\":true}]}"
 
-@test
-fn law_poster_overlay_uses_zero_bytes_and_handles_input() -> Result[(), String] {
-    let mut ui = new_lobby_overlay()
+fn law_poster_model(squad: bool) -> Result[LobbyOverlayModel, String] {
     let mut model = empty_lobby_model()
     model.servers = lobby_decode_servers(LAW_LOBBY_DIRECTORY)?
     model.servers[0u64].rtt_ms = Some(7u64)
+    model.player_id = "P-ALPHA"
+    model.notice = "SERVER TIMEOUT (5000 MS). JOIN AGAIN OR PICK ANOTHER SERVER FROM THE LIST."
+    model.audio_notice = "MUTED (PLAYBACK ERROR)"
+    model.deploy_wait = 5u64
+    if squad {
+        let mut members: List[LobbyMember] = list.new()
+        for (id, ready) in [("P-ALPHA", true), ("P-BRAVO-WITH-A-LONG-NAME", false)] {
+            list.push(mut members,
+                LobbyMember(player_id: clone(id), class_id: 0u8, weapon_id: 0u8, ready: ready))
+        }
+        model.squad = Some(LobbySquad(squad_id: 1u64, invite_code: "WRK-4A9", leader_id: "P-ALPHA",
+            members: take members, order: None))
+    }
+    Ok(take model)
+}
+
+@test
+fn law_poster_screens_fit_every_label_without_allocating() -> Result[(), String] {
     let keys = empty_lobby_keys()
     let screens: Inline[LobbyScreen, 6] = [Lobby(QuickPlay), Lobby(Servers), Lobby(Squad), Waking(
         1240u64, StartingServer), DeploySelect(initial_deploy_choice()), Pause(
         default_mixer_volumes())]
-    for screen in screens {
-        let mut active = screen
-        for (w, h) in [(640.0f32, 360.0f32), (1920.0f32, 1080.0f32), (1280.0f32, 720.0f32)] {
-            let input = ui_im.empty_input()
-            let Ok(LobbyIdle) = (bound bytes 0 {
-                poster_frame(mut ui, mut active, model, input, keys, w, h)
-            }) else {
-                return Error("POSTER render failed its zero-byte frame budget")
+    for squad in [false, true] {
+        let model = law_poster_model(squad)?
+        for (w, h) in [(640.0f32, 360.0f32), (1280.0f32, 720.0f32), (1920.0f32, 1080.0f32), (
+            2560.0f32, 1440.0f32)] {
+            let mut ui = new_lobby_overlay()
+            for screen in screens {
+                for confirm in [false, true] {
+                    let mut active = screen
+                    ui.confirm_leave = confirm
+                    let Ok(LobbyIdle) = (bound bytes 0 {
+                        poster_frame(mut ui, mut active, model, ui_im.empty_input(), keys, w, h)
+                    }) else {
+                        return Error("POSTER render failed its zero-byte frame budget")
+                    }
+                    law_poster_vertices(ui.ctx.draw_list, w, h)
+                    if ui.clipped != 0u64 {
+                        return Error("A fixed menu label was clipped")
+                    }
+                }
             }
-            law_poster_vertices(ui.ctx.draw_list, w, h)
         }
     }
-    let compact = poster_layout(640.0f32, 360.0f32)
-    ui_im.begin_frame(mut ui.ctx, 640.0f32, 360.0f32, ui_im.empty_input())
-    for (label, width) in [("SERVERS", 110.0f32), ("REFRESH", 117.0f32), ("ENGINEER", 168.0f32), (
-        "PRACTICE (SOLO BOTS)", 344.0f32)] {
-        let _ = poster_button(mut ui, compact,
-            poster_rect(compact, 20.0f32, 78.0f32, width, 36.0f32), label, poster_blue(),
-            poster_cream(), true)
-        assert(list.len(ui.text) == string.byte_len(label) && float.gt(8.0f32 * compact.text_scale,
-            8.0f32))
-    }
-    ui_im.end_frame(mut ui.ctx)
-    let mut active: LobbyScreen = Lobby(QuickPlay)
-    let JoinLiveMatch = render_overlay(mut ui, mut active, model,
-        law_poster_click(100.0f32, 240.0f32), keys, 960.0f32, 540.0f32) else {
-        return Error("Quick Play click should join the live match")
-    }
-    let PlayPractice = render_overlay(mut ui, mut active, model,
-        law_poster_click(100.0f32, 298.0f32), keys, 960.0f32, 540.0f32) else {
-        return Error("Practice must start from the first screen")
-    }
-    let mut tab = keys
-    tab.tab_servers = true
-    let OpenTab(Servers) = render_overlay(mut ui, mut active, model, ui_im.empty_input(), tab,
-        960.0f32, 540.0f32) else {
-        return Error("Tab shortcut should open the server directory")
-    }
-    active = Lobby(Servers)
-    let JoinListedMatch(1u64) = render_overlay(mut ui, mut active, model,
-        law_poster_click(315.0f32, 249.0f32), keys, 960.0f32, 540.0f32) else {
-        return Error("Directory JOIN must include the match ID")
-    }
-    active = Lobby(Squad)
-    let mut typing = law_poster_click(112.0f32, 329.0f32)
-    typing.text_input = b"wrk-4a9"
-    typing.key_enter = true
-    let JoinByCode(code) = render_overlay(mut ui, mut active, model, typing, keys, 960.0f32,
-        540.0f32) else {
-        return Error("Squad invite field should submit when Enter is pressed")
-    }
-    assert(invite_input_text(code) == "WRK-4A9")
-    let mut escape = ui_im.empty_input()
-    escape.key_escape = true
-    active = Waking(1240u64, StartingServer)
-    let CancelWake = render_overlay(mut ui, mut active, model, escape, keys, 960.0f32,
-        540.0f32) else {
-        return Error("Escape must cancel server wake")
-    }
-    active = DeploySelect(initial_deploy_choice())
-    let _ = render_overlay(mut ui, mut active, model, law_poster_click(280.0f32, 325.0f32), keys,
-        960.0f32, 540.0f32)
-    let _ = render_overlay(mut ui, mut active, model, law_poster_click(280.0f32, 370.0f32), keys,
-        960.0f32, 540.0f32)
-    let mut deploy = keys
-    deploy.space = true
-    let SubmitLoadout(request) = render_overlay(mut ui, mut active, model, ui_im.empty_input(),
-        deploy, 960.0f32, 540.0f32) else {
-        return Error("Space must submit the selected deploy loadout")
-    }
-    assert(request.class_id == game_rules.CLASS_RECON && request.primary_weapon_id ==
-        game_rules.WPN_DMR && request.spawn_kind == server.SPAWN_HQ)
-    let mut wire: Bytes = list.with_capacity(server.LOADOUT_WIRE_BYTES)
-    assert(server.encode_loadout_request(mut wire, request))
-    let Some(decoded) = server.decode_loadout_request(wire) else {
-        return Error("Server failed to decode the overlay's deploy request")
-    }
-    assert(decoded.primary_weapon_id == game_rules.WPN_DMR)
-    active = Playing
-    assert(lobby_pointer_locked(active))
-    let PauseMatch = render_overlay(mut ui, mut active, model, escape, keys, 960.0f32,
-        540.0f32) else {
-        return Error("Escape must pause a playing client")
-    }
-    active = Pause(default_mixer_volumes())
-    assert(!lobby_pointer_locked(active))
-    let SetMixerVolumes(volumes) = render_overlay(mut ui, mut active, model,
-        law_poster_click(215.5f32, 192.0f32), keys, 960.0f32, 540.0f32) else {
-        return Error("Pause slider click must emit a mixer setting")
-    }
-    assert(volumes.master == 50u8)
-    let ResumeMatch = render_overlay(mut ui, mut active, model, escape, keys, 960.0f32,
-        540.0f32) else {
-        return Error("Escape must resume a paused client")
+    Ok(())
+}
+
+@test
+fn law_poster_overlay_handles_pointer_and_keyboard() -> Result[(), String] {
+    let model = law_poster_model(false)?
+    let keys = empty_lobby_keys()
+    for (w, h) in [(640.0f32, 360.0f32), (1280.0f32, 720.0f32)] {
+        let mut ui = new_lobby_overlay()
+        let mut play: LobbyScreen = Lobby(QuickPlay)
+        let JoinLiveMatch = law_poster_press(mut ui, mut play, model, "JOIN LIVE MATCH", w,
+            h)? else {
+            return Error("Quick Play click should join the live match")
+        }
+        let PlayPractice = law_poster_press(mut ui, mut play, model, "PRACTICE VS BOTS", w,
+            h)? else {
+            return Error("Practice must start from the first screen")
+        }
+        let practice = law_poster_find(mut ui, mut play, model, "PRACTICE VS BOTS", w, h)?
+        let mut press = law_poster_click_at(practice, 0.5f32)
+        press.pointer_released = false
+        press.pointer_down = true
+        let LobbyIdle = law_poster_input(mut ui, mut play, model, press, w, h) else {
+            return Error("A press alone must not activate a button")
+        }
+        let mut away = law_poster_click_at(practice, 0.5f32)
+        away.pointer = math3d.Vec2(x: practice.x + practice.w * 0.5f32, y: practice.y - 2.0f32)
+        away.pointer_pressed = false
+        let LobbyIdle = law_poster_input(mut ui, mut play, model, away, w, h) else {
+            return Error("Releasing away from the pressed button must cancel it")
+        }
+        let LobbyIdle = law_poster_input(mut ui, mut play, model, press, w, h) else {
+            return Error("A press alone must not activate a button")
+        }
+        let mut release = law_poster_click_at(practice, 0.5f32)
+        release.pointer_pressed = false
+        let PlayPractice = law_poster_input(mut ui, mut play, model, release, w, h) else {
+            return Error("Releasing over the pressed button must activate it")
+        }
+        let JoinLiveMatch = law_poster_input(mut ui, mut play, model, law_poster_key(b'e'), w,
+            h) else {
+            return Error("Enter without keyboard focus should join the live match")
+        }
+        let mut reached = false
+        for _ in 0u64 .. 8u64 {
+            let _ = law_poster_input(mut ui, mut play, model, law_poster_key(b't'), w, h)
+            if let PlayPractice = law_poster_input(mut ui, mut play, model, law_poster_key(b'e'), w,
+                h) {
+                reached = true
+                break
+            }
+        }
+        if !reached {
+            return Error("Tab and Enter must reach Practice without a pointer")
+        }
+        let mut servers: LobbyScreen = Lobby(Servers)
+        let mut tab = keys
+        tab.tab_servers = true
+        let mut active = play
+        let OpenTab(Servers) = render_overlay(mut ui, mut active, model, ui_im.empty_input(), tab,
+            w, h) else {
+            return Error("Tab shortcut should open the server directory")
+        }
+        let JoinListedMatch(1u64) = law_poster_press(mut ui, mut servers, model, "JOIN", w,
+            h)? else {
+            return Error("Directory JOIN must include the match ID")
+        }
+        let mut squad: LobbyScreen = Lobby(Squad)
+        let field = law_poster_find(mut ui, mut squad, model, "CODE FIELD", w, h)?
+        let mut typing = law_poster_click_at(field, 0.5f32)
+        typing.text_input = b"wrk-4a9"
+        typing.key_enter = true
+        let JoinByCode(code) = law_poster_input(mut ui, mut squad, model, typing, w, h) else {
+            return Error("Squad invite field should submit when Enter is pressed")
+        }
+        assert(invite_input_text(code) == "WRK-4A9")
+        let mut waking: LobbyScreen = Waking(1240u64, StartingServer)
+        let CancelWake = law_poster_input(mut ui, mut waking, model, law_poster_key(b'x'), w,
+            h) else {
+            return Error("Escape must cancel server wake")
+        }
+        let mut deploy: LobbyScreen = DeploySelect(initial_deploy_choice())
+        let _ = law_poster_press(mut ui, mut deploy, model, "RECON", w, h)?
+        let _ = law_poster_press(mut ui, mut deploy, model, "DMR-14", w, h)?
+        let mut ready = law_poster_model(false)?
+        ready.deploy_wait = 0u64
+        let mut space = keys
+        space.space = true
+        let SubmitLoadout(request) = render_overlay(mut ui, mut deploy, ready, ui_im.empty_input(),
+            space, w, h) else {
+            return Error("Space must submit the selected deploy loadout")
+        }
+        assert(request.class_id == game_rules.CLASS_RECON && request.primary_weapon_id ==
+            game_rules.WPN_DMR && request.spawn_kind == server.SPAWN_HQ)
+        let mut wire: Bytes = list.with_capacity(server.LOADOUT_WIRE_BYTES)
+        assert(server.encode_loadout_request(mut wire, request))
+        let Some(decoded) = server.decode_loadout_request(wire) else {
+            return Error("Server failed to decode the overlay's deploy request")
+        }
+        assert(decoded.primary_weapon_id == game_rules.WPN_DMR)
+        let LobbyIdle = law_poster_press(mut ui, mut deploy, model, "LEAVE", w, h)? else {
+            return Error("Leaving Deploy must ask for confirmation first")
+        }
+        let DisconnectMatch = law_poster_press(mut ui, mut deploy, model, "LEAVE", w, h)? else {
+            return Error("Confirmed leave must disconnect")
+        }
+        let LobbyIdle = law_poster_input(mut ui, mut deploy, model, law_poster_key(b'x'), w,
+            h) else {
+            return Error("Escape in Deploy must ask before leaving")
+        }
+        let LobbyIdle = law_poster_input(mut ui, mut deploy, model, law_poster_key(b'x'), w,
+            h) else {
+            return Error("Escape in the leave prompt must stay")
+        }
+        let mut playing: LobbyScreen = Playing
+        let PauseMatch = law_poster_input(mut ui, mut playing, model, law_poster_key(b'x'), w,
+            h) else {
+            return Error("Escape must pause a playing client")
+        }
+        let mut pause: LobbyScreen = Pause(default_mixer_volumes())
+        let master = law_poster_find(mut ui, mut pause, model, "MASTER", w, h)?
+        let SetMixerVolumes(volumes) = law_poster_input(mut ui, mut pause, model,
+            law_poster_click_at(master, 0.5f32), w, h) else {
+            return Error("Pause slider click must emit a mixer setting")
+        }
+        assert(volumes.master == 50u8)
+        let ResumeMatch = law_poster_input(mut ui, mut pause, model, law_poster_key(b'x'), w,
+            h) else {
+            return Error("Escape must resume a paused client")
+        }
+        let LobbyIdle = law_poster_press(mut ui, mut pause, model, "LEAVE MATCH", w, h)? else {
+            return Error("Leaving a live match must ask for confirmation first")
+        }
+        let DisconnectMatch = law_poster_press(mut ui, mut pause, model, "LEAVE", w, h)? else {
+            return Error("Confirmed leave must disconnect")
+        }
     }
     Ok(())
 }
