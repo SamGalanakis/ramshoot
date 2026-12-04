@@ -26,13 +26,6 @@ type Options {
     capture_ui: bool,
 }
 
-type Match {
-    solo: Option[server.MatchServer],
-    practice_worker: Option[Task[Result[(), String]]],
-    session: client_core.ClientSession,
-    camera: client_core.ViewCamera,
-}
-
 fn parse_endpoint(raw: String) -> Result[DirectEndpoint, String] {
     let pair = if std.string.starts_with(raw, "[") {
         std.string.split_once(string.slice(raw, 1u64, list.len(string.as_bytes(raw))), "]:")
@@ -187,149 +180,45 @@ fn player_name(rnd: Random) -> String {
     take name
 }
 
-// Render laws install their authoritative fixtures before stepping a manual loopback match.
-fn open_match(network: Net, clk: Clock, rnd: Random, tasks: Tasks, options: Options) -> Result[
-    Match, String] waits {
-    open_match_with_clock(network, clk, rnd, tasks, options, None)
+// The loopback server's config and the client's grant for it. The ticket key is random to this
+// run, like a dedicated server's; `entropy` supplies the cookie keys and the grant instance.
+fn loopback_grant(entropy: Bytes, clk: Clock, rnd: Random, hz: u32) -> Result[(
+    server.MatchServerConfig, fleet_control.ClientGrant), String] {
+    let mut key: Bytes = list.with_capacity(32u64)
+    host.random(rnd, mut key)
+    let config = server.MatchServerConfig(match_id: MATCH_ID, seed: MAP_SEED, zone: "solo",
+        tick_hz: hz, shards: 1u64, bind_addr: Addr(ip: net.LOCALHOST_V4, port: 0u16),
+        udp_buffer_bytes: server.DEFAULT_UDP_KERNEL_BUFFER_BYTES,
+        cookie_k0: list.word_be(entropy, 0u64), cookie_k1: list.word_be(entropy, 8u64),
+        ticket_key: take key, enable_fow: true,
+        max_slots_per_source: server.DEFAULT_MAX_SLOTS_PER_SOURCE)
+    let grant = fleet_control.grant_join_ticket(config.ticket_key, MATCH_ID, 0u64, player_name(rnd),
+        host.wall_ms(clk), fleet_control.DIRECTORY_TICKET_TTL_MS, fleet_control.GrantContext(
+        epoch: server.configured_match_epoch(config), reservation: 1u64,
+        instance: std.sha256.hash(entropy), carrier: fleet_control.GRANT_NATIVE))
+    let client = fleet_control.practice_grant(take grant)?
+    Ok((take config, take client))
 }
 
 fn prepare_match_connection(network: Net, clk: Clock, rnd: Random, tasks: Tasks, options: Options,
-    practice_hz: Option[u32]) -> Result[(SessionConnect, Option[Task[Result[(), String]]], Option[
-    server.MatchServer]), String] waits {
+    practice_hz: u32) -> Result[(SessionConnect, Option[Task[Result[(), String]]]), String] waits {
     let mut entropy: Bytes = list.with_capacity(24u64)
     host.random(rnd, mut entropy)
     let nonce: u64 = list.word_be(entropy, 16u64)
-    let mut local: Option[server.MatchServer] = None
-    let mut practice_worker: Option[Task[Result[(), String]]] = None
-    let hz = if let Some(rate) = practice_hz {
-        rate
-    } else {
-        SOLO_HZ
-    }
-    let mut team = game_rules.TEAM_A_U8
-    let mut class = game_rules.CLASS_ENGINEER
-    let (take grant, endpoint) = if let Some(origin) = options.remote {
+    if let Some(origin) = options.remote {
         let worker = start_lobby_network(network, clk, rnd, tasks, System, clone(origin))
         let minted = request_direct_lobby_ticket(worker, clk, player_name(rnd))
         stop_lobby_network(take worker)
-        let LobbyTicket(ticket: take sealed, traffic: take traffic, address, team: chosen_team,
-            class_id, ..) = minted?
-        team = chosen_team
-        class = class_id
-        (fleet_control.ClientGrant(ticket: take sealed, traffic: take traffic), address)
-    } else {
-        // The loopback server's ticket key is random to this run, like a dedicated server's.
-        let mut key: Bytes = list.with_capacity(32u64)
-        host.random(rnd, mut key)
-        let config = server.MatchServerConfig(match_id: MATCH_ID, seed: MAP_SEED, zone: "solo",
-            tick_hz: hz, shards: 1u64, bind_addr: Addr(ip: net.LOCALHOST_V4, port: 0u16),
-            udp_buffer_bytes: server.DEFAULT_UDP_KERNEL_BUFFER_BYTES,
-            cookie_k0: list.word_be(entropy, 0u64), cookie_k1: list.word_be(entropy, 8u64),
-            ticket_key: take key, enable_fow: true,
-            max_slots_per_source: server.DEFAULT_MAX_SLOTS_PER_SOURCE)
-        let grant = fleet_control.grant_join_ticket(config.ticket_key, MATCH_ID, 0u64,
-            player_name(rnd), host.wall_ms(clk), fleet_control.DIRECTORY_TICKET_TTL_MS,
-            fleet_control.GrantContext(epoch: server.configured_match_epoch(config),
-            reservation: 1u64, instance: std.sha256.hash(entropy),
-            carrier: fleet_control.GRANT_NATIVE))
-        let client = fleet_control.practice_grant(take grant)?
-        if option.is_some(practice_hz) {
-            let (addr, take worker) = start_practice_server(network, clk, tasks, take config,
-                options.bots)?
-            practice_worker = Some(take worker)
-            (take client, addr)
-        } else {
-            let Ok(take srv) = server.new_match_server(network, clk, tasks, take config) else {
-                return Error("could not initialize the loopback match server")
-            }
-            let addr = srv.bound_addr
-            local = Some(take srv)
-            (take client, addr)
-        }
+        let LobbyTicket(ticket: take sealed, traffic: take traffic, address, team, class_id, ..) =
+            minted?
+        let grant = fleet_control.ClientGrant(ticket: take sealed, traffic: take traffic)
+        return Ok((SessionConnect(endpoint: address, grant: take grant, nonce: nonce, team: team,
+            class_id: class_id, choose_deploy: false), None))
     }
-    Ok((SessionConnect(endpoint: endpoint, grant: take grant, nonce: nonce, team: team,
-        class_id: class, choose_deploy: false), take practice_worker, take local))
-}
-
-fn open_match_with_clock(network: Net, clk: Clock, rnd: Random, tasks: Tasks, options: Options,
-    practice_hz: Option[u32]) -> Result[Match, String] waits {
-    let (take connect, take practice_worker, take opened) = prepare_match_connection(network, clk,
-        rnd, tasks, options, practice_hz)?
-    connect_match(network, clk, options, take connect, take practice_worker, take opened)
-}
-
-// Split from `open_match_with_clock` so the prepared connection and the handshake's locals,
-// each holding a match server, do not share one frame (FAIL-17's single-frame ceiling).
-fn connect_match(network: Net, clk: Clock, options: Options, take connect: SessionConnect,
-    take practice_worker: Option[Task[Result[(), String]]], take opened: Option[
-    server.MatchServer]) -> Result[Match, String] waits {
-    let mut local = take opened
-    let SessionConnect(endpoint, grant: take grant, nonce, team, class_id: class, ..) = take connect
-    let mut pending = client_core.begin_connection(network, endpoint, take grant, nonce, team,
-        class)?
-    let deadline = host.mono_ns(clk) + HANDSHAKE_TIMEOUT_NS
-    while host.mono_ns(clk) < deadline {
-        if let Some(mut srv) = local {
-            let _ = server.server_poll_udp(mut srv, clk, host.wall_ms(clk), 50000000u64, 4u64)
-        }
-        match client_core.pending_poll(mut pending, clk, 50000000u64)? {
-            Connected => {
-                let take session = client_core.finish_connection(take pending)?
-                if let Some(mut srv) = local {
-                    if let Error(_) = server.fill_bots(mut srv, options.bots) {
-                        return Error("could not populate the requested bots")
-                    }
-                }
-                return Ok(Match(solo: take local, practice_worker: take practice_worker,
-                    session: take session, camera: client_core.new_view_camera()))
-            },
-            Rejected(reason) => return Error(server.connect_rejection_message(reason)),
-            _ => {},
-        }
-    }
-    Error("client handshake timed out")
-}
-
-fn advance_match(mut game: Match, clk: Clock, cmd: netcode.types.InputCmd) -> Result[(),
-    String] waits {
-    if let Some(take worker) = replace(mut game.practice_worker, None) {
-        match task.try_join(take worker) {
-            Ok(Ok(Error(take error))) => return Error(take error),
-            Ok(_) => return Error("loopback match server stopped"),
-            Error(take running) => {
-                game.practice_worker = Some(take running)
-            },
-        }
-    }
-    let _ = client_core.session_send_input(mut game.session, clk, cmd)?
-    let wait = if let Some(mut srv) = game.solo {
-        let _ = server.server_poll_udp(mut srv, clk, host.wall_ms(clk), 5000000u64, 4u64)
-        let _ = server.server_step_fow(mut srv, host.wall_ms(clk))
-        let report = server.server_step_and_send_tick(mut srv, clk)
-        if !report.bound_zero_ok {
-            return Error("solo server tick refused its allocation bound")
-        }
-        50000000u64
-    } else {
-        0u64
-    }
-    let before = client_core.camera_checkpoint(game.session)
-    let _ = client_core.session_poll(mut game.session, clk, wait)?
-    client_core.camera_reconcile(mut game.camera, before,
-        client_core.camera_checkpoint(game.session), host.mono_ns(clk))
-    client_core.session_render(mut game.session, clk)
-    Ok(())
-}
-
-fn close_match(take game: Match) waits {
-    let Match(solo: take solo, practice_worker: take worker, session: take session, ..) = take game
-    client_core.close_session(take session)
-    if let Some(take running) = take worker {
-        let _ = std.task.cancel_join(take running)
-    }
-    if let Some(take srv) = take solo {
-        server.close_match_server(take srv)
-    }
+    let (take config, take grant) = loopback_grant(entropy, clk, rnd, practice_hz)?
+    let (addr, take worker) = start_practice_server(network, clk, tasks, take config, options.bots)?
+    Ok((SessionConnect(endpoint: addr, grant: take grant, nonce: nonce, team: game_rules.TEAM_A_U8,
+        class_id: game_rules.CLASS_ENGINEER, choose_deploy: false), Some(take worker)))
 }
 
 fn disable_audio(mut audio: Option[AudioBridge]) waits {
@@ -385,27 +274,6 @@ fn view_aim(frame: client_core.PredictedFrame, hz: u32, seed: u64, yaw_q16: u16,
     (aim.yaw_rad, aim.pitch_rad)
 }
 
-fn match_optic(game: Match, settings: client_core.PlayerSettings) ->
-    client_core.DesktopOptic noalloc {
-    let weapon = game.session.predictor.current.weapon
-    client_core.desktop_optic(client_core.weapon_row_active_id(weapon), weapon.ads_blend,
-        settings.hip_fov_y_deg, settings.ads_ratio)
-}
-
-fn camera_for(mut game: Match, input: client_core.ControlState, gpu: Gpu, now: u64) ->
-    client_render.CameraParams noalloc {
-    let eye = client_core.camera_eye(mut game.camera, game.session, now)
-    let life = game.session.aim_baseline.life
-    let seed = server.aim_life_seed(game.session.match_epoch, game.session.client_id, life)
-    let (yaw, pitch) = view_aim(game.session.predictor.current, game.session.tick_hz, seed,
-        int.narrow(input.look.yaw), int.narrow(input.look.pitch))
-    let w: f32 = float.from_int(gpu.targets.width)
-    let h: f32 = float.from_int(gpu.targets.height)
-    client_render.CameraParams(pos_m: eye, yaw_rad: yaw, pitch_rad: pitch,
-        fov_y_deg: match_optic(game, input.settings).fov_y_deg, aspect: w / h, z_near: 0.1f32,
-        z_far: 256.0f32, cull_widen_rad: 0.20f32)
-}
-
 fn seed_pages(mut pool: client_render.ChunkPagePool, map: conquest_map.GeneratedMap) -> Result[(),
     String] {
     let initial = bound bytes 0 {
@@ -441,11 +309,6 @@ fn update_pages(mut pool: client_render.ChunkPagePool, mut replica: client_core.
     Ok(())
 }
 
-fn render_game_hud(mut hud: client_hud.HudRenderer, mut session: client_core.ClientSession,
-    input: client_core.ControlState, gpu: Gpu) -> Result[(), String] {
-    render_match_hud(mut hud, session.hud.vm, session.replica.map.layout, input, gpu)
-}
-
 fn render_match_hud(mut hud: client_hud.HudRenderer, vm: client_core.HudViewModel,
     map: conquest_map.ConquestMapLayout, input: client_core.ControlState, gpu: Gpu) -> Result[(),
     String] {
@@ -470,14 +333,6 @@ fn prepare_scene_map(mut gpu: Gpu, layout: conquest_map.ConquestMapLayout) -> Re
     gfx_result(gfx.upload_u32(mut gpu.ctx, gpu.sign_masks, 0u64, sign_chunk_masks(layout)))?
     gpu.map_seed = Some(layout.seed)
     Ok(())
-}
-
-fn render_match(mut gpu: Gpu, mut game: Match, mut pool: client_render.ChunkPagePool,
-    draw: ui_im.DrawList, locked: bool, clk: Clock, cam: client_render.CameraParams,
-    begin_ns: u64) -> Result[(), String] waits {
-    present_match(mut gpu, mut pool, mut game.session.replica, game.session.predictor.current,
-        game.session.hud.vm, game.session.iv, game.session.client_id, game.session.tick_hz, draw,
-        locked, clk, cam, begin_ns, keep_frame_angles)
 }
 
 fn present_match(mut gpu: Gpu, mut pool: client_render.ChunkPagePool,
@@ -541,18 +396,6 @@ fn keep_frame_angles(mut _ctx: gfx.Context) -> Result[Option[(f32, f32)], String
     Ok(None)
 }
 
-fn advance_presented_match(mut game: Match, mut gpu: Gpu, clk: Clock,
-    cmd: netcode.types.InputCmd) -> Result[(), String] waits {
-    let before = game.session.audio.count + game.session.audio.dropped
-    advance_match(mut game, clk, cmd)?
-    if let Error(_) = bound bytes 0 {
-        fx_observe(mut gpu.fx, mut gpu.scene, game.session, before)
-    } {
-        return Error("visual event journal exceeded its allocation bound")
-    }
-    Ok(())
-}
-
 type LiveMatch {
     session: DesktopSession,
     practice_worker: Option[Task[Result[(), String]]],
@@ -571,8 +414,8 @@ fn new_live_match(take session: DesktopSession, take practice_worker: Option[Tas
 
 fn open_live_match(network: Net, clk: Clock, rnd: Random, tasks: Tasks, options: Options,
     practice_hz: u32) -> Result[LiveMatch, String] waits {
-    let (take connect, take practice_worker, _) = prepare_match_connection(network, clk, rnd, tasks,
-        options, Some(practice_hz))?
+    let (take connect, take practice_worker) = prepare_match_connection(network, clk, rnd, tasks,
+        options, practice_hz)?
     let session = start_desktop_session(network, clk, tasks, take connect)
     match channel.receive(session.pictures) {
         Ok(take picture) => Ok(new_live_match(take session, take practice_worker, take picture)),
@@ -599,6 +442,20 @@ fn close_live_match(take game: LiveMatch) waits {
     }
 }
 
+/// Starts the published view's effects and shows it.
+fn adopt_live_view(mut shown: client_core.ShownMatch, mut gpu: Gpu,
+    take incoming: client_core.ClientView) -> Result[(), String] {
+    if let Error(_) = bound bytes 0 {
+        fx_observe_events(mut gpu.fx, mut gpu.scene, incoming.audio, 0u64,
+            incoming.iv.server_est_tick, incoming.tick_hz, incoming.own.cmd, incoming.vm.stance,
+            incoming.input_tick)
+    } {
+        return Error("visual event journal exceeded its allocation bound")
+    }
+    client_core.adopt_client_view(mut shown, take incoming)
+    Ok(())
+}
+
 fn refresh_live_match(mut game: LiveMatch, mut gpu: Gpu) -> Result[(), String] waits {
     if let Some(take worker) = replace(mut game.practice_worker, None) {
         match task.try_join(take worker) {
@@ -611,14 +468,7 @@ fn refresh_live_match(mut game: LiveMatch, mut gpu: Gpu) -> Result[(), String] w
     }
     match channel.try_receive(game.session.pictures) {
         Ok(take incoming) => {
-            if let Error(_) = bound bytes 0 {
-                fx_observe_events(mut gpu.fx, mut gpu.scene, incoming.audio, 0u64,
-                    incoming.iv.server_est_tick, incoming.tick_hz, incoming.own.cmd,
-                    incoming.vm.stance, incoming.input_tick)
-            } {
-                return Error("visual event journal exceeded its allocation bound")
-            }
-            client_core.adopt_client_view(mut game.shown, take incoming)
+            adopt_live_view(mut game.shown, mut gpu, take incoming)?
             let _ = channel.try_send(game.session.demand, true)
             Ok(())
         },

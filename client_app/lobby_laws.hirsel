@@ -503,7 +503,7 @@ fn law_deploy_map_places_flags_and_squad_spawns_on_one_transform() -> Result[(),
 fn law_audio_bridge_routes_gunshot_and_blast_without_allocating(audio: Foreign[miniaudio.Audio],
     opus: Foreign[opus_dnn.Opus], network: Net, clock: Clock, random: Random, tasks: Tasks) ->
     Result[(), String] waits {
-    let mut game = open_match(network, clock, random, tasks, law_options())?
+    let mut game = open_law_match(network, clock, random, tasks, law_options())?
     let listener = math3d.vec3.new(0.0f32, 90.0f32, 0.0f32)
     let camera = client_render.CameraParams(pos_m: listener, yaw_rad: 0.0f32, pitch_rad: 0.0f32,
         fov_y_deg: 70.0f32, aspect: 16.0f32 / 9.0f32, z_near: 0.1f32, z_far: 256.0f32,
@@ -525,11 +525,13 @@ fn law_audio_bridge_routes_gunshot_and_blast_without_allocating(audio: Foreign[m
                 "null playback did not accept the priming block")?
         }
         let before = bridge.frames_played
-        game.session.audio.slots[game.session.audio.head] = Some(tape[i])
-        game.session.audio.count = 1u64
-        tick_audio_bridge(mut bridge, mut game.session, camera, MatchMusic,
-            client_core.default_mixer_volumes(), i * 20000000u64, 600u64)?
-        require(game.session.audio.count == 0u64 && bridge.frames_played == before +
+        game.shown.view.audio.slots[game.shown.view.audio.head] = Some(tape[i])
+        game.shown.view.audio.count = 1u64
+        tick_match_audio(mut bridge, game.shown.presented.replica.map, game.shown.view.client_id,
+            game.shown.view.own, game.shown.view.vm, game.shown.view.iv, mut game.shown.view.audio,
+            mut game.shown.view.voip, camera, MatchMusic, client_core.default_mixer_volumes(), i *
+            20000000u64, 600u64)?
+        require(game.shown.view.audio.count == 0u64 && bridge.frames_played == before +
             client_audio.AUDIO_BLOCK_FRAMES,
             "the native tick must drain the cue and render one block")?
         let mut left: f64 = 0.0
@@ -553,7 +555,7 @@ fn law_audio_bridge_routes_gunshot_and_blast_without_allocating(audio: Foreign[m
         }
         close_audio_bridge(take bridge)
     }
-    close_match(take game)
+    close_law_match(take game)
     Ok(())
 }
 
@@ -835,10 +837,10 @@ fn law_settings_music_level_sets_the_music_bus_gain(audio: Foreign[miniaudio.Aud
     Ok(())
 }
 
-fn law_lobby_step(mut lobby: DesktopLobby, mut game: Match, clk: Clock, elapsed_ns: u64) -> Result[
-    (), String] waits {
-    advance_match(mut game, clk, netcode.types.empty_input_cmd(0u32))?
-    let (life, seq) = (game.session.hud.vm.life_state, game.session.deploy_seq)
+fn law_lobby_step(mut lobby: DesktopLobby, mut game: LawMatch, clk: Clock, elapsed_ns: u64) ->
+    Result[(), String] waits {
+    step_law_match(mut game, clk, netcode.types.empty_input_cmd(0u32))?
+    let (life, seq) = (game.shown.view.vm.life_state, game.shown.view.deploy_seq)
     update_deploy_state(mut lobby, life, seq, false, elapsed_ns)
     Ok(())
 }
@@ -848,7 +850,7 @@ fn law_dead_player_redeploys_on_the_same_session(network: Net, clk: Clock, rnd: 
     tasks: Tasks) -> Result[(), String] waits {
     let mut options = law_options()
     options.bots = 0u16
-    let mut game = open_match(network, clk, rnd, tasks, options)?
+    let mut game = open_law_match(network, clk, rnd, tasks, options)?
     let connection = game.session.conn_id
     let mut flow = new_lobby_flow("respawn-law")
     lobby_flow_deployed(mut flow)
@@ -872,14 +874,14 @@ fn law_dead_player_redeploys_on_the_same_session(network: Net, clk: Clock, rnd: 
         primary_weapon_id: game_rules.WPN_DMR, spawn_kind: server.SPAWN_HQ, spawn_target_id: 0u16,
         flags: 0u8)
     client_core.session_send_loadout(mut game.session, spawn)?
-    begin_desktop_deploy(mut lobby, spawn, game.session.hud.vm.life_state, game.session.deploy_seq,
-        RESPAWN_DELAY_NS + 2u64)
+    begin_desktop_deploy(mut lobby, spawn, game.shown.view.vm.life_state,
+        game.shown.view.deploy_seq, RESPAWN_DELAY_NS + 2u64)
     law_lobby_step(mut lobby, mut game, clk, RESPAWN_DELAY_NS + 3u64)?
     let Playing = lobby.flow.screen else {
         return Error("The spawn ACK must return to Playing")
     }
-    assert(game.session.conn_id == connection && game.session.hud.vm.life_state ==
-        game_rules.LIFE_ALIVE && game.session.hud.vm.class_id == game_rules.CLASS_RECON)
-    close_match(take game)
+    assert(game.session.conn_id == connection && game.shown.view.vm.life_state ==
+        game_rules.LIFE_ALIVE && game.shown.view.vm.class_id == game_rules.CLASS_RECON)
+    close_law_match(take game)
     Ok(())
 }

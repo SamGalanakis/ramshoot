@@ -23,28 +23,124 @@ fn require_clean_vulkan_frames(ctx: gfx.Context, before: gfx.ValidationCounts) -
     Ok(after)
 }
 
+// A loopback match stepped in the law's thread: the solo server and the client session advance
+// together one input per step, and each step publishes the session's view to the shown match
+// the way the native session worker answers a frame's demand.
+type LawMatch {
+    solo: Option[server.MatchServer],
+    session: client_core.ClientSession,
+    camera: client_core.ViewCamera,
+    revisions: List[u32],
+    shown: client_core.ShownMatch,
+}
+
+fn open_law_match(network: Net, clk: Clock, rnd: Random, tasks: Tasks, options: Options) -> Result[
+    LawMatch, String] waits {
+    let mut entropy: Bytes = list.with_capacity(24u64)
+    host.random(rnd, mut entropy)
+    let (take config, take grant) = loopback_grant(entropy, clk, rnd, SOLO_HZ)?
+    let Ok(take srv) = server.new_match_server(network, clk, tasks, take config) else {
+        return Error("could not initialize the loopback match server")
+    }
+    connect_law_match(network, clk, options, take grant, list.word_be(entropy, 16u64), take srv)
+}
+
+// Split from `open_law_match` so the server config and the handshake's locals, each holding
+// match state, do not share one frame (FAIL-17's single-frame ceiling).
+fn connect_law_match(network: Net, clk: Clock, options: Options,
+    take grant: fleet_control.ClientGrant, nonce: u64, take opened: server.MatchServer) -> Result[
+    LawMatch, String] waits {
+    let mut srv = take opened
+    let mut pending = client_core.begin_connection(network, srv.bound_addr, take grant, nonce,
+        game_rules.TEAM_A_U8, game_rules.CLASS_ENGINEER)?
+    let deadline = host.mono_ns(clk) + HANDSHAKE_TIMEOUT_NS
+    while host.mono_ns(clk) < deadline {
+        let _ = server.server_poll_udp(mut srv, clk, host.wall_ms(clk), 50000000u64, 4u64)
+        match client_core.pending_poll(mut pending, clk, 50000000u64)? {
+            Connected => {
+                let take session = client_core.finish_connection(take pending)?
+                if let Error(_) = server.fill_bots(mut srv, options.bots) {
+                    return Error("could not populate the requested bots")
+                }
+                return Ok(law_match_from(take srv, take session))
+            },
+            Rejected(reason) => return Error(server.connect_rejection_message(reason)),
+            _ => {},
+        }
+    }
+    Error("client handshake timed out")
+}
+
+fn law_match_from(take srv: server.MatchServer, take connected: client_core.ClientSession) ->
+    LawMatch {
+    let mut session = take connected
+    let camera = client_core.new_view_camera()
+    let mut revisions = client_core.published_revisions(session)
+    let first = client_core.publish_client_view(mut session, camera, mut revisions)
+    LawMatch(solo: Some(take srv), session: take session, camera: camera, revisions: take revisions,
+        shown: client_core.new_shown_match(take first))
+}
+
+/// Sends one input, steps the solo server one tick, takes its snapshot and returns the view the
+/// session publishes.
+fn advance_law_match(mut game: LawMatch, clk: Clock, cmd: netcode.types.InputCmd) -> Result[
+    client_core.ClientView, String] waits {
+    let _ = client_core.session_send_input(mut game.session, clk, cmd)?
+    let wait = if let Some(mut srv) = game.solo {
+        let _ = server.server_poll_udp(mut srv, clk, host.wall_ms(clk), 5000000u64, 4u64)
+        let _ = server.server_step_fow(mut srv, host.wall_ms(clk))
+        let report = server.server_step_and_send_tick(mut srv, clk)
+        if !report.bound_zero_ok {
+            return Error("solo server tick refused its allocation bound")
+        }
+        50000000u64
+    } else {
+        0u64
+    }
+    let _ = client_core.poll_session_view(mut game.session, mut game.camera, clk, wait)?
+    client_core.session_render(mut game.session, clk)
+    Ok(client_core.publish_client_view(mut game.session, game.camera, mut game.revisions))
+}
+
+/// `advance_law_match` with the published view adopted at once, as a frame that observes no
+/// effects would.
+fn step_law_match(mut game: LawMatch, clk: Clock, cmd: netcode.types.InputCmd) -> Result[(),
+    String] waits {
+    let published = advance_law_match(mut game, clk, cmd)?
+    client_core.adopt_client_view(mut game.shown, take published)
+    Ok(())
+}
+
+fn close_law_match(take game: LawMatch) waits {
+    let LawMatch(solo: take solo, session: take session, ..) = take game
+    client_core.close_session(take session)
+    if let Some(take srv) = take solo {
+        server.close_match_server(take srv)
+    }
+}
+
 fn render_readback(mut gpu: Gpu, pool: client_render.ChunkPagePool, cam: client_render.CameraParams,
-    session: client_core.ClientSession, dl: ui_im.DrawList, clk: Clock, mut rgba: Bytes) -> Result[
-    (), String] waits {
-    capture_frame(mut gpu, pool, cam, session.iv, session.predictor.current.weapon,
-        session.replica.map.layout, dl, clk, mut rgba)
+    shown: client_core.ShownMatch, dl: ui_im.DrawList, clk: Clock, mut rgba: Bytes) -> Result[(),
+    String] waits {
+    capture_frame(mut gpu, pool, cam, shown.view.iv, shown.view.own.weapon,
+        shown.presented.replica.map.layout, dl, clk, mut rgba)
 }
 
 @test
 fn law_headless_render_swiss_works_and_hud(graphics: Foreign[gfx.Gfx], network: Net, clk: Clock,
     rnd: Random, tasks: Tasks, out: Stdout) -> Result[(), String] waits {
-    let mut game = open_match(network, clk, rnd, tasks, law_options())?
+    let mut game = open_law_match(network, clk, rnd, tasks, law_options())?
     for _ in 0u32 .. 12u32 {
-        advance_match(mut game, clk, netcode.types.empty_input_cmd(0u32))?
+        step_law_match(mut game, clk, netcode.types.empty_input_cmd(0u32))?
     }
     let mut pool = client_render.new_chunk_page_pool(client_render.DEFAULT_PAGE_CAPACITY,
         client_render.MAX_CHUNKS_TRACKED)
-    seed_pages(mut pool, game.session.replica.map)?
+    seed_pages(mut pool, game.shown.presented.replica.map)?
     let mut gpu = gfx_result(new_gpu(graphics, LAW_WIDTH, LAW_HEIGHT, true, true, pool))?
     require(gpu.surface.backend_id == gfx.BACKEND_VULKAN, "test requires native headless Vulkan")?
     gfx_result(gpu_upload_pages(mut gpu, mut pool))?
     let mut hud = client_hud.new_hud_renderer()
-    let map = game.session.replica.map.layout
+    let map = game.shown.presented.replica.map.layout
     let cam = client_render.CameraParams(pos_m: math3d.vec3.new(12.0f32, 13.0f32, 60.0f32),
         yaw_rad: -0.5f32, pitch_rad: -0.12f32, fov_y_deg: 70.0f32, aspect: 16.0f32 / 9.0f32,
         z_near: 0.1f32, z_far: 256.0f32, cull_widen_rad: 0.20f32)
@@ -52,10 +148,10 @@ fn law_headless_render_swiss_works_and_hud(graphics: Foreign[gfx.Gfx], network: 
     let h: u64 = int.widen(LAW_HEIGHT)
     let mut world = client_audio.alloc_zero_bytes(w * h * 4u64)
     let mut poster = client_audio.alloc_zero_bytes(w * h * 4u64)
-    render_readback(mut gpu, pool, cam, game.session, hud.ctx.draw_list, clk, mut world)?
-    client_hud.render_hud_frame(mut hud, game.session.hud.vm, map, float.from_int(w),
+    render_readback(mut gpu, pool, cam, game.shown, hud.ctx.draw_list, clk, mut world)?
+    client_hud.render_hud_frame(mut hud, game.shown.view.vm, map, float.from_int(w),
         float.from_int(h))
-    render_readback(mut gpu, pool, cam, game.session, hud.ctx.draw_list, clk, mut poster)?
+    render_readback(mut gpu, pool, cam, game.shown, hud.ctx.draw_list, clk, mut poster)?
     let mut sky = 0u64
     let mut warm = 0u64
     let mut black = 0u64
@@ -107,7 +203,7 @@ fn law_headless_render_swiss_works_and_hud(graphics: Foreign[gfx.Gfx], network: 
     require(gpu.scene.soldier_count > 0u32 && gpu.scene.vehicle_count > 0u32 &&
         gpu.scene.decal_count == 16u32,
         "scene must include soldiers, vehicles, and all SDF stencils")?
-    close_match(take game)
+    close_law_match(take game)
     Ok(())
 }
 
@@ -115,16 +211,16 @@ fn law_headless_render_swiss_works_and_hud(graphics: Foreign[gfx.Gfx], network: 
 fn law_headless_live_udp_solo_60_frames(graphics: Foreign[gfx.Gfx], playback: Foreign[
     miniaudio.Audio], opus: Foreign[opus_dnn.Opus], network: Net, clk: Clock, rnd: Random,
     tasks: Tasks, out: Stdout) -> Result[(), String] waits {
-    let mut game = open_match(network, clk, rnd, tasks, law_options())?
+    let mut game = open_law_match(network, clk, rnd, tasks, law_options())?
     let mut pool = client_render.new_chunk_page_pool(client_render.DEFAULT_PAGE_CAPACITY,
         client_render.MAX_CHUNKS_TRACKED)
-    seed_pages(mut pool, game.session.replica.map)?
+    seed_pages(mut pool, game.shown.presented.replica.map)?
     let mut gpu = gfx_result(new_gpu_with_validation(graphics, LAW_WIDTH, LAW_HEIGHT, true, false,
         gfx.FLAG_VALIDATION_INFO, pool))?
     let validation_before = gfx_result(gfx.validation_counts(gpu.ctx))?
     require(validation_before.info_enabled, "Vulkan validation INFO subscription is required")?
     gfx_result(gpu_upload_pages(mut gpu, mut pool))?
-    prepare_scene_map(mut gpu, game.session.replica.map.layout)?
+    prepare_scene_map(mut gpu, game.shown.presented.replica.map.layout)?
     let initial_pages = gpu.uploaded_pages
     let initial_meshes = pool.total_remeshes
     let mut hud = client_hud.new_hud_renderer()
@@ -142,6 +238,7 @@ fn law_headless_live_udp_solo_60_frames(graphics: Foreign[gfx.Gfx], playback: Fo
     let mut start = math3d.vec3.zero()
     let mut published = 0u64
     let mut renderable_bots = 0u8
+    let mut score_deploy_seq: Option[u8] = None
     for frame in 0u64 .. 60u64 {
         input.buttons = if frame >= 18u64 && frame <= 22u64 {
             netcode.types.BTN_FIRE
@@ -160,14 +257,15 @@ fn law_headless_live_udp_solo_60_frames(graphics: Foreign[gfx.Gfx], playback: Fo
             require(client_core.edit_settings(mut input.settings, SetHipFov(110.0f32)),
                 "hip FOV refused")?
         }
-        advance_presented_match(mut game, mut gpu, clk, client_core.input_command(input))?
+        let stepped = advance_law_match(mut game, clk, client_core.input_command(input))?
+        adopt_live_view(mut game.shown, mut gpu, take stepped)?
         if frame == 0u64 {
             let p = game.session.predictor.current.capsule.position
             start = math3d.vec3.new(p.x, p.y, p.z)
         }
         let begin_ns = host.mono_ns(clk)
         require(gfx_result(gpu_begin(mut gpu))?, "headless frame did not begin")?
-        let cam = camera_for(mut game, input, gpu, frame * 16666667u64)
+        let cam = live_camera(mut game.shown, input, gpu, frame * 16666667u64)
         // The Video tab's field of view is the hip projection's vertical FOV from the next frame.
         let hip_fov = if frame < 30u64 {
             90.0f32
@@ -176,13 +274,15 @@ fn law_headless_live_udp_solo_60_frames(graphics: Foreign[gfx.Gfx], playback: Fo
         }
         require(float.lt(float.abs(cam.fov_y_deg - hip_fov), 0.001f32),
             "the field-of-view setting must set the camera projection")?
-        tick_audio_bridge(mut audio, mut game.session, cam, MatchMusic,
-            client_core.default_mixer_volumes(), begin_ns, 600u64)?
-        render_game_hud(mut hud, mut game.session, input, gpu)?
-        render_match(mut gpu, mut game, mut pool, hud.ctx.draw_list, true, clk, cam, begin_ns)?
+        shown_audio(mut audio, mut score_deploy_seq, mut game.shown, cam, MatchMusic,
+            client_core.default_mixer_volumes(), begin_ns)?
+        render_match_hud(mut hud, game.shown.view.vm, game.shown.presented.replica.map.layout,
+            input, gpu)?
+        render_live_match(mut gpu, mut game.shown, mut pool, hud.ctx.draw_list, true, clk, cam,
+            begin_ns, keep_frame_angles)?
         if frame == 38u64 || frame == 48u64 || frame == 59u64 {
             let eye = gpu.encoder.camera_ubo_f32[61u64] + gpu.encoder.cam_chunk_origin_m.y -
-                game.session.predictor.current.capsule.position.y
+                game.shown.view.own.capsule.position.y
             if frame == 38u64 {
                 require(float.gt(eye, 0.98f32) && float.lt(eye, 1.55f32),
                     "first crouched frame must latch an eye between crouched and standing")?
@@ -196,7 +296,7 @@ fn law_headless_live_udp_solo_60_frames(graphics: Foreign[gfx.Gfx], playback: Fo
                     "late-latched camera must settle at the authoritative stance height")?
             }
         }
-        renderable_bots = order.max(renderable_bots, game.session.iv.count)
+        renderable_bots = order.max(renderable_bots, game.shown.view.iv.count)
         published += 1u64
     }
     gfx_result(gfx.wait_idle(mut gpu.ctx))?
@@ -257,7 +357,7 @@ fn law_headless_live_udp_solo_60_frames(graphics: Foreign[gfx.Gfx], playback: Fo
         "no snapshot may arrive while the server is paused")?
     let mut resumed = 0u64
     while game.session.clock_est.newest_recv_ns == last && resumed < 8u64 {
-        advance_match(mut game, clk, netcode.types.empty_input_cmd(0u32))?
+        step_law_match(mut game, clk, netcode.types.empty_input_cmd(0u32))?
         resumed += 1u64
     }
     require(!client_core.world_stale(game.session.hud.vm.net),
@@ -284,7 +384,7 @@ fn law_headless_live_udp_solo_60_frames(graphics: Foreign[gfx.Gfx], playback: Fo
     }
     require(flow.model.notice == "SERVER TIMEOUT (5000 MS). JOIN AGAIN.",
         "the lobby must show the snapshot age and a way to rejoin")?
-    close_match(take game)
+    close_law_match(take game)
     Ok(())
 }
 
@@ -1524,30 +1624,34 @@ fn practice_ticks_during_stall(network: Net, clk: Clock, rnd: Random, tasks: Tas
     Result[(), String] waits {
     let mut options = law_options()
     options.bots = 0u16
-    let mut game = open_match_with_clock(network, clk, rnd, tasks, options, Some(hz))?
+    let (take connect, take practice_worker) = prepare_match_connection(network, clk, rnd, tasks,
+        options, hz)?
+    let mut session = connect_desktop_session(network, clk, take connect)?
     let startup = host.mono_ns(clk) + 500000000u64
-    while !game.session.clock_est.valid && host.mono_ns(clk) < startup {
-        let _ = client_core.session_poll(mut game.session, clk, 50000000u64)?
+    while !session.clock_est.valid && host.mono_ns(clk) < startup {
+        let _ = client_core.session_poll(mut session, clk, 50000000u64)?
     }
-    require(game.session.clock_est.valid,
-        "timed practice did not publish an authenticated snapshot")?
-    let start = game.session.clock_est.newest_tick
-    let received_at = game.session.clock_est.newest_recv_ns
+    require(session.clock_est.valid, "timed practice did not publish an authenticated snapshot")?
+    let start = session.clock_est.newest_tick
+    let received_at = session.clock_est.newest_recv_ns
     let stall_end = received_at + 150000000u64
     let second_end = received_at + NS_PER_SECOND
     let mut now = host.mono_ns(clk)
     while now < stall_end {
-        let _ = client_core.session_poll(mut game.session, clk, stall_end - now)?
+        let _ = client_core.session_poll(mut session, clk, stall_end - now)?
         now = host.mono_ns(clk)
     }
-    let during_stall = game.session.clock_est.newest_tick - start
+    let during_stall = session.clock_est.newest_tick - start
     let expected = hz * 15u32 / 100u32
     while now < second_end {
-        let _ = client_core.session_poll(mut game.session, clk, second_end - now)?
+        let _ = client_core.session_poll(mut session, clk, second_end - now)?
         now = host.mono_ns(clk)
     }
-    let during_second = game.session.clock_est.newest_tick - start
-    close_match(take game)
+    let during_second = session.clock_est.newest_tick - start
+    client_core.close_session(take session)
+    if let Some(take running) = take practice_worker {
+        let _ = std.task.cancel_join(take running)
+    }
     require(during_stall + 1u32 >= expected && during_stall <= expected + 1u32,
         "practice server tick count during the presenter stall is outside tolerance")?
     require(during_second + 1u32 >= hz && during_second <= hz + 1u32,
