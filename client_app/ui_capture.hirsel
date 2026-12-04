@@ -1,0 +1,186 @@
+// Offscreen readback of every menu screen and the match HUD at the desktop sizes we ship, so the
+// UI can be judged as pixels: `ramshoot-client --headless --capture-ui DIR`.
+const CAPTURE_DIRECTORY: String =
+    "{\"servers\":[{\"name\":\"RAMSHOOT OFFICIAL #1\",\"status\":\"online\",\"match_id\":1,\"map\":\"SWISS WORKS\",\"region\":\"fra\",\"udp_endpoint\":\"127.0.0.1:27015\",\"udp_ipv4\":\"127.0.0.1\",\"tick_hz\":120,\"players\":64,\"humans\":0,\"bots\":64,\"max_players\":254,\"accepting\":true},{\"name\":\"RAMSHOOT OFFICIAL #2\",\"status\":\"online\",\"match_id\":2,\"map\":\"SWISS WORKS\",\"region\":\"iad\",\"udp_endpoint\":\"127.0.0.1:27016\",\"udp_ipv4\":\"127.0.0.1\",\"tick_hz\":120,\"players\":31,\"humans\":3,\"bots\":28,\"max_players\":254,\"accepting\":true}]}"
+
+const CAPTURE_LOCAL_ID: u16 = 7u16
+
+fn capture_model() -> Result[LobbyOverlayModel, String] {
+    let mut model = empty_lobby_model()
+    model.servers = lobby_decode_servers(CAPTURE_DIRECTORY)?
+    model.servers[0u64].rtt_ms = Some(18u64)
+    model.servers[1u64].rtt_ms = Some(96u64)
+    model.player_id = "P-ALPHA"
+    model.team = game_rules.TEAM_A_U8
+    model.flag_owners = [game_rules.TEAM_A_U8, 0u8, 0u8, game_rules.TEAM_A_U8, game_rules.TEAM_B_U8]
+    model.deploy_wait = 0u64
+    let mut members: List[LobbyMember] = list.new()
+    for (id, ready) in [("P-ALPHA", true), ("P-BRAVO", false)] {
+        list.push(mut members,
+            LobbyMember(player_id: clone(id), class_id: 0u8, weapon_id: 0u8, ready: ready))
+    }
+    model.squad = Some(LobbySquad(squad_id: 1u64, invite_code: "WRK-4A9", leader_id: "P-ALPHA",
+        members: take members, order: None))
+    Ok(take model)
+}
+
+fn capture_event(seq: u16, kind: u8, flags: u8, actor: u16, target: u16, param_a: u32) ->
+    netcode.types.ControlEvent {
+    netcode.types.ControlEvent(seq: seq, kind: kind, flags: flags, actor_id: actor,
+        target_id: target, param_a: param_a, param_b: 600u32)
+}
+
+fn capture_hud_view(layout: conquest_map.ConquestMapLayout, scoreboard: bool, ads: f32) ->
+    client_core.HudViewModel {
+    let mut h = client_core.new_hud_model(CAPTURE_LOCAL_ID, game_rules.TEAM_A_U8,
+        game_rules.CLASS_ENGINEER, 120u32, layout)
+    for i in 0u16 .. 4u16 {
+        let team = if (i & 1u16) == 0u16 {
+            game_rules.TEAM_A_U8
+        } else {
+            game_rules.TEAM_B_U8
+        }
+        client_core.hud_apply_control_event(mut h, capture_event(i, server.CH0_EV_KILL, team,
+            20u16 + i, 140u16 + i, int.widen(game_rules.WPN_DMR)))
+    }
+    for _ in 0u16 .. client_core.HIT_MARKER_TTL_TICKS {
+        client_core.hud_tick(mut h)
+    }
+    let mut vm = h.vm
+    vm.health = 100u8
+    vm.weapon_id = game_rules.WPN_LMG
+    vm.mag = 88u16
+    vm.reserve = 300u16
+    vm.gadget_count = 5u16
+    vm.ads_blend = ads
+    vm.tickets_a = 1000i32
+    vm.tickets_b = 916i32
+    vm.match_clock_s = 173.0f32
+    vm.flags[0u64].owner_team = game_rules.TEAM_A_U8
+    vm.flags[3u64].owner_team = game_rules.TEAM_A_U8
+    vm.flags[4u64].owner_team = game_rules.TEAM_B_U8
+    let mut n: u64 = 0u64
+    vm.minimap[n] = client_core.MinimapMarker(kind: client_core.MINIMAP_SELF, id: CAPTURE_LOCAL_ID,
+        team: game_rules.TEAM_A_U8, x: 52.0f32, z: 34.0f32, yaw_q16: 48500u16)
+    n += 1u64
+    for i in 0u64 .. 10u64 {
+        let fi: f32 = float.from_int(i)
+        vm.minimap[n] = client_core.MinimapMarker(kind: client_core.MINIMAP_ENTITY,
+            id: int.truncate(100u64 + i), team: int.truncate(1u64 + i % 2u64), x: 30.0f32 + 7.0f32 *
+            fi, z: 90.0f32 - 6.0f32 * fi, yaw_q16: 0u16)
+        n += 1u64
+    }
+    vm.minimap_count = int.truncate(n)
+    vm.net = client_core.NetTelemetry(synced: true, rtt_ms: 24.0f32, jitter_ms: 1.2f32,
+        loss_pct: 0.0f32, clock_slew_pct: 0.1f32, target_depth_ticks: 2.0f32, duel_count: 4u8,
+        entity_count: 32u8, reconcile_snaps: 0u64, last_reconcile_error_m: 0.0f32)
+    if scoreboard {
+        vm.scoreboard_open = true
+        for i in 0u64 .. 24u64 {
+            let team = if (i & 1u64) == 0u64 {
+                game_rules.TEAM_A_U8
+            } else {
+                game_rules.TEAM_B_U8
+            }
+            let id: u16 = if i == 0u64 {
+                CAPTURE_LOCAL_ID
+            } else {
+                int.truncate(1000u64 + i)
+            }
+            vm.roster[i] = client_core.RosterRow(player_id: id, team: team,
+                class_id: int.truncate(i % 4u64), kills: int.truncate((i * 7u64) % 23u64),
+                deaths: int.truncate((i * 5u64) % 13u64), revives: int.truncate(i % 4u64),
+                captures: int.truncate(i % 3u64), score: int.truncate(40u64 + (i * 37u64) % 400u64))
+        }
+        vm.roster_count = 24u16
+    }
+    vm
+}
+
+type CaptureShot: cross = MenuShot(LobbyScreen, u8) | HudShot(u8)
+
+fn capture_ui(root: Dir, directory: String, graphics: Foreign[gfx.Gfx], clk: Clock) -> Result[u64,
+    String] waits {
+    let mut map = conquest_map.generate_riverfront_map(MAP_SEED ^ 2u64)
+    let model = capture_model()?
+    let mut ended = capture_model()?
+    ended.notice = "ROUND ENDED"
+    let mut redeploy = initial_deploy_choice()
+    redeploy.redeploy = true
+    let shots: Inline[(CaptureShot, String), 11] = [
+        (MenuShot(Lobby(QuickPlay), 0u8), "lobby-play"),
+        (MenuShot(Lobby(Servers), 0u8), "lobby-servers"),
+        (MenuShot(Lobby(Squad), 0u8), "lobby-squad"),
+        (MenuShot(DeploySelect(initial_deploy_choice()), 0u8), "deploy"),
+        (MenuShot(DeploySelect(redeploy), 1u8), "post-match"),
+        (MenuShot(Pause(default_mixer_volumes()), 0u8), "pause"),
+        (MenuShot(Pause(default_mixer_volumes()), 2u8), "pause-leave"),
+        (MenuShot(Pause(default_mixer_volumes()), 3u8), "settings"),
+        (HudShot(0u8), "hud"),
+        (HudShot(1u8), "hud-scoreboard"),
+        (HudShot(2u8), "hud-ads"),
+    ]
+    let sizes: Inline[(u32, u32), 3] = [(1280u32, 720u32), (1920u32, 1080u32), (2560u32, 1440u32)]
+    let mut written = 0u64
+    for (w, h) in sizes {
+        let mut pool = client_render.new_chunk_page_pool(client_render.DEFAULT_PAGE_CAPACITY,
+            client_render.MAX_CHUNKS_TRACKED)
+        seed_pages(mut pool, map)?
+        let mut gpu = gfx_result(new_gpu(graphics, w, h, true, true, pool))?
+        gfx_result(gpu_upload_pages(mut gpu, mut pool))?
+        gpu.scene.tick_hz = 120u32
+        gpu.scene.timing = client_render.new_held_reload_timing(120u32)
+        let mut iv = client_core.new_interp_view()
+        let predictor = client_core.new_weapon_predictor(game_rules.CLASS_ASSAULT, 60u32)
+        let weapon = client_core.weapon_predictor_row(predictor)
+        let (hero, _) = hero_camera(3u32)
+        let mut cam = hero
+        cam.aspect = (float.from_int(w) : f32) / (float.from_int(h) : f32)
+        stage_hero(mut gpu, mut iv, cam, 3u32)
+        let mut rgba = client_audio.alloc_zero_bytes((int.widen(w) : u64) * (int.widen(h) : u64) *
+            4u64)
+        let fw: f32 = float.from_int(w)
+        let fh: f32 = float.from_int(h)
+        let mut hud = client_hud.new_hud_renderer()
+        for (shot, name) in shots {
+            let mut ui = new_lobby_overlay()
+            match shot {
+                MenuShot(screen, mode) => {
+                    let mut active = screen
+                    ui.confirm_leave = mode == 2u8
+                    ui.settings_open = mode == 3u8
+                    let _ = if mode == 1u8 {
+                        render_overlay(mut ui, mut active, ended, ui_im.empty_input(),
+                            empty_lobby_keys(), fw, fh)
+                    } else {
+                        render_overlay(mut ui, mut active, model, ui_im.empty_input(),
+                            empty_lobby_keys(), fw, fh)
+                    }
+                    capture_frame(mut gpu, pool, cam, iv, weapon, map.layout, ui.ctx.draw_list, clk,
+                        mut rgba)?
+                },
+                HudShot(mode) => {
+                    let vm = capture_hud_view(map.layout, mode == 1u8, if mode == 2u8 {
+                        1.0f32
+                    } else {
+                        0.0f32
+                    })
+                    client_hud.render_hud_frame(mut hud, vm, map.layout, fw, fh)
+                    capture_frame(mut gpu, pool, cam, iv, weapon, map.layout, hud.ctx.draw_list,
+                        clk, mut rgba)?
+                },
+            }
+            let png = encode_png_rgba8_srgb(w, h, rgba)?
+            let mut file = string.with_capacity(64u64)
+            string.push(mut file, name)
+            string.push(mut file, "-")
+            string.push_u64(mut file, int.widen(w))
+            string.push(mut file, "x")
+            string.push_u64(mut file, int.widen(h))
+            string.push(mut file, ".png")
+            write_bytes_to_dir(root, directory, file, png)?
+            written += 1u64
+        }
+    }
+    Ok(written)
+}
