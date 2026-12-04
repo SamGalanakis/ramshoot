@@ -21,8 +21,105 @@ pub type ScenarioReport: send {
     alloc_failures: u32,
 }
 
-pub fn run_canonical_scenario() -> ScenarioReport {
+type CanonicalPacket {
+    plain: Bytes,
+    seq: u32,
+}
+
+fn write_state_value(mut row: String, key: String, value: u64) {
+    string.push(mut row, key)
+    string.push_u64(mut row, value)
+}
+
+fn write_signed_state_value(mut row: String, key: String, value: i64) {
+    string.push(mut row, key)
+    string.push_i64(mut row, value)
+}
+
+fn write_decoded_tick(out: Stdout, m: sim.MatchState, packets: List[CanonicalPacket],
+    mut clients: List[netcode.transport.NetClient]) waits {
+    let tick: u64 = int.widen(m.tick)
+    let mut rows = string.with_capacity(65536u64)
+    string.push(mut rows, "state")
+    write_state_value(mut rows, " tick=", tick)
+    write_state_value(mut rows, " rng=", m.rng_state)
+    write_state_value(mut rows, " shots=", m.total_shots)
+    write_state_value(mut rows, " hits=", m.total_hits)
+    write_state_value(mut rows, " carves=", m.total_carves)
+    write_state_value(mut rows, " removed_voxels=", m.voxels_carved)
+    string.push(mut rows, "\n")
+    for pid in 0u64 .. sim.MAX_PLAYERS {
+        let player = m.own_states[pid]
+        string.push(mut rows, "player")
+        write_state_value(mut rows, " tick=", tick)
+        write_state_value(mut rows, " id=", pid)
+        write_signed_state_value(mut rows, " x_mm=", int.widen(player.pos_x_mm))
+        write_signed_state_value(mut rows, " y_mm=", int.widen(player.pos_y_mm))
+        write_signed_state_value(mut rows, " z_mm=", int.widen(player.pos_z_mm))
+        write_signed_state_value(mut rows, " vx_cms=", int.widen(player.vel_x_cms))
+        write_signed_state_value(mut rows, " vy_cms=", int.widen(player.vel_y_cms))
+        write_signed_state_value(mut rows, " vz_cms=", int.widen(player.vel_z_cms))
+        write_state_value(mut rows, " hp=", int.widen(m.players.health[pid]))
+        write_state_value(mut rows, " alive=", int.widen(m.players.alive[pid]))
+        write_state_value(mut rows, " shots=", int.widen(m.players.shots_fired[pid]))
+        write_state_value(mut rows, " hits=", int.widen(m.players.hits_landed[pid]))
+        string.push(mut rows, "\n")
+    }
+    for viewer in 0u64 .. list.len(packets) {
+        let packet = packets[viewer]
+        string.push(mut rows, "packet")
+        write_state_value(mut rows, " tick=", tick)
+        write_state_value(mut rows, " viewer=", viewer)
+        write_state_value(mut rows, " seq=", int.widen(packet.seq))
+        write_state_value(mut rows, " plaintext_bytes=", list.len(packet.plain))
+        let expected_own = m.own_states[viewer]
+        let Ok((snap, _)) = netcode.transport.client_handle_snapshot_payload(mut clients[viewer],
+            packet.seq, tick * m.tick_dt_ns, packet.plain, fn(own: netcode.types.OwnPlayerState,
+            _inputs: netcode.input.ClientInputRing) -> () {
+            assert(own == expected_own)
+        }) else {
+            fail("canonical plaintext was refused by the client decoder")
+        }
+        assert(snap.server_tick == m.tick)
+        write_state_value(mut rows, " entities=", int.widen(snap.entity_count))
+        write_state_value(mut rows, " duel=", int.widen(snap.duel_count))
+        write_state_value(mut rows, " nacks=", clients[viewer].nack_triggers)
+        string.push(mut rows, "\n")
+        for id in 0u64 .. sim.MAX_PLAYERS {
+            let entity = clients[viewer].baselines.entities[id]
+            if entity.latest_tick == snap.server_tick && entity.in_scope {
+                let state = entity.latest_state
+                string.push(mut rows, "entity")
+                write_state_value(mut rows, " tick=", tick)
+                write_state_value(mut rows, " viewer=", viewer)
+                write_state_value(mut rows, " id=", id)
+                write_signed_state_value(mut rows, " x_mm=", int.widen(state.pos_x_mm))
+                write_signed_state_value(mut rows, " y_mm=", int.widen(state.pos_y_mm))
+                write_signed_state_value(mut rows, " z_mm=", int.widen(state.pos_z_mm))
+                write_signed_state_value(mut rows, " vx_cms=", int.widen(state.vel_x_cms))
+                write_signed_state_value(mut rows, " vy_cms=", int.widen(state.vel_y_cms))
+                write_signed_state_value(mut rows, " vz_cms=", int.widen(state.vel_z_cms))
+                write_state_value(mut rows, " yaw_pitch=", int.widen(state.yaw_pitch))
+                write_state_value(mut rows, " stance_health=", int.widen(state.anim_stance_health))
+                string.push(mut rows, "\n")
+            }
+        }
+    }
+    let _ = stdout.write(out, rows)
+}
+
+pub fn run_canonical_scenario(decoded: Option[Stdout]) -> ScenarioReport waits {
     let mut m = sim.new_match(SCENARIO_SEED, SCENARIO_HZ)
+    let mut packets: List[CanonicalPacket] = list.new()
+    let mut clients: List[netcode.transport.NetClient] = list.new()
+    if let Some(_) = decoded {
+        for viewer in 0u64 .. 16u64 {
+            list.push(mut packets,
+                CanonicalPacket(plain: list.with_capacity(sim.MTU_BYTES), seq: 0u32))
+            list.push(mut clients, netcode.transport.new_net_client(
+                sim.default_net_config(SCENARIO_HZ), int.narrow(viewer), int.narrow(viewer + 1u64)))
+        }
+    }
     let mut pkt_hash = std.sha256.start()
     let mut max_wire: u32 = 0u32
     let mut alloc_failures: u32 = 0u32
@@ -48,6 +145,11 @@ pub fn run_canonical_scenario() -> ScenarioReport {
                     let _ = sim.ack_viewer_packet(mut m.net, v, m.tick - 2u32)
                 }
                 let stats = sim.pack_viewer_snapshot_direct(mut m, v)
+                if let Some(_) = decoded {
+                    list.clear(mut packets[v].plain)
+                    list.append(mut packets[v].plain, m.net.scratch.plain)
+                    packets[v].seq = stats.pkt_seq
+                }
                 if stats.wire_bytes > max_wire {
                     max_wire = stats.wire_bytes
                 }
@@ -59,6 +161,8 @@ pub fn run_canonical_scenario() -> ScenarioReport {
         }
         if let Error(_) = tick_res {
             alloc_failures += 1u32
+        } else if let Some(out) = decoded {
+            write_decoded_tick(out, m, packets, mut clients)
         }
     }
     let state_d = sim.state_hash(m)
@@ -77,8 +181,16 @@ pub fn run_canonical_scenario() -> ScenarioReport {
         max_wire_bytes: max_wire, alloc_failures: alloc_failures)
 }
 
-pub fn main(out: Stdout) -> Result[(), Exit] waits {
-    let rep = run_canonical_scenario()
+pub fn main(argv: Args, out: Stdout) -> Result[(), Exit] waits {
+    let decoded = if args.len(argv) == 0u64 {
+        None
+    } else if args.len(argv) == 1u64 && option.unwrap(args.get(argv, 0u64)) == "--decoded" {
+        Some(out)
+    } else {
+        let _ = stdout.write(out, "Usage: determinism [--decoded]\n")
+        return Error(Exit(status: 2u8))
+    }
+    let rep = run_canonical_scenario(decoded)
     let mut msg = string.from("Ramshoot Cross-Target Determinism Hash Gate\n")
     string.push(mut msg, "  seed=0x52414d53484f4f54 ticks=120 hz=60\n")
     string.push(mut msg, "  state_sha256    = ")

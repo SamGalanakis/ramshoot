@@ -19,9 +19,10 @@ const EXPECTED_COMBINED_HEX: String =
     "2d377feb43fd823ada76206b36ef2ac1c2c2c95f7e749db7c78c2bd27c79f814"
 
 @test
-fn law_canonical_scenario_byte_identical_across_runs() -> Result[(), String] {
-    let a = run_canonical_scenario()
-    let b = run_canonical_scenario()
+fn law_canonical_scenario_byte_identical_across_runs() -> Result[(), String] waits {
+    check_authored_snapshot()?
+    let a = run_canonical_scenario(None)
+    let b = run_canonical_scenario(None)
     require(a.state_hex == b.state_hex, "state SHA-256 diverged between identical runs")?
     require(a.packet_hex == b.packet_hex, "packet SHA-256 diverged between identical runs")?
     require(a.combined_hex == b.combined_hex, "combined SHA-256 diverged between identical runs")?
@@ -37,4 +38,40 @@ fn law_canonical_scenario_byte_identical_across_runs() -> Result[(), String] {
         "determinism scenario packet exceeded 1,200 B MTU")?
     require(a.total_shots > 0u64 && a.total_carves > 0u64 && a.voxels_carved > 0u64,
         "determinism scenario must exercise shots, carves, and voxel destruction")
+}
+
+// Two nearby opponents with deliberately different axes, velocities and health. Swapping
+// an own-player lane with a peer lane, or quantizing an axis with the wrong scale, must fail.
+fn check_authored_snapshot() -> Result[(), String] {
+    let mut m = sim.new_match(SCENARIO_SEED, SCENARIO_HZ)
+    m.tick = 37u32
+    m.phys.characters.position[0u64].x = 8.25f32
+    m.phys.characters.position[0u64].y = 2.5f32
+    m.phys.characters.position[0u64].z = 9.75f32
+    m.phys.characters.velocity[0u64].x = -1.25f32
+    m.players.health[0u64] = 63u16
+    m.phys.characters.position[1u64].x = 9.5f32
+    m.phys.characters.position[1u64].y = 3.25f32
+    m.phys.characters.position[1u64].z = 9.75f32
+    m.phys.characters.velocity[1u64].z = -2.5f32
+    m.players.health[1u64] = 27u16
+    sim.sync_net_world(mut m)
+    let stats = sim.pack_viewer_snapshot_direct(mut m, 0u64)
+    let mut client = netcode.transport.new_net_client(sim.default_net_config(SCENARIO_HZ), 0u16,
+        1u16)
+    let Ok((header, _)) = netcode.transport.client_handle_snapshot_payload(mut client,
+        stats.pkt_seq, 37u64 * m.tick_dt_ns, m.net.scratch.plain, fn(
+        own: netcode.types.OwnPlayerState, _inputs: netcode.input.ClientInputRing) -> () {
+        assert(own.ack_input_tick == 37u32 && own.pos_x_mm == 8250i32 && own.pos_y_mm == 2500i32 &&
+            own.pos_z_mm == 9750i32 && own.vel_x_cms == -125i16 && own.health == 63u8)
+    }) else {
+        return Error("stock client refused the authored snapshot")
+    }
+    require(header.server_tick == 37u32, "authored snapshot decoded the wrong tick")?
+    let peer = client.baselines.entities[1u64]
+    let state = peer.latest_state
+    require(peer.in_scope && peer.latest_tick == 37u32 && state.pos_x_mm == 9500i32 &&
+        state.pos_y_mm == 3250i32 && state.pos_z_mm == 9750i32 && state.vel_z_cms == -250i16 &&
+        (state.anim_stance_health & 255u16) == 27u16,
+        "authored enemy state decoded the wrong position, velocity or health")
 }
