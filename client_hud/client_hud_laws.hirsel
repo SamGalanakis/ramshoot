@@ -241,16 +241,17 @@ fn reticle_right_extent(dl: ui_im.DrawList, c: math3d.Vec2) -> f32 noalloc {
 }
 
 /// bug: a per-frame heap allocation anywhere in the HUD path (text formatting, layout measuring,
-///      scoreboard ranking, clip stack, draw-list growth) stutters every frame on the client.
+///      scoreboard ranking, clip stack, draw-list growth, the scope view's per-row housing)
+///      stutters every frame on the client.
 /// oracle: `bound bytes 0` admits zero bytes; 120 frames per resolution with changing inputs.
 @test
-fn law_1_zero_alloc_120_frames_1080p_and_720p(out: Stdout) -> Result[(), String] {
+fn law_1_zero_alloc_120_frames_at_720p_1080p_and_1440p(out: Stdout) -> Result[(), String] {
     let layout = conquest_map.build_riverfront_layout(LAW_SEED)
     let mut hm = busy_model(layout)
     populate_busy_hud(mut hm.vm)
     let mut r = new_hud_renderer()
-    let dims: Inline[f32, 4] = [1920.0f32, 1080.0f32, 1280.0f32, 720.0f32]
-    for d in 0u64 .. 2u64 {
+    let dims: Inline[f32, 6] = [1920.0f32, 1080.0f32, 1280.0f32, 720.0f32, 2560.0f32, 1440.0f32]
+    for d in 0u64 .. 3u64 {
         let vw = dims[d * 2u64]
         let vh = dims[d * 2u64 + 1u64]
         render_hud_frame(mut r, hm.vm, layout, vw, vh)
@@ -261,6 +262,13 @@ fn law_1_zero_alloc_120_frames_1080p_and_720p(out: Stdout) -> Result[(), String]
             let ff: f32 = float.from_int(f)
             hm.vm.match_clock_s = 754.0f32 + ff / 60.0f32
             hm.vm.ads_blend = std.float.fract_f32(ff / 37.0f32)
+            // Odd frames hold the sniper, whose scope view closes over the top of the ADS range.
+            hm.vm.weapon_id = if (f & 1u32) == 0u32 {
+                game_rules.WPN_ASSAULT_RIFLE
+            } else {
+                game_rules.WPN_SNIPER_RIFLE
+            }
+            hm.vm.scope = client_core.optic_scope(hm.vm.weapon_id, hm.vm.ads_blend)
             hm.vm.fov_deg = client_core.fov_for_blend(hm.vm.weapon_id, hm.vm.ads_blend)
             hm.vm.mag = int.truncate(f % 31u32)
             hm.vm.capture_progress = std.float.fract_f32(ff / 90.0f32)
@@ -358,6 +366,13 @@ fn law_2_geometry_scissor_and_palette_invariants() -> Result[(), String] {
             render_hud_frame(mut r, closed, layout, vw, vh)
             check_geometry(r.ctx.draw_list, vw, vh)?
             r.give_up_s = 0.0f32
+            // The scope view under the open scoreboard stays on screen and on the palette.
+            let mut through_scope = hm.vm
+            through_scope.weapon_id = game_rules.WPN_SNIPER_RIFLE
+            through_scope.ads_blend = 1.0f32
+            through_scope.scope = 1.0f32
+            render_hud_frame(mut r, through_scope, layout, vw, vh)
+            check_geometry(r.ctx.draw_list, vw, vh)?
         }
     }
     Ok(())
@@ -365,8 +380,9 @@ fn law_2_geometry_scissor_and_palette_invariants() -> Result[(), String] {
 
 /// bug: the crosshair ignores the weapon cone / FOV, stays on screen while aiming down sights
 ///      (the sights are the reticle), or ignores movement spread.
-/// oracle: AR spec (hip 3.0 deg, ADS 0.20 deg cone; FOV 90 -> 70) projected by hand at 1080p:
-///         hip tan(1.5 deg)/tan(45 deg)*540 = 14.14 px; ADS tan(0.1 deg)/tan(35 deg)*540 = 1.346 px;
+/// oracle: AR spec (hip 3.0 deg, ADS 0.20 deg cone; FOV 90 at hip) projected by hand at 1080p:
+///         hip tan(1.5 deg)/tan(45 deg)*540 = 14.14 px; ADS at 1.4x zoom
+///         tan(0.1 deg)*1.4/tan(45 deg)*540 = 1.319 px;
 ///         SPEC-DESKTOP-FEEL: no crosshair at full ADS.
 @test
 fn law_3_crosshair_follows_cone_and_hides_in_ads() -> Result[(), String] {
@@ -387,7 +403,7 @@ fn law_3_crosshair_follows_cone_and_hides_in_ads() -> Result[(), String] {
     hm.vm.ads_blend = 1.0f32
     hm.vm.fov_deg = client_core.fov_for_blend(hm.vm.weapon_id, 1.0f32)
     let ads_px = reticle_spread_px(hm.vm, 1080.0f32)
-    require(float.lt(float.abs(ads_px - 1.346f32), 0.02f32), "ADS spread must project to 1.346 px")?
+    require(float.lt(float.abs(ads_px - 1.319f32), 0.02f32), "ADS spread must project to 1.319 px")?
     render_hud_frame(mut r, hm.vm, layout, 1920.0f32, 1080.0f32)
     require(count_color_in(r.ctx.draw_list, center_box, solid(230u32, 221u32, 208u32)) == 0u64 &&
         count_color_in(r.ctx.draw_list, center_box, solid(28u32, 31u32, 36u32)) == 0u64,
@@ -468,6 +484,12 @@ fn law_4_events_drive_hit_marker_and_flag_chip_colors() -> Result[(), String] {
     render_hud_frame(mut r, hm.vm, layout, vw, vh)
     require(count_color_in(r.ctx.draw_list, center_box, red) >= 16u64,
         "hit confirmation must survive full ADS")?
+    // Through a scope the four ticks still draw beside the reticle's own red centre (4 vertices).
+    hm.vm.scope = 1.0f32
+    render_hud_frame(mut r, hm.vm, layout, vw, vh)
+    require(count_color_in(r.ctx.draw_list, center_box, red) >= 20u64,
+        "hit confirmation must draw over the scope view")?
+    hm.vm.scope = 0.0f32
     hm.vm.ads_blend = 0.0f32
     // Flag C captured by Team A, then by Team B: chip fill follows the owner's plate.
     let plate_a = solid(36u32, 76u32, 140u32)

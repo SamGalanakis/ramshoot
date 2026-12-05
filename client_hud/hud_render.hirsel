@@ -522,6 +522,8 @@ pub fn render_hud_frame(mut r: HudRenderer, vm: client_core.HudViewModel,
     let l = r.layout
     let pal = r.palette
     ui_im.begin_frame(mut r.ctx, vw, vh, r.input)
+    // Under every panel, so the HUD and hit confirmation stay readable through the scope view.
+    draw_scope_view(mut r.ctx, l.u, vm.scope, vw, vh)
     if r.show_minimap {
         draw_minimap(mut r.ctx, mut r.text, mut r.minimap_shapes, mut r.minimap_markers, r.face,
             pal, l, vm, map)
@@ -808,6 +810,94 @@ fn draw_compass(
         u)), col_signal_red())
 }
 
+// --- Scope view -------------------------------------------------------------------------------
+// Magnified optics at full ADS: a round field of view on the dated camera ray with black housing
+// around it in palette ink, and an ink duplex reticle with mil ticks and a signal red centre. `scope` is
+// `client_core.optic_scope`; the housing closes over the first half and the reticle follows.
+pub fn scope_radius_px(vh: f32) -> f32 noalloc {
+    float.floor(vh * 0.47f32)
+}
+
+fn draw_scope_view(mut ctx: ui_im.UiContext, u: f32, scope: f32, vw: f32, vh: f32) {
+    let shade = clamp01(scope * 2.0f32)
+    if float.le(shade, 0.004f32) {
+        return
+    }
+    let housing = ui_im.color_scale_alpha(col_ink(), shade)
+    let cx = vw * 0.5f32
+    let cy = vh * 0.5f32
+    let r = scope_radius_px(vh)
+    let top = float.floor(cy - r)
+    let bottom = float.ceil(cy + r)
+    ui_im.draw.rect_filled(mut ctx, ui_im.rect(0.0f32, 0.0f32, vw, top), housing)
+    ui_im.draw.rect_filled(mut ctx, ui_im.rect(0.0f32, bottom, vw, vh - bottom), housing)
+    // Rows in bands of whole native pixels; each band fills outside the circle, antialiases the
+    // edge pixel and shades two inner rings toward the housing.
+    let band = std.float.max_f32(1.0f32, float.floor(vh / 720.0f32))
+    let soft = std.float.max_f32(3.0f32, float.floor(r * 0.07f32))
+    let mut y = top
+    while float.lt(y, bottom) {
+        let h = std.float.min_f32(band, bottom - y)
+        let dy = y + h * 0.5f32 - cy
+        let reach = r * r - dy * dy
+        if float.le(reach, 0.0f32) {
+            ui_im.draw.rect_filled(mut ctx, ui_im.rect(0.0f32, y, vw, h), housing)
+        } else {
+            let edge = cx - float.sqrt(reach)
+            let closed = float.floor(edge)
+            ui_im.draw.rect_filled(mut ctx, ui_im.rect(0.0f32, y, closed, h), housing)
+            ui_im.draw.rect_filled(mut ctx, ui_im.rect(vw - closed, y, closed, h), housing)
+            let rim = ui_im.color_scale_alpha(housing, edge - closed)
+            ui_im.draw.rect_filled(mut ctx, ui_im.rect(closed, y, 1.0f32, h), rim)
+            ui_im.draw.rect_filled(mut ctx, ui_im.rect(vw - closed - 1.0f32, y, 1.0f32, h), rim)
+            let mut outer = closed + 1.0f32
+            for (inset, alpha) in [(0.5f32, 0.45f32), (1.0f32, 0.18f32)] {
+                let ring = r - soft * inset
+                let inner = if float.gt(ring * ring, dy * dy) {
+                    std.float.max_f32(outer, float.floor(cx - float.sqrt(ring * ring - dy * dy)))
+                } else {
+                    float.floor(cx)
+                }
+                let tone = ui_im.color_scale_alpha(housing, alpha)
+                ui_im.draw.rect_filled(mut ctx, ui_im.rect(outer, y, inner - outer, h), tone)
+                ui_im.draw.rect_filled(mut ctx, ui_im.rect(vw - inner, y, inner - outer, h), tone)
+                outer = inner
+            }
+        }
+        y += h
+    }
+    let mark = clamp01(scope * 2.0f32 - 1.0f32)
+    if float.le(mark, 0.004f32) {
+        return
+    }
+    let ink = ui_im.color_scale_alpha(col_ink(), mark)
+    let thin = 2.0f32 * std.float.max_f32(1.0f32, px(u))
+    let thick = thin * 3.0f32
+    let half = thin * 0.5f32
+    ui_im.draw.rect_filled(mut ctx, ui_im.rect(cx - r, cy - half, r * 2.0f32, thin), ink)
+    ui_im.draw.rect_filled(mut ctx, ui_im.rect(cx - half, cy - r, thin, r * 2.0f32), ink)
+    let post = r * 0.5f32
+    let t = thick * 0.5f32
+    ui_im.draw.rect_filled(mut ctx, ui_im.rect(cx - r, cy - t, post, thick), ink)
+    ui_im.draw.rect_filled(mut ctx, ui_im.rect(cx + post, cy - t, post, thick), ink)
+    ui_im.draw.rect_filled(mut ctx, ui_im.rect(cx - t, cy + post, thick, post), ink)
+    ui_im.draw.rect_filled(mut ctx, ui_im.rect(cx - t, cy - r, thick, post), ink)
+    // Mil ticks every tenth of the radius out to the posts, both sides and below for holdover.
+    let tick = thick
+    for k in 1u64 .. 5u64 {
+        let d = px(r * 0.1f32 * (float.from_int(k) : f32))
+        ui_im.draw.rect_filled(mut ctx, ui_im.rect(cx - d - half, cy - tick, thin, tick * 2.0f32),
+            ink)
+        ui_im.draw.rect_filled(mut ctx, ui_im.rect(cx + d - half, cy - tick, thin, tick * 2.0f32),
+            ink)
+        ui_im.draw.rect_filled(mut ctx, ui_im.rect(cx - tick, cy + d - half, tick * 2.0f32, thin),
+            ink)
+    }
+    let dot = thin * 2.0f32
+    ui_im.draw.rect_filled(mut ctx, ui_im.rect(cx - dot * 0.5f32, cy - dot * 0.5f32, dot, dot),
+        ui_im.color_scale_alpha(col_signal_red(), mark))
+}
+
 // --- Center reticle ---------------------------------------------------------------------------
 // Paper strokes with an ink keyline; alpha follows `1 - ads_blend`, so the reticle is gone at full
 // ADS (SPEC-DESKTOP-FEEL: no crosshair while aiming down sights).
@@ -816,7 +906,7 @@ fn draw_reticle(mut ctx: ui_im.UiContext, face: Typeface, l: HudLayout,
     let u = l.u
     let c = reticle_center(vw, vh)
     let spread = reticle_spread_px(vm, vh)
-    let vis = 1.0f32 - clamp01(vm.ads_blend)
+    let vis = (1.0f32 - clamp01(vm.ads_blend)) * (1.0f32 - clamp01(vm.scope * 2.0f32))
     let thick = std.float.max_f32(2.0f32, px(2.0f32 * u))
     if vm.life_state == game_rules.LIFE_ALIVE && float.gt(vis, 0.004f32) {
         let fill = ui_im.color_scale_alpha(stroke, vis)

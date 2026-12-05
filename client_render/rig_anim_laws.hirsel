@@ -222,8 +222,9 @@ fn anim_law_sight_pixels(frame: RigFrame, pose: AnimatedRigPose, anchor: RigSock
     if float.ge(p.z, -HELD_NEAR_PLANE_M) {
         return 10000.0f32
     }
-    // A vertical FOV of 70 degrees at 1280 by 720 gives a 514.13 pixel focal length.
-    float.sqrt(p.x * p.x + p.y * p.y) * 514.13f32 / -p.z
+    // The held projection's vertical FOV of 90 degrees at 1280 by 720 gives a 360 pixel focal
+    // length.
+    float.sqrt(p.x * p.x + p.y * p.y) * 360.0f32 / -p.z
 }
 
 @test
@@ -260,7 +261,8 @@ fn law_held_ads_recoil_reload_and_equipment() -> Result[(), String] {
             "rear and front sights must project within 2 px of screen center")?
         let rear_joint: u64 = int.widen(rear.joint_id)
         let p = anim_law_world_joint(frame, held.pose, rear_joint)
-        require(law_near(p.z, -0.18f32), "ADS rear sight must sit 0.18 m down the view ray")?
+        require(law_near(p.z, -HELD_EYE_RELIEF_M),
+            "ADS rear sight must sit one eye relief down the view ray")?
     }
     let mut state = new_held_anim_state()
     let mut input = anim_law_held_input(game_rules.WPN_ASSAULT_RIFLE)
@@ -766,7 +768,8 @@ fn law_all_seven_sights_hold_the_view_axis_during_motion() -> Result[(), String]
             let mut state = new_held_anim_state()
             input.dt_s = 1.0f32 / (float.from_int(rate) : f32)
             input.ads_blend = 1.0f32
-            let fov = client_core.ads_fov_deg(weapon)
+            // A magnified weapon hands its full-ADS picture to the HUD scope view.
+            let magnified = client_core.optic_scoped(weapon, 1.0f32)
             for i in 0u64 .. 4u64 {
                 if i == 1u64 {
                     input.speed_mps = 4.5f32
@@ -796,11 +799,14 @@ fn law_all_seven_sights_hold_the_view_axis_during_motion() -> Result[(), String]
                 for height in [720.0f32, 1080.0f32] {
                     let aspect = 16.0f32 / 9.0f32
                     let width = height * aspect
-                    let proj = camera_projection(fov, aspect, HELD_NEAR_PLANE_M, 256.0f32)
+                    let proj = held_projection(aspect, 256.0f32)
                     require(float.le(
                         sight_native_pixels(frame, held.pose, rear, proj, width, height), 1.0f32) &&
                         float.le(sight_native_pixels(frame, held.pose, front, proj, width, height),
                         1.0f32), "full ADS lost optical alignment")?
+                    if magnified {
+                        continue
+                    }
                     // One native pixel subtends `pixel` in view-space slope at unit depth.
                     let pixel = 2.0f32 / (simd.extract(proj.y, 1) * height)
                     for k in 2u64 .. 7u64 {

@@ -191,24 +191,54 @@ pub fn fire_mode_for_weapon(weapon_id: u8) -> u8 noalloc {
     }
 }
 
-pub fn ads_fov_deg(weapon_id: u8) -> f32 noalloc {
+// Iron-sight and red-dot zoom at full ADS, relative to the hip view (1.0 = none). The scoped
+// weapons use this for the raise before their scope view takes over.
+pub fn ads_magnification(weapon_id: u8) -> f32 noalloc {
     if weapon_id == game_rules.WPN_ASSAULT_RIFLE {
-        70.0f32
+        1.40f32
     } else if weapon_id == game_rules.WPN_SMG {
-        74.0f32
+        1.30f32
     } else if weapon_id == game_rules.WPN_LMG {
-        68.0f32
-    } else if weapon_id == game_rules.WPN_SNIPER_RIFLE {
-        30.0f32
-    } else if weapon_id == game_rules.WPN_DMR {
-        45.0f32
+        1.45f32
     } else if weapon_id == game_rules.WPN_SIDEARM {
-        80.0f32
+        1.20f32
     } else if weapon_id == game_rules.WPN_RPG7 {
-        60.0f32
+        1.35f32
+    } else if weapon_id == game_rules.WPN_SNIPER_RIFLE || weapon_id == game_rules.WPN_DMR {
+        1.15f32
     } else {
-        HIP_FOV_DEG
+        1.0f32
     }
+}
+
+// Scope view zoom relative to the hip view; 1.0 means the weapon has no magnified scope.
+pub fn scope_magnification(weapon_id: u8) -> f32 noalloc {
+    if weapon_id == game_rules.WPN_SNIPER_RIFLE {
+        5.0f32
+    } else if weapon_id == game_rules.WPN_DMR {
+        2.5f32
+    } else {
+        1.0f32
+    }
+}
+
+// The scope view fades in over the last `SCOPE_SWITCH_S` of the weapon's authored raise (at a
+// class ADS multiplier of 1), and out 1.35 times faster as the raise reverses.
+pub const SCOPE_SWITCH_S: f32 = 0.12f32
+
+/// How far the scope view has taken over the sight picture, 0 to 1, from the ADS phase alone, so
+/// the camera, the held model, the HUD and mouse gain agree on the same weapon row.
+pub fn optic_scope(weapon_id: u8, phase: f32) -> f32 noalloc {
+    if float.eq(scope_magnification(weapon_id), 1.0f32) {
+        return 0.0f32
+    }
+    let engage = 1.0f32 - SCOPE_SWITCH_S / game_rules.weapon_spec(weapon_id).ads_time_s
+    game_rules.aim_phase_blend((phase - engage) / (1.0f32 - engage))
+}
+
+/// The scope view owns the screen: the held model is hidden and the HUD draws the scope.
+pub fn optic_scoped(weapon_id: u8, phase: f32) -> bool noalloc {
+    float.ge(optic_scope(weapon_id, phase), 0.5f32)
 }
 
 pub fn fov_for_blend(weapon_id: u8, ads_blend: f32) -> f32 noalloc {
@@ -220,17 +250,19 @@ pub type DesktopOptic: cross {
     gain: f32,
 }
 
+// Zoom works on the tangent of the half FOV, so magnification holds at every hip FOV setting and
+// mouse gain follows it one to one.
 pub fn desktop_optic(weapon_id: u8, phase: f32, hip_fov_y_deg: f32, ads_ratio: f32) ->
     DesktopOptic noalloc {
-    let ads_fov = ads_fov_deg(weapon_id)
-    if float.le(phase, 0.0f32) || float.eq(ads_fov, HIP_FOV_DEG) {
+    if float.le(phase, 0.0f32) || float.eq(ads_magnification(weapon_id), 1.0f32) {
         return DesktopOptic(fov_y_deg: hip_fov_y_deg, gain: 1.0f32)
     }
     let blend = game_rules.aim_phase_blend(phase)
     let degree_to_half_radians = 0.008726646259971648f32
     let hip_tan = std.float.tan_f32(hip_fov_y_deg * degree_to_half_radians)
-    let magnification_inv = std.float.tan_f32(ads_fov * degree_to_half_radians)
-    let relative_tan = 1.0f32 + (magnification_inv - 1.0f32) * blend
+    let raised = 1.0f32 + (1.0f32 / ads_magnification(weapon_id) - 1.0f32) * blend
+    let relative_tan = raised + (1.0f32 / scope_magnification(weapon_id) - raised) * optic_scope(
+        weapon_id, phase)
     let fov = std.float.atan_f32(hip_tan * relative_tan) / degree_to_half_radians
     DesktopOptic(fov_y_deg: fov, gain: relative_tan * (1.0f32 + (ads_ratio - 1.0f32) * blend))
 }
@@ -526,6 +558,8 @@ pub type HudViewModel {
     fire_mode: u8,
     gadget_count: u16,
     ads_blend: f32,
+    // `optic_scope` for the same row: the HUD draws the scope view from it.
+    scope: f32,
     fov_deg: f32,
     recoil_pitch_deg: f32,
     recoil_yaw_deg: f32,
@@ -665,6 +699,7 @@ pub fn new_hud_model(local_id: u16, local_team: u8, class_id: u8, tick_hz: u32,
         fire_mode: fire_mode_for_weapon(cs.primary_weapon),
         gadget_count: 0u16,
         ads_blend: 0.0f32,
+        scope: 0.0f32,
         fov_deg: HIP_FOV_DEG,
         recoil_pitch_deg: 0.0f32,
         recoil_yaw_deg: 0.0f32,
@@ -732,6 +767,7 @@ pub fn hud_apply_weapon(mut h: HudModel, row: game_rules.WeaponStateRow) noalloc
     h.vm.fire_mode = fire_mode_for_weapon(wid)
     h.vm.gadget_count = row.gadget_mag + row.gadget_reserve
     h.vm.ads_blend = row.ads_blend
+    h.vm.scope = optic_scope(wid, row.ads_blend)
     h.vm.fov_deg = fov_for_blend(wid, row.ads_blend)
     h.vm.recoil_pitch_deg = row.recoil_pitch
     h.vm.recoil_yaw_deg = row.recoil_yaw
