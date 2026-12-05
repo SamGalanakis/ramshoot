@@ -1237,17 +1237,23 @@ fn law_retired_room_reopens_as_a_new_owner(network: Net, clk: Clock, rnd: Random
     let (bound_status, take bound_body) = law_join_room(network, clk, http.addr, "203.0.113.72",
         law_room_body(Some("solo"), "third", Some((old.ticket.match_id, seed))))?
     // A bind answer holds a seat, so unbound joins spend the address's mint budget like seats do.
+    // A reserve the match misses answers LobbyUnavailable and spends nothing, so only a bind or
+    // the refusal counts.
     let mut binds = 0u64
-    for _ in 0u64 .. 17u64 {
+    let mut limited = false
+    for _ in 0u64 .. 64u64 {
         let reply = law_proxy_op(network, clk, http.addr, "203.0.113.73", "POST", "/api/v1/rooms",
             law_room_body(Some("solo"), "farm", None))?
         if reply.status == 429u16 {
+            limited = true
             break
         }
-        binds += 1u64
+        if reply.status == 202u16 && law_has(reply.body, "\"state\":\"bind\"") {
+            binds += 1u64
+        }
     }
     law_stop(take http)
-    if binds != 16u64 {
+    if !limited || binds != 16u64 {
         return Error("unbound room joins held seats past the address's mint budget")
     }
     if renewed.ticket.match_id == old.ticket.match_id || renewed.ticket.context.epoch ==
