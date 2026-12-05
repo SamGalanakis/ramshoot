@@ -35,6 +35,12 @@ pub type HudLayout: codec {
     vehicle: ui_im.Rect,
     net: ui_im.Rect,
     scoreboard: ui_im.Rect,
+    // Downed panel and its bleed-out, revive and give-up bars; empty unless downed (the revive
+    // bar also only while a medic is reviving).
+    downed: ui_im.Rect,
+    downed_bleed: ui_im.Rect,
+    downed_revive: ui_im.Rect,
+    downed_hold: ui_im.Rect,
 }
 
 pub type HudRenderer {
@@ -58,6 +64,12 @@ pub type HudRenderer {
     self_talking: bool,
     // Smoothed frame interval for the FPS readout; 0 until the host reports one.
     frame_ns: f32,
+    // First key bound to Interact, named on the downed panel.
+    interact_key: u16,
+    // Seconds Interact has been held while downed, mirroring the server's give-up hold: it starts
+    // only on a press made while downed.
+    give_up_s: f32,
+    give_up_armed: bool,
     // Geometry of the last frame.
     layout: HudLayout,
 }
@@ -80,7 +92,8 @@ pub fn new_hud_renderer() -> HudRenderer {
     let layout = HudLayout(u: 1.0f32, margin: 0.0f32, minimap: none, minimap_band: 0.0f32,
         strip: none, strip_side_w: 0.0f32, chips: none, chip: 0.0f32, chip_gap: 0.0f32,
         compass: none, contested: none, killfeed: none, killfeed_row_h: 0.0f32, status: none,
-        weapon: none, vehicle: none, net: none, scoreboard: none)
+        weapon: none, vehicle: none, net: none, scoreboard: none, downed: none, downed_bleed: none,
+        downed_revive: none, downed_hold: none)
     HudRenderer(
         ctx: take ctx,
         text: list.with_capacity(128u64),
@@ -99,6 +112,9 @@ pub fn new_hud_renderer() -> HudRenderer {
         show_ping: false,
         self_talking: false,
         frame_ns: 0.0f32,
+        interact_key: client_core.default_bindings()[INTERACT_SLOT],
+        give_up_s: 0.0f32,
+        give_up_armed: true,
         layout: layout,
     )
 }
@@ -113,7 +129,29 @@ fn apply_hud_settings(mut hud: HudRenderer, s: client_core.PlayerSettings, frame
     hud.show_minimap = s.minimap
     hud.show_fps = s.show_fps
     hud.show_ping = s.show_ping
+    hud.interact_key = if s.bindings[INTERACT_SLOT] != 0u16 {
+        s.bindings[INTERACT_SLOT]
+    } else {
+        s.bindings[INTERACT_SLOT + 1u64]
+    }
     note_frame_interval(mut hud, frame_ns)
+}
+
+// First binding slot of Interact (action 11 in `client_core.action_name`).
+const INTERACT_SLOT: u64 = 22u64
+
+/// Advances the give-up hold by one host frame of `frame_ns`. Like the server, a hold counts only
+/// from a press made while downed; Interact carried over from a revive or a seat never does.
+pub fn track_give_up(mut r: HudRenderer, life_state: u8, held: bool, frame_ns: u64) noalloc {
+    if life_state != game_rules.LIFE_DOWNED || !held {
+        r.give_up_s = 0.0f32
+        r.give_up_armed = !held
+        return
+    }
+    if r.give_up_armed {
+        let dt: f32 = float.from_int(order.min(frame_ns, 250000000u64))
+        r.give_up_s = std.float.min_f32(game_rules.GIVE_UP_HOLD_S, r.give_up_s + dt * 1.0e-9f32)
+    }
 }
 
 pub fn settings_palette(s: client_core.PlayerSettings) -> TeamPalette noalloc {
@@ -340,6 +378,7 @@ pub fn hud_layout(face: Typeface, vm: client_core.HudViewModel, u: f32, vw: f32,
         8.0f32))
     let net_h = px(24.0f32 * u)
     let net = ui_im.rect(px((vw - net_w) * 0.5f32), vh - m - net_h, net_w, net_h)
+    let (downed, downed_bleed, downed_revive, downed_hold) = downed_layout(face, vm, u, vw, vh, net)
     // Scoreboard: centred table under the strip.
     let sb_w = px(std.float.min_f32(1120.0f32 * u, vw - m * 2.0f32))
     let sb_y = strip.y + strip.h + sp(u, 16.0f32)
@@ -356,7 +395,66 @@ pub fn hud_layout(face: Typeface, vm: client_core.HudViewModel, u: f32, vw: f32,
     HudLayout(u: u, margin: m, minimap: minimap, minimap_band: band, strip: strip,
         strip_side_w: side_w, chips: chips, chip: chip, chip_gap: chip_gap, compass: compass,
         contested: contested, killfeed: killfeed, killfeed_row_h: row_h, status: status,
-        weapon: weapon, vehicle: vehicle, net: net, scoreboard: scoreboard)
+        weapon: weapon, vehicle: vehicle, net: net, scoreboard: scoreboard, downed: downed,
+        downed_bleed: downed_bleed, downed_revive: downed_revive, downed_hold: downed_hold)
+}
+
+fn downed_title_h(u: f32) -> f32 noalloc {
+    px(32.0f32 * u)
+}
+
+fn downed_row_h(u: f32) -> f32 noalloc {
+    px(24.0f32 * u)
+}
+
+fn downed_key_h(u: f32) -> f32 noalloc {
+    px(28.0f32 * u)
+}
+
+fn downed_key_w(face: Typeface, u: f32, key: Bytes) -> f32 noalloc {
+    px(std.float.max_f32(downed_key_h(u), text_width(face, ts_body(u), key) + sp(u, 8.0f32) *
+        2.0f32))
+}
+
+// Downed panel: centred a little under the screen centre (the reticle is gone while downed), and
+// lifted clear of the net strip at the foot when the window is short. Sized from its widest line,
+// with the key cell measured at the longest key name.
+fn downed_layout(face: Typeface, vm: client_core.HudViewModel, u: f32, vw: f32, vh: f32,
+    net: ui_im.Rect) -> (ui_im.Rect, ui_im.Rect, ui_im.Rect, ui_im.Rect) noalloc {
+    let none = ui_im.rect(0.0f32, 0.0f32, 0.0f32, 0.0f32)
+    if vm.life_state != game_rules.LIFE_DOWNED {
+        return (none, none, none, none)
+    }
+    let pad = sp(u, 12.0f32)
+    let gap = sp(u, 8.0f32)
+    let bleed_h = px(6.0f32 * u)
+    let hold_h = std.float.max_f32(2.0f32, px(3.0f32 * u))
+    let head_w = str_width(face, ts_heading(u), "DOWNED") + sp(u, 24.0f32) + str_width(face,
+        ts_caption(u), "BLEED-OUT") + gap + str_width(face, ts_figure(u), "00")
+    let medic_w = str_width(face, ts_caption(u), "REVIVING") + sp(u, 24.0f32) + str_width(face,
+        ts_body(u), "None in sight")
+    let give_w = downed_key_w(face, u, string.as_bytes("Right Shift")) + sp(u, 12.0f32) + str_width(
+        face, ts_body(u), "Hold to give up")
+    let inner = px(std.float.max_f32(std.float.max_f32(head_w, medic_w),
+        std.float.max_f32(give_w, 280.0f32 * u)))
+    let w = inner + pad * 2.0f32
+    let h = pad * 2.0f32 + downed_title_h(u) + gap + bleed_h + sp(u, 12.0f32) + downed_row_h(u) +
+        gap + downed_key_h(u) + sp(u, 6.0f32) + hold_h
+    let top = std.float.min_f32(vh * 0.5f32 + 48.0f32 * u, net.y - sp(u, 16.0f32) - h)
+    let panel = ui_im.rect(px((vw - w) * 0.5f32), px(top), w, h)
+    let x0 = panel.x + pad
+    let bleed = ui_im.rect(x0, panel.y + pad + downed_title_h(u) + gap, inner, bleed_h)
+    let row_y = bleed.y + bleed_h + sp(u, 12.0f32)
+    let revive = if float.gt(vm.revive_progress, 0.0f32) {
+        let label = px(str_width(face, ts_caption(u), "REVIVING") + sp(u, 12.0f32))
+        ui_im.rect(x0 + label, row_y + px((downed_row_h(u) - bleed_h) * 0.5f32), inner - label,
+            bleed_h)
+    } else {
+        none
+    }
+    let hold = ui_im.rect(x0, row_y + downed_row_h(u) + gap + downed_key_h(u) + sp(u, 6.0f32),
+        inner, hold_h)
+    (panel, bleed, revive, hold)
 }
 
 pub fn flag_chip_rect(l: HudLayout, i: u64) -> ui_im.Rect noalloc {
@@ -405,6 +503,8 @@ pub fn compose_match_hud(mut hud: HudRenderer, vm: client_core.HudViewModel,
     model.scoreboard_open = input.scoreboard
     hud.show_telemetry = input.telemetry
     apply_hud_settings(mut hud, input.settings, frame_ns)
+    track_give_up(mut hud, vm.life_state, input.buttons & netcode.types.BTN_USE_SEAT != 0u16,
+        frame_ns)
     let rendered = bound bytes 0 {
         render_hud_frame(mut hud, model, map, vw, vh)
     }
@@ -432,7 +532,12 @@ pub fn render_hud_frame(mut r: HudRenderer, vm: client_core.HudViewModel,
     draw_reticle(mut r.ctx, r.face, l, vm, vw, vh, r.crosshair,
         crosshair_colour(r.crosshair_colour))
     draw_status_panel(mut r.ctx, mut r.text, r.face, l, vm, r.self_talking)
-    draw_weapon_panel(mut r.ctx, mut r.text, r.face, l, vm)
+    // A downed soldier has no weapon in hand; the downed panel speaks instead.
+    if vm.life_state == game_rules.LIFE_DOWNED {
+        draw_downed_panel(mut r.ctx, mut r.text, r.face, l, vm, r.interact_key, r.give_up_s)
+    } else {
+        draw_weapon_panel(mut r.ctx, mut r.text, r.face, l, vm)
+    }
     if client_core.world_stale(vm.net) {
         draw_stale_notice(mut r.ctx, r.face, u, reticle_center(vw, vh))
     }
@@ -798,15 +903,8 @@ fn draw_reticle(mut ctx: ui_im.UiContext, face: Typeface, l: HudLayout,
             math3d.Vec2(x: c.x + sx * ring1, y: c.y + sy * ring1), px(6.0f32 * u) + 1.0f32,
             ui_im.color_scale_alpha(col_signal_red(), clamp01(d.intensity)))
     }
-    // Downed / revive / bleeding banner below the reticle, sized to its words.
-    if vm.life_state == game_rules.LIFE_DOWNED {
-        let b = draw_banner(mut ctx, face, u, c, c.y + 150.0f32 * u, "Downed", "Await medic",
-            col_red_deep(), col_paper())
-        if float.gt(vm.revive_progress, 0.0f32) {
-            ui_im.draw.progress_bar(mut ctx, ui_im.rect(b.x, b.y + b.h, b.w, bar_h(u)),
-                vm.revive_progress, col_plate(), col_enamel_green())
-        }
-    } else if vm.revive_prompt {
+    // Revive / bleeding banner below the reticle, sized to its words.
+    if vm.revive_prompt {
         let b = draw_banner(mut ctx, face, u, c, c.y + 150.0f32 * u, "Revive", "Hold E",
             col_plate(), col_paper())
         ui_im.draw.rect_filled(mut ctx, ui_im.rect(b.x, b.y, std.float.max_f32(2.0f32, px(3.0f32 *
@@ -845,6 +943,77 @@ fn draw_banner(
     let _ = draw_str(mut ctx, face, small, hint, b.x + b.w - pad, baseline_in(b.y, h, small),
         ALIGN_RIGHT, fg)
     b
+}
+
+// --- Centre downed panel ---------------------------------------------------------------------
+// Ink plate under a signal-red rule: "DOWNED" with the bleed-out seconds and bar, the nearest
+// friendly medic (or the revive in progress), and the give-up hold on the Interact key.
+fn draw_downed_panel(mut ctx: ui_im.UiContext, mut t: Bytes, face: Typeface, l: HudLayout,
+    vm: client_core.HudViewModel, key: u16, give_up_s: f32) {
+    let p = l.downed
+    if !float.gt(p.w, 0.0f32) {
+        return
+    }
+    let u = l.u
+    let pad = sp(u, 12.0f32)
+    let x0 = p.x + pad
+    let x1 = p.x + p.w - pad
+    let cap = ts_caption(u)
+    let body = ts_body(u)
+    ui_im.draw.rect_filled(mut ctx, p, col_plate())
+    ui_im.draw.rect_filled(mut ctx, ui_im.rect(p.x, p.y, p.w, rule_px(u) * 2.0f32),
+        col_signal_red())
+    // Title row: DOWNED, then the whole seconds left before bleed-out.
+    let ty = p.y + pad
+    let th = downed_title_h(u)
+    let head = ts_heading(u)
+    let _ = draw_str(mut ctx, face, head, "DOWNED", x0, baseline_in(ty, th, head), ALIGN_LEFT,
+        col_paper())
+    let fig = ts_figure(u)
+    let left_s = round_u64(float.ceil(vm.bleed_out_s))
+    let _ = draw_u64(mut ctx, mut t, face, fig, left_s, x1, baseline_in(ty, th, fig), ALIGN_RIGHT,
+        team_tint(StandardTeams, game_rules.TEAM_B_U8))
+    let _ = draw_str(mut ctx, face, cap, "BLEED-OUT",
+        x1 - str_width(face, fig, "00") - sp(u, 8.0f32), baseline_in(ty, th, fig), ALIGN_RIGHT,
+        col_paper_muted())
+    ui_im.draw.progress_bar(mut ctx, l.downed_bleed, clamp01(vm.bleed_out_s /
+        game_rules.DOWNED_DURATION_S), ui_im.color_with_alpha(col_paper(), 40u8), col_signal_red())
+    // Medic row, or the revive in progress.
+    let ry = l.downed_bleed.y + l.downed_bleed.h + sp(u, 12.0f32)
+    let rh = downed_row_h(u)
+    if float.gt(l.downed_revive.w, 0.0f32) {
+        let _ = draw_str(mut ctx, face, cap, "REVIVING", x0, baseline_in(ry, rh, cap), ALIGN_LEFT,
+            col_green_tint())
+        ui_im.draw.progress_bar(mut ctx, l.downed_revive, clamp01(vm.revive_progress),
+            ui_im.color_with_alpha(col_paper(), 40u8), col_enamel_green())
+    } else {
+        let _ = draw_str(mut ctx, face, cap, "MEDIC", x0, baseline_in(ry, rh, cap), ALIGN_LEFT,
+            col_paper_muted())
+        if float.ge(vm.medic_m, 0.0f32) {
+            list.clear(mut t)
+            ui_im.draw.fmt_u64_into(mut t, round_u64(vm.medic_m))
+            list.append(mut t, string.as_bytes(" m"))
+            let _ = draw_text(mut ctx, face, body, t, x1, baseline_in(ry, rh, body), ALIGN_RIGHT,
+                col_paper())
+        } else {
+            let _ = draw_str(mut ctx, face, body, "None in sight", x1, baseline_in(ry, rh, body),
+                ALIGN_RIGHT, col_paper_muted())
+        }
+    }
+    // Give-up row: the Interact key in a ruled cell, the instruction, and the hold under them.
+    let ky = ry + rh + sp(u, 8.0f32)
+    let kh = downed_key_h(u)
+    list.clear(mut t)
+    menu_binding_text(mut t, key)
+    let kw = downed_key_w(face, u, t)
+    let cell = ui_im.rect(x0, ky, kw, kh)
+    draw_frame(mut ctx, cell, rule_px(u), col_paper())
+    let _ = draw_text(mut ctx, face, body, t, cell.x + cell.w * 0.5f32, baseline_in(ky, kh, body),
+        ALIGN_CENTER, col_paper())
+    let _ = draw_str(mut ctx, face, body, "Hold to give up", cell.x + cell.w + sp(u, 12.0f32),
+        baseline_in(ky, kh, body), ALIGN_LEFT, col_paper())
+    ui_im.draw.progress_bar(mut ctx, l.downed_hold, clamp01(give_up_s / game_rules.GIVE_UP_HOLD_S),
+        ui_im.color_with_alpha(col_paper(), 40u8), col_paper())
 }
 
 // Snapshots have stopped: an ink plate above the reticle with a signal-red rule. It names the stall

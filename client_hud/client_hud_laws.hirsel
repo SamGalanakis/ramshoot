@@ -12,6 +12,8 @@
 // - Compact law: panels never overlap, stay on screen (minimap included) at 100 % and 200 % UI
 //   scale, and keep every glyph readable inside its panel.
 // - Compass law: objective bearings follow the local heading.
+// - Downed law: the bleed-out countdown, the nearest friendly medic, the revive and give-up bars,
+//   the hidden weapon panel, and a clean exit to alive or dead.
 fn require(cond: bool, msg: String) -> Result[(), String] {
     if cond {
         Ok(())
@@ -264,6 +266,24 @@ fn law_1_zero_alloc_120_frames_1080p_and_720p(out: Stdout) -> Result[(), String]
             hm.vm.capture_progress = std.float.fract_f32(ff / 90.0f32)
             hm.vm.roster[int.widen(f % 254u32)].score += 100u32
             hm.vm.scoreboard_open = (f % 10u32) != 9u32
+            // Every other run of 20 frames is downed, part of it mid-revive.
+            hm.vm.life_state = if (f / 20u32) % 2u32 == 1u32 {
+                game_rules.LIFE_DOWNED
+            } else {
+                game_rules.LIFE_ALIVE
+            }
+            hm.vm.bleed_out_s = 15.0f32 - ff / 10.0f32
+            hm.vm.revive_progress = if f % 20u32 > 12u32 {
+                std.float.fract_f32(ff / 20.0f32)
+            } else {
+                0.0f32
+            }
+            hm.vm.medic_m = if f % 7u32 == 0u32 {
+                -1.0f32
+            } else {
+                ff
+            }
+            r.give_up_s = std.float.fract_f32(ff / 13.0f32)
             let res = bound bytes 0 {
                 render_hud_frame(mut r, hm.vm, layout, vw, vh)
                 draw_list_digest(r.ctx.draw_list)
@@ -330,6 +350,14 @@ fn law_2_geometry_scissor_and_palette_invariants() -> Result[(), String] {
             }
             r.self_talking = false
             check_geometry(r.ctx.draw_list, vw, vh)?
+            // Downed mid-revive, with the give-up hold under way.
+            closed.life_state = game_rules.LIFE_DOWNED
+            closed.bleed_out_s = 6.5f32
+            closed.revive_progress = 0.4f32
+            r.give_up_s = 0.7f32
+            render_hud_frame(mut r, closed, layout, vw, vh)
+            check_geometry(r.ctx.draw_list, vw, vh)?
+            r.give_up_s = 0.0f32
         }
     }
     Ok(())
@@ -673,11 +701,11 @@ fn law_compact_hud_reflows_tickets_clock_ammo_map_and_squad() -> Result[(), Stri
     let mut r = new_hud_renderer()
     r.show_telemetry = false
     let rows: u64 = client_core.KILLFEED_ROWS
-    let sizes: Inline[f32, 8] = [1280.0f32, 720.0f32, 1920.0f32, 1080.0f32, 2560.0f32, 1440.0f32,
-        800.0f32, 600.0f32]
+    let sizes: Inline[f32, 10] = [1280.0f32, 720.0f32, 1920.0f32, 1080.0f32, 2560.0f32, 1440.0f32,
+        800.0f32, 600.0f32, 2000.0f32, 1125.0f32]
     for scale in [1.0f32, 2.0f32] {
         r.ui_scale = scale
-        for s in 0u64 .. 4u64 {
+        for s in 0u64 .. 5u64 {
             let width = sizes[s * 2u64]
             let height = sizes[s * 2u64 + 1u64]
             let shorter = s == 1u64
@@ -754,8 +782,185 @@ fn law_compact_hud_reflows_tickets_clock_ammo_map_and_squad() -> Result[(), Stri
             for i in 0u64 .. client_core.SQUAD_SLOTS {
                 vm.squad[i].valid = false
             }
+            // Downed, with the net strip up and a long key name on Interact: the centre panel stays
+            // whole, clear of every other panel, and readable. (The layout reserves "Right Shift",
+            // whose f-t pair touches by design at 2.4x, so the glyph check reads "Backspace".)
+            let mut dv = vm
+            dv.life_state = game_rules.LIFE_DOWNED
+            dv.bleed_out_s = 9.0f32
+            dv.medic_m = 23.6f32
+            r.show_telemetry = true
+            r.interact_key = 14u16
+            if let Error(_) = bound bytes 0 {
+                render_hud_frame(mut r, dv, layout, width, height)
+            } {
+                return Error("the downed HUD allocated while rendering")
+            }
+            let ld = r.layout
+            let shown: Inline[ui_im.Rect, 8] = [ld.strip, ld.minimap, ld.killfeed, ld.status,
+                ld.compass, ld.chips, ld.net, ld.downed]
+            for i in 0u64 .. 8u64 {
+                require(inside_viewport(shown[i], width, height),
+                    "the downed panel and its neighbours must be whole on screen")?
+                for j in i + 1u64 .. 8u64 {
+                    require(rects_disjoint(shown[i], shown[j]),
+                        "the downed panel must not overlap another panel")?
+                }
+            }
+            // "DOWNED" 6, "BLEED-OUT" 9, "9" 1, "MEDIC" 5, "24m" 3, "Backspace" 9,
+            // "Holdtogiveup" 12.
+            let downed_glyphs = hud_text_rects_do_not_overlap(r.ctx.draw_list, ld.downed, min_em)?
+            require(downed_glyphs >= 45u64, "the downed panel must keep every line")?
+            r.show_telemetry = false
+            r.interact_key = 18u16
         }
     }
+    Ok(())
+}
+
+// Right edge of the vertices coloured exactly `want` (alpha included) inside `r`, as a fraction
+// of its width; 0 when there are none.
+fn fill_fraction(dl: ui_im.DrawList, r: ui_im.Rect, want: ui_im.Color) -> f32 noalloc {
+    let mut right = r.x
+    let nv: u64 = int.widen(dl.vertex_count)
+    for v in 0u64 .. nv {
+        if ui_im.draw.read_vertex_color(dl, v).rgba != want.rgba {
+            continue
+        }
+        let p = ui_im.draw.read_vertex_pos(dl, v)
+        if float.ge(p.x, r.x) && float.le(p.x, r.x + r.w) && float.ge(p.y, r.y) && float.le(p.y,
+            r.y + r.h) && float.gt(p.x, right) {
+            right = p.x
+        }
+    }
+    (right - r.x) / r.w
+}
+
+fn glyph_count_in(dl: ui_im.DrawList, area: ui_im.Rect) -> Result[u64, String] {
+    hud_text_rects_do_not_overlap(dl, area, 0.0f32)
+}
+
+fn own_state_at(mut h: client_core.HudModel, life: u8, server_tick: u32) {
+    let mut own = netcode.types.empty_own_player_state()
+    own.health = 0u8
+    own.stance_flags = server.pack_own_stance_flags(game_rules.STANCE_STAND, life, false, false,
+        game_rules.TEAM_A_U8, game_rules.CLASS_ASSAULT, 0.0f32, true)
+    client_core.hud_apply_own_state(mut h, own, server_tick)
+}
+
+/// bug: the downed countdown runs from the wrong tick or rate (the panel says 12 s when the server
+///      bleeds out in 3), a downed event leaves the bar empty until the next snapshot, the medic
+///      line names an enemy, a downed or non-medic teammate, or the player's own body, a give-up
+///      hold carried over from a revive fills the bar the server will never honour, the weapon
+///      panel stays up while downed, or the panel lingers after a revive or a death.
+/// oracle: hand-derived: 6 s of a 15 s bleed-out leaves 9 s (bar 0.6); the nearest living
+///      friendly medic in the fixture is 13 m away (5-12-13 triangle); half the give-up hold fills
+///      half the bar; revive progress 0.25 fills a quarter.
+@test
+fn law_downed_panel_counts_down_names_the_medic_and_holds_to_give_up() -> Result[(), String] {
+    let layout = conquest_map.build_riverfront_layout(LAW_SEED)
+    let (w, h) = (1920.0f32, 1080.0f32)
+    // Countdown through the own-state path: alive, downed at tick 1000, then 6 s later at 120 Hz.
+    let mut hm = client_core.new_hud_model(LOCAL_ID, game_rules.TEAM_A_U8, game_rules.CLASS_ASSAULT,
+        120u32, layout)
+    own_state_at(mut hm, game_rules.LIFE_ALIVE, 990u32)
+    own_state_at(mut hm, game_rules.LIFE_DOWNED, 1000u32)
+    own_state_at(mut hm, game_rules.LIFE_DOWNED, 1720u32)
+    require(float.lt(float.abs(hm.vm.bleed_out_s - 9.0f32), 0.0001f32),
+        "6 s after going down at 120 Hz the bleed-out must read 9 s")?
+    // Through the event path: the bar is full the moment the downed event lands.
+    let mut he = client_core.new_hud_model(LOCAL_ID, game_rules.TEAM_A_U8, game_rules.CLASS_ASSAULT,
+        120u32, layout)
+    client_core.hud_apply_control_event(mut he, netcode.types.ControlEvent(seq: 1u16,
+        kind: server.CH0_EV_DOWNED, flags: 0u8, actor_id: 40u16, target_id: LOCAL_ID, param_a: 0u32,
+        param_b: 5000u32))
+    require(he.vm.life_state == game_rules.LIFE_DOWNED && float.lt(float.abs(he.vm.bleed_out_s -
+        15.0f32), 0.0001f32), "a downed event must start a full bleed-out")?
+    // Nearest living friendly medic: a teammate assault, an enemy medic, a downed medic and the
+    // player's own entry are all nearer and must be passed over.
+    let mut iv = client_core.new_interp_view()
+    let cases: Inline[(u16, u8, u8, u8, f32, f32), 6] = [
+        (101u16, game_rules.TEAM_A_U8, game_rules.CLASS_ASSAULT, game_rules.LIFE_ALIVE, 2.0f32,
+            0.0f32),
+        (102u16, game_rules.TEAM_B_U8, game_rules.CLASS_MEDIC, game_rules.LIFE_ALIVE, 0.0f32,
+            3.0f32),
+        (103u16, game_rules.TEAM_A_U8, game_rules.CLASS_MEDIC, game_rules.LIFE_DOWNED, -4.0f32,
+            0.0f32),
+        (LOCAL_ID, game_rules.TEAM_A_U8, game_rules.CLASS_MEDIC, game_rules.LIFE_ALIVE, 0.0f32,
+            0.0f32),
+        (104u16, game_rules.TEAM_A_U8, game_rules.CLASS_MEDIC, game_rules.LIFE_ALIVE, 18.0f32,
+            24.0f32),
+        (105u16, game_rules.TEAM_A_U8, game_rules.CLASS_MEDIC, game_rules.LIFE_ALIVE, -5.0f32,
+            12.0f32),
+    ]
+    for i in 0u64 .. 6u64 {
+        let (id, team, class_id, life, dx, dz) = cases[i]
+        let mut e = client_core.empty_remote_render()
+        e.entity_id = id
+        e.team = team
+        e.class_id = class_id
+        e.life_state = life
+        e.x = 40.0f32 + dx
+        e.z = 40.0f32 + dz
+        iv.entities[i] = e
+    }
+    iv.count = 6u8
+    client_core.hud_set_minimap(mut hm, 40.0f32, 40.0f32, 0u16, iv)
+    require(float.lt(float.abs(hm.vm.medic_m - 13.0f32), 0.001f32),
+        "the medic line must name the nearest living friendly medic")?
+    // The panel: bleed bar at 9/15, the weapon panel gone.
+    let mut r = new_hud_renderer()
+    r.show_telemetry = false
+    let red = solid(200u32, 62u32, 43u32)
+    let paper = solid(230u32, 221u32, 208u32)
+    let green = solid(47u32, 111u32, 94u32)
+    render_hud_frame(mut r, hm.vm, layout, w, h)
+    let l = r.layout
+    require(float.gt(l.downed.w, 0.0f32) && float.gt(l.downed_bleed.w, 0.0f32) && float.le(
+        l.downed_revive.w, 0.0f32), "a downed soldier with no revive under way gets the panel")?
+    require(float.le(float.abs(fill_fraction(r.ctx.draw_list, l.downed_bleed, red) - 0.6f32),
+        1.0f32 / l.downed_bleed.w), "the bleed-out bar must fill 9 s of 15")?
+    require(glyph_count_in(r.ctx.draw_list, l.weapon)? == 0u64,
+        "a downed soldier must not see an ammo panel")?
+    // Give-up hold, driven through the frame entry point. Interact held from a revive does not
+    // count; a fresh press held for half the hold fills half the bar.
+    let mut input = client_core.new_controls()
+    input.buttons = netcode.types.BTN_USE_SEAT
+    let hold_ns: u64 = round_u64(game_rules.GIVE_UP_HOLD_S * 1.0e9f32)
+    let mut alive = hm.vm
+    alive.life_state = game_rules.LIFE_ALIVE
+    compose_match_hud(mut r, alive, layout, input, hold_ns / 6u64, w, h)?
+    for _ in 0u64 .. 4u64 {
+        compose_match_hud(mut r, hm.vm, layout, input, hold_ns / 6u64, w, h)?
+    }
+    require(float.le(fill_fraction(r.ctx.draw_list, r.layout.downed_hold, paper), 0.0f32),
+        "Interact carried into the downed state must not fill the give-up bar")?
+    input.buttons = 0u16
+    compose_match_hud(mut r, hm.vm, layout, input, hold_ns / 6u64, w, h)?
+    input.buttons = netcode.types.BTN_USE_SEAT
+    for _ in 0u64 .. 3u64 {
+        compose_match_hud(mut r, hm.vm, layout, input, hold_ns / 6u64, w, h)?
+    }
+    let hold = r.layout.downed_hold
+    require(float.le(float.abs(fill_fraction(r.ctx.draw_list, hold, paper) - 0.5f32), 1.0f32 /
+        hold.w), "half the give-up hold must fill half the bar")?
+    // A medic at work: the revive bar replaces the medic line.
+    let mut reviving = hm.vm
+    reviving.revive_progress = 0.25f32
+    render_hud_frame(mut r, reviving, layout, w, h)
+    let rv = r.layout.downed_revive
+    require(float.gt(rv.w, 0.0f32) && float.le(float.abs(fill_fraction(r.ctx.draw_list, rv, green) -
+        0.25f32), 1.0f32 / rv.w), "a revive under way must fill its bar")?
+    // Exits: revived brings the weapon back, dead clears the panel.
+    let mut revived = hm.vm
+    revived.life_state = game_rules.LIFE_ALIVE
+    render_hud_frame(mut r, revived, layout, w, h)
+    require(float.le(r.layout.downed.w, 0.0f32) && glyph_count_in(r.ctx.draw_list,
+        r.layout.weapon)? > 0u64, "a revive must close the panel and bring the weapon panel back")?
+    let mut dead = hm.vm
+    dead.life_state = game_rules.LIFE_DEAD
+    render_hud_frame(mut r, dead, layout, w, h)
+    require(float.le(r.layout.downed.w, 0.0f32), "bleeding out must close the downed panel")?
     Ok(())
 }
 

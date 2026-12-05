@@ -2773,7 +2773,9 @@ fn exercise_map_integrity(mut srv: MatchServer, clk: Clock) -> Result[(), String
 
 // A downed soldier is a body, not a gun. The server refuses fire, reload, aim and movement, and
 // only Interact held for `GIVE_UP_HOLD_S` gives up, well before bleed-out; a release restarts the
-// hold.
+// hold, and Interact already held when the soldier went down (mid-revive) never counts. The
+// client's bleed-out countdown reads the snapshot tick against the rules tick of the downed event,
+// so the two clocks must agree.
 @test
 fn law_downed_soldier_can_only_give_up(clk: Clock, network: Net, tasks: Tasks) -> Result[(),
     String] waits {
@@ -2809,10 +2811,17 @@ fn exercise_downed_give_up(mut srv: MatchServer) -> Result[(), String] {
     srv.peer_last_px[slot] = start.x
     srv.peer_last_py[slot] = start.y
     srv.peer_last_pz[slot] = start.z
-    // Settle on the ground first; a capsule is not stepped while downed.
-    for _ in 0u32 .. 2u32 * srv.tick_hz {
-        law_downed_step(mut srv, slot, 0u16)?
+    // Settle on the ground first; a capsule is not stepped while downed. The last tick holds
+    // Interact as a medic mid-revive would, and the soldier goes down still holding it.
+    for step in 0u32 .. 2u32 * srv.tick_hz {
+        law_downed_step(mut srv, slot, if step + 1u32 == 2u32 * srv.tick_hz {
+            BTN_REVIVE
+        } else {
+            0u16
+        })?
     }
+    require(srv.rules.tick == srv.server_tick,
+        "the rules tick and the snapshot tick must count the same ticks")?
     let downed_for = game_rules.seconds_to_ticks(game_rules.DOWNED_DURATION_S, srv.tick_hz)
     srv.rules.combatants.life_state[slot] = game_rules.LIFE_DOWNED
     srv.rules.combatants.hp[slot] = 0i32
@@ -2829,11 +2838,13 @@ fn exercise_downed_give_up(mut srv: MatchServer) -> Result[(), String] {
         netcode.types.BTN_ADS
     let give_up = gun | netcode.types.BTN_USE_SEAT
     let hold: u32 = int.widen(game_rules.seconds_to_ticks(game_rules.GIVE_UP_HOLD_S, srv.tick_hz))
-    require(hold > 1u32 && 2u32 * hold < (int.widen(downed_for) : u32),
+    require(hold > 1u32 && 4u32 * hold < (int.widen(downed_for) : u32),
         "the give-up hold must be a hold and end well before bleed-out")?
-    // One tick short of the hold, then a release, then one tick short again: still downed.
-    for step in 0u32 .. 2u32 * hold - 1u32 {
-        let buttons = if step == hold - 1u32 {
+    // Interact carried over from the revive for twice the hold, a release, one tick short of the
+    // hold, a release, one tick short again: still downed.
+    let carried = 2u32 * hold
+    for step in 0u32 .. carried + 2u32 * hold {
+        let buttons = if step == carried || step == carried + hold {
             gun
         } else {
             give_up

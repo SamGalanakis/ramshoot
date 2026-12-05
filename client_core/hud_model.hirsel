@@ -512,6 +512,10 @@ pub type HudViewModel {
     life_state: u8,
     bleeding: bool,
     downed_server_tick: u32,
+    // Seconds left before a downed player bleeds out, from `game_rules.DOWNED_DURATION_S`.
+    bleed_out_s: f32,
+    // Metres to the nearest living friendly medic in view, or a negative value when none is known.
+    medic_m: f32,
     revive_prompt: bool,
     revive_progress: f32,
     // Weapon & embarked vehicle
@@ -650,6 +654,8 @@ pub fn new_hud_model(local_id: u16, local_team: u8, class_id: u8, tick_hz: u32,
         life_state: game_rules.LIFE_ALIVE,
         bleeding: false,
         downed_server_tick: 0u32,
+        bleed_out_s: 0.0f32,
+        medic_m: -1.0f32,
         revive_prompt: false,
         revive_progress: 0.0f32,
         active_slot: game_rules.SLOT_PRIMARY,
@@ -781,6 +787,17 @@ pub fn hud_apply_own_state(mut h: HudModel, own: netcode.types.OwnPlayerState,
     let t: f32 = float.from_int(server_tick)
     let hz: f32 = float.from_int(h.tick_hz)
     h.vm.match_clock_s = t / hz
+    h.vm.bleed_out_s = bleed_out_left_s(h.vm, server_tick, h.tick_hz)
+}
+
+// Seconds of `game_rules.DOWNED_DURATION_S` left at `server_tick`; 0 unless downed.
+fn bleed_out_left_s(vm: HudViewModel, server_tick: u32, tick_hz: u32) -> f32 noalloc {
+    if vm.life_state != game_rules.LIFE_DOWNED {
+        return 0.0f32
+    }
+    let since: f32 = float.from_int(server_tick - order.min(server_tick, vm.downed_server_tick))
+    let hz: f32 = float.from_int(tick_hz)
+    std.float.max_f32(0.0f32, game_rules.DOWNED_DURATION_S - since / hz)
 }
 
 /// Returns the opposing team ID, or TEAM_NONE_U8 for an unassigned or unknown team.
@@ -898,6 +915,7 @@ pub fn hud_apply_control_event(mut h: HudModel, ev: netcode.types.ControlEvent) 
             } else {
                 h.vm.life_state = game_rules.LIFE_ALIVE
             }
+            h.vm.bleed_out_s = bleed_out_left_s(h.vm, ev.param_b, h.tick_hz)
         }
         return
     }
@@ -1045,9 +1063,19 @@ pub fn hud_set_minimap(mut h: HudModel, self_x: f32, self_z: f32, self_yaw_q16: 
     h.vm.contested = cap_contested
     // Populate entity minimap markers (with live replicated `e.team`!), tactical contacts, and squad vitals.
     let mut ccount: u64 = 0u64
+    let mut medic_d2: f32 = -1.0f32
     let count: u64 = int.widen(iv.count)
     for i in 0u64 .. count {
         let e = iv.entities[i]
+        if e.entity_id != h.local_id && e.team == h.local_team && e.class_id ==
+            game_rules.CLASS_MEDIC && e.life_state == game_rules.LIFE_ALIVE {
+            let dx = e.x - self_x
+            let dz = e.z - self_z
+            let d2 = dx * dx + dz * dz
+            if float.lt(medic_d2, 0.0f32) || float.lt(d2, medic_d2) {
+                medic_d2 = d2
+            }
+        }
         if n < MINIMAP_MAX_MARKERS {
             h.vm.minimap[n] = MinimapMarker(kind: MINIMAP_ENTITY, id: e.entity_id, team: e.team,
                 x: e.x, z: e.z, yaw_q16: e.yaw_q16)
@@ -1093,5 +1121,10 @@ pub fn hud_set_minimap(mut h: HudModel, self_x: f32, self_z: f32, self_yaw_q16: 
     }
     h.vm.minimap_count = int.truncate(n)
     h.vm.contact_count = int.truncate(ccount)
+    h.vm.medic_m = if float.lt(medic_d2, 0.0f32) {
+        -1.0f32
+    } else {
+        float.sqrt(medic_d2)
+    }
     rebuild_roster_and_squad(mut h)
 }

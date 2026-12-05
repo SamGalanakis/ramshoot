@@ -297,5 +297,88 @@ fn capture_ui(root: Dir, directory: String, graphics: Foreign[gfx.Gfx], clk: Clo
             }
         }
     }
+    written += capture_downed(root, directory, graphics, clk, map.layout)?
+    Ok(written)
+}
+
+// The downed view in the breach (hero shot 0): the same spot alive for reference, then downed with
+// the give-up hold under way, then downed mid-revive. A downed teammate lies in the street and the
+// squad medic stands 4 m off. 1280x720 at 100 % and 2000x1125 at 200 %.
+fn capture_downed(root: Dir, directory: String, graphics: Foreign[gfx.Gfx], clk: Clock,
+    layout: conquest_map.ConquestMapLayout) -> Result[u64, String] waits {
+    let map = conquest_map.generate_riverfront_map(MAP_SEED ^ 2u64)
+    let sizes: Inline[(u32, u32, f32, String), 2] = [(1280u32, 720u32, 1.0f32, "100"), (2000u32,
+        1125u32, 2.0f32, "200")]
+    let mut written = 0u64
+    for (w, h, scale, percent) in sizes {
+        let mut pool = client_render.new_chunk_page_pool(client_render.DEFAULT_PAGE_CAPACITY,
+            client_render.MAX_CHUNKS_TRACKED)
+        seed_pages(mut pool, map)?
+        let mut gpu = gfx_result(new_gpu(graphics, w, h, true, true, pool))?
+        gfx_result(gpu_upload_pages(mut gpu, mut pool))?
+        gpu.scene.tick_hz = 120u32
+        gpu.scene.timing = client_render.new_held_reload_timing(120u32)
+        let mut iv = client_core.new_interp_view()
+        let weapon = client_core.weapon_predictor_row(
+            client_core.new_weapon_predictor(game_rules.CLASS_ENGINEER, 120u32))
+        let (hero, _) = hero_camera(0u32)
+        let mut cam = hero
+        cam.aspect = (float.from_int(w) : f32) / (float.from_int(h) : f32)
+        stage_hero(mut gpu, mut iv, cam, 0u32)
+        // The assault teammate in the street is down too.
+        iv.entities[0].life_state = game_rules.LIFE_DOWNED
+        iv.entities[0].health = 0u8
+        let medic = iv.entities[1]
+        let mut body = client_core.empty_remote_render()
+        body.entity_id = CAPTURE_LOCAL_ID
+        body.team = game_rules.TEAM_A_U8
+        body.class_id = game_rules.CLASS_ENGINEER
+        body.x = cam.pos_m.x
+        body.y = cam.pos_m.y - server.PLAYER_EYE_HEIGHT_M
+        body.z = cam.pos_m.z
+        let mut rgba = client_audio.alloc_zero_bytes((int.widen(w) : u64) * (int.widen(h) : u64) *
+            4u64)
+        let fw: f32 = float.from_int(w)
+        let fh: f32 = float.from_int(h)
+        let mut hud = client_hud.new_hud_renderer()
+        hud.ui_scale = scale
+        let shots: Inline[(u8, String), 3] = [(0u8, "downed-before-alive"), (1u8, "downed"), (2u8,
+            "downed-revive")]
+        for (mode, name) in shots {
+            let mut vm = capture_hud_view(layout, false, 0.0f32)
+            if mode == 0u8 {
+                body.life_state = game_rules.LIFE_ALIVE
+                gpu.encoder.draw_viewmodel = true
+                gpu.encoder.grade = client_render.no_screen_grade()
+                hud.give_up_s = 0.0f32
+            } else {
+                body.life_state = game_rules.LIFE_DOWNED
+                gpu.encoder.draw_viewmodel = false
+                gpu.encoder.grade = client_render.downed_screen_grade(6.0f32,
+                    game_rules.DOWNED_DURATION_S)
+                vm.life_state = game_rules.LIFE_DOWNED
+                vm.health = 0u8
+                vm.bleed_out_s = game_rules.DOWNED_DURATION_S - 6.0f32
+                let dx = medic.x - body.x
+                let dz = medic.z - body.z
+                vm.medic_m = float.sqrt(dx * dx + dz * dz)
+                vm.revive_progress = if mode == 2u8 {
+                    0.45f32
+                } else {
+                    0.0f32
+                }
+                hud.give_up_s = if mode == 1u8 {
+                    0.6f32
+                } else {
+                    0.0f32
+                }
+            }
+            gpu.encoder.local_body = Some(body)
+            client_hud.render_hud_frame(mut hud, vm, layout, fw, fh)
+            capture_frame(mut gpu, pool, cam, iv, weapon, layout, hud.ctx.draw_list, clk, mut rgba)?
+            write_shot(root, directory, name, w, h, percent, rgba)?
+            written += 1u64
+        }
+    }
     Ok(written)
 }
