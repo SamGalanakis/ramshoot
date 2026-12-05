@@ -952,6 +952,17 @@ fn spread_target(seed: u64, index: u64) -> (f32, f32) noalloc {
     (radius * c, radius * s)
 }
 
+fn aim_direction(raw_yaw_q16: u16, raw_pitch_q16: i16, spread_yaw: f32, spread_pitch: f32,
+    recoil_yaw_deg: f32, recoil_pitch_deg: f32) -> AimSample noalloc {
+    let yaw = (float.from_int(raw_yaw_q16) : f32) * (AIM_TAU / 65536.0f32) + (spread_yaw +
+        recoil_yaw_deg) * AIM_RAD_PER_DEG
+    let pitch = std.float.clamp_f32((float.from_int(raw_pitch_q16) : f32) * (AIM_TAU /
+        131072.0f32) + (spread_pitch + recoil_pitch_deg) * AIM_RAD_PER_DEG, -1.55f32, 1.55f32)
+    let (sy, cy) = std.float.sin_cos_f32(yaw)
+    let (sp, cp) = std.float.sin_cos_f32(pitch)
+    AimSample(yaw_rad: yaw, pitch_rad: pitch, forward_x: cy * cp, forward_y: sp, forward_z: sy * cp)
+}
+
 // The caller supplies accepted pre-shot state. Burst index affects the kick applied after this sample.
 pub fn aim_sample(input: AimInput) -> AimSample noalloc {
     let mut spread_yaw = 0.0f32
@@ -972,13 +983,15 @@ pub fn aim_sample(input: AimInput) -> AimSample noalloc {
         spread_yaw = (ax + (bx - ax) * t) * radius
         spread_pitch = (ay + (by - ay) * t) * radius
     }
-    let yaw = (float.from_int(input.raw_yaw_q16) : f32) * (AIM_TAU / 65536.0f32) + (spread_yaw +
-        input.recoil_yaw_deg) * AIM_RAD_PER_DEG
-    let pitch = std.float.clamp_f32((float.from_int(input.raw_pitch_q16) : f32) * (AIM_TAU /
-        131072.0f32) + (spread_pitch + input.recoil_pitch_deg) * AIM_RAD_PER_DEG, -1.55f32, 1.55f32)
-    let (sy, cy) = std.float.sin_cos_f32(yaw)
-    let (sp, cp) = std.float.sin_cos_f32(pitch)
-    AimSample(yaw_rad: yaw, pitch_rad: pitch, forward_x: cy * cp, forward_y: sp, forward_z: sy * cp)
+    aim_direction(input.raw_yaw_q16, input.raw_pitch_q16, spread_yaw, spread_pitch,
+        input.recoil_yaw_deg, input.recoil_pitch_deg)
+}
+
+/// The direction the player looks, for the eye camera: commanded look plus accumulated recoil, and
+/// no shot spread. Spread scatters the bullet cone; it must never swing the view.
+pub fn aim_view(raw_yaw_q16: u16, raw_pitch_q16: i16, state: AimWeaponState) -> AimSample noalloc {
+    aim_direction(raw_yaw_q16, raw_pitch_q16, 0.0f32, 0.0f32, state.recoil_yaw_deg,
+        state.recoil_pitch_deg)
 }
 
 pub fn aim_shot_kick(input: AimInput) -> RecoilKick noalloc {

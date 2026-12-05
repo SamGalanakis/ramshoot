@@ -260,7 +260,7 @@ fn prepare_audio(playback: Foreign[miniaudio.Audio], opus: Foreign[opus_dnn.Opus
     (Some(take bridge), take notice)
 }
 
-fn view_aim(frame: client_core.PredictedFrame, hz: u32, seed: u64, yaw_q16: u16, pitch_q16: i16) ->
+fn view_aim(frame: client_core.PredictedFrame, hz: u32, yaw_q16: u16, pitch_q16: i16) ->
     (f32, f32) noalloc {
     if frame.life_state == game_rules.LIFE_DOWNED {
         let (sway_yaw, sway_pitch) = client_core.downed_view_sway_rad(frame.tick, hz)
@@ -274,10 +274,7 @@ fn view_aim(frame: client_core.PredictedFrame, hz: u32, seed: u64, yaw_q16: u16,
         let pitch: f32 = float.from_int(pitch_q16)
         return (yaw * (math3d.TAU / 65536.0f32), pitch * (math3d.FRAC_PI_2 / 32768.0f32))
     }
-    let sample = server.FireSample(tick_fraction: 255u8, raw_yaw_q16: yaw_q16,
-        raw_pitch_q16: pitch_q16)
-    let aim = client_core.frame_aim_sample(frame, hz, seed, order.max(frame.tick, 1u32) - 1u32,
-        sample, server.weapon_aim_state(frame.weapon))
+    let aim = game_rules.aim_view(yaw_q16, pitch_q16, server.weapon_aim_state(frame.weapon))
     (aim.yaw_rad, aim.pitch_rad)
 }
 
@@ -496,8 +493,8 @@ fn live_optic(shown: client_core.ShownMatch, settings: client_core.PlayerSetting
 
 fn live_camera(mut shown: client_core.ShownMatch, input: client_core.ControlState, gpu: Gpu,
     now: u64) -> client_render.CameraParams noalloc {
-    let (yaw, pitch) = view_aim(shown.view.own, shown.view.tick_hz, shown.view.life_seed,
-        int.narrow(input.look.yaw), int.narrow(input.look.pitch))
+    let (yaw, pitch) = view_aim(shown.view.own, shown.view.tick_hz, int.narrow(input.look.yaw),
+        int.narrow(input.look.pitch))
     let eye = client_core.camera_eye_at(mut shown.camera, shown.presented.replica.map.world,
         shown.view.own, shown.view.vm.stance, now)
     let w: f32 = float.from_int(gpu.targets.width)
@@ -1179,14 +1176,13 @@ fn run_desktop_lobby(mut lobby: DesktopLobby, worker: LobbyNetwork, mut gpu: Gpu
                 let camera = live_camera(mut game.shown, input.game, gpu, now)
                 let frame = game.shown.view.own
                 let hz = game.shown.view.tick_hz
-                let seed = game.shown.view.life_seed
                 render_live_match(mut gpu, mut game.shown, mut pool, draw, locked, clk, camera, now,
                     scoped fn(mut ctx: gfx.Context) -> Result[Option[(f32, f32)], String] waits {
                     if locked && input.game.captured {
                         let peek = prefetch_desktop_pointer(mut ctx, mut input,
                             camera.cull_widen_rad)?
                         if let Some((yaw, pitch)) = peek {
-                            Ok(Some(view_aim(frame, hz, seed, yaw, pitch)))
+                            Ok(Some(view_aim(frame, hz, yaw, pitch)))
                         } else {
                             Ok(None)
                         }

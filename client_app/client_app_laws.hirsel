@@ -36,9 +36,14 @@ type LawMatch {
 
 fn open_law_match(network: Net, clk: Clock, rnd: Random, tasks: Tasks, options: Options) -> Result[
     LawMatch, String] waits {
+    open_law_match_hz(network, clk, rnd, tasks, options, SOLO_HZ)
+}
+
+fn open_law_match_hz(network: Net, clk: Clock, rnd: Random, tasks: Tasks, options: Options,
+    hz: u32) -> Result[LawMatch, String] waits {
     let mut entropy: Bytes = list.with_capacity(24u64)
     host.random(rnd, mut entropy)
-    let (take config, take grant) = loopback_grant(entropy, clk, rnd, SOLO_HZ)?
+    let (take config, take grant) = loopback_grant(entropy, clk, rnd, hz)?
     let Ok(take srv) = server.new_match_server(network, clk, tasks, take config) else {
         return Error("could not initialize the loopback match server")
     }
@@ -2721,5 +2726,179 @@ fn law_downed_frame_lies_low_unarmed_and_drained(graphics: Foreign[gfx.Gfx], net
         "a downed frame must draw no weapon where one would show")?
     require(float.lt(drained * 2.0f32, full), "a downed frame must keep under half its colour")?
     close_law_match(take game)
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------------------------
+// Lane 14065: the eye the renderer shows must follow the commanded look while moving.
+// ---------------------------------------------------------------------------------------------
+fn law_milli(v: f32) -> i64 {
+    let scaled: f64 = float.widen(v) * 1000.0
+    let r: Result[i64, FloatError] = float.to_int(float.round(scaled))
+    match r {
+        Ok(x) => x,
+        Error(_) => 0i64
+    }
+}
+
+fn law_deg_milli(rad: f32) -> i64 {
+    law_milli(rad * (180.0f32 / math3d.PI))
+}
+
+type WobbleRun {
+    yaw_dev: f32,
+    yaw_jerk: f32,
+    eye_tick_jerk: f32,
+    ground_flips: u64,
+    corrections: u64,
+    hard_resets: u64,
+    ticks: u64,
+}
+
+fn measure_wobble_run(hz: u32, network: Net, clk: Clock, rnd: Random, tasks: Tasks) -> Result[
+    WobbleRun, String] waits {
+    let mut game = open_law_match_hz(network, clk, rnd, tasks, law_options(), hz)?
+    let tick_ns: u64 = 1000000000u64 / int.widen(hz)
+    let frame_ns: u64 = 1000000000u64 / 144u64
+    let mut input = client_core.new_controls()
+    let mut yaw_q16: i64 = 0i64
+    let mut yaw_dev = 0.0f32
+    let mut yaw_jerk = 0.0f32
+    let mut eye_tick_jerk = 0.0f32
+    let mut ground_flips = 0u64
+    let mut ticks = 0u64
+    let mut prev_yaw = 0.0f32
+    let mut prev_dyaw = 0.0f32
+    let mut have_yaw = false
+    let mut have_dyaw = false
+    let mut tick_eye = math3d.vec3.zero()
+    let mut prev_tick_eye = math3d.vec3.zero()
+    let mut prev_prev_tick_eye = math3d.vec3.zero()
+    let mut have_tick_eye = false
+    let mut have_prev_tick_eye = false
+    let mut grounded = true
+    // Let the deploy drop settle before the scripted walk; the spawn fall is not the wobble.
+    for _ in 0u64 .. 24u64 {
+        let settled = advance_law_match(mut game, clk, netcode.types.empty_input_cmd(0u32))?
+        client_core.adopt_client_view(mut game.shown, take settled)
+    }
+    let start_ns = host.mono_ns(clk)
+    let mut next_tick_ns: u64 = start_ns + tick_ns
+    for frame in 0u64 .. 288u64 {
+        let now = start_ns + frame * frame_ns
+        if frame < 96u64 {
+            input.movement = client_core.KEY_FORWARD
+            input.buttons = netcode.types.BTN_SPRINT
+        } else if frame < 192u64 {
+            input.movement = client_core.KEY_RIGHT | client_core.KEY_FORWARD
+            input.buttons = netcode.types.BTN_SPRINT
+            yaw_q16 += 50i64
+        } else {
+            input.movement = client_core.KEY_FORWARD | client_core.KEY_LEFT
+            input.buttons = 0u16
+            yaw_q16 -= 40i64
+        }
+        input.look.yaw = yaw_q16
+        input.look.pitch = 0i64
+        // Each 96-frame segment changes the input; skip the acceleration ramp so the jerk
+        // bounds measure steady motion, not the deliberate direction change.
+        let steady = frame % 96u64 >= 48u64
+        while now >= next_tick_ns {
+            let published = advance_law_match(mut game, clk, client_core.input_command(input))?
+            client_core.adopt_client_view(mut game.shown, take published)
+            next_tick_ns += tick_ns
+            ticks += 1u64
+            let stance = game.shown.view.vm.stance
+            tick_eye = client_core.camera_eye_at(mut game.shown.camera,
+                game.shown.presented.replica.map.world, game.shown.view.own, stance, now)
+            if have_prev_tick_eye && steady {
+                let mid = math3d.vec3.scale(prev_tick_eye, 2.0f32)
+                let d = math3d.vec3.length(math3d.vec3.sub(math3d.vec3.add(tick_eye,
+                    prev_prev_tick_eye), mid))
+                if float.gt(d, eye_tick_jerk) {
+                    eye_tick_jerk = d
+                }
+            }
+            prev_prev_tick_eye = prev_tick_eye
+            prev_tick_eye = tick_eye
+            have_prev_tick_eye = have_tick_eye
+            have_tick_eye = true
+            let is_ground = match game.shown.view.own.capsule.ground_state {
+                OnGround => true,
+                _ => false
+            }
+            if is_ground != grounded && ticks > 2u64 {
+                ground_flips += 1u64
+            }
+            grounded = is_ground
+        }
+        let (cam_yaw, _cam_pitch) = view_aim(game.shown.view.own, hz, int.narrow(yaw_q16), 0i16)
+        let commanded: f32 = (float.from_int(yaw_q16) : f32) * (math3d.TAU / 65536.0f32)
+        let dev = float.abs(cam_yaw - commanded)
+        if float.gt(dev, yaw_dev) {
+            yaw_dev = dev
+        }
+        if have_yaw {
+            let dyaw = dev - prev_yaw
+            if have_dyaw {
+                let jerk = float.abs(dyaw - prev_dyaw)
+                if float.gt(jerk, yaw_jerk) {
+                    yaw_jerk = jerk
+                }
+            }
+            prev_dyaw = dyaw
+            have_dyaw = true
+        }
+        prev_yaw = dev
+        have_yaw = true
+    }
+    let stats = game.session.predictor.stats
+    let run = WobbleRun(yaw_dev: yaw_dev, yaw_jerk: yaw_jerk, eye_tick_jerk: eye_tick_jerk,
+        ground_flips: ground_flips, corrections: stats.snaps, hard_resets: stats.hard_resets,
+        ticks: ticks)
+    close_law_match(take game)
+    Ok(run)
+}
+
+fn report_wobble_run(hz: u32, run: WobbleRun, out: Stdout) waits {
+    let mut line = string.with_capacity(256u64)
+    string.push(mut line, "wobble hz=")
+    string.push_u64(mut line, int.widen(hz))
+    string.push(mut line, " ticks=")
+    string.push_u64(mut line, run.ticks)
+    string.push(mut line, " yaw_dev_mdeg=")
+    string.push_i64(mut line, law_deg_milli(run.yaw_dev))
+    string.push(mut line, " yaw_jerk_mdeg=")
+    string.push_i64(mut line, law_deg_milli(run.yaw_jerk))
+    string.push(mut line, " eye_tick_jerk_um=")
+    string.push_i64(mut line, law_milli(run.eye_tick_jerk * 1000.0f32))
+    string.push(mut line, " ground_flips=")
+    string.push_u64(mut line, run.ground_flips)
+    string.push(mut line, " corrections=")
+    string.push_u64(mut line, run.corrections)
+    string.push(mut line, " hard_resets=")
+    string.push_u64(mut line, run.hard_resets)
+    string.push(mut line, "\n")
+    let _ = stdout.write(out, line)
+}
+
+@test
+fn law_moving_eye_holds_its_aim_and_stays_smooth_at_60_and_120_hz(network: Net, clk: Clock,
+    rnd: Random, tasks: Tasks, out: Stdout) -> Result[(), String] waits {
+    for hz in [60u32, 120u32] {
+        let run = measure_wobble_run(hz, network, clk, rnd, tasks)?
+        report_wobble_run(hz, run, out)
+        require(run.ticks >= 90u64, "the scripted walk must cover at least 90 ticks")?
+        require(run.corrections == 0u64 && run.hard_resets == 0u64,
+            "loopback with no loss must never correct the predicted pose")?
+        require(run.ground_flips <= 1u64,
+            "walking, strafing and turning on flat ground must not toggle the ground state")?
+        require(!float.gt(run.yaw_dev, 0.0002f32),
+            "the eye must hold the commanded look while moving; spread belongs to the shot")?
+        require(!float.gt(run.yaw_jerk, 0.0002f32),
+            "the eye's aim error must not oscillate frame to frame")?
+        require(!float.gt(run.eye_tick_jerk, 0.005f32),
+            "the predicted eye must move smoothly tick to tick")?
+    }
     Ok(())
 }
