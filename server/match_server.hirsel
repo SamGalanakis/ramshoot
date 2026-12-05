@@ -219,7 +219,6 @@ pub type MatchServer {
     peer_last_py: Inline[f32, 254],
     peer_last_pz: Inline[f32, 254],
     peer_chars: Inline[physics.character.Character, 254],
-    peer_jump: Inline[JumpLatch, 254],
     peer_ack_input_tick: Inline[u32, 254],
     peer_rewind_view: Inline[RewindView, 254],
     peer_input_head_steps: List[Inline[u8, 64]],
@@ -517,7 +516,6 @@ pub fn new_match_server(
         peer_last_py: [0.0f32; 254],
         peer_last_pz: [0.0f32; 254],
         peer_chars: [physics.character.CHARACTER_DEFAULT; 254],
-        peer_jump: [JUMP_LATCH_EMPTY; 254],
         peer_ack_input_tick: [0u32; 254],
         peer_rewind_view: [RewindView(end_tick: 0u32, offset: 0u8, fraction: 0u8); 254],
         peer_input_head_steps: take input_head_steps,
@@ -963,7 +961,6 @@ fn place_admitted_player(mut srv: MatchServer, slot: u64, team_u8: u8, class_req
         49152u16
     }
     srv.peer_chars[slot] = default_player_capsule(pos, capsule_yaw(init_yaw))
-    srv.peer_jump[slot] = JUMP_LATCH_EMPTY
     srv.peer_last_px[slot] = pos.x
     srv.peer_last_py[slot] = pos.y
     srv.peer_last_pz[slot] = pos.z
@@ -1504,7 +1501,6 @@ fn apply_loadout(mut srv: MatchServer, slot: u64, req: LoadoutRequest) -> u8 {
     srv.rules.weapons.primary_mag[slot] = primary.mag_size
     srv.rules.weapons.primary_reserve[slot] = primary.reserve_max
     srv.peer_chars[slot] = default_player_capsule(pos, capsule_yaw(srv.peer_yaw[slot]))
-    srv.peer_jump[slot] = JUMP_LATCH_EMPTY
     srv.peer_last_px[slot] = pos.x
     srv.peer_last_py[slot] = pos.y
     srv.peer_last_pz[slot] = pos.z
@@ -2484,7 +2480,6 @@ fn prepare_movement(mut srv: MatchServer) {
             float.to_bits32(srv.peer_last_pz[pid]) {
             srv.peer_chars[pid] = default_player_capsule(math3d.vec3.new(cur_px, cur_py, cur_pz),
                 capsule_yaw(cmd.yaw_q16))
-            srv.peer_jump[pid] = JUMP_LATCH_EMPTY
             srv.peer_last_px[pid] = cur_px
             srv.peer_last_py[pid] = cur_py
             srv.peer_last_pz[pid] = cur_pz
@@ -2500,7 +2495,6 @@ fn prepare_movement(mut srv: MatchServer) {
                     pid16) {
                     merge_capsule(mut srv, pid,
                         default_player_capsule(pos, capsule_yaw(cmd.yaw_q16)))
-                    srv.peer_jump[pid] = JUMP_LATCH_EMPTY
                 }
             } else {
                 let (nslot, nseat) = find_nearest_boardable_vehicle(srv, cur_px, cur_py, cur_pz)
@@ -2539,18 +2533,8 @@ fn prepare_movement(mut srv: MatchServer) {
             game_rules.set_weapon_cmd(mut srv.rules, pid, game_rules.idle_weapon_cmd())
         } else if alive {
             // Unified `hirsel.ai/physics` kinematic swept-capsule step (bit-identical to client_core).
-            // The jump latch is folded here, before the capsule moves, so the shard and the lead unit
-            // step the same resolved jump.
-            let ch = srv.peer_chars[pid]
-            let grounded = match ch.ground_state {
-                OnGround => true,
-                _ => false,
-            }
-            let (next_jump, fires) = jump_step(srv.peer_jump[pid], (cmd.buttons &
-                netcode.types.BTN_JUMP) != 0u16, grounded, cmd.tick, srv.tick_hz)
-            srv.peer_jump[pid] = next_jump
-            let (presented, input) = jump_present(ch, grounded, fires, cmd)
-            srv.movement[pid] = Some(CapsuleStep(character: presented, input: input))
+            srv.movement[pid] = Some(
+                CapsuleStep(character: srv.peer_chars[pid], input: character_input_from_cmd(cmd)))
             let sw_slot = if cmd.weapon_slot <= game_rules.SLOT_GADGET {
                 cmd.weapon_slot
             } else {

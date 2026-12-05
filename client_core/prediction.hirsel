@@ -230,7 +230,6 @@ pub type PredictedFrame {
     tick: u32,
     cmd: netcode.types.InputCmd,
     capsule: physics.character.Character,
-    jump: server.JumpLatch,
     vehicle_id: u16,
     seat_idx: u8,
     life_state: u8,
@@ -249,8 +248,8 @@ pub fn empty_predicted_frame() -> PredictedFrame {
     let mut cap = physics.character.CHARACTER_DEFAULT
     cap.active = true
     PredictedFrame(tick: 0u32, cmd: netcode.types.empty_input_cmd(0u32), capsule: cap,
-        jump: server.JUMP_LATCH_EMPTY, vehicle_id: 0u16, seat_idx: 0u8,
-        life_state: game_rules.LIFE_ALIVE, weapon: empty_weapon_row(), pre_kick_aim: None)
+        vehicle_id: 0u16, seat_idx: 0u8, life_state: game_rules.LIFE_ALIVE,
+        weapon: empty_weapon_row(), pre_kick_aim: None)
 }
 
 pub fn new_input_history() -> InputHistory {
@@ -339,17 +338,15 @@ pub fn new_movement_predictor(tick_hz: u32, class_id: u8) -> MovementPredictor {
 
 // Deterministic one-tick simulation of the local player from `prev` under `cmd`.
 fn simulate_frame(prev: PredictedFrame, cmd: netcode.types.InputCmd, world: voxel.World,
-    mut wp: WeaponPredictor, bodies: physics.body.BodyStore, gravity: physics.math.Vec3, dt: f32,
-    tick_hz: u32) -> PredictedFrame {
+    mut wp: WeaponPredictor, bodies: physics.body.BodyStore, gravity: physics.math.Vec3, dt: f32) ->
+    PredictedFrame {
     let mut next = prev
     next.tick = cmd.tick
     next.cmd = cmd
     next.pre_kick_aim = None
     if prev.vehicle_id == 0u16 && prev.life_state == game_rules.LIFE_ALIVE {
-        let (capsule, jump) = server.step_player_jump(prev.capsule, prev.jump, cmd, world, bodies,
-            gravity, dt, tick_hz)
-        next.capsule = capsule
-        next.jump = jump
+        next.capsule = server.step_player_capsule(prev.capsule, server.character_input_from_cmd(
+            cmd), world, bodies, gravity, dt)
         let vel = next.capsule.velocity
         let move_speed = float.sqrt(vel.x * vel.x + vel.z * vel.z)
         let (weapon, aim) = weapon_predictor_step(mut wp, prev.weapon, cmd, move_speed,
@@ -363,8 +360,7 @@ fn simulate_frame(prev: PredictedFrame, cmd: netcode.types.InputCmd, world: voxe
 // Predicts the local tick `cmd.tick` (already assigned by `NetClient`) and records it.
 pub fn predictor_step(mut p: MovementPredictor, world: voxel.World, cmd: netcode.types.InputCmd) ->
     PredictedFrame {
-    let next = simulate_frame(p.current, cmd, world, mut p.weapon, p.bodies, p.gravity, p.dt_s,
-        p.tick_hz)
+    let next = simulate_frame(p.current, cmd, world, mut p.weapon, p.bodies, p.gravity, p.dt_s)
     history_record(mut p.history, next)
     p.current = next
     next
@@ -390,8 +386,8 @@ pub fn authoritative_position(own: netcode.types.OwnPlayerState) -> physics.math
 }
 
 // Overwrites the authoritative parts of `f` (pose, velocity, stance, ground state, seat, ammo).
-// The jump latch is not on the wire: it travels with the predicted frame so a replay from the ack
-// tick takes the same decision the server took.
+// Physics' coyote and jump-buffer clocks are not on the wire: they stay in the predicted capsule so
+// a replay from the ack tick takes the same jump decision the server took.
 pub fn apply_authoritative(f: PredictedFrame, own: netcode.types.OwnPlayerState,
     aim: server.AimBaseline) -> PredictedFrame noalloc {
     let mut out = f
@@ -412,7 +408,6 @@ pub fn apply_authoritative(f: PredictedFrame, own: netcode.types.OwnPlayerState,
         InAir
     }
     out.capsule.position = authoritative_position(own)
-    out.jump = server.jump_anchor(out.jump, grounded, own.ack_input_tick)
     if own.vehicle_id != 0u16 {
         out.capsule.velocity = physics.math.v3(cms_to_mps(own.veh_vel_x_cms),
             cms_to_mps(own.veh_vel_y_cms), cms_to_mps(own.veh_vel_z_cms))
@@ -474,8 +469,11 @@ pub fn predictor_seed(mut p: MovementPredictor, own: netcode.types.OwnPlayerStat
     aim: server.AimBaseline, local_tick: u32) {
     let mut base = p.current
     base.cmd = netcode.types.empty_input_cmd(local_tick)
-    // A fresh baseline (first connect, respawn, teleport) must not inherit a buffered press.
-    base.jump = server.JUMP_LATCH_EMPTY
+    // A fresh baseline (first connect, respawn, teleport) starts Physics' jump clocks the way the
+    // server's fresh capsule does, so it never inherits a buffered press or spent coyote grace.
+    base.capsule.time_since_grounded = physics.character.CHARACTER_DEFAULT.time_since_grounded
+    base.capsule.buffered_jump_time = physics.character.CHARACTER_DEFAULT.buffered_jump_time
+    base.capsule.jumped_since_grounded = physics.character.CHARACTER_DEFAULT.jumped_since_grounded
     let mut f = apply_authoritative(base, own, aim)
     f.tick = local_tick
     history_invalidate_all(mut p.history)
@@ -499,7 +497,7 @@ fn predictor_seed_with_replay(mut p: MovementPredictor, world: voxel.World,
                     break
                 }
                 let next = simulate_frame(prev, rec.cmd, world, mut p.weapon, p.bodies, p.gravity,
-                    p.dt_s, p.tick_hz)
+                    p.dt_s)
                 history_record(mut p.history, next)
                 prev = next
                 t += 1u32
@@ -592,7 +590,7 @@ pub fn reconcile_with_snapshot(mut p: MovementPredictor, world: voxel.World,
                 break
             }
             let next = simulate_frame(prev, rec.cmd, world, mut p.weapon, p.bodies, p.gravity,
-                p.dt_s, p.tick_hz)
+                p.dt_s)
             history_record(mut p.history, next)
             prev = next
             replayed += 1u32

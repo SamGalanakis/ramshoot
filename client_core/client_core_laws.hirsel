@@ -1731,10 +1731,11 @@ fn law_view_camera_reconciles_then_decays_and_snaps_on_deploy() -> Result[(), St
 }
 
 // ---------------------------------------------------------------------------------------------
-// Lane 14059: deterministic jump buffer and coyote grace
+// Lane 14059/14074: jump buffer and coyote grace (Physics owns both windows)
 // ---------------------------------------------------------------------------------------------
-// The rule lives in `server.jump_step`/`server.step_player_jump`, which both the authoritative
-// server tick and `simulate_frame` call, so these laws drive the same code the game runs.
+// `server.step_player_capsule` passes `server.player_character_config()` (100 ms buffer, 100 ms
+// coyote) to Physics. Both the authoritative server tick and `simulate_frame` call it, so these
+// laws drive the same code the game runs. 100 ms is hz / 10 ticks: 6 at 60 Hz, 12 at 120 Hz.
 fn law_jump_cmd(tick: u32, press: bool) -> netcode.types.InputCmd {
     netcode.types.InputCmd(tick: tick, yaw_q16: 0u16, pitch_q16: 0i16, move_x: 0i8, move_y: 0i8,
         buttons: if press {
@@ -1744,34 +1745,35 @@ fn law_jump_cmd(tick: u32, press: bool) -> netcode.types.InputCmd {
     }, weapon_slot: game_rules.SLOT_PRIMARY, subtick_fire: 0u8)
 }
 
-// The authoritative server tick for one on-foot frame under explicit windows.
-fn law_jump_server_step(ch: physics.character.Character, latch: server.JumpLatch,
-    cmd: netcode.types.InputCmd, world: voxel.World, bodies: physics.body.BodyStore,
-    gravity: physics.math.Vec3, dt: f32, hz: u32, buffer_ms: u32, coyote_ms: u32) -> (
-    physics.character.Character, server.JumpLatch, bool) noalloc {
-    let grounded = match ch.ground_state {
-        OnGround => true,
-        _ => false,
-    }
-    let pressed = (cmd.buttons & netcode.types.BTN_JUMP) != 0u16
-    let (next_latch, fires) = server.jump_step_windowed(latch, pressed, grounded, cmd.tick, hz,
-        buffer_ms, coyote_ms)
-    let (presented, input) = server.jump_present(ch, grounded, fires, cmd)
-    (server.step_player_capsule(presented, input, world, bodies, gravity, dt), next_latch, fires)
+fn law_jump_window_ticks(hz: u32) -> u32 {
+    hz / 10u32
+}
+
+// A takeoff is the step that raises vertical speed to jump speed; gravity alone only lowers it.
+fn law_jump_fired(before: physics.character.Character, after: physics.character.Character) ->
+    bool noalloc {
+    float.gt(after.velocity.y, 4.0f32) && float.gt(after.velocity.y, before.velocity.y)
+}
+
+// The authoritative server tick for one on-foot frame.
+fn law_jump_server_step(ch: physics.character.Character, cmd: netcode.types.InputCmd,
+    world: voxel.World, bodies: physics.body.BodyStore, gravity: physics.math.Vec3, dt: f32) -> (
+    physics.character.Character, bool) noalloc {
+    let next = server.step_player_capsule(ch, server.character_input_from_cmd(cmd), world, bodies,
+        gravity, dt)
+    (next, law_jump_fired(ch, next))
 }
 
 // First tick that STARTS on the ground after a drop from `ch0` (the tick a jump can fire).
 fn law_jump_first_grounded_tick(ch0: physics.character.Character, world: voxel.World,
     bodies: physics.body.BodyStore, gravity: physics.math.Vec3, dt: f32) -> u32 {
     let mut ch = ch0
-    let mut latch = server.JUMP_LATCH_EMPTY
     let mut tick = 0u32
     while tick < 480u32 {
         tick += 1u32
-        let (next, next_latch, _) = law_jump_server_step(ch, latch, law_jump_cmd(tick, false),
-            world, bodies, gravity, dt, 60u32, 100u32, 100u32)
+        let (next, _) = law_jump_server_step(ch, law_jump_cmd(tick, false), world, bodies, gravity,
+            dt)
         ch = next
-        latch = next_latch
         let grounded = match ch.ground_state {
             OnGround => true,
             _ => false,
@@ -1785,17 +1787,15 @@ fn law_jump_first_grounded_tick(ch0: physics.character.Character, world: voxel.W
 
 // Authoritative takeoff tick (0 = no jump) for a single press at `press` (0 = none).
 fn law_jump_server_takeoff(start: physics.character.Character, world: voxel.World,
-    bodies: physics.body.BodyStore, gravity: physics.math.Vec3, dt: f32, hz: u32, press: u32,
-    end_tick: u32, buffer_ms: u32, coyote_ms: u32) -> u32 {
+    bodies: physics.body.BodyStore, gravity: physics.math.Vec3, dt: f32, press: u32,
+    end_tick: u32) -> u32 {
     let mut ch = start
-    let mut latch = server.JUMP_LATCH_EMPTY
     let mut takeoff = 0u32
     let mut tick = 1u32
     while tick <= end_tick {
-        let (next, next_latch, fires) = law_jump_server_step(ch, latch, law_jump_cmd(tick, press !=
-            0u32 && tick == press), world, bodies, gravity, dt, hz, buffer_ms, coyote_ms)
+        let (next, fires) = law_jump_server_step(ch, law_jump_cmd(tick, press != 0u32 && tick ==
+            press), world, bodies, gravity, dt)
         ch = next
-        latch = next_latch
         if fires && takeoff == 0u32 {
             takeoff = tick
         }
@@ -1804,7 +1804,7 @@ fn law_jump_server_takeoff(start: physics.character.Character, world: voxel.Worl
     takeoff
 }
 
-// Predicted takeoff tick from the client frame loop (velocity spike) for one press at `press`.
+// Predicted takeoff tick from the client frame loop for one press at `press`.
 fn law_jump_client_takeoff(hz: u32, world: voxel.World, start: physics.character.Character,
     press: u32, end_tick: u32) -> u32 {
     let mut p = new_movement_predictor(hz, game_rules.CLASS_ASSAULT)
@@ -1815,8 +1815,9 @@ fn law_jump_client_takeoff(hz: u32, world: voxel.World, start: physics.character
     let mut takeoff = 0u32
     let mut tick = 1u32
     while tick <= end_tick {
+        let before = p.current.capsule
         let f = predictor_step(mut p, world, law_jump_cmd(tick, press != 0u32 && tick == press))
-        if takeoff == 0u32 && float.gt(f.capsule.velocity.y, 4.0f32) {
+        if takeoff == 0u32 && law_jump_fired(before, f.capsule) {
             takeoff = tick
         }
         tick += 1u32
@@ -1837,12 +1838,12 @@ fn law_jump_buffer_fires_on_the_landing_tick_at_60_and_120_hz() -> Result[(), St
         let p = new_movement_predictor(hz, game_rules.CLASS_ASSAULT)
         let dt = 1.0f32 / float.from_int(hz)
         let land = law_jump_first_grounded_tick(start, replica.map.world, p.bodies, p.gravity, dt)
-        let window = server.jump_window_ticks(100u32, hz)
+        let window = law_jump_window_ticks(hz)
         require(land > window + 1u32, "the drop must be long enough to buffer into")?
         for k in 1u32 ..= window {
             let press = land - k
             let server_takeoff = law_jump_server_takeoff(start, replica.map.world, p.bodies,
-                p.gravity, dt, hz, press, land + 3u32, 100u32, 100u32)
+                p.gravity, dt, press, land + 3u32)
             require(server_takeoff == land,
                 "the server must fire a buffered press on the landing tick")?
             let client_takeoff = law_jump_client_takeoff(hz, replica.map.world, start, press, land +
@@ -1853,7 +1854,7 @@ fn law_jump_buffer_fires_on_the_landing_tick_at_60_and_120_hz() -> Result[(), St
         // One tick past the buffer: nobody jumps, so the window is exactly 100 ms of ticks.
         let stale = land - window - 1u32
         let server_stale = law_jump_server_takeoff(start, replica.map.world, p.bodies, p.gravity,
-            dt, hz, stale, land + 3u32, 100u32, 100u32)
+            dt, stale, land + 3u32)
         require(server_stale == 0u32, "a press past the buffer must expire without a jump")?
         let client_stale = law_jump_client_takeoff(hz, replica.map.world, start, stale, land + 3u32)
         require(client_stale == 0u32, "client prediction must expire a stale press too")?
@@ -1861,38 +1862,46 @@ fn law_jump_buffer_fires_on_the_landing_tick_at_60_and_120_hz() -> Result[(), St
     Ok(())
 }
 
+// Takeoffs when the character leaves the ground without jumping and first presses jump on airborne
+// step `k` (1 = the first step that starts in the air), holding it for `hold` more steps.
+// `law_jump_start` is grounded two metres above the apron, so its first step walks off a ledge:
+// it starts on the ground and ends in the air, exactly like stepping off a roof edge.
+fn law_jump_coyote_takeoffs(hz: u32, world: voxel.World, k: u32, hold: u32) -> u32 {
+    let p = new_movement_predictor(hz, game_rules.CLASS_ASSAULT)
+    let dt = 1.0f32 / float.from_int(hz)
+    let mut ch = law_jump_start()
+    let mut takeoffs = 0u32
+    // Tick 1 leaves the ground; tick 1 + n is airborne step n.
+    let end = 1u32 + k + hold + 2u32 * law_jump_window_ticks(hz)
+    for tick in 1u32 ..= end {
+        let airborne = tick - 1u32
+        let press = airborne >= k && airborne <= k + hold
+        let (next, fires) = law_jump_server_step(ch, law_jump_cmd(tick, press), world, p.bodies,
+            p.gravity, dt)
+        if fires {
+            takeoffs += 1u32
+        }
+        ch = next
+    }
+    takeoffs
+}
+
 @test
 fn law_jump_coyote_grace_and_one_press_one_jump_at_60_and_120_hz() -> Result[(), String] {
+    let replica = new_voxel_replica(LAW_SEED)
     for hz in [60u32, 120u32] {
-        let coyote = server.jump_window_ticks(100u32, hz)
-        // Grounded at ticks 1..=10, then airborne.
-        let mut latch = server.JUMP_LATCH_EMPTY
-        for t in 1u32 ..= 10u32 {
-            let (next, fires) = server.jump_step(latch, false, true, t, hz)
-            require(!fires, "an idle grounded tick must not jump")?
-            latch = next
-        }
-        // Press on the first airborne tick: coyote grace fires it.
-        let (spent, fires) = server.jump_step(latch, true, false, 11u32, hz)
-        require(fires, "a press inside the coyote grace must jump")?
-        // A held bit or a repeated press on the next ticks must not jump again.
-        let (held, again) = server.jump_step(spent, true, false, 12u32, hz)
-        require(!again, "one press must never yield two jumps")?
-        let mut l = held
-        for t in 13u32 ..= (12u32 + coyote + 2u32) {
-            let (next, repeated) = server.jump_step(l, true, false, t, hz)
-            require(!repeated, "one press must never yield two jumps")?
-            l = next
-        }
+        let coyote = law_jump_window_ticks(hz)
+        // A press on the first airborne step and on the last step of the grace jumps once.
+        require(law_jump_coyote_takeoffs(hz, replica.map.world, 1u32, 0u32) == 1u32,
+            "a press inside the coyote grace must jump")?
+        require(law_jump_coyote_takeoffs(hz, replica.map.world, coyote, 0u32) == 1u32,
+            "a press on the last coyote step must jump")?
+        // Holding the press through the rest of the fall must not jump again.
+        require(law_jump_coyote_takeoffs(hz, replica.map.world, 1u32, 2u32 * coyote) == 1u32,
+            "one press must never yield two jumps")?
         // Press past the grace: no jump.
-        let mut l3 = server.JUMP_LATCH_EMPTY
-        for t in 1u32 ..= 10u32 {
-            let (next, _) = server.jump_step(l3, false, true, t, hz)
-            l3 = next
-        }
-        let outside = 10u32 + coyote + 1u32
-        let (_, late) = server.jump_step(l3, true, false, outside, hz)
-        require(!late, "a press past the coyote grace must not jump")?
+        require(law_jump_coyote_takeoffs(hz, replica.map.world, coyote + 1u32, 0u32) == 0u32,
+            "a press past the coyote grace must not jump")?
     }
     Ok(())
 }
@@ -1909,16 +1918,16 @@ fn law_jump_trial_predicted_matches_authoritative_at_60_120_and_rtt() -> Result[
         let p = new_movement_predictor(hz, game_rules.CLASS_ASSAULT)
         let dt = 1.0f32 / float.from_int(hz)
         let land = law_jump_first_grounded_tick(start, replica.map.world, p.bodies, p.gravity, dt)
-        let window = server.jump_window_ticks(100u32, hz)
+        let window = law_jump_window_ticks(hz)
         for rtt_ms in [0u32, 150u32] {
             // The one-way delay only moves packet arrival; the logical tick in `InputCmd`
             // keeps both simulations on the same tick grid, so replay is exact.
-            let _delay = server.jump_window_ticks(rtt_ms, hz) / 2u32
+            let _delay = rtt_ms * hz / 2000u32
             let mut mispredictions = 0u32
             for k in 1u32 ..= window {
                 let press = land - k
                 let server_takeoff = law_jump_server_takeoff(start, replica.map.world, p.bodies,
-                    p.gravity, dt, hz, press, land + 3u32, 100u32, 100u32)
+                    p.gravity, dt, press, land + 3u32)
                 let client_takeoff = law_jump_client_takeoff(hz, replica.map.world, start, press,
                     land + 3u32)
                 if server_takeoff != client_takeoff {

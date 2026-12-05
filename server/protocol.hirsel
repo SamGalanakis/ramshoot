@@ -351,7 +351,7 @@ pub fn capsule_yaw(yaw_q16: u16) -> f32 noalloc {
     math3d.FRAC_PI_2 - netcode.predict.yaw_q16_to_rad(yaw_q16)
 }
 
-pub fn character_input_from_cmd(cmd: netcode.types.InputCmd, jump: bool) ->
+pub fn character_input_from_cmd(cmd: netcode.types.InputCmd) ->
     physics.character.CharacterInput noalloc {
     let stance: physics.character.Stance = if (cmd.buttons & netcode.types.BTN_PRONE) != 0u16 {
         Prone
@@ -364,7 +364,7 @@ pub fn character_input_from_cmd(cmd: netcode.types.InputCmd, jump: bool) ->
         move_x: cmd.move_x,
         move_y: cmd.move_y,
         yaw: capsule_yaw(cmd.yaw_q16),
-        jump: jump,
+        jump: (cmd.buttons & netcode.types.BTN_JUMP) != 0u16,
         sprint: (cmd.buttons & netcode.types.BTN_SPRINT) != 0u16,
         desired_stance: stance,
     )
@@ -415,6 +415,15 @@ pub fn keep_inside_map(mut ch: physics.character.Character) -> physics.character
     ch
 }
 
+/// Player character tunables. Physics owns the jump buffer and coyote grace: both windows are
+/// 100 ms, kept in the replayable `Character` state, and read only by the jump decision.
+pub fn player_character_config() -> physics.character.CharacterConfig noalloc {
+    let mut config = physics.character.CHARACTER_CONFIG_DEFAULT
+    config.coyote_time = 0.1f32
+    config.jump_buffer_time = 0.1f32
+    config
+}
+
 // Bit-identical kinematic swept-capsule step against `SWISS WORKS` (`voxel_size_m = 0.5`).
 pub fn step_player_capsule(
     ch: physics.character.Character,
@@ -427,130 +436,10 @@ pub fn step_player_capsule(
     physics.voxel_collide.with_static_world(world, conquest_map.VOXEL_SIZE_M, fn(
         static_world: physics.shape.StaticWorld) -> physics.character.Character noalloc {
         let mut next = ch
-        physics.character.step_character(mut next, input, static_world, bodies, gravity, dt)
+        physics.character.step_character(mut next, input, static_world, bodies, gravity,
+            player_character_config(), dt)
         keep_inside_map(mut next)
     })
-}
-
-// ---------------------------------------------------------------------------------------------
-// Deterministic jump buffer and coyote grace (one rule for the server step and client prediction)
-// ---------------------------------------------------------------------------------------------
-// Windows are durations, converted to whole ticks per match rate, so 60 Hz and 120 Hz honour the
-// same wall-clock feel. The trial in `client_core/client_core_laws.hirsel` fixes both at 100 ms.
-const JUMP_BUFFER_MS: u32 = 100u32
-
-const JUMP_COYOTE_MS: u32 = 100u32
-
-/// Ticks a `ms` window covers at `tick_hz`, rounded to the nearest tick and never below one.
-pub fn jump_window_ticks(ms: u32, tick_hz: u32) -> u32 noalloc {
-    let hz: u64 = int.widen(if tick_hz == 0u32 {
-        60u32
-    } else {
-        tick_hz
-    })
-    let ticks: u64 = (int.widen(ms) * hz + 500u64) / 1000u64
-    int.truncate(order.max(ticks, 1u64))
-}
-
-/// Per-player jump latch. Both counters live in the authoritative character state and travel with
-/// the replayable frame, so a server rewind and a client replay take the same decision.
-pub type JumpLatch {
-    /// Tick of the most recent press still inside the buffer window.
-    press_tick: Option[u32],
-    /// Tick of the most recent tick that started on the ground.
-    ground_tick: Option[u32],
-}
-
-pub const JUMP_LATCH_EMPTY: JumpLatch = JumpLatch(press_tick: None, ground_tick: None)
-
-fn jump_within(tick: u32, since: u32, window: u32) -> bool noalloc {
-    let elapsed: u64 = int.widen(int.wrapping_sub(tick, since))
-    let limit: u64 = int.widen(window)
-    elapsed <= limit
-}
-
-/// Folds one tick's press edge and pre-step grounding into the latch and returns whether the jump
-/// fires. A buffered press is consumed once, and grace ends on the jump that spends it.
-pub fn jump_step(state: JumpLatch, pressed: bool, grounded: bool, tick: u32, tick_hz: u32) -> (
-    JumpLatch, bool) noalloc {
-    jump_step_windowed(state, pressed, grounded, tick, tick_hz, JUMP_BUFFER_MS, JUMP_COYOTE_MS)
-}
-
-/// `jump_step` with explicit windows, so the decisive trial can sweep durations before the
-/// constants are fixed. Production always calls `jump_step`.
-pub fn jump_step_windowed(state: JumpLatch, pressed: bool, grounded: bool, tick: u32, tick_hz: u32,
-    buffer_ms: u32, coyote_ms: u32) -> (JumpLatch, bool) noalloc {
-    let buffer = jump_window_ticks(buffer_ms, tick_hz)
-    let coyote = jump_window_ticks(coyote_ms, tick_hz)
-    let mut next = state
-    if pressed {
-        next.press_tick = Some(tick)
-    } else if let Some(press) = next.press_tick {
-        if !jump_within(tick, press, buffer) {
-            next.press_tick = None
-        }
-    }
-    if grounded {
-        next.ground_tick = Some(tick)
-    } else if let Some(ground) = next.ground_tick {
-        if !jump_within(tick, ground, coyote) {
-            next.ground_tick = None
-        }
-    }
-    let buffered = match next.press_tick {
-        Some(press) => jump_within(tick, press, buffer),
-        None => false,
-    }
-    let jumpable = grounded || (match next.ground_tick {
-        Some(ground) => jump_within(tick, ground, coyote),
-        None => false,
-    })
-    let fires = buffered && jumpable
-    if fires {
-        // One press is one jump, and the jump spends the coyote grace.
-        next = JUMP_LATCH_EMPTY
-    }
-    (next, fires)
-}
-
-/// Re-anchors a latch to the authoritative grounded bit at `tick`. A snapshot carries the server's
-/// own grounding, so a replay from `tick` starts on the server's ground tick instead of the
-/// client's guess. A press edge needs no anchor: it comes from the same `InputCmd` stream.
-pub fn jump_anchor(latch: JumpLatch, grounded: bool, tick: u32) -> JumpLatch noalloc {
-    let mut out = latch
-    if grounded {
-        out.ground_tick = Some(tick)
-    }
-    out
-}
-
-/// The character and Physics input to step for a resolved jump. A jump carried by coyote grace is
-/// presented as grounded for exactly this step so Physics applies its own ground jump.
-pub fn jump_present(ch: physics.character.Character, grounded: bool, fires: bool,
-    cmd: netcode.types.InputCmd) -> (physics.character.Character,
-    physics.character.CharacterInput) noalloc {
-    let mut presented = ch
-    if fires && !grounded {
-        presented.ground_state = OnGround
-    }
-    (presented, character_input_from_cmd(cmd, fires))
-}
-
-/// One deterministic on-foot tick: resolve the jump, step the capsule, and return the latch to
-/// carry into the next frame. The authoritative server and the client predictor both take this
-/// path.
-pub fn step_player_jump(ch: physics.character.Character, latch: JumpLatch,
-    cmd: netcode.types.InputCmd, world: voxel.World, bodies: physics.body.BodyStore,
-    gravity: physics.math.Vec3, dt: f32, tick_hz: u32) -> (physics.character.Character,
-    JumpLatch) noalloc {
-    let grounded = match ch.ground_state {
-        OnGround => true,
-        _ => false,
-    }
-    let (next_latch, fires) = jump_step(latch, (cmd.buttons & netcode.types.BTN_JUMP) != 0u16,
-        grounded, cmd.tick, tick_hz)
-    let (presented, input) = jump_present(ch, grounded, fires, cmd)
-    (step_player_capsule(presented, input, world, bodies, gravity, dt), next_latch)
 }
 
 // ---------------------------------------------------------------------------------------------
