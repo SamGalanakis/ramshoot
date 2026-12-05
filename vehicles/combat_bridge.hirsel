@@ -1,19 +1,22 @@
 // Lag-compensated bullet flight over `hirsel.ai/physics` `ballistics.PoseRing` (64 ticks):
-// infantry capsules + vehicle hull OBBs are recorded every tick in a single caller-sized ring
-// (`POSE_CAPACITY` = 254 players + 8 vehicles). A shot is rewound by at most 180 ms
+// infantry capsules + vehicle hull and tank turret OBBs are recorded every tick in a single
+// caller-sized ring (`POSE_CAPACITY` = 254 players + 8 vehicles with a turret each). A shot is rewound by at most 180 ms
 // (floor(0.180 × Hz) ticks), traced tick by tick to the present and then flown on later ticks
 // against the map voxels (per-material penetration and ricochet), players, and vehicles.
 // All positions inside the ring are in map meters.
 pub const MAX_REWIND_MS: u32 = 180u32
 
-// 254 players + 8 vehicles in one caller-sized `PoseRing`.
-pub const POSE_CAPACITY: u32 = 262u32
+// 254 players + 8 vehicles, each with a hull and at most one turret, in one caller-sized
+// `PoseRing`.
+pub const POSE_CAPACITY: u32 = 270u32
 
 pub const VEHICLE_ENTITY_BASE: u32 = 1000u32
 
 pub const ZONE_TORSO: u8 = 1u8
 
 pub const ZONE_HULL: u8 = 3u8
+
+pub const ZONE_TURRET: u8 = 4u8
 
 pub const SHOT_ENERGY_J: f32 = 3500.0
 
@@ -108,7 +111,8 @@ fn infantry_capsule_m(pos: math3d.Vec3, stance: u8) -> math3d.Capsule noalloc {
 }
 
 // Records this tick's hitboxes into one caller-sized `PoseFrame`: alive on-foot infantry capsules
-// and live vehicle hull OBBs. Seated players are covered by their hull.
+// and live vehicle hull OBBs, plus each tank's turret slewed to its yaw. Seated players are
+// covered by their hull.
 pub fn record_combat_frame(mut cb: CombatBridge, bf: Battlefield,
     m: game_rules.ConquestMatch) noalloc {
     physics.ballistics.clear_pose_frame(mut cb.frame)
@@ -130,10 +134,31 @@ pub fn record_combat_frame(mut cb: CombatBridge, bf: Battlefield,
             let half = kind_half_extents_m(bf.slots[si].kind)
             physics.ballistics.push_hitbox(mut cb.frame,
                 physics.ballistics.make_obb_hitbox(VEHICLE_ENTITY_BASE + si, ZONE_HULL, xf, half))
+            if bf.slots[si].kind == Tank {
+                physics.ballistics.push_hitbox(mut cb.frame, physics.ballistics.make_obb_hitbox(
+                    VEHICLE_ENTITY_BASE + si, ZONE_TURRET,
+                    turret_transform(xf, bf.slots[si].turret_yaw), turret_half_extents()))
+            }
         }
         si += 1u32
     }
     physics.ballistics.record_pose_frame(mut cb.ring, bf.tick, cb.frame)
+}
+
+fn turret_half_extents() -> math3d.Vec3 noalloc {
+    let t = tank_turret_box()
+    math3d.vec3.scale(math3d.vec3.sub(t.hi_m, t.lo_m), 0.5f32)
+}
+
+// The turret box's world transform: its centre slewed by `turret_yaw` about the ring pivot.
+fn turret_transform(hull: physics.math.Transform, turret_yaw: f32) ->
+    physics.math.Transform noalloc {
+    let t = tank_turret_box()
+    let yaw = physics.math.q_from_axis_angle(physics.math.VEC3_AXIS_Y, turret_yaw)
+    let mid = math3d.vec3.scale(math3d.vec3.add(t.lo_m, t.hi_m), 0.5f32)
+    let center = math3d.vec3.add(t.pivot_m,
+        physics.math.q_rotate(yaw, math3d.vec3.sub(mid, t.pivot_m)))
+    physics.math.tf_mul(hull, physics.math.Transform(p: center, q: yaw))
 }
 
 fn round_damage(f: f32) -> i32 {

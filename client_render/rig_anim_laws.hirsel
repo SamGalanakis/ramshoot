@@ -839,8 +839,9 @@ fn law_all_seven_sights_hold_the_view_axis_during_motion() -> Result[(), String]
     Ok(())
 }
 
-// A 0.5 m voxel pad whose top is y = 4.0 m, raised to 4.5 m where z >= 20 m when `step` is set.
-fn wheel_law_fixture(step: bool) -> voxel.World {
+// A 0.5 m voxel pad whose top is y = 4.0 m, raised to 4.5 m where z >= 20 m when `step` is set,
+// with a 1 m square crate 0.5 m tall standing on it from voxel (x, z) when `crate` is given.
+fn wheel_law_fixture(step: bool, crate: Option[(i32, i32)]) -> voxel.World {
     let mut grid = voxel.world_new()
     for vx in 20i32 .. 60i32 {
         for vz in 20i32 .. 60i32 {
@@ -854,15 +855,33 @@ fn wheel_law_fixture(step: bool) -> voxel.World {
             }
         }
     }
+    if let Some((cx, cz)) = crate {
+        for vx in cx .. cx + 2i32 {
+            for vz in cz .. cz + 2i32 {
+                let _ = voxel.world_set_voxel(mut grid, vx, 8i32, vz, 1u8)
+            }
+        }
+    }
     grid
 }
 
-fn wheel_law_ground(step: bool, z: f32) -> f32 noalloc {
-    if step && !float.lt(z, 20.0f32) {
-        4.5f32
-    } else {
-        4.0f32
+fn wheel_law_cell(m: f32) -> i32 {
+    let r: Result[i32, FloatError] = float.to_int(float.floor(m / 0.5f32))
+    match r {
+        Ok(v) => v,
+        Error(_) => -1i32,
     }
+}
+
+// The true surface under (x, z): the top of the highest solid voxel in that column of `grid`.
+fn wheel_law_ground(grid: voxel.World, x: f32, z: f32) -> f32 {
+    let vx = wheel_law_cell(x)
+    let vz = wheel_law_cell(z)
+    let mut vy = 32i32
+    while vy > 0i32 && !voxel.world_is_solid(grid, vx, vy - 1i32, vz) {
+        vy -= 1i32
+    }
+    0.5f32 * (float.from_int(vy) : f32)
 }
 
 // Lowest point where the packed, posed model meets the vertical line through (x, z), sampled on a
@@ -921,12 +940,40 @@ fn wheel_law_floor(catalog: RigCatalog, model: RigModel, frame: RigFrame, pose: 
     Ok(lowest)
 }
 
-// Drives one hull across four wheel-spin phases (0, 5, 10 and 15 degrees of jeep roll: vertex-down
-// to flat-down on the 12-sided tire) and requires every drawn contact surface, read from the packed
-// geometry under each decoded support, to sit within 2 cm of the fixture surface there.
+fn wheel_law_push_mm(mut msg: String, m: f32) {
+    let r: Result[i32, FloatError] = float.to_int(float.round(m * 1000.0f32))
+    if let Ok(v) = r {
+        string.push_i64(mut msg, int.widen(v))
+    }
+}
+
+// The server's hull of `kind` dropped 3 m onto `grid` at (20, 20) facing `yaw` and left for 4 s
+// at 60 Hz: its settled pose.
+fn wheel_law_settle(grid: voxel.World, kind: conquest_map.VehicleKind, yaw: f32, what: String) ->
+    Result[(math3d.Vec3, math3d.Quat), String] {
+    let mut bf = vehicles.new_battlefield()
+    let start_y = wheel_law_ground(grid, 20.0f32, 20.0f32) + vehicles.kind_rest_height_m(kind) +
+        3.0f32
+    let slot = vehicles.spawn_vehicle_at(mut bf, kind, TeamNone, point(20.0f32, start_y, 20.0f32),
+        yaw)
+    for _ in 0u32 .. 240u32 {
+        vehicles.step_battlefield(mut bf, grid, 1.0f32 / 60.0f32)
+    }
+    let mut msg: String = clone(what)
+    string.push(mut msg, ": the hull must come to rest after a 3 m drop")
+    require(float.lt(math3d.vec3.length(vehicles.vehicle_velocity_mps(bf, slot)), 0.05f32),
+        take msg)?
+    Ok((vehicles.vehicle_position_m(bf, slot), vehicles.vehicle_rotation(bf, slot)))
+}
+
+// Drops one server hull onto the fixture, then draws it across four wheel-spin phases (0, 5, 10 and
+// 15 degrees of jeep roll: vertex-down to flat-down on the 12-sided tire). Every drawn contact
+// surface, read from the packed geometry under each decoded support, must sit within 2 cm of the
+// voxel column's top there. With `clearance` = (low, high), the drawn floor under the hull centre
+// must stand that far over the ground.
 fn require_wheels_on_fixture(catalog: RigCatalog, mut frame: RigFrame, mut batch: RigAnimBatch,
-    slot: u64, kind: conquest_map.VehicleKind, step: bool, centre_y: f32, yaw: f32, what: String) ->
-    Result[(), String] {
+    slot: u64, kind: conquest_map.VehicleKind, step: bool, crate: Option[(i32, i32)], yaw: f32,
+    clearance: Option[(f32, f32)], what: String) -> Result[(), String] {
     let wire: u8 = match kind {
         Tank => 1u8,
         _ => 0u8,
@@ -934,15 +981,15 @@ fn require_wheels_on_fixture(catalog: RigCatalog, mut frame: RigFrame, mut batch
     let Some(model) = rig_model(catalog, rig_vehicle_model(kind)) else {
         return Error("vehicle model missing")
     }
-    let grid = wheel_law_fixture(step)
+    let grid = wheel_law_fixture(step, crate)
+    let (settled, rotation) = wheel_law_settle(grid, kind, yaw, clone(what))?
     let history = client_core.new_terrain_history()
     let mut rig = client_core.new_vehicle_rig()
     let mut pool = new_vehicle_anim_pool()
-    let rotation = math3d.quat.from_rotation_y(yaw)
     let forward = math3d.quat.rotate_vec3(rotation, point(0.0f32, 0.0f32, 1.0f32))
     for phase in 0u64 .. 4u64 {
         let along = 0.034f32 * (float.from_int(phase) : f32)
-        let position = point(20.0f32 + forward.x * along, centre_y, 20.0f32 + forward.z * along)
+        let position = math3d.vec3.add(settled, math3d.vec3.scale(forward, along))
         let supports = client_core.pose_vehicle_rig(mut rig, grid, history, 0u32, wire, position,
             rotation)
         let mut sample = anim_law_vehicle(slot, kind)
@@ -965,7 +1012,7 @@ fn require_wheels_on_fixture(catalog: RigCatalog, mut frame: RigFrame, mut batch
         for wi in 0u64 .. int.widen(supports.wheel_count) {
             let contact = math3d.vec3.add(position,
                 math3d.quat.rotate_vec3(drawn, supports.wheels[wi].contact))
-            let ground = wheel_law_ground(step, contact.z)
+            let ground = wheel_law_ground(grid, contact.x, contact.z)
             let mut msg: String = clone(what)
             string.push(mut msg, ": wheel ")
             string.push_u64(mut msg, wi)
@@ -973,6 +1020,11 @@ fn require_wheels_on_fixture(catalog: RigCatalog, mut frame: RigFrame, mut batch
             string.push_u64(mut msg, phase)
             match wheel_law_floor(catalog, model, frame, pose, contact.x, contact.z)? {
                 Some(floor) => {
+                    if !supports.wheels[wi].grounded {
+                        string.push(mut msg, " has no support")
+                    }
+                    string.push(mut msg, ", drawn bottom - ground (mm) ")
+                    wheel_law_push_mm(mut msg, floor - ground)
                     require(supports.wheels[wi].grounded && !float.gt(float.abs(floor - ground),
                         0.02f32), take msg)?
                 },
@@ -982,32 +1034,58 @@ fn require_wheels_on_fixture(catalog: RigCatalog, mut frame: RigFrame, mut batch
                 },
             }
         }
+        if let Some((low, high)) = clearance {
+            let ground = wheel_law_ground(grid, position.x, position.z)
+            let mut msg: String = clone(what)
+            string.push(mut msg, ": drawn floor clearance (mm) ")
+            match wheel_law_floor(catalog, model, frame, pose, position.x, position.z)? {
+                Some(floor) => {
+                    let gap = floor - ground
+                    wheel_law_push_mm(mut msg, gap)
+                    require(!float.lt(gap, low) && !float.gt(gap, high), take msg)?
+                },
+                None => {
+                    string.push(mut msg, "has no drawn floor over the hull centre")
+                    return Error(take msg)
+                },
+            }
+        }
     }
     Ok(())
 }
 
-// Law: every drawn jeep tire and tank belt stands on the support the client decoded for it.
-// - On DIAG's measured pads (top 4.0 m; jeep centre 5.628 m, tank 5.686 m) the packed geometry under
-//   each support is on the pad within 2 cm at every spin phase. A rig that ignores the supports
-//   floats the drawn wheels a metre clear of the pad.
+// Law: a server hull at rest stands its drawn tires and belts on the true surface, and its drawn
+// floor at the specified clearance.
+// - Each hull is dropped 3 m by the server's physics and drawn where it settles; the ground is the
+//   voxel column's top, never the rig's own ray.
+// - On flat ground the drawn floor under the hull centre is 0.56 to 0.62 m over the pad for the
+//   jeep (0.6 m specified, a few cm of spring sag allowed) and 0.51 to 0.57 m for the tank (0.55
+//   m). The pre-14067 hulls stood 1.2 m clear and read as floating.
 // - On a 0.5 m step the yawed hull straddles front to back, and the hull turned across it straddles
 //   left to right, so a wheel drawn at another mount's place or level lands on the wrong level.
+// - A crate 0.5 m tall under the front-left wheel alone tilts the hull on three ground wheels and
+//   one crate wheel; each drawn wheel stands on its own surface.
 @test
 fn law_drawn_wheels_and_tracks_stand_on_their_supports() -> Result[(), String] {
     let catalog = law_rig_catalog()?
     let mut frame = new_rig_frame()
     let mut batch = new_rig_anim_batch()
     let quarter = math3d.PI * 0.5f32
-    require_wheels_on_fixture(catalog, mut frame, mut batch, 0u64, Jeep, false, 5.628f32, 0.0f32,
-        "jeep on pad")?
-    require_wheels_on_fixture(catalog, mut frame, mut batch, 1u64, Tank, false, 5.686f32, 0.0f32,
-        "tank on pad")?
-    require_wheels_on_fixture(catalog, mut frame, mut batch, 0u64, Jeep, true, 5.628f32, 0.3f32,
+    require_wheels_on_fixture(catalog, mut frame, mut batch, 0u64, Jeep, false, None, 0.0f32, Some((
+        0.56f32, 0.62f32)), "jeep on pad")?
+    require_wheels_on_fixture(catalog, mut frame, mut batch, 1u64, Tank, false, None, 0.0f32, Some((
+        0.51f32, 0.57f32)), "tank on pad")?
+    require_wheels_on_fixture(catalog, mut frame, mut batch, 0u64, Jeep, true, None, 0.3f32, None,
         "jeep across step")?
-    require_wheels_on_fixture(catalog, mut frame, mut batch, 1u64, Tank, true, 5.686f32, 0.3f32,
+    require_wheels_on_fixture(catalog, mut frame, mut batch, 1u64, Tank, true, None, 0.3f32, None,
         "tank across step")?
-    require_wheels_on_fixture(catalog, mut frame, mut batch, 0u64, Jeep, true, 5.628f32, quarter -
-        0.2f32, "jeep side-on to step")?
-    require_wheels_on_fixture(catalog, mut frame, mut batch, 1u64, Tank, true, 5.686f32, quarter -
-        0.2f32, "tank side-on to step")
+    require_wheels_on_fixture(catalog, mut frame, mut batch, 0u64, Jeep, true, None, quarter -
+        0.2f32, None, "jeep side-on to step")?
+    require_wheels_on_fixture(catalog, mut frame, mut batch, 1u64, Tank, true, None, quarter -
+        0.2f32, None, "tank side-on to step")?
+    // Front-left mounts: jeep (19.15, 21.9), tank (18.5, 22.8) at yaw 0 about (20, 20).
+    require_wheels_on_fixture(catalog, mut frame, mut batch, 0u64, Jeep, false, Some((37i32,
+        43i32)), 0.0f32, None, "jeep with a wheel on a crate")?
+    require_wheels_on_fixture(catalog, mut frame, mut batch, 1u64, Tank, false, Some((36i32,
+        45i32)), 0.0f32, None, "tank with a wheel on a crate")
 }

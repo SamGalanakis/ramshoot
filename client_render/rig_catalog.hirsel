@@ -864,56 +864,15 @@ fn build_gadget(mut b: RigBuilder, mesh_id: u32) -> Result[RigSockets, RigBuildE
     Ok(held_sockets(parts, launcher))
 }
 
-// Drawn wheel mounts, in the drawn catalog frame (physics-local turned 180 deg about +Y), listed in
-// the physics controller's wheel order (`client_core.VehicleRigPose.wheels`).
-// - x/z: the physics mount (`vehicles.make_controller`: jeep axles 0.85 m out at the bumpers,
-//   1.9 m fore and aft; tank road wheels 1.5 m out at +-2.8 and +-0.933 m).
-// - y: the hub at DIAG's measured ride height (jeep centre 1.628 m and tank centre 1.686 m over a
-//   pad), so a hull without decoded supports stands on level ground.
-pub const JEEP_AXLE_X: f32 = 0.85f32
-
-pub const JEEP_AXLE_Z: f32 = 1.9f32
-
-pub const JEEP_REST_HUB_Y: f32 = -1.238f32
-
-pub const TANK_TRACK_X: f32 = 1.5f32
-
-pub const TANK_REST_HUB_Y: f32 = -1.4f32
-
-fn tank_wheel_z(k: u64) -> f32 noalloc {
-    match k {
-        0u64 => -2.8f32,
-        1u64 => -0.9333333f32,
-        2u64 => 0.9333333f32,
-        _ => 2.8f32,
-    }
-}
-
-// Rest hub of physics wheel `wi` of `kind`; helicopters have none.
+// Rest hub of physics wheel `wi` of `kind` in the drawn catalog frame (physics-local turned 180
+// deg about +Y), listed in the physics controller's wheel order
+// (`client_core.VehicleRigPose.wheels`): the server's mount and rest length
+// (`vehicles.kind_rest_hub_m`), so a hull without decoded supports stands on level ground.
+// Helicopters have none.
 pub fn rig_wheel_mount(kind: conquest_map.VehicleKind, wi: u64) -> math3d.Vec3 noalloc {
-    match kind {
-        Jeep => {
-            let x = if wi % 2u64 == 0u64 {
-                JEEP_AXLE_X
-            } else {
-                -JEEP_AXLE_X
-            }
-            let z = if wi < 2u64 {
-                -JEEP_AXLE_Z
-            } else {
-                JEEP_AXLE_Z
-            }
-            point(x, JEEP_REST_HUB_Y, z)
-        },
-        Tank => {
-            let x = if wi < 4u64 {
-                TANK_TRACK_X
-            } else {
-                -TANK_TRACK_X
-            }
-            point(x, TANK_REST_HUB_Y, tank_wheel_z(wi % 4u64))
-        },
-        Heli => math3d.vec3.zero(),
+    match vehicles.kind_rest_hub_m(kind, wi) {
+        Some(p) => point(-p.x, p.y, -p.z),
+        None => math3d.vec3.zero(),
     }
 }
 
@@ -933,7 +892,7 @@ fn wheel_strut(mut b: RigBuilder, mount: u8, hub: math3d.Vec3, inboard_x: f32, h
 
 fn jeep_wheel(mut b: RigBuilder, part: u8, side: f32) -> Result[(), RigBuildError] {
     tube(mut b, part, point(-0.141f32, 0.0f32, 0.0f32), point(0.141f32, 0.0f32, 0.0f32),
-        client_core.drawn_contact_radius(0u8), RigX, 12u64, SWATCH_RUBBER)?
+        vehicles.kind_ride_dims(Jeep).radius_m, RigX, 12u64, SWATCH_RUBBER)?
     let outer = side * 0.155f32
     let inner = side * 0.128f32
     let lo = if float.lt(outer, inner) {
@@ -970,7 +929,8 @@ fn build_jeep(mut b: RigBuilder) -> Result[(), RigBuildError] {
             1.0f32
         }
         jeep_wheel(mut b, tire, side)?
-        wheel_strut(mut b, mounts[wi], hub, side * 0.63f32, 1.1f32)?
+        wheel_strut(mut b, mounts[wi], hub, side * 0.63f32,
+            vehicles.kind_ride_dims(Jeep).mount_y_m - hub.y)?
     }
     let roof = rig_pivot(mut b, root, point(0.0f32, 0.92f32, 0.97f32))?
     let windshield = rig_pivot(mut b, root, point(0.0f32, 0.43f32, -0.49f32))?
@@ -1073,16 +1033,17 @@ fn tank_track_run(mut b: RigBuilder, mount: u8, wi: u64) -> Result[(), RigBuildE
     let z_lo = if k == 0u64 {
         -3.04f32
     } else {
-        0.5f32 * (tank_wheel_z(k - 1u64) + hub.z)
+        0.5f32 * (rig_wheel_mount(Tank, wi - 1u64).z + hub.z)
     }
     let z_hi = if k == 3u64 {
         3.04f32
     } else {
-        0.5f32 * (tank_wheel_z(k + 1u64) + hub.z)
+        0.5f32 * (rig_wheel_mount(Tank, wi + 1u64).z + hub.z)
     }
     let end_cut = 0.253f32
-    belt_run(mut b, mount, hub.x - 0.31f32, hub.x + 0.31f32, hub.y -
-        client_core.drawn_contact_radius(1u8), hub.y + 0.357f32, z_lo, z_hi, if k == 0u64 {
+    let ride = vehicles.kind_ride_dims(Tank)
+    belt_run(mut b, mount, hub.x - ride.half_width_m, hub.x + ride.half_width_m, hub.y -
+        ride.radius_m, hub.y + 0.357f32, z_lo, z_hi, if k == 0u64 {
         end_cut
     } else {
         0.0f32
@@ -1101,7 +1062,7 @@ fn tank_track_run(mut b: RigBuilder, mount: u8, wi: u64) -> Result[(), RigBuildE
     mounted_tube(mut b, mount, point(lo, hub.y, hub.z), point(hi, hub.y, hub.z), 0.241f32, RigX,
         8u64, SWATCH_STEEL)?
     mounted_block(mut b, mount, point(hub.x - 0.06f32, hub.y + 0.357f32, hub.z - 0.1f32),
-        point(hub.x + 0.06f32, hub.y + 1.5f32, hub.z + 0.1f32), 0.015f32, SWATCH_STEEL)
+        point(hub.x + 0.06f32, ride.mount_y_m, hub.z + 0.1f32), 0.015f32, SWATCH_STEEL)
 }
 
 // Joint order: root, turret, gun pitch, recoil slide, then one sliding road-wheel mount per physics
@@ -1109,7 +1070,8 @@ fn tank_track_run(mut b: RigBuilder, mount: u8, wi: u64) -> Result[(), RigBuildE
 fn build_tank(mut b: RigBuilder) -> Result[(), RigBuildError] {
     let zero = math3d.vec3.zero()
     let root = rig_pivot(mut b, RIG_NO_PARENT, zero)?
-    let turret = rig_pivot(mut b, root, point(0.0f32, 0.53f32, 0.23f32))?
+    let tb = vehicles.tank_turret_box()
+    let turret = rig_pivot(mut b, root, point(-tb.pivot_m.x, tb.pivot_m.y, -tb.pivot_m.z))?
     let pitch = rig_pivot(mut b, turret, point(0.0f32, 0.35f32, -1.02f32))?
     let recoil = joint_with_slide(mut b, pitch, zero, math3d.quat.identity(), math3d.vec3.unit_z())?
     for wi in 0u64 .. 8u64 {
@@ -1120,17 +1082,19 @@ fn build_tank(mut b: RigBuilder) -> Result[(), RigBuildError] {
     prism(mut b, root, point(-1.70f32, -0.47f32, -3.20f32), point(1.70f32, 0.60f32, 3.20f32),
         0.35f32, 0.21f32, RigY, SWATCH_CREAM, FACE_ORDINARY)?
     for i in 0u64 .. 2u64 {
+        let track_x = vehicles.kind_ride_dims(Tank).half_track_m
         let x = if i == 0u64 {
-            -TANK_TRACK_X
+            -track_x
         } else {
-            TANK_TRACK_X
+            track_x
         }
         prism(mut b, root, point(x - 0.335f32, -0.14f32, -2.98f32),
             point(x + 0.335f32, 0.268f32, 2.98f32), 0.118f32, 0.014f32, RigX, SWATCH_ACCENT,
             FACE_ORDINARY)?
     }
-    mounted_prism(mut b, turret, point(-0.99f32, 0.57f32, -1.19f32),
-        point(0.99f32, 1.22f32, 1.56f32), 0.28f32, 0.15f32, RigY, SWATCH_CREAM, FACE_ORDINARY)?
+    mounted_prism(mut b, turret, point(-tb.hi_m.x, tb.lo_m.y, -tb.hi_m.z),
+        point(-tb.lo_m.x, tb.hi_m.y, -tb.lo_m.z), 0.28f32, 0.15f32, RigY, SWATCH_CREAM,
+        FACE_ORDINARY)?
     mounted_block(mut b, turret, point(-1.095f32, 0.69f32, -1.018f32),
         point(-0.64f32, 1.084f32, 0.79f32), 0.106f32, SWATCH_CREAM)?
     mounted_block(mut b, turret, point(0.64f32, 0.69f32, -1.018f32),

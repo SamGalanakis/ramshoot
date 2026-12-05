@@ -1284,7 +1284,8 @@ fn rig_fixture_height(step: bool, z: f32) -> f32 {
 }
 
 // Every wheel of a hull at `centre`/`yaw` stands on the fixture: its drawn contact surface is
-// within 2 cm of the fixture surface under it, and its drawn hub one drawn radius above.
+// within 2 cm of the fixture surface under it, and its drawn hub one drawn radius above (the
+// catalog's 0.39 m jeep tire, and 0.286 m from a tank road-wheel centre to its belt bottom).
 fn require_rig_on_fixture(mut rig: VehicleRig, grid: voxel.World, history: TerrainHistory,
     revision: u32, step: bool, kind: u8, wheels: u8, centre_y: f32, yaw: f32, what: String) ->
     Result[(), String] {
@@ -1294,37 +1295,44 @@ fn require_rig_on_fixture(mut rig: VehicleRig, grid: voxel.World, history: Terra
     require(pose.wheel_count == wheels, clone(what))?
     let drawn_rot = catalog_rotation(rot)
     let up = math3d.quat.rotate_vec3(rot, math3d.Vec3(x: 0.0f32, y: 1.0f32, z: 0.0f32))
+    let drawn_radius = if kind == 1u8 {
+        0.286f32
+    } else {
+        0.39f32
+    }
     for i in 0u64 .. int.widen(wheels) {
         let w = pose.wheels[i]
         let c = math3d.vec3.add(pos, math3d.quat.rotate_vec3(drawn_rot, w.contact))
         let h = math3d.vec3.add(pos, math3d.quat.rotate_vec3(drawn_rot, w.hub))
         let lift = math3d.vec3.dot(math3d.vec3.sub(h, c), up)
         require(w.grounded && !float.gt(float.abs(c.y - rig_fixture_height(step, c.z)), 0.02f32) &&
-            !float.gt(float.abs(lift - drawn_contact_radius(kind)), 0.001f32), clone(what))?
+            !float.gt(float.abs(lift - drawn_radius), 0.001f32), clone(what))?
     }
     Ok(())
 }
 
 // Law: drawn wheels and track supports follow the server's wheel supports.
-// - On DIAG's measured pads (top 4.0 m; jeep centre 5.628 m, tank 5.686 m) every contact surface
-//   is on the pad within 2 cm.
+// - At the specified ride height over a 4.0 m pad (jeep floor 0.45 m under its centre and 0.6 m
+//   over the ground: centre 5.05 m; tank 0.47 m and 0.55 m: 5.02 m) every contact surface is on
+//   the pad within 2 cm.
 // - On a 0.5 m step under a yawed hull, each contact is on the level under it, so a support drawn
 //   in the wrong frame (front for back) lands on the wrong level.
-// - Lifted clear of the ground, every wheel hangs at full droop (the archetype's 1.35 m and 0.8 m
-//   maximum suspension length).
+// - Lifted clear of the ground, every wheel hangs at full droop: mount 0.1 m up, to the rest hub
+//   (floor - clearance + radius), plus droop: jeep 0.1 + 0.66 + 0.25 = 1.01 m, tank
+//   0.1 + 0.734 + 0.3 = 1.134 m.
 @test
 fn law_vehicle_rig_contacts_sit_on_supports() -> Result[(), String] {
     let mut rig = new_vehicle_rig()
     let none = new_terrain_history()
     let pad = rig_fixture(false)
-    require_rig_on_fixture(mut rig, pad, none, 0u32, false, 0u8, 4u8, 5.628f32, 0.0f32,
+    require_rig_on_fixture(mut rig, pad, none, 0u32, false, 0u8, 4u8, 5.05f32, 0.0f32,
         "jeep on pad")?
-    require_rig_on_fixture(mut rig, pad, none, 0u32, false, 1u8, 8u8, 5.686f32, 0.0f32,
+    require_rig_on_fixture(mut rig, pad, none, 0u32, false, 1u8, 8u8, 5.02f32, 0.0f32,
         "tank on pad")?
     let step = rig_fixture(true)
-    require_rig_on_fixture(mut rig, step, none, 0u32, true, 0u8, 4u8, 5.628f32, 0.3f32,
+    require_rig_on_fixture(mut rig, step, none, 0u32, true, 0u8, 4u8, 5.05f32, 0.3f32,
         "jeep on step")?
-    require_rig_on_fixture(mut rig, step, none, 0u32, true, 1u8, 8u8, 5.686f32, 0.3f32,
+    require_rig_on_fixture(mut rig, step, none, 0u32, true, 1u8, 8u8, 5.02f32, 0.3f32,
         "tank on step")?
     let air = math3d.Vec3(x: 20.0f32, y: 12.0f32, z: 20.0f32)
     let jeep = pose_vehicle_rig(mut rig, pad, none, 0u32, 0u8, air, math3d.quat.identity())
@@ -1332,11 +1340,11 @@ fn law_vehicle_rig_contacts_sit_on_supports() -> Result[(), String] {
     for i in 0u64 .. 8u64 {
         if i < 4u64 {
             let j = jeep.wheels[i]
-            require(!j.grounded && !float.gt(float.abs(j.travel_m - 1.35f32), 0.0001f32),
+            require(!j.grounded && !float.gt(float.abs(j.travel_m - 1.01f32), 0.0001f32),
                 "lifted jeep wheel must hang at full droop")?
         }
         let t = tank.wheels[i]
-        require(!t.grounded && !float.gt(float.abs(t.travel_m - 0.8f32), 0.0001f32),
+        require(!t.grounded && !float.gt(float.abs(t.travel_m - 1.134f32), 0.0001f32),
             "lifted tank wheel must hang at full droop")?
     }
     require(pose_vehicle_rig(mut rig, pad, none, 0u32, 2u8, air,
@@ -1447,9 +1455,9 @@ fn law_body_lifetimes_and_terrain_revision() -> Result[(), String] {
         "a reordered sample keeps its own terrain revision and a missing tick has no revision")?
     let mut rig = new_vehicle_rig()
     let old = option.unwrap(terrain_revision_at(history, 115u32))
-    require_rig_on_fixture(mut rig, grid, history, old, false, 0u8, 4u8, 5.628f32, 0.0f32,
+    require_rig_on_fixture(mut rig, grid, history, old, false, 0u8, 4u8, 5.05f32, 0.0f32,
         "jeep sampled before the chips stands on the old pad top")?
-    let position = math3d.Vec3(x: 20.0f32, y: 5.628f32, z: 20.0f32)
+    let position = math3d.Vec3(x: 20.0f32, y: 5.05f32, z: 20.0f32)
     let rotation = math3d.quat.identity()
     require(pose_vehicle_rig(mut rig, grid, history, 46u32, 0u8, position, rotation).wheel_count ==
         0u8, "rig must wait for a carve the snapshot reports but Ch 1 has not delivered")?

@@ -3,16 +3,10 @@
 // - Supports come from the server's wheel ray and ground-normal rule, evaluated at the sampled
 //   hull pose against the client's terrain.
 // - The drawn contact surface (jeep tire bottom, tank belt bottom) sits on that support; the drawn
-//   hub sits one drawn radius above it along the hull's up axis. An unsupported wheel hangs at
-//   full droop.
+//   hub sits one wheel radius above it along the hull's up axis. An unsupported wheel hangs at
+//   full droop. Mounts, rest lengths and radii are the server's (`vehicles.kind_ride_dims`).
 // - Output is body-local in the drawn catalog frame, which is physics-local turned 180 deg about
 //   +Y: catalog = (-x, y, -z). Lane 14050 places meshes under `catalog_rotation(rotation)`.
-// Drawn jeep tire radius: hub centre to tread.
-pub const JEEP_TIRE_RADIUS_M: f32 = 0.39f32
-
-// Drawn tank road-wheel centre to the bottom of the belt under it.
-pub const TANK_BELT_DROP_M: f32 = 0.286f32
-
 pub const RIG_MAX_WHEELS: u64 = 8u64
 
 pub type RigWheel {
@@ -50,32 +44,18 @@ pub fn empty_rig_pose() -> VehicleRigPose noalloc {
     VehicleRigPose(wheel_count: 0u8, wheels: [empty_rig_wheel(); 8])
 }
 
-pub fn new_vehicle_rig() -> VehicleRig {
-    let mut bf = vehicles.new_battlefield()
-    let park = math3d.Vec3(x: 0.0f32, y: -100.0f32, z: 0.0f32)
-    let jeep = vehicles.spawn_vehicle_at(mut bf, Jeep, TeamNone, park, 0.0f32)
-    let tank = vehicles.spawn_vehicle_at(mut bf, Tank, TeamNone, park, 0.0f32)
-    VehicleRig(jeep: rig_wheels(bf, jeep), tank: rig_wheels(bf, tank))
+pub fn new_vehicle_rig() -> VehicleRig noalloc {
+    VehicleRig(jeep: rig_wheels(Jeep), tank: rig_wheels(Tank))
 }
 
-fn rig_wheels(bf: vehicles.Battlefield, slot: u32) -> RigWheels noalloc {
-    let controller = physics.vehicle.get_vehicle(bf.world.vehicles, bf.slots[slot].phys_index)
-    RigWheels(count: order.min(int.widen(controller.wheel_count), RIG_MAX_WHEELS),
-        configs: controller.wheel_configs)
+fn rig_wheels(kind: conquest_map.VehicleKind) -> RigWheels noalloc {
+    let (count, configs) = vehicles.kind_wheel_configs(kind)
+    RigWheels(count: order.min(count, RIG_MAX_WHEELS), configs: configs)
 }
 
 // The drawn rig's rotation for a hull at body `rotation`.
 pub fn catalog_rotation(rotation: math3d.Quat) -> math3d.Quat noalloc {
     math3d.quat.mul(rotation, math3d.quat.new(0.0f32, 1.0f32, 0.0f32, 0.0f32))
-}
-
-// Drawn distance from a hub to the surface that touches the ground, by wire kind.
-pub fn drawn_contact_radius(kind: u8) -> f32 noalloc {
-    if kind == 1u8 {
-        TANK_BELT_DROP_M
-    } else {
-        JEEP_TIRE_RADIUS_M
-    }
 }
 
 fn to_catalog(v: math3d.Vec3) -> math3d.Vec3 noalloc {
@@ -100,7 +80,6 @@ pub fn pose_vehicle_rig(mut rig: VehicleRig, grid: voxel.World, history: Terrain
     let down = physics.math.v3_neg(up)
     // The rebroadcast hull pose carries no wheel steering angle. Use the neutral axle.
     let axle = physics.math.q_rotate(rotation, physics.math.v3_neg(physics.math.VEC3_AXIS_X))
-    let drawn = drawn_contact_radius(kind)
     with_terrain_at(grid, history, revision, fn(sw: physics.shape.StaticWorld) ->
         VehicleRigPose noalloc {
         let mut out = empty_rig_pose()
@@ -125,7 +104,7 @@ pub fn pose_vehicle_rig(mut rig: VehicleRig, grid: voxel.World, history: Terrain
             }
             let m = wc.mount_local
             let contact = math3d.Vec3(x: m.x, y: m.y - distance, z: m.z)
-            let hub = math3d.Vec3(x: m.x, y: m.y - distance + drawn, z: m.z)
+            let hub = math3d.Vec3(x: m.x, y: m.y - distance + wc.radius, z: m.z)
             out.wheels[wi] = RigWheel(grounded: grounded, travel_m: travel,
                 contact: to_catalog(contact), hub: to_catalog(hub))
         }

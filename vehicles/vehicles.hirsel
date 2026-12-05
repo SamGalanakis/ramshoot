@@ -145,6 +145,20 @@ fn kind_armor(kind: conquest_map.VehicleKind) -> f32 noalloc {
 }
 
 // Chassis half extents in map meters.
+// The tank turret in the body frame at turret yaw 0: it slews about +Y through `pivot_m` and
+// fills the box `lo_m`..`hi_m`, from the hull roof to the turret roof and from the bustle to the
+// mantlet. The drawn turret and its combat hitbox both read this.
+pub type TurretBox {
+    pivot_m: math3d.Vec3,
+    lo_m: math3d.Vec3,
+    hi_m: math3d.Vec3,
+}
+
+pub fn tank_turret_box() -> TurretBox noalloc {
+    TurretBox(pivot_m: v3(0.0, 0.53, -0.23), lo_m: v3(-0.99, 0.57, -1.56),
+        hi_m: v3(0.99, 1.22, 1.19))
+}
+
 pub fn kind_half_extents_m(kind: conquest_map.VehicleKind) -> math3d.Vec3 noalloc {
     match kind {
         Jeep => v3(0.95, 0.45, 2.0),
@@ -153,14 +167,57 @@ pub fn kind_half_extents_m(kind: conquest_map.VehicleKind) -> math3d.Vec3 noallo
     }
 }
 
-// Spawn height of the chassis center above the pad surface, in map meters.
-fn kind_spawn_height_m(kind: conquest_map.VehicleKind) -> f32 noalloc {
+// Ride geometry of a hull in physics-local map meters (+Z forward). Physics, spawn and the drawn
+// rig (`client_core.vehicle_rig`, `client_render.rig_catalog`) all read this one table. A heli
+// rests on its skids and has no wheels.
+pub type RideDims {
+    // Hull floor below the body origin (negative).
+    floor_y_m: f32,
+    // Hull floor above flat ground at rest.
+    clearance_m: f32,
+    // Jeep tire, or tank road-wheel centre to the bottom of its belt.
+    radius_m: f32,
+    half_width_m: f32,
+    // Suspension mounts: out from the centreline, fore of the centre (front axle or front road
+    // wheel) and up from the body origin.
+    half_track_m: f32,
+    half_base_m: f32,
+    mount_y_m: f32,
+    // Suspension travel below the rest hub.
+    droop_m: f32,
+}
+
+// Jeep: 0.6 m under the floor and 0.76 m of compression clear the 0.5 m approach-ramp steps of
+// `RIVET FIELD`. Tank: 0.55 m under the floor and the 0.35 m glacis chamfer do the same.
+pub fn kind_ride_dims(kind: conquest_map.VehicleKind) -> RideDims noalloc {
     match kind {
-        Jeep => 1.7,
-        Tank => 1.7,
-        Heli => 1.05,
+        Jeep => RideDims(floor_y_m: -0.45, clearance_m: 0.6, radius_m: 0.39, half_width_m: 0.141,
+            half_track_m: 0.85, half_base_m: 1.9, mount_y_m: 0.1, droop_m: 0.25),
+        Tank => RideDims(floor_y_m: -0.47, clearance_m: 0.55, radius_m: 0.286, half_width_m: 0.31,
+            half_track_m: 1.5, half_base_m: 2.8, mount_y_m: 0.1, droop_m: 0.3),
+        Heli => RideDims(floor_y_m: -1.005, clearance_m: 0.0, radius_m: 0.0, half_width_m: 0.0,
+            half_track_m: 0.0, half_base_m: 0.0, mount_y_m: 0.0, droop_m: 0.0),
     }
 }
+
+// Body-local height of a wheel hub (road-wheel centre) at rest on flat ground.
+pub fn ride_rest_hub_y_m(d: RideDims) -> f32 noalloc {
+    d.floor_y_m - d.clearance_m + d.radius_m
+}
+
+// Suspension length (mount to hub) at rest.
+pub fn ride_rest_length_m(d: RideDims) -> f32 noalloc {
+    d.mount_y_m - ride_rest_hub_y_m(d)
+}
+
+// Height of the body origin above flat ground at rest.
+pub fn kind_rest_height_m(kind: conquest_map.VehicleKind) -> f32 noalloc {
+    let d = kind_ride_dims(kind)
+    d.clearance_m - d.floor_y_m
+}
+
+// A pad spawn drops the body this far onto its supports.
+const SPAWN_DROP_M: f32 = 0.05
 
 // Chassis mass in kilograms (unscaled in the physics frame).
 fn kind_mass_kg(kind: conquest_map.VehicleKind) -> f32 noalloc {
@@ -171,88 +228,116 @@ fn kind_mass_kg(kind: conquest_map.VehicleKind) -> f32 noalloc {
     }
 }
 
+// The rig's body outline as a convex prism. Hull mass is the `max_extent` box about the body
+// origin, so `max_extent` is the old box chassis and mass and inertia carry over.
 fn chassis_shape(kind: conquest_map.VehicleKind) -> physics.shape.Shape noalloc {
-    let h = if kind == Heli {
-        v3(1.69, 1.005, 3.5)
-    } else {
-        kind_half_extents_m(kind)
+    let z = v3(0.0, 0.0, 0.0)
+    let hull = match kind {
+        // Side profile (z, 0, y): bumper-high nose and tail, floor chamfered up to them.
+        Jeep => prism_hull([v3(2.0, 0.0, 0.45), v3(-2.0, 0.0, 0.45), v3(-2.0, 0.0, -0.31), v3(-1.7,
+            0.0, -0.45), v3(1.7, 0.0, -0.45), v3(2.0, 0.0, -0.31), z, z], 6u8, 0.95, true,
+            kind_half_extents_m(Jeep)),
+        // Side profile (z, 0, y): the drawn hull from its floor to its deck, glacis and tail
+        // chamfered by 0.35 m.
+        Tank => prism_hull([v3(3.2, 0.0, 0.6), v3(-3.2, 0.0, 0.6), v3(-3.2, 0.0, -0.12), v3(-2.85,
+            0.0, -0.47), v3(2.85, 0.0, -0.47), v3(3.2, 0.0, -0.12), z, z], 6u8, 1.7, true,
+            kind_half_extents_m(Tank)),
+        // Plan footprint (x, 0, z) of the rig's nose, pod mounts, skids and tail. The model's nose
+        // is -Z; physics uses +Z. The pods' 1.46 m offset and 0.228 m radius set the widest
+        // stations.
+        Heli => {
+            let h = v3(1.69, 0.0 - kind_ride_dims(Heli).floor_y_m, 3.5)
+            prism_hull([v3(0.36, 0.0, h.z), v3(-0.36, 0.0, h.z), v3(-h.x, 0.0, 1.03), v3(-h.x, 0.0,
+                -0.22), v3(-0.59, 0.0, -h.z), v3(0.59, 0.0, -h.z), v3(h.x, 0.0, -0.22), v3(h.x, 0.0,
+                1.03)], 8u8, h.y, false, h)
+        },
     }
-    let vol = 8.0 * h.x * h.y * h.z
-    let density = kind_mass_kg(kind) / vol
+    let h = hull.max_extent
+    let density = kind_mass_kg(kind) / (8.0 * h.x * h.y * h.z)
     let material = physics.shape.ShapeMaterial(friction: 0.6, restitution: 0.0,
         rolling_resistance: 0.0, density: density)
-    if kind == Heli {
-        physics.shape.Shape(kind: Hull(heli_airframe_hull(h)), material: material)
+    physics.shape.Shape(kind: Hull(hull), material: material)
+}
+
+// Lays a prism-frame point (u, e, v), with e along the extrusion, into the body frame: the plan
+// footprint as is (extruded along Y), or the side profile with u -> Z, v -> Y and e -> X. Both are
+// rotations, so face winding carries over.
+fn prism_axes(p: math3d.Vec3, along_x: bool) -> math3d.Vec3 noalloc {
+    if along_x {
+        v3(p.y, p.z, p.x)
     } else {
-        physics.shape.make_box(h, material)
+        p
     }
 }
 
-fn heli_airframe_hull(h: math3d.Vec3) -> physics.shape.SmallHull noalloc {
-    // Convex envelope of the rig's nose, pod mounts, skids and tail. The model's nose is -Z;
-    // physics uses +Z. The pods' 1.46 m offset and 0.228 m radius set the widest stations.
-    // Hirsel gap: Physics exposes SmallHull but only provides a box hull constructor.
-    let footprint = [v3(0.36, 0.0, h.z), v3(-0.36, 0.0, h.z), v3(-h.x, 0.0, 1.03), v3(-h.x, 0.0,
-        -0.22), v3(-0.59, 0.0, -h.z), v3(0.59, 0.0, -h.z), v3(h.x, 0.0, -0.22), v3(h.x, 0.0, 1.03)]
+// Convex prism of the `n`-station outline `outline` (points (u, 0, v), counter-clockwise seen
+// from +e) extruded +-`half_depth`. Hirsel gap: Physics exposes SmallHull but only provides a
+// box hull constructor.
+fn prism_hull(outline: Inline[math3d.Vec3, 8], n: u8, half_depth: f32, along_x: bool,
+    max_extent: math3d.Vec3) -> physics.shape.SmallHull noalloc {
     let empty_face = physics.shape.HullFace(edge: 0u8, count: 0u8)
     let empty_edge = physics.shape.HullHalfEdge(origin: 0u8, twin: 0u8, face: 0u8, next: 0u8)
-    let mut hull = physics.shape.SmallHull(vertex_count: 16u8, face_count: 10u8, edge_count: 48u8,
-        centroid: v3(0.0, 0.0, 0.0), min_extent: h.y, max_extent: h, points: [v3(0.0, 0.0,
-        0.0); 16], vertex_edges: [0u8; 16],
-        planes: [physics.math.Plane(normal: v3(0.0, 1.0, 0.0), offset: h.y); 12],
-        faces: [empty_face; 12], edges: [empty_edge; 48])
-    hull.planes[8] = physics.math.Plane(normal: v3(0.0, -1.0, 0.0), offset: h.y)
-    hull.faces[8] = physics.shape.HullFace(edge: 0u8, count: 8u8)
-    hull.faces[9] = physics.shape.HullFace(edge: 3u8, count: 8u8)
-    for i in 0u8 .. 8u8 {
-        let next = (i + 1u8) % 8u8
-        let prev = (i + 7u8) % 8u8
-        let p = footprint[i]
-        let q = footprint[next]
+    let up = prism_axes(v3(0.0, 1.0, 0.0), along_x)
+    let mut hull = physics.shape.SmallHull(vertex_count: 2u8 * n, face_count: n + 2u8,
+        edge_count: 6u8 * n, centroid: v3(0.0, 0.0, 0.0), min_extent: half_depth,
+        max_extent: max_extent, points: [v3(0.0, 0.0, 0.0); 16], vertex_edges: [0u8; 16],
+        planes: [physics.math.Plane(normal: up, offset: half_depth); 12], faces: [empty_face; 12],
+        edges: [empty_edge; 48])
+    let bottom = n
+    let top = n + 1u8
+    hull.planes[bottom] = physics.math.Plane(normal: physics.math.v3_neg(up), offset: half_depth)
+    hull.faces[bottom] = physics.shape.HullFace(edge: 0u8, count: n)
+    hull.faces[top] = physics.shape.HullFace(edge: 3u8, count: n)
+    for i in 0u8 .. n {
+        let next = (i + 1u8) % n
+        let prev = (i + n - 1u8) % n
+        let p = outline[i]
+        let q = outline[next]
         let normal = physics.math.v3_normalize(v3(q.z - p.z, 0.0, p.x - q.x))
+        let offset = physics.math.v3_dot(normal, p)
         let edge = i * 6u8
         let ahead = next * 6u8
         let behind = prev * 6u8
-        hull.points[i] = v3(p.x, -h.y, p.z)
-        hull.points[i + 8u8] = v3(p.x, h.y, p.z)
+        hull.points[i] = prism_axes(v3(p.x, -half_depth, p.z), along_x)
+        hull.points[i + n] = prism_axes(v3(p.x, half_depth, p.z), along_x)
         hull.vertex_edges[i] = edge
-        hull.vertex_edges[i + 8u8] = edge + 2u8
-        hull.planes[i] = physics.math.Plane(normal: normal, offset: physics.math.v3_dot(normal, p))
+        hull.vertex_edges[i + n] = edge + 2u8
+        hull.planes[i] = physics.math.Plane(normal: prism_axes(normal, along_x), offset: offset)
+        hull.min_extent = physics.math.min_f32(hull.min_extent, offset)
         hull.faces[i] = physics.shape.HullFace(edge: edge + 1u8, count: 4u8)
         // Box3D walks undirected edges in pairs. Each station owns the bottom, top and
         // upright edge and their twins, while each face traverses them in exterior winding.
-        hull.edges[edge] = physics.shape.HullHalfEdge(origin: i, twin: edge + 1u8, face: 8u8,
+        hull.edges[edge] = physics.shape.HullHalfEdge(origin: i, twin: edge + 1u8, face: bottom,
             next: ahead)
         hull.edges[edge + 1u8] = physics.shape.HullHalfEdge(origin: next, twin: edge, face: i,
             next: edge + 4u8)
-        hull.edges[edge + 2u8] = physics.shape.HullHalfEdge(origin: i + 8u8, twin: edge + 3u8,
+        hull.edges[edge + 2u8] = physics.shape.HullHalfEdge(origin: i + n, twin: edge + 3u8,
             face: i, next: ahead + 5u8)
-        hull.edges[edge + 3u8] = physics.shape.HullHalfEdge(origin: next + 8u8, twin: edge + 2u8,
-            face: 9u8, next: behind + 3u8)
+        hull.edges[edge + 3u8] = physics.shape.HullHalfEdge(origin: next + n, twin: edge + 2u8,
+            face: top, next: behind + 3u8)
         hull.edges[edge + 4u8] = physics.shape.HullHalfEdge(origin: i, twin: edge + 5u8, face: i,
             next: edge + 2u8)
-        hull.edges[edge + 5u8] = physics.shape.HullHalfEdge(origin: i + 8u8, twin: edge + 4u8,
+        hull.edges[edge + 5u8] = physics.shape.HullHalfEdge(origin: i + n, twin: edge + 4u8,
             face: prev, next: behind + 1u8)
     }
     hull
 }
 
-// Configure one library wheel directly in map meters.
+// One library wheel on `d`'s mounts, rest hub and droop, in map meters.
 fn make_wheel(
     base: physics.vehicle.WheelConfig,
-    radius_m: f32,
-    rest_m: f32,
-    max_m: f32,
+    d: RideDims,
     max_force_n: f32,
     force_height_m: f32,
     hertz: f32,
 ) -> physics.vehicle.WheelConfig noalloc {
     let mut w = base
-    w.radius = radius_m
-    w.rest_length = rest_m
-    w.max_length = max_m
+    w.radius = d.radius_m
+    w.half_width = d.half_width_m
+    w.rest_length = ride_rest_length_m(d)
+    w.max_length = ride_rest_length_m(d) + d.droop_m
     // Tire lateral force acts this high above the contact point; raising it toward the chassis
-    // center of mass lowers the roll moment of the high-clearance (step-climbing) suspension.
+    // center of mass lowers the roll moment of the step-climbing suspension.
     w.force_height = force_height_m
     w.max_suspension_force = max_force_n
     w.hertz = hertz
@@ -264,43 +349,40 @@ fn make_wheel(
 pub const WHEEL_MIN_GROUND_NY: f32 = 0.5
 
 // Builds the library controller (`make_wheeled_vehicle` / `make_tracked_vehicle` /
-// `make_helicopter`) for `kind` directly in map meters.
+// `make_helicopter`) for `kind` directly in map meters, its wheels from `kind_ride_dims`.
 fn make_controller(kind: conquest_map.VehicleKind, body_index: u32) ->
     physics.vehicle.Vehicle noalloc {
-    let h = kind_half_extents_m(kind)
+    let d = kind_ride_dims(kind)
     match kind {
-        Jeep => {
-            let mut v = physics.vehicle.make_wheeled_vehicle(body_index, h.x - 0.1, h.z - 0.1, -h.y,
-                WHEEL_MIN_GROUND_NY)
-            // Axles at the bumpers + 1.2 m clearance: the jeep climbs the 0.5 m approach-ramp
-            // stairs of `RIVET FIELD` on its wheels without the chassis catching a stair face.
-            // 1.4 t utility jeep: ~8 m/s^2 launch, 30 m/s top speed.
-            v.max_drive_force = 11000.0
-            v.max_brake_force = 16000.0
-            v.max_speed = 30.0
-            v.anti_roll_bars[0].stiffness = 20000.0
-            v.anti_roll_bars[1].stiffness = 20000.0
-            let mut wi: u64 = 0u64
-            while wi < 4u64 {
-                v.wheel_configs[wi] = make_wheel(v.wheel_configs[wi], 0.1, 1.1, 1.35, 18000.0, 1.0,
-                    4.0)
-                wi += 1u64
+        Jeep | Tank => {
+            let mut v = if kind == Tank {
+                physics.vehicle.make_tracked_vehicle(body_index, d.half_track_m, d.half_base_m,
+                    d.mount_y_m, WHEEL_MIN_GROUND_NY)
+            } else {
+                physics.vehicle.make_wheeled_vehicle(body_index, d.half_track_m, d.half_base_m,
+                    d.mount_y_m, WHEEL_MIN_GROUND_NY)
             }
-            v
-        },
-        Tank => {
-            let mut v = physics.vehicle.make_tracked_vehicle(body_index, h.x - 0.2, h.z - 0.4, -h.y,
-                WHEEL_MIN_GROUND_NY)
-            // 9 t tracked hull: ~3.5 m/s^2 tractive limit, 14 m/s top speed, 6 m/s pivot.
-            v.max_drive_force = 32000.0
-            v.max_brake_force = 60000.0
-            v.max_speed = 14.0
-            v.pivot_speed = 6.0
-            let mut wi: u64 = 0u64
-            while wi < 8u64 {
-                v.wheel_configs[wi] = make_wheel(v.wheel_configs[wi], 0.55, 0.55, 0.8, 40000.0, 0.6,
-                    3.0)
-                wi += 1u64
+            if kind == Tank {
+                // 9 t tracked hull: ~3.5 m/s^2 tractive limit, 14 m/s top speed, 6 m/s pivot.
+                v.max_drive_force = 32000.0
+                v.max_brake_force = 60000.0
+                v.max_speed = 14.0
+                v.pivot_speed = 6.0
+            } else {
+                // 1.4 t utility jeep: ~8 m/s^2 launch, 30 m/s top speed.
+                v.max_drive_force = 11000.0
+                v.max_brake_force = 16000.0
+                v.max_speed = 30.0
+                v.anti_roll_bars[0].stiffness = 20000.0
+                v.anti_roll_bars[1].stiffness = 20000.0
+            }
+            let n: u64 = int.widen(v.wheel_count)
+            for wi in 0u64 .. n {
+                v.wheel_configs[wi] = if kind == Tank {
+                    make_wheel(v.wheel_configs[wi], d, 40000.0, 0.6, 3.0)
+                } else {
+                    make_wheel(v.wheel_configs[wi], d, 18000.0, 1.0, 4.0)
+                }
             }
             v
         },
@@ -312,6 +394,23 @@ fn make_controller(kind: conquest_map.VehicleKind, body_index: u32) ->
             v
         },
     }
+}
+
+// The controller's wheel count and wheels for `kind` (none for a heli), for the drawn rig.
+pub fn kind_wheel_configs(kind: conquest_map.VehicleKind) -> (u64, Inline[
+    physics.vehicle.WheelConfig, 8]) noalloc {
+    let v = make_controller(kind, 0u32)
+    (int.widen(v.wheel_count), v.wheel_configs)
+}
+
+// Body-local rest hub of the controller's wheel `wi` (physics frame), or None past its last wheel.
+pub fn kind_rest_hub_m(kind: conquest_map.VehicleKind, wi: u64) -> Option[math3d.Vec3] noalloc {
+    let (count, configs) = kind_wheel_configs(kind)
+    if wi >= count {
+        return None
+    }
+    let m = configs[wi].mount_local
+    Some(v3(m.x, m.y - configs[wi].rest_length, m.z))
 }
 
 // ---------------------------------------------------------------- construction
@@ -370,7 +469,7 @@ pub fn new_battlefield() -> Battlefield {
 
 // Spawns `pad`'s archetype standing on the pad (position/yaw/team from `conquest_map`).
 pub fn spawn_vehicle_on_pad(mut bf: Battlefield, pad: conquest_map.VehicleSpawnPad) -> u32 {
-    let pos_m = v3(pad.pos.x, pad.pos.y + kind_spawn_height_m(pad.kind), pad.pos.z)
+    let pos_m = v3(pad.pos.x, pad.pos.y + kind_rest_height_m(pad.kind) + SPAWN_DROP_M, pad.pos.z)
     spawn_vehicle_at(mut bf, pad.kind, pad.team, pos_m, pad.yaw_rad)
 }
 
@@ -414,6 +513,10 @@ pub fn vehicle_position_m(bf: Battlefield, slot: u32) -> math3d.Vec3 noalloc {
 
 pub fn vehicle_velocity_mps(bf: Battlefield, slot: u32) -> math3d.Vec3 noalloc {
     physics.body.get_linear_velocity(bf.world.bodies, bf.slots[slot].body)
+}
+
+pub fn vehicle_rotation(bf: Battlefield, slot: u32) -> math3d.Quat noalloc {
+    physics.body.get_transform(bf.world.bodies, bf.slots[slot].body).q
 }
 
 pub fn vehicle_up(bf: Battlefield, slot: u32) -> math3d.Vec3 noalloc {
