@@ -83,6 +83,8 @@ pub type VehicleSlot {
 
 pub type Battlefield {
     world: physics.World,
+    // Chassis hulls by `kind_index`.
+    hulls: Inline[physics.shape.SmallHull, 3],
     slots: Inline[VehicleSlot, 8],
     slot_count: u32,
     veh_inputs: List[physics.vehicle.VehicleInput],
@@ -228,99 +230,76 @@ fn kind_mass_kg(kind: conquest_map.VehicleKind) -> f32 noalloc {
     }
 }
 
-// The rig's body outline as a convex prism. Hull mass is the `max_extent` box about the body
-// origin, so `max_extent` is the old box chassis and mass and inertia carry over.
-fn chassis_shape(kind: conquest_map.VehicleKind) -> physics.shape.Shape noalloc {
-    let z = v3(0.0, 0.0, 0.0)
-    let hull = match kind {
-        // Side profile (z, 0, y): bumper-high nose and tail, floor chamfered up to them.
-        Jeep => prism_hull([v3(2.0, 0.0, 0.45), v3(-2.0, 0.0, 0.45), v3(-2.0, 0.0, -0.31), v3(-1.7,
-            0.0, -0.45), v3(1.7, 0.0, -0.45), v3(2.0, 0.0, -0.31), z, z], 6u8, 0.95, true,
-            kind_half_extents_m(Jeep)),
-        // Side profile (z, 0, y): the drawn hull from its floor to its deck, glacis and tail
-        // chamfered by 0.35 m.
-        Tank => prism_hull([v3(3.2, 0.0, 0.6), v3(-3.2, 0.0, 0.6), v3(-3.2, 0.0, -0.12), v3(-2.85,
-            0.0, -0.47), v3(2.85, 0.0, -0.47), v3(3.2, 0.0, -0.12), z, z], 6u8, 1.7, true,
-            kind_half_extents_m(Tank)),
-        // Plan footprint (x, 0, z) of the rig's nose, pod mounts, skids and tail. The model's nose
-        // is -Z; physics uses +Z. The pods' 1.46 m offset and 0.228 m radius set the widest
-        // stations.
+// The rig's body outline as model-frame corner points (physics-local, +Z forward), at most 16
+// per hull. Jeep and tank: the drawn hull's side profile from its floor to its deck, at both
+// flanks. Heli: the plan footprint of the rig's nose, pod mounts, skids and tail, from skid
+// bottom to cabin roof (the model's nose is -Z; physics uses +Z, and the pods' 1.46 m offset and
+// 0.228 m radius set the widest stations).
+fn chassis_points(kind: conquest_map.VehicleKind) -> List[math3d.Vec3] {
+    let mut out: List[math3d.Vec3] = list.with_capacity(16u64)
+    match kind {
+        Jeep => {
+            // Side profile (z, y): bumper-high nose and tail, floor chamfered up to them.
+            let profile = [v3(2.0, 0.45, 0.0), v3(-2.0, 0.45, 0.0), v3(-2.0, -0.31, 0.0), v3(-1.7,
+                -0.45, 0.0), v3(1.7, -0.45, 0.0), v3(2.0, -0.31, 0.0)]
+            for p in profile {
+                list.push(mut out, v3(-0.95, p.y, p.x))
+                list.push(mut out, v3(0.95, p.y, p.x))
+            }
+        },
+        Tank => {
+            // Side profile (z, y): glacis and tail chamfered by 0.35 m.
+            let profile = [v3(3.2, 0.6, 0.0), v3(-3.2, 0.6, 0.0), v3(-3.2, -0.12, 0.0), v3(-2.85,
+                -0.47, 0.0), v3(2.85, -0.47, 0.0), v3(3.2, -0.12, 0.0)]
+            for p in profile {
+                list.push(mut out, v3(-1.7, p.y, p.x))
+                list.push(mut out, v3(1.7, p.y, p.x))
+            }
+        },
         Heli => {
-            let h = v3(1.69, 0.0 - kind_ride_dims(Heli).floor_y_m, 3.5)
-            prism_hull([v3(0.36, 0.0, h.z), v3(-0.36, 0.0, h.z), v3(-h.x, 0.0, 1.03), v3(-h.x, 0.0,
-                -0.22), v3(-0.59, 0.0, -h.z), v3(0.59, 0.0, -h.z), v3(h.x, 0.0, -0.22), v3(h.x, 0.0,
-                1.03)], 8u8, h.y, false, h)
+            // Plan footprint (x, z).
+            let half_y = 0.0 - kind_ride_dims(Heli).floor_y_m
+            let plan = [v3(0.36, 0.0, 3.5), v3(-0.36, 0.0, 3.5), v3(-1.69, 0.0, 1.03), v3(-1.69,
+                0.0, -0.22), v3(-0.59, 0.0, -3.5), v3(0.59, 0.0, -3.5), v3(1.69, 0.0, -0.22), v3(
+                1.69, 0.0, 1.03)]
+            for p in plan {
+                list.push(mut out, v3(p.x, -half_y, p.z))
+                list.push(mut out, v3(p.x, half_y, p.z))
+            }
         },
     }
-    let h = hull.max_extent
-    let density = kind_mass_kg(kind) / (8.0 * h.x * h.y * h.z)
+    out
+}
+
+fn model_hull(kind: conquest_map.VehicleKind) -> physics.shape.SmallHull {
+    match physics.shape.make_convex_hull(chassis_points(kind)) {
+        Ok(h) => h,
+        Error(_) => fail("a vehicle model's points must span a hull of at most 16 corners"),
+    }
+}
+
+// The convex hull of each archetype's model points, in `kind_index` order. Built once per
+// battlefield (or drawn rig), because the hull builder reads a point list.
+pub fn new_chassis_hulls() -> Inline[physics.shape.SmallHull, 3] {
+    [model_hull(Jeep), model_hull(Tank), model_hull(Heli)]
+}
+
+pub fn kind_index(kind: conquest_map.VehicleKind) -> u64 noalloc {
+    match kind {
+        Jeep => 0u64,
+        Tank => 1u64,
+        Heli => 2u64,
+    }
+}
+
+// The chassis body shape: the model hull at the archetype's mass, its centre of mass and inertia
+// from the hull's volume.
+fn chassis_shape(hulls: Inline[physics.shape.SmallHull, 3], kind: conquest_map.VehicleKind) ->
+    physics.shape.Shape noalloc {
+    let hull = hulls[kind_index(kind)]
     let material = physics.shape.ShapeMaterial(friction: 0.6, restitution: 0.0,
-        rolling_resistance: 0.0, density: density)
+        rolling_resistance: 0.0, density: kind_mass_kg(kind) / hull.volume)
     physics.shape.Shape(kind: Hull(hull), material: material)
-}
-
-// Lays a prism-frame point (u, e, v), with e along the extrusion, into the body frame: the plan
-// footprint as is (extruded along Y), or the side profile with u -> Z, v -> Y and e -> X. Both are
-// rotations, so face winding carries over.
-fn prism_axes(p: math3d.Vec3, along_x: bool) -> math3d.Vec3 noalloc {
-    if along_x {
-        v3(p.y, p.z, p.x)
-    } else {
-        p
-    }
-}
-
-// Convex prism of the `n`-station outline `outline` (points (u, 0, v), counter-clockwise seen
-// from +e) extruded +-`half_depth`. Hirsel gap: Physics exposes SmallHull but only provides a
-// box hull constructor.
-fn prism_hull(outline: Inline[math3d.Vec3, 8], n: u8, half_depth: f32, along_x: bool,
-    max_extent: math3d.Vec3) -> physics.shape.SmallHull noalloc {
-    let empty_face = physics.shape.HullFace(edge: 0u8, count: 0u8)
-    let empty_edge = physics.shape.HullHalfEdge(origin: 0u8, twin: 0u8, face: 0u8, next: 0u8)
-    let up = prism_axes(v3(0.0, 1.0, 0.0), along_x)
-    let mut hull = physics.shape.SmallHull(vertex_count: 2u8 * n, face_count: n + 2u8,
-        edge_count: 6u8 * n, centroid: v3(0.0, 0.0, 0.0), min_extent: half_depth,
-        max_extent: max_extent, points: [v3(0.0, 0.0, 0.0); 16], vertex_edges: [0u8; 16],
-        planes: [physics.math.Plane(normal: up, offset: half_depth); 12], faces: [empty_face; 12],
-        edges: [empty_edge; 48])
-    let bottom = n
-    let top = n + 1u8
-    hull.planes[bottom] = physics.math.Plane(normal: physics.math.v3_neg(up), offset: half_depth)
-    hull.faces[bottom] = physics.shape.HullFace(edge: 0u8, count: n)
-    hull.faces[top] = physics.shape.HullFace(edge: 3u8, count: n)
-    for i in 0u8 .. n {
-        let next = (i + 1u8) % n
-        let prev = (i + n - 1u8) % n
-        let p = outline[i]
-        let q = outline[next]
-        let normal = physics.math.v3_normalize(v3(q.z - p.z, 0.0, p.x - q.x))
-        let offset = physics.math.v3_dot(normal, p)
-        let edge = i * 6u8
-        let ahead = next * 6u8
-        let behind = prev * 6u8
-        hull.points[i] = prism_axes(v3(p.x, -half_depth, p.z), along_x)
-        hull.points[i + n] = prism_axes(v3(p.x, half_depth, p.z), along_x)
-        hull.vertex_edges[i] = edge
-        hull.vertex_edges[i + n] = edge + 2u8
-        hull.planes[i] = physics.math.Plane(normal: prism_axes(normal, along_x), offset: offset)
-        hull.min_extent = physics.math.min_f32(hull.min_extent, offset)
-        hull.faces[i] = physics.shape.HullFace(edge: edge + 1u8, count: 4u8)
-        // Box3D walks undirected edges in pairs. Each station owns the bottom, top and
-        // upright edge and their twins, while each face traverses them in exterior winding.
-        hull.edges[edge] = physics.shape.HullHalfEdge(origin: i, twin: edge + 1u8, face: bottom,
-            next: ahead)
-        hull.edges[edge + 1u8] = physics.shape.HullHalfEdge(origin: next, twin: edge, face: i,
-            next: edge + 4u8)
-        hull.edges[edge + 2u8] = physics.shape.HullHalfEdge(origin: i + n, twin: edge + 3u8,
-            face: i, next: ahead + 5u8)
-        hull.edges[edge + 3u8] = physics.shape.HullHalfEdge(origin: next + n, twin: edge + 2u8,
-            face: top, next: behind + 3u8)
-        hull.edges[edge + 4u8] = physics.shape.HullHalfEdge(origin: i, twin: edge + 5u8, face: i,
-            next: edge + 2u8)
-        hull.edges[edge + 5u8] = physics.shape.HullHalfEdge(origin: i + n, twin: edge + 4u8,
-            face: prev, next: behind + 1u8)
-    }
-    hull
 }
 
 // One library wheel on `d`'s mounts, rest hub and droop, in map meters.
@@ -458,6 +437,7 @@ pub fn new_battlefield() -> Battlefield {
     let rubble = new_rubble_ring(mut world)
     Battlefield(
         world: take world,
+        hulls: new_chassis_hulls(),
         slots: [empty_slot(); 8],
         slot_count: 0u32,
         veh_inputs: take veh_inputs,
@@ -472,19 +452,7 @@ pub fn new_battlefield() -> Battlefield {
 pub fn spawn_vehicle_on_pad(mut bf: Battlefield, grid: voxel.World,
     pad: conquest_map.VehicleSpawnPad) -> Option[u32] {
     let pos_m = v3(pad.pos.x, pad.pos.y + kind_rest_height_m(pad.kind) + SPAWN_DROP_M, pad.pos.z)
-    let Some(slot) = spawn_vehicle_at(mut bf, grid, pad.kind, pad.team, pos_m, pad.yaw_rad) else {
-        return None
-    }
-    // A heli has no springs to settle on: it is set down on its skids and parked asleep, so the
-    // pad does not pay its skids' voxel contacts until a pilot, a contact or a carve wakes it.
-    if pad.kind == Heli {
-        let body = bf.slots[slot].body
-        let at = physics.body.get_transform(bf.world.bodies, body)
-        physics.body.set_transform(mut bf.world.bodies, body,
-            math3d.vec3.sub(at.p, v3(0.0, SPAWN_DROP_M, 0.0)), at.q)
-        physics.sleep_body(mut bf.world, body)
-    }
-    Some(slot)
+    spawn_vehicle_at(mut bf, grid, pad.kind, pad.team, pos_m, pad.yaw_rad)
 }
 
 // Spawns a `kind` hull at `pos_m` facing `yaw_rad`. Refuses (None) when every slot is taken or
@@ -501,7 +469,7 @@ pub fn spawn_vehicle_at(
     if bf.slot_count >= MAX_VEHICLES {
         return None
     }
-    let shape = chassis_shape(kind)
+    let shape = chassis_shape(bf.hulls, kind)
     let xf = physics.math.Transform(p: pos_m, q: yaw_to_rotation(yaw_rad))
     let center = physics.math.tf_point(xf, physics.shape.shape_mass_properties(shape).center)
     if !battlefield_pose_clear(bf.world, grid, shape.kind, xf, center, NO_BODY) {
@@ -510,8 +478,7 @@ pub fn spawn_vehicle_at(
     let mut def = physics.body.default_body_def(Dynamic, shape)
     def.position = pos_m
     def.rotation = xf.q
-    // An empty heli has no controller holding it awake, so once it rests on its skids it sleeps
-    // and leaves the per-voxel contact solve (about 100 surface cells under its hull every tick).
+    // An empty heli has no controller holding it awake, so once it rests on its skids it sleeps.
     // A pilot's lift, any contact or impulse, and a terrain edit wake it. Wheeled hulls stay awake
     // on their tire joints.
     def.enable_sleep = kind == Heli
@@ -572,7 +539,7 @@ pub fn vehicle_supported(bf: Battlefield, grid: voxel.World, slot: u32) -> bool 
     let reach = d.clearance_m + d.droop_m + 0.05
     let at = vehicle_transform_phys(bf, slot)
     let xf = physics.math.Transform(p: math3d.vec3.sub(at.p, v3(0.0, reach, 0.0)), q: at.q)
-    let shape = chassis_shape(s.kind)
+    let shape = chassis_shape(bf.hulls, s.kind)
     let center = physics.math.tf_point(xf, physics.shape.shape_mass_properties(shape).center)
     !battlefield_pose_clear(bf.world, grid, shape.kind, xf, center, s.body.index)
 }
@@ -683,14 +650,17 @@ pub fn exit_seat(mut bf: Battlefield, player: u16) -> Option[math3d.Vec3] noallo
 // No body to leave out of `battlefield_pose_clear`.
 const NO_BODY: u32 = 0xFFFF_FFFFu32
 
-// Whether `kind` at `xf` (centre of mass `center`) is clear of the map voxels and of every
-// enabled body but `ignore_body`.
-fn battlefield_pose_clear(w: physics.World, grid: voxel.World, kind: physics.shape.ShapeKind,
-    xf: physics.math.Transform, center: math3d.Vec3, ignore_body: u32) -> bool noalloc {
-    let aabb = physics.shape.shape_aabb(kind, xf)
-    if physics.voxel_collide.box_has_solid(grid, conquest_map.VOXEL_SIZE_M, aabb) {
-        let terrain = physics.voxel_collide.collide_shape_with_voxels(grid,
-            conquest_map.VOXEL_SIZE_M, kind, xf, center)
+// Whether `kind` at `xf` sinks into no solid voxel deeper than the resting slop.
+fn voxels_clear(grid: voxel.World, kind: physics.shape.ShapeKind, xf: physics.math.Transform,
+    center: math3d.Vec3) -> bool noalloc {
+    let size = conquest_map.VOXEL_SIZE_M
+    let shape_is_polytope = match kind {
+        Box(half_extents: _) => true,
+        Hull(_) => true,
+        _ => false,
+    }
+    if !shape_is_polytope {
+        let terrain = physics.voxel_collide.collide_shape_with_voxels(grid, size, kind, xf, center)
         for mi in 0u32 .. terrain.count {
             let manifold = terrain.manifolds[mi].manifold
             for pi in 0u32 .. manifold.point_count {
@@ -699,6 +669,41 @@ fn battlefield_pose_clear(w: physics.World, grid: voxel.World, kind: physics.sha
                 }
             }
         }
+        return true
+    }
+    // Hirsel gap: Physics 1.4.0's `collide_shape_with_voxels` returns no manifold for a box or
+    // hull sunk about 0.6 m or more into a voxel block, so either is tested voxel by voxel.
+    let r = physics.voxel_collide.voxel_query_range(kind, xf, size)
+    let cube: physics.shape.ShapeKind = Box(half_extents: v3(0.5 * size, 0.5 * size, 0.5 * size))
+    for vx in r.min_vx ..= r.max_vx {
+        for vy in r.min_vy ..= r.max_vy {
+            for vz in r.min_vz ..= r.max_vz {
+                if !voxel.world_is_solid(grid, vx, vy, vz) {
+                    continue
+                }
+                let c = physics.voxel_collide.voxel_center(size, vx, vy, vz)
+                let manifold = physics.narrowphase.collide_shapes(cube,
+                    physics.math.Transform(p: c, q: physics.math.QUAT_IDENTITY), c, kind, xf,
+                    center)
+                for pi in 0u32 .. manifold.point_count {
+                    if float.lt(manifold.points[pi].separation, -physics.math.VOXEL_REST_OFFSET) {
+                        return false
+                    }
+                }
+            }
+        }
+    }
+    true
+}
+
+// Whether `kind` at `xf` (centre of mass `center`) is clear of the map voxels and of every
+// enabled body but `ignore_body`.
+fn battlefield_pose_clear(w: physics.World, grid: voxel.World, kind: physics.shape.ShapeKind,
+    xf: physics.math.Transform, center: math3d.Vec3, ignore_body: u32) -> bool noalloc {
+    let aabb = physics.shape.shape_aabb(kind, xf)
+    if physics.voxel_collide.box_has_solid(grid, conquest_map.VOXEL_SIZE_M, aabb) && !voxels_clear(
+        grid, kind, xf, center) {
+        return false
     }
     for i in 0u32 .. w.bodies.count {
         if i == ignore_body || !physics.body.is_enabled(w.bodies, i) || !physics.math.aabb_overlaps(

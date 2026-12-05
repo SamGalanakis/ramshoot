@@ -78,16 +78,36 @@ pub fn heli_avoidance(bf: Battlefield, grid: voxel.World, slot: u32, lookahead_s
     }
 }
 
+// The collective at which `heli` holds its weight out of ground effect: lift runs linearly from
+// `min_lift_ratio` m g at 0 to `max_lift_ratio` m g at 1. Hirsel gap: Physics documents the hover
+// point but does not export it.
+pub fn hover_collective(heli: physics.vehicle.HeliConfig) -> f32 noalloc {
+    (1.0f32 - heli.min_lift_ratio) / (heli.max_lift_ratio - heli.min_lift_ratio)
+}
+
+// A pilot's collective from the climb (jump) and descend (crouch) buttons: full lift to climb,
+// none to descend, and the hover point when neither is held. Climb wins when both are.
+pub fn button_collective(heli: physics.vehicle.HeliConfig, climb: bool, descend: bool) ->
+    f32 noalloc {
+    if climb {
+        1.0f32
+    } else if descend {
+        0.0f32
+    } else {
+        hover_collective(heli)
+    }
+}
+
 fn guard_heli_pilot(mut bf: Battlefield, grid: voxel.World, slot: u32) noalloc {
     let id = bf.slots[slot].body
     let index = bf.slots[slot].phys_index
     let input = bf.veh_inputs[index]
+    let hover = hover_collective(physics.vehicle.get_vehicle(bf.world.vehicles, index).heli)
     let xf = vehicle_transform_phys(bf, slot)
     let velocity = vehicle_velocity_mps(bf, slot)
     let drift = physics.math.v3_scale(HELI_CLEARANCE_LOOKAHEAD_S, velocity)
     // Project where cyclic and collective request the rotor to go, even before it moves.
-    let intent = physics.math.q_rotate(xf.q,
-        v3(-input.roll, 0.5f32 * input.collective, input.pitch))
+    let intent = physics.math.q_rotate(xf.q, v3(-input.roll, input.collective - hover, input.pitch))
     let travel = physics.math.v3_add(drift, intent)
     if heli_clearance(bf, grid, slot, travel, HELI_CLEARANCE_LOOKAHEAD_S) || !heli_clearance(bf,
         grid, slot, physics.math.VEC3_ZERO, 0.0) {
@@ -96,7 +116,7 @@ fn guard_heli_pilot(mut bf: Battlefield, grid: voxel.World, slot: u32) noalloc {
     let mut level = input
     level.pitch = 0.0
     level.roll = 0.0
-    level.collective = 0.0
+    level.collective = hover
     bf.veh_inputs[index] = level
     let speed = physics.math.v3_len(velocity)
     // Arrest the approach over the lookahead, limited by available control acceleration.

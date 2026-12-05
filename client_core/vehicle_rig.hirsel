@@ -1,7 +1,7 @@
 // Ramshoot vehicle rig (lane 14049): where each drawn wheel and track support sits on a
 // replicated hull.
 // - Supports come from the server's wheel ray and ground-normal rule, evaluated at the sampled
-//   hull pose against the client's terrain.
+//   hull pose against the client's terrain and the view's other hulls and live rubble cubes.
 // - The drawn contact surface (jeep tire bottom, tank belt bottom) sits on that support; the drawn
 //   hub sits one wheel radius above it along the hull's up axis. An unsupported wheel hangs at
 //   full droop. Mounts, rest lengths and radii are the server's (`vehicles.kind_ride_dims`).
@@ -33,7 +33,12 @@ type RigWheels {
 pub type VehicleRig {
     jeep: RigWheels,
     tank: RigWheels,
+    // Chassis hulls by wire kind: the shapes the server's hull bodies carry.
+    hulls: Inline[physics.shape.SmallHull, 3],
 }
+
+// A pose skip index that names no hull in the view.
+pub const RIG_SKIP_NONE: u64 = 0xffff_ffff_ffff_ffffu64
 
 pub fn empty_rig_wheel() -> RigWheel noalloc {
     let z = math3d.Vec3(x: 0.0f32, y: 0.0f32, z: 0.0f32)
@@ -44,8 +49,8 @@ pub fn empty_rig_pose() -> VehicleRigPose noalloc {
     VehicleRigPose(wheel_count: 0u8, wheels: [empty_rig_wheel(); 8])
 }
 
-pub fn new_vehicle_rig() -> VehicleRig noalloc {
-    VehicleRig(jeep: rig_wheels(Jeep), tank: rig_wheels(Tank))
+pub fn new_vehicle_rig() -> VehicleRig {
+    VehicleRig(jeep: rig_wheels(Jeep), tank: rig_wheels(Tank), hulls: vehicles.new_chassis_hulls())
 }
 
 fn rig_wheels(kind: conquest_map.VehicleKind) -> RigWheels noalloc {
@@ -62,11 +67,70 @@ fn to_catalog(v: math3d.Vec3) -> math3d.Vec3 noalloc {
     math3d.Vec3(x: -v.x, y: v.y, z: -v.z)
 }
 
+// What a drawn wheel ray stands on, by the server's rule: the nearer of the terrain and any
+// active hull or live rubble cube in `scene` other than hull `skip`, the terrain winning a tie. A
+// terrain hit's normal is seam-clamped (`wheel_ground_normal`); a body hit's is taken as it is.
+// Hirsel gap: Physics keeps its support cast private (`vehicle.hirsel:335` `cast_support` over
+// `ballistics.hirsel:461` pkg `raycast_bodies`), so the rig repeats it over the view's bodies.
+fn cast_rig_support(sw: physics.shape.StaticWorld, hulls: Inline[physics.shape.SmallHull, 3],
+    scene: InterpView, skip: u64, ray: math3d.Ray, max_dist: f32, min_ground_ny: f32) -> (
+    physics.shape.StaticRayHit, Option[math3d.Vec3]) noalloc {
+    let world_hit = sw.raycast(ray, max_dist)
+    let p1 = physics.math.v3_mul_add(ray.origin, max_dist, ray.dir)
+    let mut best: f32 = 2.0f32
+    let mut best_normal = physics.math.VEC3_AXIS_Y
+    for vi in 0u64 .. MAX_REPLICATED_VEHICLES {
+        let v = scene.vehicles[vi]
+        if vi == skip || !v.active || v.kind > 2u8 {
+            continue
+        }
+        let xf = physics.math.Transform(p: math3d.Vec3(x: v.x, y: v.y, z: v.z), q: v.rotation)
+        if let Some((t, n)) = physics.ballistics.ray_vs_hull(ray.origin, p1, xf,
+            hulls[int.widen(v.kind)]) {
+            if float.lt(t, best) {
+                best = t
+                best_normal = n
+            }
+        }
+    }
+    let h = 0.5f32 * vehicles.RUBBLE_CUBE_M
+    for ri in 0u64 .. MAX_REPLICATED_RUBBLE {
+        let r = scene.rubble[ri]
+        if !r.live {
+            continue
+        }
+        let xf = physics.math.Transform(p: math3d.Vec3(x: r.x, y: r.y, z: r.z), q: r.rotation)
+        if let Some((t, n)) = physics.ballistics.ray_vs_obb(ray.origin, p1, xf,
+            math3d.Vec3(x: h, y: h, z: h)) {
+            if float.lt(t, best) {
+                best = t
+                best_normal = n
+            }
+        }
+    }
+    if float.lt(best, 2.0f32) && (!world_hit.hit || float.lt(best, world_hit.fraction)) {
+        let mut hit = physics.shape.STATIC_RAY_MISS
+        hit.hit = true
+        hit.fraction = best
+        hit.point = physics.math.v3_mul_add(ray.origin, best * max_dist, ray.dir)
+        hit.normal = best_normal
+        let ground = if float.ge(best_normal.y, min_ground_ny) {
+            Some(best_normal)
+        } else {
+            None
+        }
+        (hit, ground)
+    } else {
+        (world_hit, physics.vehicle.wheel_ground_normal(world_hit, sw, min_ground_ny))
+    }
+}
+
 // Supports for a hull of wire `kind` at `position`/`rotation` over `grid` as it stood at terrain
-// `revision` (see `TerrainHistory`). Helicopters and unknown kinds have no wheels.
+// `revision` (see `TerrainHistory`) and over the hulls and rubble in `scene`, less hull `skip` (the
+// posed hull itself, or `RIG_SKIP_NONE`). Helicopters and unknown kinds have no wheels.
 pub fn pose_vehicle_rig(mut rig: VehicleRig, grid: voxel.World, history: TerrainHistory,
-    revision: u32, kind: u8, position: math3d.Vec3, rotation: math3d.Quat) ->
-    VehicleRigPose noalloc {
+    revision: u32, scene: InterpView, skip: u64, kind: u8, position: math3d.Vec3,
+    rotation: math3d.Quat) -> VehicleRigPose noalloc {
     if kind > 1u8 || revision < history.complete_from || revision > history.revision {
         return empty_rig_pose()
     }
@@ -87,8 +151,8 @@ pub fn pose_vehicle_rig(mut rig: VehicleRig, grid: voxel.World, history: Terrain
             let wc = wheels.configs[wi]
             let mount = physics.math.tf_point(xf, wc.mount_local)
             let limit = wc.max_length + wc.radius
-            let hit = sw.raycast(math3d.Ray(origin: mount, dir: down), limit)
-            let normal = physics.vehicle.wheel_ground_normal(hit, sw, wc.min_ground_ny)
+            let (hit, normal) = cast_rig_support(sw, rig.hulls, scene, skip,
+                math3d.Ray(origin: mount, dir: down), limit, wc.min_ground_ny)
             let (distance, travel, grounded) = match normal {
                 Some(n) => {
                     let separation = math3d.vec3.sub(mount, hit.point)
@@ -127,11 +191,12 @@ pub fn pose_view_vehicle_rigs(mut iv: InterpView, mut rig: VehicleRig, grid: vox
         } else {
             terrain_revision_at(history, v.sample_tick)
         }
-        iv.vehicles[vi].rig = match revision {
-            Some(rev) => pose_vehicle_rig(mut rig, grid, history, rev, v.kind,
+        let pose = match revision {
+            Some(rev) => pose_vehicle_rig(mut rig, grid, history, rev, iv, vi, v.kind,
                 math3d.Vec3(x: v.x, y: v.y, z: v.z), v.rotation),
             None => empty_rig_pose(),
         }
+        iv.vehicles[vi].rig = pose
     }
 }
 

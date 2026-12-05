@@ -1291,7 +1291,8 @@ fn require_rig_on_fixture(mut rig: VehicleRig, grid: voxel.World, history: Terra
     Result[(), String] {
     let pos = math3d.Vec3(x: 20.0f32, y: centre_y, z: 20.0f32)
     let rot = math3d.quat.from_rotation_y(yaw)
-    let pose = pose_vehicle_rig(mut rig, grid, history, revision, kind, pos, rot)
+    let pose = pose_vehicle_rig(mut rig, grid, history, revision, new_interp_view(), RIG_SKIP_NONE,
+        kind, pos, rot)
     require(pose.wheel_count == wheels, clone(what))?
     let drawn_rot = catalog_rotation(rot)
     let up = math3d.quat.rotate_vec3(rot, math3d.Vec3(x: 0.0f32, y: 1.0f32, z: 0.0f32))
@@ -1320,6 +1321,10 @@ fn require_rig_on_fixture(mut rig: VehicleRig, grid: voxel.World, history: Terra
 // - Lifted clear of the ground, every wheel hangs at full droop: mount 0.1 m up, to the rest hub
 //   (floor - clearance + radius), plus droop: jeep 0.1 + 0.66 + 0.25 = 1.01 m, tank
 //   0.1 + 0.734 + 0.3 = 1.134 m.
+// - Wheels stand on the other bodies the server's wheels see. A lifted jeep 1.05 m over a tank's
+//   deck (the tank model's flat top, 0.6 m over its centre and 6.4 by 3.4 m) has every contact on
+//   the deck; one wheel over a live 0.5 m rubble cube stands on the cube's top. A hull never
+//   stands on itself: the tank posed where it is drawn, skipping itself, hangs at full droop.
 @test
 fn law_vehicle_rig_contacts_sit_on_supports() -> Result[(), String] {
     let mut rig = new_vehicle_rig()
@@ -1335,8 +1340,10 @@ fn law_vehicle_rig_contacts_sit_on_supports() -> Result[(), String] {
     require_rig_on_fixture(mut rig, step, none, 0u32, true, 1u8, 8u8, 5.02f32, 0.3f32,
         "tank on step")?
     let air = math3d.Vec3(x: 20.0f32, y: 12.0f32, z: 20.0f32)
-    let jeep = pose_vehicle_rig(mut rig, pad, none, 0u32, 0u8, air, math3d.quat.identity())
-    let tank = pose_vehicle_rig(mut rig, pad, none, 0u32, 1u8, air, math3d.quat.identity())
+    let jeep = pose_vehicle_rig(mut rig, pad, none, 0u32, new_interp_view(), RIG_SKIP_NONE, 0u8,
+        air, math3d.quat.identity())
+    let tank = pose_vehicle_rig(mut rig, pad, none, 0u32, new_interp_view(), RIG_SKIP_NONE, 1u8,
+        air, math3d.quat.identity())
     for i in 0u64 .. 8u64 {
         if i < 4u64 {
             let j = jeep.wheels[i]
@@ -1347,8 +1354,44 @@ fn law_vehicle_rig_contacts_sit_on_supports() -> Result[(), String] {
         require(!t.grounded && !float.gt(float.abs(t.travel_m - 1.134f32), 0.0001f32),
             "lifted tank wheel must hang at full droop")?
     }
-    require(pose_vehicle_rig(mut rig, pad, none, 0u32, 2u8, air,
-        math3d.quat.identity()).wheel_count == 0u8, "a helicopter has no wheels")
+    require(pose_vehicle_rig(mut rig, pad, none, 0u32, new_interp_view(), RIG_SKIP_NONE, 2u8, air,
+        math3d.quat.identity()).wheel_count == 0u8, "a helicopter has no wheels")?
+    let deck_y = air.y - 1.05f32
+    let mut scene = new_interp_view()
+    scene.vehicles[0].active = true
+    scene.vehicles[0].kind = 1u8
+    scene.vehicles[0].x = air.x
+    scene.vehicles[0].y = deck_y - 0.6f32
+    scene.vehicles[0].z = air.z
+    scene.vehicles[0].rotation = math3d.quat.identity()
+    let on_deck = pose_vehicle_rig(mut rig, pad, none, 0u32, scene, RIG_SKIP_NONE, 0u8, air,
+        math3d.quat.identity())
+    for i in 0u64 .. 4u64 {
+        let c = math3d.vec3.add(air, math3d.quat.rotate_vec3(
+            catalog_rotation(math3d.quat.identity()), on_deck.wheels[i].contact))
+        require(on_deck.wheels[i].grounded && !float.gt(float.abs(c.y - deck_y), 0.02f32),
+            "a jeep over a tank's deck must stand every wheel on the deck")?
+    }
+    let tank_at = math3d.Vec3(x: air.x, y: deck_y - 0.6f32, z: air.z)
+    let own = pose_vehicle_rig(mut rig, pad, none, 0u32, scene, 0u64, 1u8, tank_at,
+        math3d.quat.identity())
+    for i in 0u64 .. 8u64 {
+        require(!own.wheels[i].grounded, "a hull must not stand on its own body")?
+    }
+    let (_, configs) = vehicles.kind_wheel_configs(Jeep)
+    let mount = configs[0].mount_local
+    let cube_top = 4.0f32 + 0.4f32
+    let mut rubble = new_interp_view()
+    rubble.rubble[0].live = true
+    rubble.rubble[0].x = 20.0f32 + mount.x
+    rubble.rubble[0].y = cube_top - 0.25f32
+    rubble.rubble[0].z = 20.0f32 + mount.z
+    rubble.rubble[0].rotation = math3d.quat.identity()
+    let on_cube = pose_vehicle_rig(mut rig, pad, none, 0u32, rubble, RIG_SKIP_NONE, 0u8,
+        math3d.Vec3(x: 20.0f32, y: 5.05f32, z: 20.0f32), math3d.quat.identity())
+    let c = on_cube.wheels[0].contact.y + 5.05f32
+    require(on_cube.wheels[0].grounded && !float.gt(float.abs(c - cube_top), 0.02f32),
+        "a wheel over a live rubble cube must stand on its top")
 }
 
 fn remote_list() -> List[netcode.predict.RemoteInterpBuffer] {
@@ -1499,9 +1542,11 @@ fn law_body_lifetimes_and_terrain_revision() -> Result[(), String] {
         "jeep sampled before the chips stands on the old pad top")?
     let position = math3d.Vec3(x: 20.0f32, y: 5.05f32, z: 20.0f32)
     let rotation = math3d.quat.identity()
-    require(pose_vehicle_rig(mut rig, grid, history, 46u32, 0u8, position, rotation).wheel_count ==
-        0u8, "rig must wait for a carve the snapshot reports but Ch 1 has not delivered")?
-    let now = pose_vehicle_rig(mut rig, grid, history, 45u32, 0u8, position, rotation)
+    require(pose_vehicle_rig(mut rig, grid, history, 46u32, new_interp_view(), RIG_SKIP_NONE, 0u8,
+        position, rotation).wheel_count == 0u8,
+        "rig must wait for a carve the snapshot reports but Ch 1 has not delivered")?
+    let now = pose_vehicle_rig(mut rig, grid, history, 45u32, new_interp_view(), RIG_SKIP_NONE, 0u8,
+        position, rotation)
     for i in 0u64 .. 4u64 {
         require(!now.wheels[i].grounded, "at the current revision the chipped layer is gone")?
     }

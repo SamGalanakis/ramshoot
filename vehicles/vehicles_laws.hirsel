@@ -320,7 +320,7 @@ fn law_heli_lift_off_climb_bank_seat_switch_and_destruction() -> Result[(), Stri
         fail_at("heli must climb at least 8 m", high, bf.tick))?
     // Bank: hold altitude-ish collective with right cyclic roll.
     let mut bank = physics.vehicle.VEHICLE_INPUT_ZERO
-    bank.collective = 0.3
+    bank.collective = 0.65
     bank.roll = 0.8
     let mut min_up_y: f32 = 1.0
     for _ in 0u32 .. 60u32 {
@@ -1399,4 +1399,70 @@ fn law_tank_he_shell_drops_on_the_kinematics_oracle() -> Result[(), String] {
     require(shot.flight_ticks == 61u32, "HE time of flight off the kinematics oracle")?
     require(float.lt(float.abs((muzzle.y - shot.impact_m.y) - 1.2386f32), 0.003f32),
         "HE drop off the kinematics oracle")
+}
+
+// A tank set down on another tank rests on its deck (Physics 1.2.3: wheel rays see bodies). On
+// flat ground at y 4.0 the lower tank stands at its ride height (centre 4.0 + 1.02 m); the upper
+// one, dropped 0.3 m, stands at its ride height over the lower's flat deck, which the tank model
+// puts 0.6 m over its centre: 4.0 + 1.02 + 0.6 + 1.02 = 6.64 m. Both are still after 4 s, each sits
+// up to 15 cm under its height for spring sag, and the upper is held up (`vehicle_supported`).
+@test
+fn law_a_tank_set_on_a_tank_rests_on_its_deck() -> Result[(), String] {
+    let g = conquest_map.generate_riverfront_map(0x14067u64)
+    let rest = kind_rest_height_m(Tank)
+    let mut bf = new_battlefield()
+    let lower = law_spawned(spawn_vehicle_at(mut bf, g.world, Tank, TeamA, v3(50.0, 4.0 + rest +
+        0.05, 40.0), physics.math.PI * 0.5))?
+    let deck = 4.0 + rest + 0.6
+    let upper = law_spawned(spawn_vehicle_at(mut bf, g.world, Tank, TeamA, v3(50.0, deck + rest +
+        0.3, 40.0), physics.math.PI * 0.5))?
+    for _ in 0u32 .. 240u32 {
+        step_battlefield(mut bf, g.world, LAW_DT)
+    }
+    for slot in [lower, upper] {
+        require(float.lt(physics.math.v3_len(vehicle_velocity_mps(bf, slot)), 0.05),
+            "a tank on a tank still moves after 4 s")?
+    }
+    let low = vehicle_position_m(bf, lower).y - 4.0
+    let high = vehicle_position_m(bf, upper).y - deck
+    require(float.le(low, rest + 0.05) && float.ge(low, rest - 0.15),
+        "the lower tank does not stand at its ride height")?
+    require(float.le(high, rest + 0.05) && float.ge(high, rest - 0.15), fail_at(
+        "the upper tank does not rest at its ride height on the deck", vehicle_position_m(bf,
+        upper), bf.tick))?
+    require(vehicle_supported(bf, g.world, upper), "the upper tank rests on nothing")
+}
+
+// A piloted heli 30 m over the heli pad, out of ground effect, holds its height with no button
+// held (`button_collective` gives the hover point, lift = m g) and descends while crouch is held:
+// collective 0 lifts 0.45 m g, so it sinks at 0.55 g = 5.4 m/s^2 less air drag (0.04 v^2, under
+// 1 m/s^2 below 5 m/s). By hand after 1 s from rest: about -5 m/s and 2.6 m lost.
+@test
+fn law_a_heli_hovers_on_no_button_and_descends_on_crouch() -> Result[(), String] {
+    let g = conquest_map.generate_riverfront_map(0x14002c003u64)
+    let pad = g.layout.vehicle_pads[2]
+    let mut bf = new_battlefield()
+    let heli = law_spawned(spawn_vehicle_at(mut bf, g.world, Heli, pad.team,
+        v3(pad.pos.x, pad.pos.y + 30.0, pad.pos.z), pad.yaw_rad))?
+    require(enter_seat(mut bf, heli, 0u16, 0u64) == Seated, "pilot seat")?
+    let cfg = physics.vehicle.get_vehicle(bf.world.vehicles, bf.slots[heli].phys_index).heli
+    let mut input = physics.vehicle.VEHICLE_INPUT_ZERO
+    input.collective = button_collective(cfg, false, false)
+    let start = vehicle_position_m(bf, heli)
+    for _ in 0u32 .. 120u32 {
+        require(set_drive_input(mut bf, heli, 0u16, input), "pilot hovers")?
+        step_battlefield(mut bf, g.world, LAW_DT)
+    }
+    let hover = vehicle_position_m(bf, heli)
+    require(float.lt(float.abs(hover.y - start.y), 0.3) && float.lt(
+        float.abs(vehicle_velocity_mps(bf, heli).y), 0.3),
+        fail_at("a heli on no button must hold its height", hover, bf.tick))?
+    input.collective = button_collective(cfg, false, true)
+    for _ in 0u32 .. 60u32 {
+        require(set_drive_input(mut bf, heli, 0u16, input), "pilot descends")?
+        step_battlefield(mut bf, g.world, LAW_DT)
+    }
+    let low = vehicle_position_m(bf, heli)
+    require(float.lt(vehicle_velocity_mps(bf, heli).y, -4.0) && float.lt(low.y - hover.y, -2.0),
+        fail_at("a heli held on crouch must sink about 5 m/s and 2.6 m in 1 s", low, bf.tick))
 }

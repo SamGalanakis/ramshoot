@@ -947,8 +947,9 @@ fn wheel_law_push_mm(mut msg: String, m: f32) {
     }
 }
 
-// The server's hull of `kind` dropped 3 m onto `grid` at (20, 20) facing `yaw` and left for 4 s
-// at 60 Hz: its settled pose.
+// The server's hull of `kind` dropped 3 m onto `grid` at (20, 20) facing `yaw` and stepped at
+// 60 Hz until it has been still for a quarter second (at most 10 s): its settled pose. How fast a
+// hull settles is `law_every_hull_dropped_3_m_settles_on_its_pad`'s claim, not this law's.
 fn wheel_law_settle(grid: voxel.World, kind: conquest_map.VehicleKind, yaw: f32, what: String) ->
     Result[(math3d.Vec3, math3d.Quat), String] {
     let mut bf = vehicles.new_battlefield()
@@ -958,13 +959,21 @@ fn wheel_law_settle(grid: voxel.World, kind: conquest_map.VehicleKind, yaw: f32,
         point(20.0f32, start_y, 20.0f32), yaw) else {
         return Error("the drop hull was refused a clear spawn")
     }
-    for _ in 0u32 .. 240u32 {
+    let mut still = 0u32
+    for _ in 0u32 .. 600u32 {
         vehicles.step_battlefield(mut bf, grid, 1.0f32 / 60.0f32)
+        if float.lt(math3d.vec3.length(vehicles.vehicle_velocity_mps(bf, slot)), 0.05f32) {
+            still += 1u32
+        } else {
+            still = 0u32
+        }
+        if still >= 15u32 {
+            break
+        }
     }
     let mut msg: String = clone(what)
     string.push(mut msg, ": the hull must come to rest after a 3 m drop")
-    require(float.lt(math3d.vec3.length(vehicles.vehicle_velocity_mps(bf, slot)), 0.05f32),
-        take msg)?
+    require(still >= 15u32, take msg)?
     Ok((vehicles.vehicle_position_m(bf, slot), vehicles.vehicle_rotation(bf, slot)))
 }
 
@@ -992,8 +1001,8 @@ fn require_wheels_on_fixture(catalog: RigCatalog, mut frame: RigFrame, mut batch
     for phase in 0u64 .. 4u64 {
         let along = 0.034f32 * (float.from_int(phase) : f32)
         let position = math3d.vec3.add(settled, math3d.vec3.scale(forward, along))
-        let supports = client_core.pose_vehicle_rig(mut rig, grid, history, 0u32, wire, position,
-            rotation)
+        let supports = client_core.pose_vehicle_rig(mut rig, grid, history, 0u32,
+            client_core.new_interp_view(), client_core.RIG_SKIP_NONE, wire, position, rotation)
         let mut sample = anim_law_vehicle(slot, kind)
         sample.time_s = 0.1 * (float.from_int(phase) : f64)
         sample.position = position
@@ -1065,6 +1074,9 @@ fn require_wheels_on_fixture(catalog: RigCatalog, mut frame: RigFrame, mut batch
 //   m). The pre-14067 hulls stood 1.2 m clear and read as floating.
 // - On a 0.5 m step the yawed hull straddles front to back, and the hull turned across it straddles
 //   left to right, so a wheel drawn at another mount's place or level lands on the wrong level.
+//   The jeep straddles at yaw 0.2: at 0.3 its front-right axle settles under one tyre radius from
+//   the step face (38 cm on Physics 1.2.2, 18 cm on 1.4.0), where a ray wheel finds only the face
+//   and the server hangs it.
 // - A crate 0.5 m tall under the front-left wheel alone tilts the hull on three ground wheels and
 //   one crate wheel; each drawn wheel stands on its own surface.
 @test
@@ -1077,7 +1089,7 @@ fn law_drawn_wheels_and_tracks_stand_on_their_supports() -> Result[(), String] {
         0.56f32, 0.62f32)), "jeep on pad")?
     require_wheels_on_fixture(catalog, mut frame, mut batch, 1u64, Tank, false, None, 0.0f32, Some((
         0.51f32, 0.57f32)), "tank on pad")?
-    require_wheels_on_fixture(catalog, mut frame, mut batch, 0u64, Jeep, true, None, 0.3f32, None,
+    require_wheels_on_fixture(catalog, mut frame, mut batch, 0u64, Jeep, true, None, 0.2f32, None,
         "jeep across step")?
     require_wheels_on_fixture(catalog, mut frame, mut batch, 1u64, Tank, true, None, 0.3f32, None,
         "tank across step")?
