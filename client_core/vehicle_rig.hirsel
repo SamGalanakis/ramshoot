@@ -2,7 +2,8 @@
 // replicated hull.
 // - Supports are Physics' own `vehicle.wheel_support`, the query the server's wheels step from,
 //   asked at the sampled hull pose against the client's terrain and a rig world that holds the
-//   view's other hulls and live rubble cubes.
+//   view's hulls and live rubble cubes. The ray starts from the posed hull's own body and ignores
+//   it, as the server's step ignores the vehicle's own body.
 // - The drawn contact surface (jeep tire bottom, tank belt bottom) sits on that support; the drawn
 //   hub sits one wheel radius above it along the hull's up axis. An unsupported wheel hangs at
 //   full droop. Mounts, rest lengths and radii are the server's (`vehicles.kind_controller`).
@@ -30,12 +31,13 @@ pub type VehicleRigPose {
 const RIG_HULL_KINDS: u64 = 3u64
 
 pub type VehicleRig {
-    // Jeep and tank controllers, on the posed hull's `subject` body.
+    // Jeep and tank controllers; each pose points `body_id` at the posed hull's body.
     jeep: physics.vehicle.Vehicle,
     tank: physics.vehicle.Vehicle,
     // The bodies a drawn wheel can stand on: per view slot one body per wire kind, carrying the
     // chassis hull the server's hull body carries, and one cube per rubble slot. Only the bodies
-    // in the posed scene are enabled.
+    // in the posed scene are enabled. `subject` is a disabled body that carries a pose with no
+    // scene slot.
     world: physics.World,
     subject: physics.body.BodyId,
     hull_bodies: Inline[physics.body.BodyId, 24],
@@ -72,8 +74,8 @@ pub fn new_vehicle_rig() -> VehicleRig {
     cfg.projectile_capacity = 0u32
     let mut world = physics.new_world(cfg)
     let hulls = vehicles.new_chassis_hulls()
-    let subject = physics.create_body(mut world, physics.body.default_body_def(Kinematic,
-        physics.shape.make_sphere(0.5f32, physics.shape.default_material())))
+    let subject = rig_body(mut world,
+        physics.shape.make_sphere(0.5f32, physics.shape.default_material()).kind)
     let mut hull_bodies: Inline[physics.body.BodyId, 24] = [physics.body.BODY_ID_NULL; 24]
     for vi in 0u64 .. MAX_REPLICATED_VEHICLES {
         for k in 0u64 .. RIG_HULL_KINDS {
@@ -110,16 +112,21 @@ fn place_rig_body(mut w: physics.World, id: physics.body.BodyId, present: bool, 
     }
 }
 
-// Enable exactly the bodies of `scene` but hull `skip`, at their sampled poses, and put the
-// subject body at the posed hull.
+// Enable exactly the bodies of `scene`, at their sampled poses, and return the posed hull's body
+// at `position`/`rotation`: hull `skip`'s scene body when it has one, else the subject body.
 fn sync_rig_world(mut rig: VehicleRig, scene: InterpView, skip: u64, position: math3d.Vec3,
-    rotation: math3d.Quat) noalloc {
-    physics.body.set_transform(mut rig.world.bodies, rig.subject, position, rotation)
+    rotation: math3d.Quat) -> physics.body.BodyId noalloc {
+    let mut posed = rig.subject
     for vi in 0u64 .. MAX_REPLICATED_VEHICLES {
         let v = scene.vehicles[vi]
         for k in 0u64 .. RIG_HULL_KINDS {
-            place_rig_body(mut rig.world, rig.hull_bodies[vi * RIG_HULL_KINDS + k], vi != skip &&
-                v.active && int.widen(v.kind) == k, math3d.Vec3(x: v.x, y: v.y, z: v.z), v.rotation)
+            let id = rig.hull_bodies[vi * RIG_HULL_KINDS + k]
+            let present = v.active && int.widen(v.kind) == k
+            place_rig_body(mut rig.world, id, present, math3d.Vec3(x: v.x, y: v.y, z: v.z),
+                v.rotation)
+            if present && vi == skip {
+                posed = id
+            }
         }
     }
     for ri in 0u64 .. MAX_REPLICATED_RUBBLE {
@@ -127,6 +134,8 @@ fn sync_rig_world(mut rig: VehicleRig, scene: InterpView, skip: u64, position: m
         place_rig_body(mut rig.world, rig.rubble_bodies[ri], r.live,
             math3d.Vec3(x: r.x, y: r.y, z: r.z), r.rotation)
     }
+    physics.body.set_transform(mut rig.world.bodies, posed, position, rotation)
+    posed
 }
 
 // Supports for a hull of wire `kind` at `position`/`rotation` over `grid` as it stood at terrain
@@ -138,12 +147,13 @@ pub fn pose_vehicle_rig(mut rig: VehicleRig, grid: voxel.World, history: Terrain
     if kind > 1u8 || revision < history.complete_from || revision > history.revision {
         return empty_rig_pose()
     }
-    sync_rig_world(mut rig, scene, skip, position, rotation)
-    let veh = if kind == 1u8 {
+    let posed = sync_rig_world(mut rig, scene, skip, position, rotation)
+    let mut veh = if kind == 1u8 {
         rig.tank
     } else {
         rig.jeep
     }
+    veh.body_id = posed.index
     let up = physics.math.q_rotate(rotation, physics.math.VEC3_AXIS_Y)
     // The rebroadcast hull pose carries no wheel steering angle. Use the neutral axle.
     let axle = physics.math.q_rotate(rotation, physics.math.v3_neg(physics.math.VEC3_AXIS_X))
@@ -154,7 +164,8 @@ pub fn pose_vehicle_rig(mut rig: VehicleRig, grid: voxel.World, history: Terrain
         let mut out = empty_rig_pose()
         for wi in 0u64 .. count {
             let wc = veh.wheel_configs[wi]
-            let support = physics.vehicle.wheel_support(veh, int.truncate(wi), rig.world.bodies, sw)
+            let support = physics.vehicle.wheel_support(veh, int.truncate(wi), rig.world.bodies,
+                Some(veh.body_id), sw)
             let travel = if support.grounded {
                 let mount = physics.math.tf_point(xf, wc.mount_local)
                 let n = support.normal

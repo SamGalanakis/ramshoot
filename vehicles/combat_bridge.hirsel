@@ -40,6 +40,8 @@ pub type ShotOutcome {
 pub type CombatBridge {
     ring: physics.ballistics.PoseRing,
     frame: physics.ballistics.PoseFrame,
+    // The battlefield's chassis hulls; hull id `kind_index` is that kind's hull.
+    hulls: physics.ballistics.HullTable,
 }
 
 // The instant a shooter saw: `alpha` of the way from `base_tick` to the next tick, accepted when
@@ -84,10 +86,15 @@ pub fn configure_ballistic_materials(mut tbl: Inline[physics.ballistics.Material
     physics.ballistics.set_material_ballistics(mut tbl, conquest_map.MAT_SAFETY_OCHRE, metal)
 }
 
-pub fn new_combat_bridge() -> CombatBridge {
+pub fn new_combat_bridge(bf: Battlefield) -> CombatBridge {
+    let mut hulls: List[physics.shape.SmallHull] = list.with_capacity(3u64)
+    for k in 0u64 .. 3u64 {
+        list.push(mut hulls, bf.hulls[k])
+    }
     CombatBridge(
         ring: physics.ballistics.new_pose_ring(POSE_CAPACITY),
         frame: physics.ballistics.new_pose_frame(POSE_CAPACITY),
+        hulls: physics.ballistics.new_hull_table(take hulls),
     )
 }
 
@@ -142,7 +149,8 @@ pub fn record_combat_frame(mut cb: CombatBridge, bf: Battlefield,
         if bf.slots[si].active && !bf.slots[si].destroyed {
             let xf = vehicle_transform_phys(bf, si)
             physics.ballistics.push_hitbox(mut cb.frame, physics.ballistics.make_hull_hitbox(
-                VEHICLE_ENTITY_BASE + si, ZONE_HULL, xf, bf.hulls[kind_index(bf.slots[si].kind)]))
+                VEHICLE_ENTITY_BASE + si, ZONE_HULL, xf, cb.hulls,
+                int.truncate(kind_index(bf.slots[si].kind))))
             if bf.slots[si].kind == Tank {
                 physics.ballistics.push_hitbox(mut cb.frame, physics.ballistics.make_obb_hitbox(
                     VEHICLE_ENTITY_BASE + si, ZONE_TURRET,
@@ -184,8 +192,8 @@ fn round_damage(f: f32) -> i32 {
 // miss.
 pub fn shell_segment_hit(cb: CombatBridge, server_tick: u32, rewind: RewindSample, p0: math3d.Vec3,
     p1: math3d.Vec3, ignore_entity: u32) -> Option[(u32, f32)] noalloc {
-    match physics.ballistics.historical_segment_hit(cb.ring, server_tick, rewind.base_tick,
-        rewind.alpha, rewind.max_rewind_ticks, p0, p1, ignore_entity) {
+    match physics.ballistics.historical_segment_hit(cb.ring, cb.hulls, server_tick,
+        rewind.base_tick, rewind.alpha, rewind.max_rewind_ticks, p0, p1, ignore_entity) {
         Ok(Some(h)) => Some((h.entity_id, h.fraction)),
         _ => None,
     }
