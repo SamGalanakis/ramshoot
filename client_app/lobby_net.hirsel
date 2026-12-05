@@ -42,7 +42,13 @@ pub type LobbyNetEvent: send =
     | SquadLaunched(client_hud.LobbySquad, LobbyTicket)
     | SquadLeft
     | TicketMinted(LobbyTicket)
-    | LobbyNetFailed(String)
+    | LobbyNetFailed(LobbyFault)
+
+/// A failed lobby request: what the panel names and the specific line under it.
+pub type LobbyFault: send {
+    cause: client_hud.JoinFailure,
+    detail: String,
+}
 
 pub type LobbyNetRequest: send {
     id: u64,
@@ -369,15 +375,80 @@ fn lobby_http(client: std.http_client.Client, origin: String, path: String, take
     Ok((std.http_client.status(head), take body_text))
 }
 
+fn lobby_fault(take message: String) -> LobbyFault {
+    LobbyFault(cause: RequestFailed, detail: take message)
+}
+
+fn lobby_unreachable(take message: String) -> LobbyFault {
+    LobbyFault(cause: ServerUnreachable, detail: take message)
+}
+
+/// Names a refused lobby request from the server's `error` and the revision it asks for.
+fn lobby_refusal(status: u16, body: String) -> LobbyFault {
+    let (name, revision) = match lobby_object(body) {
+        Ok(take fields) => (match lobby_text(fields, "error") {
+            Ok(take name) => take name,
+            Error(_) => "",
+        }, match lobby_number(fields, "revision") {
+            Ok(revision) => revision,
+            Error(_) => 0u64,
+        }),
+        Error(_) => ("", 0u64),
+    }
+    let ours: u64 = int.widen(fleet_control.GRANT_REVISION)
+    if name == "ClientOutdated" {
+        let mut detail = string.from("This server needs revision ")
+        string.push_u64(mut detail, revision)
+        string.push(mut detail, "; this client has revision ")
+        string.push_u64(mut detail, ours)
+        string.push(mut detail, ".")
+        return LobbyFault(cause: if revision > ours {
+            ClientOutdated
+        } else {
+            ServerOutdated
+        }, detail: take detail)
+    }
+    let (cause, line): (client_hud.JoinFailure, String) = if name == "MatchFull" || name ==
+        "RoomFull" {
+        (MatchFull, "The lobby has no free seat in this match.")
+    } else if name == "NoCapacity" {
+        (MatchFull, "Every match server is busy.")
+    } else if name == "RateLimited" {
+        (LobbyBusy, "The lobby is rate limiting this address.")
+    } else if name == "NotFound" {
+        (SquadRefused, "No squad has this code.")
+    } else if name == "SquadFull" {
+        (SquadRefused, "This squad is full.")
+    } else if name == "AlreadyMember" || name == "AlreadyExists" {
+        (SquadRefused, "You are already in this squad.")
+    } else if name == "NotMember" || name == "NotLeader" {
+        (SquadRefused, "Only the squad leader can do this.")
+    } else if name == "NotDeployed" {
+        (SquadRefused, "The squad has not deployed yet.")
+    } else if name == "LobbyUnavailable" || status >= 500u16 {
+        (ServerUnreachable, "The lobby is unavailable.")
+    } else {
+        (RequestFailed, "")
+    }
+    if line != "" {
+        return LobbyFault(cause: cause, detail: line)
+    }
+    let mut detail = string.from("The lobby answered HTTP ")
+    string.push_u64(mut detail, int.widen(status))
+    if name != "" {
+        string.push(mut detail, " ")
+        string.push(mut detail, name)
+    }
+    string.push(mut detail, ".")
+    LobbyFault(cause: cause, detail: take detail)
+}
+
 fn lobby_request(client: std.http_client.Client, worker: LobbyNetWorker, path: String,
-    take body: Bytes) -> Result[String, String] waits {
+    take body: Bytes) -> Result[String, LobbyFault] waits {
     let (status, take response) = lobby_http(client, worker.origin, path, take body,
-        host.mono_ns(worker.clock) + 5000000000u64)?
+        host.mono_ns(worker.clock) + 5000000000u64) ?=> lobby_unreachable
     if status != 200u16 {
-        let mut message = string.from("Lobby request failed (HTTP ")
-        string.push_u64(mut message, int.widen(status))
-        string.push(mut message, ")")
-        return Error(take message)
+        return Error(lobby_refusal(status, response))
     }
     Ok(take response)
 }
@@ -444,6 +515,8 @@ fn lobby_credential_body(player: String, key: String, creds: Option[LobbyCredent
         lobby_json_pair(mut body, "recipient_hex", hex)
         list.push(mut body, b',')
         lobby_json_number(mut body, "carrier", int.widen(fleet_control.GRANT_NATIVE))
+        list.push(mut body, b',')
+        lobby_json_number(mut body, "revision", int.widen(fleet_control.GRANT_REVISION))
     }
     if squad_id != 0u64 {
         list.push(mut body, b',')
@@ -461,13 +534,13 @@ fn lobby_emit(worker: LobbyNetWorker, id: u64, take event: LobbyNetEvent) -> boo
 }
 
 fn lobby_wake(client: std.http_client.Client, worker: LobbyNetWorker, id: u64) -> Result[
-    LobbyNetEvent, String] waits {
+    LobbyNetEvent, LobbyFault] waits {
     let start = host.mono_ns(worker.clock)
     let deadline = start + 15000000000u64
     while host.mono_ns(worker.clock) < deadline {
         while let Ok(cancelled) = channel.try_receive(worker.cancel) {
             if cancelled == id {
-                return Error("Server wake cancelled")
+                return Error(lobby_fault("Server wake cancelled"))
             }
         }
         let now = host.mono_ns(worker.clock)
@@ -476,74 +549,114 @@ fn lobby_wake(client: std.http_client.Client, worker: LobbyNetWorker, id: u64) -
             order.min(deadline, now + 2000000000u64)) {
             if let Ok(take fields) = lobby_object(status) {
                 if let Ok(true) = lobby_bool(fields, "accepting") {
-                    return Ok(ServerAwake(lobby_number(fields, "match_id")?))
+                    return Ok(ServerAwake(lobby_number(fields, "match_id") ?=> lobby_fault))
                 }
             }
         }
         host.sleep_until(worker.clock, order.min(deadline, now + 1000000000u64))
     }
-    Error("Server did not wake within 15 seconds")
+    Error(lobby_unreachable("The server did not wake within 15 seconds."))
 }
 
 fn lobby_execute(client: std.http_client.Client, worker: LobbyNetWorker,
-    request: LobbyNetRequest) -> Result[LobbyNetEvent, String] waits {
+    request: LobbyNetRequest) -> Result[LobbyNetEvent, LobbyFault] waits {
     match request.command {
         RefreshServers => {
             let data = lobby_request(client, worker, "/api/v1/servers", [])?
-            let rows = lobby_decode_servers(data)?
+            let rows = lobby_decode_servers(data) ?=> lobby_fault
             Ok(ServersListed(take rows))
         },
         WakeServer => lobby_wake(client, worker, request.id),
         CreateSquad(player, zone) => lobby_enroll(client, worker, player, zone, true),
-        JoinSquad(player, code) => lobby_enroll(client, worker, player, lobby_code(code)?, false),
+        JoinSquad(player, code) => lobby_enroll(client, worker, player,
+            lobby_code(code) ?=> lobby_squad_fault, false),
         ReadSquad(code) => {
-            let data = lobby_request(client, worker, lobby_squad_path(code, "")?, [])?
-            Ok(SquadUpdated(lobby_decode_squad(lobby_object(data)?)?, None))
+            let data = lobby_request(client, worker, lobby_squad_path(code, "") ?=> lobby_fault,
+                [])?
+            Ok(SquadUpdated(lobby_decode_roster(data) ?=> lobby_fault, None))
         },
         LaunchSquad(code, creds, match_id, squad_id) => {
             let (take owner, take seed) = fleet_control.new_grant_recipient(worker.random,
-                fleet_control.GRANT_NATIVE, match_id, squad_id, creds.player_id)?
+                fleet_control.GRANT_NATIVE, match_id, squad_id, creds.player_id) ?=> lobby_fault
             let body = lobby_credential_body(creds.player_id, "leader_id", Some(clone(creds)),
                 match_id, 0u64, 0u8, seed)
-            let data = lobby_request(client, worker, lobby_squad_path(code, "/deploy")?, take body)?
-            let fields = lobby_object(data)?
-            let Some(ticket) = map.get(fields, "ticket") else {
-                return Error("Squad deploy response is missing its leader ticket")
-            }
-            let squad = lobby_decode_squad(fields)?
-            let entry = lobby_decode_ticket(lobby_object(ticket)?, take owner,
-                host.wall_ms(worker.clock))?
+            let path = lobby_squad_path(code, "/deploy") ?=> lobby_fault
+            let data = lobby_request(client, worker, path, take body)?
+            let (take squad, take entry) = lobby_decode_launch(data, take owner,
+                host.wall_ms(worker.clock)) ?=> lobby_refused_grant
             if entry.ticket.squad_id != squad.squad_id || entry.ticket.match_id != match_id ||
                 entry.ticket.player_id != creds.player_id {
-                return Error("Squad deploy returned a ticket for a different player or match")
+                return Error(lobby_refused_grant(
+                    "Squad deploy returned a ticket for a different player or match."))
             }
             Ok(SquadLaunched(take squad, take entry))
         },
         LeaveSquad(code, creds) => {
             let body = lobby_credential_body(creds.player_id, "player_id", Some(clone(creds)), 0u64,
                 0u64, 0u8, [])
-            let _ = lobby_request(client, worker, lobby_squad_path(code, "/leave")?, take body)?
+            let path = lobby_squad_path(code, "/leave") ?=> lobby_fault
+            let _ = lobby_request(client, worker, path, take body)?
             Ok(SquadLeft)
         },
         MintTicket(player, match_id, squad_id, creds) => {
             let (take owner, take seed) = fleet_control.new_grant_recipient(worker.random,
-                fleet_control.GRANT_NATIVE, match_id, squad_id, player.player_id)?
+                fleet_control.GRANT_NATIVE, match_id, squad_id, player.player_id) ?=> lobby_fault
             let body = lobby_credential_body(player.player_id, "player_id", clone(creds), match_id,
                 squad_id, player.class_id, seed)
             let data = lobby_request(client, worker, "/api/v1/tickets", take body)?
-            let entry = lobby_decode_ticket(lobby_object(data)?, take owner,
-                host.wall_ms(worker.clock))?
+            let entry = lobby_decode_minted(data, take owner, host.wall_ms(
+                worker.clock)) ?=> lobby_refused_grant
             if entry.ticket.match_id != match_id || entry.ticket.squad_id != squad_id ||
                 entry.ticket.player_id != player.player_id {
-                return Error("Lobby returned a ticket for a different player or match")
+                return Error(lobby_refused_grant(
+                    "The lobby returned a ticket for a different player or match."))
             }
             Ok(TicketMinted(take entry))
         },
     }
 }
 
+fn lobby_refused_grant(take message: String) -> LobbyFault {
+    LobbyFault(cause: GrantRefused, detail: take message)
+}
+
+fn lobby_squad_fault(take message: String) -> LobbyFault {
+    LobbyFault(cause: SquadRefused, detail: take message)
+}
+
+fn lobby_decode_roster(data: String) -> Result[client_hud.LobbySquad, String] {
+    lobby_decode_squad(lobby_object(data)?)
+}
+
+fn lobby_decode_minted(data: String, take owner: fleet_control.GrantRecipient, now: u64) -> Result[
+    LobbyTicket, String] {
+    lobby_decode_ticket(lobby_object(data)?, take owner, now)
+}
+
+fn lobby_decode_launch(data: String, take owner: fleet_control.GrantRecipient, now: u64) -> Result[(
+    client_hud.LobbySquad, LobbyTicket), String] {
+    let fields = lobby_object(data)?
+    let Some(ticket) = map.get(fields, "ticket") else {
+        return Error("The squad deploy answer has no leader ticket.")
+    }
+    let squad = lobby_decode_squad(fields)?
+    let entry = lobby_decode_ticket(lobby_object(ticket)?, take owner, now)?
+    Ok((take squad, take entry))
+}
+
+fn lobby_decode_enrolment(data: String, player_id: String) -> Result[LobbyNetEvent, String] {
+    let fields = lobby_object(data)?
+    let token = lobby_text(fields, "member_token")?
+    let mut raw: Bytes = list.with_capacity(16u64)
+    if string.byte_len(token) != 32u64 || !std.hex.decode(mut raw, string.as_bytes(token)) {
+        return Error("Invalid squad member token")
+    }
+    Ok(SquadUpdated(lobby_decode_squad(fields)?,
+        Some(LobbyCredentials(player_id: clone(player_id), member_token: take token))))
+}
+
 fn lobby_enroll(client: std.http_client.Client, worker: LobbyNetWorker, player: LobbyPlayer,
-    argument: String, create: bool) -> Result[LobbyNetEvent, String] waits {
+    argument: String, create: bool) -> Result[LobbyNetEvent, LobbyFault] waits {
     let path = if create {
         "/api/v1/squads"
     } else {
@@ -555,14 +668,7 @@ fn lobby_enroll(client: std.http_client.Client, worker: LobbyNetWorker, player: 
         "invite_code"
     }, argument, create)
     let data = lobby_request(client, worker, path, take body)?
-    let fields = lobby_object(data)?
-    let token = lobby_text(fields, "member_token")?
-    let mut raw: Bytes = list.with_capacity(16u64)
-    if string.byte_len(token) != 32u64 || !std.hex.decode(mut raw, string.as_bytes(token)) {
-        return Error("Invalid squad member token")
-    }
-    Ok(SquadUpdated(lobby_decode_squad(fields)?,
-        Some(LobbyCredentials(player_id: clone(player.player_id), member_token: take token))))
+    Ok(lobby_decode_enrolment(data, player.player_id) ?=> lobby_fault)
 }
 
 fn run_lobby_pings(take job: (Net, Clock, Receiver[LobbyPingJob], Sender[LobbyNetReply])) waits {
@@ -589,9 +695,9 @@ fn run_lobby_network(take job: (LobbyNetWorker, Trust)) waits {
         let event = match pool {
             Ok(p) => match lobby_execute(std.http_client.handle(p), worker, request) {
                 Ok(take event) => take event,
-                Error(take message) => LobbyNetFailed(take message),
+                Error(take fault) => LobbyNetFailed(take fault),
             },
-            Error(_) => LobbyNetFailed("Could not start the lobby HTTP pool"),
+            Error(_) => LobbyNetFailed(lobby_fault("Could not start the lobby HTTP pool.")),
         }
         let ping_job = if let ServersListed(rows) = event {
             Some(LobbyPingJob(id: request.id, rows: clone(rows)))
@@ -665,13 +771,24 @@ fn direct_lobby_event(worker: LobbyNetwork, clk: Clock, id: u64, take command: L
             match take event {
                 WakeProgress(_) => {},
                 ServerPing(..) => {},
-                LobbyNetFailed(take message) => return Error(take message),
+                LobbyNetFailed(take fault) => return Error(lobby_fault_text(take fault)),
                 take ready => return Ok(take ready),
             }
         }
         std.clock.sleep_ns(clk, 10000000u64)
     }
     Error("Match request timed out")
+}
+
+/// The panel's heading and detail as one line, for the `--connect` path that has no panel.
+fn lobby_fault_text(take fault: LobbyFault) -> String {
+    let LobbyFault(cause, detail: take detail) = take fault
+    let mut text = string.from(client_hud.join_failure_heading(cause))
+    if detail != "" {
+        string.push(mut text, ": ")
+        string.push(mut text, detail)
+    }
+    take text
 }
 
 fn request_direct_lobby_ticket(worker: LobbyNetwork, clk: Clock, take player_id: String) -> Result[
@@ -702,6 +819,9 @@ pub type LobbyHostAction =
     | EditDesktopSettings(client_core.SettingsEdit)
     | SaveDesktopSettings
 
+/// What started the request in flight, so Retry can start it again.
+pub type LobbyAttempt: cross = Requested(client_hud.LobbyAction) | Background | SquadPull
+
 pub type LobbyFlow {
     screen: client_hud.LobbyScreen,
     model: client_hud.LobbyOverlayModel,
@@ -717,6 +837,9 @@ pub type LobbyFlow {
     connection_started_ns: u64,
     target_match: u64,
     return_tab: client_hud.LobbyTab,
+    attempt: LobbyAttempt,
+    /// Set when the player dismissed a failed background read, until a read succeeds.
+    quiet_reads: bool,
 }
 
 pub fn new_lobby_flow(take player_id: String) -> LobbyFlow {
@@ -726,7 +849,7 @@ pub fn new_lobby_flow(take player_id: String) -> LobbyFlow {
         last_deploy: client_hud.initial_deploy_choice(), credentials: None, next_request: 1u64,
         pending: None, pending_read: false, directory_id: 0u64, next_refresh_ns: 0u64,
         next_roster_ns: 0u64, observed_epoch: 0u64, connection_started_ns: 0u64, target_match: 0u64,
-        return_tab: QuickPlay)
+        return_tab: QuickPlay, attempt: Background, quiet_reads: false)
 }
 
 fn flow_player(flow: LobbyFlow, choice: client_hud.DeployChoice) -> LobbyPlayer {
@@ -734,7 +857,22 @@ fn flow_player(flow: LobbyFlow, choice: client_hud.DeployChoice) -> LobbyPlayer 
         weapon_id: choice.weapon_id)
 }
 
-fn flow_submit(mut flow: LobbyFlow, worker: LobbyNetwork, take command: LobbyNetCmd) -> bool {
+/// Shows the failure panel. A failed background read the player already dismissed stays quiet.
+fn flow_fail(mut flow: LobbyFlow, cause: client_hud.JoinFailure, take detail: String) {
+    if let Background = flow.attempt {
+        if flow.quiet_reads {
+            return
+        }
+        if let Lobby(_) = flow.screen {} else {
+            return
+        }
+    }
+    flow.screen = Failed(cause)
+    flow.model.failure_detail = take detail
+}
+
+fn flow_submit(mut flow: LobbyFlow, worker: LobbyNetwork, attempt: LobbyAttempt,
+    take command: LobbyNetCmd) -> bool {
     let read = match command {
         RefreshServers => true,
         ReadSquad(_) => true,
@@ -749,12 +887,13 @@ fn flow_submit(mut flow: LobbyFlow, worker: LobbyNetwork, take command: LobbyNet
         flow.next_request = int.wrapping_add(id, 1u64)
         flow.pending = Some(id)
         flow.pending_read = read
-        if !read {
-            flow.model.notice = ""
-        }
+        flow.attempt = attempt
         return true
     }
-    flow.model.notice = "Lobby command queue is busy"
+    if !read {
+        flow.attempt = attempt
+        flow_fail(mut flow, RequestFailed, "The lobby command queue is busy.")
+    }
     false
 }
 
@@ -766,8 +905,9 @@ fn flow_primary_match(flow: LobbyFlow) -> u64 noalloc {
     }
 }
 
-fn flow_live_join(mut flow: LobbyFlow, worker: LobbyNetwork, target: u64, now: u64) {
-    if flow_submit(mut flow, worker, WakeServer) {
+fn flow_live_join(mut flow: LobbyFlow, worker: LobbyNetwork, action: client_hud.LobbyAction,
+    target: u64, now: u64) {
+    if flow_submit(mut flow, worker, Requested(action), WakeServer) {
         flow.connection_started_ns = now
         flow.target_match = target
         flow.screen = Waking(0u64, StartingServer)
@@ -823,27 +963,41 @@ fn flow_intent(mut flow: LobbyFlow, worker: LobbyNetwork, choice: client_hud.Dep
         },
         PlayPractice => {
             flow.pending = None
-            flow.model.notice = ""
+            flow.attempt = Requested(PlayPractice)
             return StartPractice
         },
         JoinLiveMatch => {
             let target = flow_primary_match(flow)
-            flow_live_join(mut flow, worker, target, now)
+            flow_live_join(mut flow, worker, action, target, now)
         },
-        JoinListedMatch(target) => flow_live_join(mut flow, worker, target, now),
+        JoinListedMatch(target) => flow_live_join(mut flow, worker, action, target, now),
         CancelWake => {
             if let Some(id) = flow.pending {
                 let _ = lobby_net_cancel_wake(worker, id)
             }
             flow.pending = None
-            if let Some(squad) = flow.model.squad {
-                if let Some(order) = squad.order {
-                    flow.observed_epoch = order.epoch
-                }
-            }
-            flow.screen = Lobby(flow.return_tab)
-            flow.target_match = 0u64
+            flow_back(mut flow)
             return CloseLobbyMatch
+        },
+        RetryFailed => {
+            flow.screen = Lobby(flow.return_tab)
+            match flow.attempt {
+                Requested(again) => return flow_intent(mut flow, worker, choice, again, now),
+                Background => {
+                    flow.next_refresh_ns = now
+                    flow.next_roster_ns = now
+                },
+                SquadPull => {
+                    flow.observed_epoch = 0u64
+                    flow.next_roster_ns = now
+                },
+            }
+        },
+        DismissFailed => {
+            if let Background = flow.attempt {
+                flow.quiet_reads = true
+            }
+            flow_back(mut flow)
         },
         RequestSquad => {
             let player = flow_player(flow, choice)
@@ -852,11 +1006,12 @@ fn flow_intent(mut flow: LobbyFlow, worker: LobbyNetwork, choice: client_hud.Dep
             } else {
                 clone(flow.model.servers[0u64].zone)
             }
-            let _ = flow_submit(mut flow, worker, CreateSquad(take player, take zone))
+            let _ = flow_submit(mut flow, worker, Requested(action),
+                CreateSquad(take player, take zone))
         },
         JoinByCode(code) => {
             let player = flow_player(flow, choice)
-            let _ = flow_submit(mut flow, worker,
+            let _ = flow_submit(mut flow, worker, Requested(action),
                 JoinSquad(take player, client_hud.invite_input_text(code)))
         },
         CopySquadCode => {
@@ -866,17 +1021,18 @@ fn flow_intent(mut flow: LobbyFlow, worker: LobbyNetwork, choice: client_hud.Dep
         },
         LeaveCurrentSquad => {
             if let Some(take command) = flow_leave_command(flow) {
-                let _ = flow_submit(mut flow, worker, take command)
+                let _ = flow_submit(mut flow, worker, Requested(action), take command)
             }
         },
         LaunchCurrentSquad => {
             if let Some(take command) = flow_launch_command(flow) {
-                if flow_submit(mut flow, worker, take command) {
+                if flow_submit(mut flow, worker, Requested(action), take command) {
                     flow.connection_started_ns = now
                     flow.screen = Waking(0u64, MintingJoinTicket)
                 }
             } else {
-                flow.model.notice = "Waiting for a listed match"
+                flow.attempt = Requested(action)
+                flow_fail(mut flow, MatchUnavailable, "The lobby lists no match for the squad yet.")
             }
         },
         SubmitLoadout(request) => return SendDeployLoadout(request),
@@ -906,6 +1062,18 @@ fn flow_intent(mut flow: LobbyFlow, worker: LobbyNetwork, choice: client_hud.Dep
     NoLobbyHostAction
 }
 
+/// Back from a wake or a failure: the lobby tab the player came from. A squad order already seen
+/// is not pulled again.
+fn flow_back(mut flow: LobbyFlow) {
+    if let Some(squad) = flow.model.squad {
+        if let Some(order) = squad.order {
+            flow.observed_epoch = order.epoch
+        }
+    }
+    flow.screen = Lobby(flow.return_tab)
+    flow.target_match = 0u64
+}
+
 fn flow_connect(mut flow: LobbyFlow, take ticket: LobbyTicket, now: u64) -> LobbyHostAction {
     if ticket.ticket.squad_id != 0u64 {
         if let Some(squad) = flow.model.squad {
@@ -924,24 +1092,26 @@ fn flow_reply(mut flow: LobbyFlow, worker: LobbyNetwork, choice: client_hud.Depl
     match take event {
         ServersListed(take rows) => {
             flow.model.servers = take rows
+            flow.quiet_reads = false
         },
         WakeProgress(_) => {},
         ServerPing(_, _, _) => {},
         ServerAwake(match_id) => {
             if flow.target_match != 0u64 && flow.target_match != match_id {
-                lobby_flow_connection_failed(mut flow, "The selected match is unavailable")
+                flow_fail(mut flow, MatchUnavailable, "The server woke a different match.")
             } else {
                 let player = flow_player(flow, choice)
-                if flow_submit(mut flow, worker, MintTicket(take player, match_id, 0u64, None)) {
+                let attempt = flow.attempt
+                if flow_submit(mut flow, worker, attempt,
+                    MintTicket(take player, match_id, 0u64, None)) {
                     let elapsed = flow_progress(flow, now)
                     flow.screen = Waking(elapsed, MintingJoinTicket)
-                } else {
-                    lobby_flow_connection_failed(mut flow, "Could not request a ticket")
                 }
             }
         },
         SquadUpdated(take roster, take creds) => {
             flow.model.squad = Some(take roster)
+            flow.quiet_reads = false
             if let Some(take identity) = take creds {
                 flow.credentials = Some(take identity)
                 flow.observed_epoch = 0u64
@@ -957,11 +1127,9 @@ fn flow_reply(mut flow: LobbyFlow, worker: LobbyNetwork, choice: client_hud.Depl
             flow.observed_epoch = 0u64
         },
         TicketMinted(take ticket) => return flow_connect(mut flow, take ticket, now),
-        LobbyNetFailed(take message) => {
-            if let Waking(..) = flow.screen {
-                flow.screen = Lobby(flow.return_tab)
-            }
-            flow.model.notice = take message
+        LobbyNetFailed(take fault) => {
+            let LobbyFault(cause, detail: take detail) = take fault
+            flow_fail(mut flow, cause, take detail)
         },
     }
     NoLobbyHostAction
@@ -985,7 +1153,7 @@ fn flow_pull_command(flow: LobbyFlow, choice: client_hud.DeployChoice) -> Option
 fn flow_try_squad_pull(mut flow: LobbyFlow, worker: LobbyNetwork, choice: client_hud.DeployChoice,
     now: u64) -> bool {
     if let Some(take command) = flow_pull_command(flow, choice) {
-        if flow_submit(mut flow, worker, take command) {
+        if flow_submit(mut flow, worker, SquadPull, take command) {
             flow.connection_started_ns = now
             flow.screen = Waking(0u64, MintingJoinTicket)
             return true
@@ -1038,12 +1206,12 @@ pub fn tick_lobby_flow(mut flow: LobbyFlow, worker: LobbyNetwork, choice: client
         if option.is_none(flow.pending) {
             if now >= flow.next_refresh_ns {
                 flow.next_refresh_ns = now + 15000000000u64
-                let _ = flow_submit(mut flow, worker, RefreshServers)
+                let _ = flow_submit(mut flow, worker, Background, RefreshServers)
             } else if now >= flow.next_roster_ns {
                 flow.next_roster_ns = now + 1000000000u64
                 if !flow_try_squad_pull(mut flow, worker, choice, now) {
                     if let Some(take command) = flow_roster_command(flow) {
-                        let _ = flow_submit(mut flow, worker, take command)
+                        let _ = flow_submit(mut flow, worker, Background, take command)
                     }
                 }
             }
@@ -1063,7 +1231,10 @@ pub fn lobby_flow_deployed(mut flow: LobbyFlow) {
     flow.screen = Playing
 }
 
-pub fn lobby_flow_connection_failed(mut flow: LobbyFlow, take message: String) {
-    flow.screen = Lobby(flow.return_tab)
-    flow.model.notice = take message
+/// A join or a live match failed outside the lobby worker: the failure panel names `cause`.
+pub fn lobby_flow_connection_failed(mut flow: LobbyFlow, cause: client_hud.JoinFailure,
+    take detail: String) {
+    flow.screen = Failed(cause)
+    flow.model.failure_detail = take detail
+    flow.model.notice = ""
 }

@@ -47,6 +47,8 @@ type LobbyReply: send =
     // The room is starting; ask again shortly.
     | Provisioning(String)
     | RoomFull(String)
+    // Every seat in the match is held.
+    | MatchFull
     // Every room port is in use; ask again later.
     | NoCapacity
 
@@ -429,7 +431,7 @@ fn serve_lobby(take job: LobbyJob) waits {
                     match reserve_seat(seats, clock, anonymous, seat_claim(op, source), issued_ms +
                         fleet_control.DIRECTORY_TICKET_TTL_MS) {
                         Some(Held(held)) => Seated(held.epoch, held.reservation),
-                        Some(SeatsFull) => Answered(Error(SquadFull)),
+                        Some(SeatsFull) => Answered(Ok(MatchFull)),
                         Some(SourceHoldsFull) => Answered(Ok(RateLimited)),
                         None => Answered(Error(Storage)),
                     }
@@ -731,6 +733,23 @@ fn lobby_error(error: fleet_control.SquadError) -> Result[std.http.Outcome, std.
     json_reply(status, take json)
 }
 
+// A request for a grant names the grant revision it speaks. Any other client, including one too old
+// to send a revision, is refused by name with the revision this server needs, before the rest of
+// its body is read.
+fn speaks_grant_revision(fields: LobbyFields) -> bool {
+    match required_field(fields, "revision", std.json.read_u64) {
+        Ok(revision) => revision == int.widen(fleet_control.GRANT_REVISION),
+        Error(_) => false,
+    }
+}
+
+fn client_outdated() -> Result[std.http.Outcome, std.http.HandlerError] {
+    let mut json = string.from("{\"error\":\"ClientOutdated\",")
+    json_number(mut json, "revision", int.widen(fleet_control.GRANT_REVISION))
+    string.push(mut json, "}")
+    json_reply(400u16, take json)
+}
+
 fn json_number(mut out: String, key: String, value: u64) {
     std.json.push_quoted(mut out, key)
     string.push(mut out, ":")
@@ -937,6 +956,7 @@ fn send_lobby_op(req: std.http.Request, state: StatusState, take op: LobbyOp, ta
         Error(error) => return lobby_error(error),
         Ok(Left) => string.push(mut json, "{\"ok\":true}"),
         Ok(RateLimited) => return json_reply(429u16, "{\"error\":\"RateLimited\"}"),
+        Ok(MatchFull) => return json_reply(409u16, "{\"error\":\"MatchFull\"}"),
         Ok(Ticket(take ticket)) => append_ticket(mut json, ticket, identity_place(state.identity),
             sealed),
         Ok(Seat(take seat)) => append_room_seat(mut json, seat, sealed),
@@ -1004,6 +1024,11 @@ fn lobby_route(req: std.http.Request, _scratch: Region, mut body: std.http.Respo
     }
     let Ok(take fields) = read_lobby_body(req, mut body) else {
         return lobby_error(InvalidArg)
+    }
+    let grant_route = (n == 3u64 && (parts[2u64] == "tickets" || parts[2u64] == "rooms")) || (n ==
+        5u64 && parts[2u64] == "squads" && parts[4u64] == "deploy")
+    if grant_route && !speaks_grant_revision(fields) {
+        return client_outdated()
     }
     let parsed = if n == 3u64 && parts[2u64] == "rooms" {
         match room_op(fields) {

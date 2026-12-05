@@ -257,6 +257,8 @@ fn law_browser_grant_through_lobby_mint(network: Net, clk: Clock, rnd: Random, t
     let mut a = take first
     let mut b = take other
     let mut body = string.from("{\"match_id\":1,\"player_id\":\"browser\",\"carrier\":2,")
+    law_revision(mut body)
+    string.push(mut body, ",")
     json_text(mut body, "recipient_hex", hex_string(seed))
     string.push(mut body, "}")
     let mut previous: Option[fleet_control.JoinTicket] = None
@@ -392,7 +394,7 @@ fn law_poster_and_lobby_list_on_loopback(network: Net, clk: Clock, rnd: Random, 
         return Error("an anonymous lobby request held off the idle timeout")
     }
     let response = loopback_http(network, clk, http.addr, "POST", "/api/v1/tickets",
-        "{\"carrier\":1,\"recipient_hex\":\"1111111111111111111111111111111111111111111111111111111111111111\",\"match_id\":1,\"player_id\":\"quick\"}")?
+        law_native_body(",\"match_id\":1,\"player_id\":\"quick\""))?
     assert(response.status == 200u16)
     law_verify_ticket(result.unwrap(lobby_fields(response.body)), key, http.epoch, 0u64, "quick")
     law_stop(take http)
@@ -403,8 +405,7 @@ fn law_poster_and_lobby_list_on_loopback(network: Net, clk: Clock, rnd: Random, 
 fn law_ticket_mints_are_rate_limited_per_client_address(network: Net, clk: Clock, rnd: Random,
     tasks: Tasks, err: Stderr) -> Result[(), String] waits {
     let http = law_http_start(network, clk, rnd, tasks, err, b"ramshoot-http-mint-limit-key")?
-    let body =
-        "{\"carrier\":1,\"recipient_hex\":\"1111111111111111111111111111111111111111111111111111111111111111\",\"match_id\":1,\"player_id\":\"farm\"}"
+    let body = law_native_body(",\"match_id\":1,\"player_id\":\"farm\"")
     for _ in 0u64 .. 16u64 {
         let minted = loopback_http(network, clk, http.addr, "POST", "/api/v1/tickets", body)?
         if !(minted.status == 200u16) {
@@ -425,6 +426,52 @@ fn law_ticket_mints_are_rate_limited_per_client_address(network: Net, clk: Clock
     Ok(())
 }
 
+// A grant request from a client that speaks another grant revision is refused by name with the
+// revision this server needs, on every route that mints a grant: the v0.4.0 body (no revision and
+// no grant fields) and a body one revision either side. A current body missing a grant field is
+// still an ordinary InvalidArgument.
+@test
+fn law_grant_routes_refuse_an_outdated_client_by_name(network: Net, clk: Clock, rnd: Random,
+    tasks: Tasks, err: Stderr) -> Result[(), String] waits {
+    let http = law_http_start(network, clk, rnd, tasks, err, b"client-outdated-fixture")?
+    let revision: u64 = int.widen(fleet_control.GRANT_REVISION)
+    let mut refusal = string.from("{\"error\":\"ClientOutdated\",\"revision\":")
+    string.push_u64(mut refusal, revision)
+    string.push(mut refusal, "}")
+    let routes: Inline[String, 3] = ["/api/v1/tickets", "/api/v1/rooms",
+        "/api/v1/squads/WRK-4A9/deploy"]
+    let fields =
+        "\"match_id\":1,\"class_id\":0,\"player_id\":\"old\",\"leader_id\":\"old\",\"member_token\":\"00000000000000000000000000000000\"}"
+    for path in routes {
+        let mut bodies: List[String] = [string.from("{")]
+        string.push(mut bodies[0u64], fields)
+        for other in [revision - 1u64, revision + 1u64] {
+            let mut body = string.from("{")
+            json_number(mut body, "revision", other)
+            string.push(mut body,
+                ",\"carrier\":1,\"recipient_hex\":\"1111111111111111111111111111111111111111111111111111111111111111\",")
+            string.push(mut body, fields)
+            list.push(mut bodies, take body)
+        }
+        for body in bodies {
+            let reply = loopback_http(network, clk, http.addr, "POST", path, body)?
+            if reply.status != 400u16 || reply.body != refusal {
+                return Error("an outdated grant request was not refused as ClientOutdated")
+            }
+        }
+    }
+    let mut current = string.from("{")
+    law_revision(mut current)
+    string.push(mut current, ",\"carrier\":1,")
+    string.push(mut current, fields)
+    let malformed = loopback_http(network, clk, http.addr, "POST", "/api/v1/tickets", current)?
+    if malformed.status != 400u16 || malformed.body != "{\"error\":\"InvalidArgument\"}" {
+        return Error("a current grant request was not read past its revision")
+    }
+    law_stop(take http)
+    Ok(())
+}
+
 fn law_squad_api_path(code: String, suffix: String) -> String {
     let mut path = string.from("/api/v1/squads/")
     string.push(mut path, code)
@@ -440,6 +487,35 @@ fn law_member_json(id_key: String, player: String, token: String, tail: String) 
     string.push(mut data, tail)
     string.push(mut data, "}")
     take data
+}
+
+// The revision a current client names in every grant request.
+fn law_revision(mut out: String) {
+    json_number(mut out, "revision", int.widen(fleet_control.GRANT_REVISION))
+}
+
+// The grant fields a current native client sends: its revision, carrier and recipient key.
+fn law_native_grant() -> String {
+    let mut out = string.new()
+    law_revision(mut out)
+    string.push(mut out,
+        ",\"carrier\":1,\"recipient_hex\":\"1111111111111111111111111111111111111111111111111111111111111111\"")
+    take out
+}
+
+fn law_native_body(tail: String) -> String {
+    let mut out = string.from("{")
+    string.push(mut out, law_native_grant())
+    string.push(mut out, tail)
+    string.push(mut out, "}")
+    take out
+}
+
+fn law_deploy_tail() -> String {
+    let mut out = string.from(",")
+    string.push(mut out, law_native_grant())
+    string.push(mut out, ",\"match_id\":1,\"team\":2")
+    take out
 }
 
 @test
@@ -474,8 +550,9 @@ fn law_eight_member_deploy_and_lazy_tickets_on_loopback(network: Net, clk: Clock
             list.push(mut roster, (take player, law_text(fields, "member_token")))
         }
     }
-    let mut mint_tail = string.from(
-        ",\"carrier\":1,\"recipient_hex\":\"1111111111111111111111111111111111111111111111111111111111111111\",\"match_id\":1,")
+    let mut mint_tail = string.from(",")
+    string.push(mut mint_tail, law_native_grant())
+    string.push(mut mint_tail, ",\"match_id\":1,")
     json_number(mut mint_tail, "squad_id", id)
     let mint_before = loopback_http(network, clk, http.addr, "POST", "/api/v1/tickets",
         law_member_json("player_id", "lead", leader_token, mint_tail))?
@@ -485,13 +562,11 @@ fn law_eight_member_deploy_and_lazy_tickets_on_loopback(network: Net, clk: Clock
         ",\"ready\":true,\"class_id\":1,\"weapon_id\":1"))?
     assert(ready.status == 200u16 && law_has(ready.body, "\"ready_mask\":2"))
     let deploy_path = law_squad_api_path(invite, "/deploy")
-    let forged = loopback_http(network, clk, http.addr, "POST", deploy_path, law_member_json(
-        "leader_id", "lead", roster[1u64].1,
-        ",\"carrier\":1,\"recipient_hex\":\"1111111111111111111111111111111111111111111111111111111111111111\",\"match_id\":1,\"team\":2"))?
+    let forged = loopback_http(network, clk, http.addr, "POST", deploy_path,
+        law_member_json("leader_id", "lead", roster[1u64].1, law_deploy_tail()))?
     assert(forged.status == 403u16)
-    let deployed = loopback_http(network, clk, http.addr, "POST", deploy_path, law_member_json(
-        "leader_id", "lead", leader_token,
-        ",\"carrier\":1,\"recipient_hex\":\"1111111111111111111111111111111111111111111111111111111111111111\",\"match_id\":1,\"team\":2"))?
+    let deployed = loopback_http(network, clk, http.addr, "POST", deploy_path,
+        law_member_json("leader_id", "lead", leader_token, law_deploy_tail()))?
     assert(deployed.status == 200u16 && law_has(deployed.body, "\"pull_state\":\"pulling\"") &&
         law_has(deployed.body, "\"deploy_order\":{\"epoch\":1"))
     let deploy_fields = result.unwrap(lobby_fields(deployed.body))
@@ -710,8 +785,9 @@ fn law_mint_until_answered(take job: LawMintJob) -> (u16, String) waits {
 }
 
 fn law_mint_body(player: String, squad: Option[u64]) -> String {
-    let mut body = string.from(
-        "{\"carrier\":1,\"recipient_hex\":\"1111111111111111111111111111111111111111111111111111111111111111\",\"match_id\":1,")
+    let mut body = string.from("{")
+    string.push(mut body, law_native_grant())
+    string.push(mut body, ",\"match_id\":1,")
     if let Some(id) = squad {
         json_number(mut body, "squad_id", id)
         string.push(mut body, ",")
@@ -767,7 +843,7 @@ fn law_thirty_one_public_joins_race_for_thirty_seats(network: Net, clk: Clock, r
             }
             list.push(mut reservations, ticket.context.reservation)
             seated += 1u64
-        } else if status == 409u16 && law_has(body, "SquadFull") {
+        } else if status == 409u16 && body == "{\"error\":\"MatchFull\"}" {
             full += 1u64
         } else {
             return Error("a racer got neither a seat nor a full answer")
@@ -817,7 +893,9 @@ fn law_pause(clk: Clock, ms: u64) waits {
 }
 
 fn law_room_body(room: Option[String], player: String, seed: Bytes) -> String {
-    let mut body = string.from("{\"carrier\":1,")
+    let mut body = string.from("{")
+    law_revision(mut body)
+    string.push(mut body, ",\"carrier\":1,")
     json_text(mut body, "recipient_hex", hex_string(seed))
     string.push(mut body, ",")
     if let Some(code) = room {

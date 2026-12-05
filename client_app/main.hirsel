@@ -413,18 +413,18 @@ fn open_live_match(network: Net, clk: Clock, rnd: Random, tasks: Tasks, options:
     let session = start_desktop_session(network, clk, tasks, take connect)
     match channel.receive(session.pictures) {
         Ok(take picture) => Ok(new_live_match(take session, take practice_worker, take picture)),
-        Error(_) => Error(desktop_session_error(take session)),
+        Error(_) => Error(session_end_text(desktop_session_error(take session))),
     }
 }
 
-fn desktop_session_error(take game: DesktopSession) -> String waits {
+fn desktop_session_error(take game: DesktopSession) -> SessionEnd waits {
     let DesktopSession(worker: take worker, ..) = take game
     match take worker {
         Some(take running) => match task.join(take running) {
-            Ok(Error(take error)) => take error,
-            _ => "Desktop session stopped. Join again.",
+            Ok(Error(take end)) => take end,
+            _ => Lost("Desktop session stopped. Join again."),
         },
-        None => "Desktop session stopped. Join again.",
+        None => Lost("Desktop session stopped. Join again."),
     }
 }
 
@@ -469,8 +469,8 @@ fn refresh_live_match(mut game: LiveMatch, mut gpu: Gpu) -> Result[(), String] w
         Error(Empty) => Ok(()),
         Error(Closed) => {
             if let Some(take worker) = replace(mut game.session.worker, None) {
-                if let Ok(Error(take message)) = task.join(take worker) {
-                    return Error(take message)
+                if let Ok(Error(take end)) = task.join(take worker) {
+                    return Error(session_end_text(take end))
                 }
             }
             Error("Desktop session stopped. Join again.")
@@ -902,7 +902,8 @@ fn poll_lobby_handshake(mut lobby: DesktopLobby, mut gpu: Gpu,
         },
         Error(Closed) => {
             let LobbyHandshake(session: take session, ..) = take handshake
-            lobby_flow_connection_failed(mut lobby.flow, desktop_session_error(take session))
+            let (cause, take detail) = session_end_failure(desktop_session_error(take session))
+            lobby_flow_connection_failed(mut lobby.flow, cause, take detail)
         },
     }
     Ok(())
@@ -952,7 +953,8 @@ fn lobby_host_action(mut lobby: DesktopLobby, mut gpu: Gpu, mut pool: client_ren
                     lobby.flow.last_deploy = choice
                     lobby_flow_deployed(mut lobby.flow)
                 },
-                Error(take message) => lobby_flow_connection_failed(mut lobby.flow, take message),
+                Error(take message) => lobby_flow_connection_failed(mut lobby.flow, RequestFailed,
+                    take message),
             }
         },
         CopyInvite(take code) => {
@@ -968,7 +970,8 @@ fn lobby_host_action(mut lobby: DesktopLobby, mut gpu: Gpu, mut pool: client_ren
                 Ok(take pending) => {
                     lobby.handshake = Some(take pending)
                 },
-                Error(take message) => lobby_flow_connection_failed(mut lobby.flow, take message),
+                Error(take message) => lobby_flow_connection_failed(mut lobby.flow, RequestFailed,
+                    take message),
             }
         },
         SendDeployLoadout(request) => request_desktop_loadout(mut lobby, request, now),
@@ -1107,7 +1110,7 @@ fn run_desktop_lobby(mut lobby: DesktopLobby, worker: LobbyNetwork, mut gpu: Gpu
             close_lobby_match(mut lobby)
             lobby.flow.target_match = 0u64
             lobby.flow.next_refresh_ns = now
-            lobby_flow_connection_failed(mut lobby.flow, take message)
+            lobby_flow_connection_failed(mut lobby.flow, ConnectionLost, take message)
         }
         if locked && !client_hud.lobby_pointer_locked(lobby.flow.screen) {
             let _ = gfx.set_cursor_locked(mut gpu.ctx, false)
@@ -1122,7 +1125,7 @@ fn run_desktop_lobby(mut lobby: DesktopLobby, worker: LobbyNetwork, mut gpu: Gpu
         }
         if let Error(take message) = take queued {
             close_lobby_match(mut lobby)
-            lobby_flow_connection_failed(mut lobby.flow, take message)
+            lobby_flow_connection_failed(mut lobby.flow, ConnectionLost, take message)
         }
         let mode = lobby_audio_mode(lobby.flow.screen)
         let sound = if let Some(mut bridge) = audio {

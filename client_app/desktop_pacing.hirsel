@@ -121,31 +121,62 @@ type SessionJob: send {
     pictures: Sender[client_core.ClientView],
 }
 
+/// Why a desktop session ended: the server refused the handshake, never answered it, or the
+/// session failed.
+type SessionEnd: send = Refused(u8) | Unanswered | Lost(String)
+
 type DesktopSession {
     requests: Sender[SessionRequest],
     demand: Sender[bool],
     pictures: Receiver[client_core.ClientView],
-    worker: Option[Task[Result[(), String]]],
+    worker: Option[Task[Result[(), SessionEnd]]],
+}
+
+fn session_lost(take message: String) -> SessionEnd {
+    Lost(take message)
+}
+
+fn session_end_text(take end: SessionEnd) -> String {
+    match take end {
+        Refused(reason) => server.connect_rejection_message(reason),
+        Unanswered => "UDP connection timed out",
+        Lost(take message) => take message,
+    }
+}
+
+/// What the lobby's failure panel names for a session that ended.
+fn session_end_failure(take end: SessionEnd) -> (client_hud.JoinFailure, String) {
+    match take end {
+        Refused(reason) => (if reason == server.REJECT_MATCH_FULL {
+            MatchFull
+        } else {
+            GrantRefused
+        }, server.connect_rejection_message(reason)),
+        Unanswered => (ServerUnreachable, "The match server did not answer the UDP handshake."),
+        Lost(take message) => (ConnectionLost, take message),
+    }
 }
 
 fn connect_desktop_session(network: Net, clock: Clock, take connect: SessionConnect) -> Result[
-    client_core.ClientSession, String] waits {
+    client_core.ClientSession, SessionEnd] waits {
     let SessionConnect(endpoint, grant: take grant, nonce, team, class_id, choose_deploy) =
         take connect
     let mut pending = if choose_deploy {
-        client_core.begin_deploy_connection(network, endpoint, take grant, nonce, team, class_id)?
+        client_core.begin_deploy_connection(network, endpoint, take grant, nonce, team,
+            class_id) ?=> session_lost
     } else {
-        client_core.begin_connection(network, endpoint, take grant, nonce, team, class_id)?
+        client_core.begin_connection(network, endpoint, take grant, nonce, team,
+            class_id) ?=> session_lost
     }
     let deadline = host.mono_ns(clock) + HANDSHAKE_TIMEOUT_NS
     while host.mono_ns(clock) < deadline {
-        match client_core.pending_poll(mut pending, clock, 50000000u64)? {
-            Connected => return client_core.finish_connection(take pending),
-            Rejected(reason) => return Error(server.connect_rejection_message(reason)),
+        match client_core.pending_poll(mut pending, clock, 50000000u64) ?=> session_lost {
+            Connected => return Ok(client_core.finish_connection(take pending) ?=> session_lost),
+            Rejected(reason) => return Error(Refused(reason)),
             _ => {},
         }
     }
-    Error("UDP connection timed out")
+    Error(Unanswered)
 }
 
 fn poll_session_worker(mut session: client_core.ClientSession, clock: Clock, inbox: Receiver[
@@ -209,13 +240,16 @@ fn poll_session_worker(mut session: client_core.ClientSession, clock: Clock, inb
     }
 }
 
-fn run_desktop_session(take job: SessionJob) -> Result[(), String] waits {
+fn run_desktop_session(take job: SessionJob) -> Result[(), SessionEnd] waits {
     let SessionJob(network, clock, connect: take connect, requests: take requests,
         demand: take demand, pictures: take pictures) = take job
     let mut session = connect_desktop_session(network, clock, take connect)?
     let result = poll_session_worker(mut session, clock, requests, demand, pictures)
     client_core.close_session(take session)
-    result
+    match take result {
+        Ok(()) => Ok(()),
+        Error(take message) => Error(Lost(take message)),
+    }
 }
 
 fn start_desktop_session(network: Net, clock: Clock, tasks: Tasks, take connect: SessionConnect) ->

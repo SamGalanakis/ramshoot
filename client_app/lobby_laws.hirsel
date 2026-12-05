@@ -111,7 +111,9 @@ fn law_poster_model(squad: bool) -> Result[client_hud.LobbyOverlayModel, String]
     model.servers = lobby_decode_servers(LAW_LOBBY_DIRECTORY)?
     model.servers[0u64].rtt_ms = Some(7u64)
     model.player_id = "P-ALPHA"
-    model.notice = "SERVER TIMEOUT (5000 MS). JOIN AGAIN OR PICK ANOTHER SERVER FROM THE LIST."
+    model.notice = "SPAWN UNAVAILABLE. TRY ANOTHER SPAWN."
+    model.failure_detail =
+        "This server needs revision 5; this client has revision 4. The lobby answered HTTP 400 ClientOutdated after 5000 ms."
     model.audio_notice = "MUTED (PLAYBACK ERROR)"
     model.desktop_settings_notice = "SETTINGS NOT SAVED (DISK FULL)"
     model.deploy_wait = 5u64
@@ -130,9 +132,11 @@ fn law_poster_model(squad: bool) -> Result[client_hud.LobbyOverlayModel, String]
 @test
 fn law_poster_screens_fit_every_label_without_allocating() -> Result[(), String] {
     let keys = client_hud.empty_lobby_keys()
-    let screens: Inline[client_hud.LobbyScreen, 6] = [Lobby(QuickPlay), Lobby(Servers), Lobby(
+    let screens: Inline[client_hud.LobbyScreen, 16] = [Lobby(QuickPlay), Lobby(Servers), Lobby(
         Squad), Waking(1240u64, StartingServer), DeploySelect(client_hud.initial_deploy_choice()),
-        Pause]
+        Pause, Failed(ClientOutdated), Failed(ServerOutdated), Failed(ServerUnreachable), Failed(
+        MatchFull), Failed(MatchUnavailable), Failed(GrantRefused), Failed(LobbyBusy), Failed(
+        SquadRefused), Failed(ConnectionLost), Failed(RequestFailed)]
     // Plain screen, leave prompt, then every settings tab, at 100 % and 200 % interface scale.
     let states: Inline[(bool, bool, client_core.SettingsTab), 7] = [(false, false, ControlsTab), (
         true, false, ControlsTab), (false, true, ControlsTab), (false, true, VideoTab), (false,
@@ -895,4 +899,258 @@ fn law_dead_player_redeploys_on_the_same_session(network: Net, clk: Clock, rnd: 
         game_rules.LIFE_ALIVE && game.shown.view.vm.class_id == game_rules.CLASS_RECON)
     close_law_match(take game)
     Ok(())
+}
+
+/// A lobby stand-in on loopback: `/status.json` says the match is accepting, and each ticket
+/// request is reported to the law and answered only once the law releases it.
+type LawLobbyStub: send {
+    listener: Listener,
+    clock: Clock,
+    posts: Sender[String],
+    release: Receiver[bool],
+    reply: String,
+    tickets: u64,
+}
+
+/// One HTTP/1.1 request from `input`: its request line and its body.
+fn law_stub_request(mut input: ReadHalf, until: Until) -> Option[(String, String)] waits {
+    let mut buf: Bytes = list.with_capacity(8192u64)
+    loop {
+        let mut at = 0u64
+        while at + 4u64 <= list.len(buf) && (list.word_le(buf, at) : u32) != 0x0a0d0a0du32 {
+            at += 1u64
+        }
+        if at + 4u64 <= list.len(buf) {
+            let Ok(head) = string.from_utf8(clone(list.slice(buf, 0u64, at))) else {
+                return None
+            }
+            let mut length = 0u64
+            let mut cursor = 0u64
+            while let Some((line, next)) = std.string.next_line(head, cursor) {
+                cursor = next
+                if let Some((name, value)) = std.string.split_once(line, ":") {
+                    if std.string.eq_ignore_case(name, "content-length") {
+                        let Ok(n) = (int.parse(std.string.trim(value)) : Result[u64,
+                            ParseError]) else {
+                            return None
+                        }
+                        length = n
+                    }
+                }
+            }
+            if list.len(buf) >= at + 4u64 + length {
+                let first = match std.string.split_once(head, "\r\n") {
+                    Some((line, _)) => string.from(line),
+                    None => clone(head),
+                }
+                let Ok(body) = string.from_utf8(clone(list.slice(buf, at + 4u64, at + 4u64 +
+                    length))) else {
+                    return None
+                }
+                return Some((take first, take body))
+            }
+        }
+        let Ok(n) = host.recv_bounded(mut input, mut buf, 8192u64, until) else {
+            return None
+        }
+        if n == 0u64 {
+            return None
+        }
+    }
+}
+
+fn law_stub_answer(mut output: WriteHalf, status: String, body: String, until: Until) ->
+    bool waits {
+    let mut out = string.from("HTTP/1.1 ")
+    string.push(mut out, status)
+    string.push(mut out,
+        "\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: ")
+    string.push_u64(mut out, string.byte_len(body))
+    string.push(mut out, "\r\n\r\n")
+    string.push(mut out, body)
+    let wire = string.as_bytes(out)
+    let mut sent = 0u64
+    while sent < list.len(wire) {
+        let Ok(n) = host.send_pair(mut output, list.slice(wire, sent, list.len(wire)), b"",
+            until) else {
+            return false
+        }
+        if n == 0u64 {
+            return false
+        }
+        sent += n
+    }
+    true
+}
+
+fn law_lobby_stub(take stub: LawLobbyStub) -> bool waits {
+    let LawLobbyStub(listener: take listener, clock, posts: take posts, release: take release,
+        reply: take reply, tickets) = take stub
+    let mut l = take listener
+    let mut answered = 0u64
+    while answered < tickets {
+        let until = At(clock, host.mono_ns(clock) + 20000000000u64)
+        let Ok((take sock, _)) = host.accept(mut l, until) else {
+            return false
+        }
+        let (take reader, take writer) = net.split(take sock)
+        let mut input = take reader
+        let mut output = take writer
+        let Some((line, body)) = law_stub_request(mut input, until) else {
+            continue
+        }
+        if std.string.starts_with(line, "GET /status.json ") {
+            let _ = law_stub_answer(mut output, "200 OK", "{\"accepting\":true,\"match_id\":1}",
+                until)
+        } else if std.string.starts_with(line, "POST /api/v1/tickets ") {
+            if let Error(_) = channel.send(posts, take body) {
+                return false
+            }
+            let Ok(_) = channel.receive(release) else {
+                return false
+            }
+            if !law_stub_answer(mut output, "400 Bad Request", reply, until) {
+                return false
+            }
+            answered += 1u64
+        } else {
+            let _ = law_stub_answer(mut output, "404 Not Found", "{\"error\":\"NotFound\"}", until)
+        }
+    }
+    true
+}
+
+/// Ticks the lobby and draws its overlay until `posts` reports a ticket request or `limit_ns`
+/// passes. The JOINING modal has to stay up the whole time.
+fn law_join_until_post(mut flow: LobbyFlow, mut ui: client_hud.LobbyOverlay, worker: LobbyNetwork,
+    clk: Clock, posts: Receiver[String], limit_ns: u64) -> Result[String, String] waits {
+    let choice = client_hud.initial_deploy_choice()
+    let until = host.mono_ns(clk) + limit_ns
+    while host.mono_ns(clk) < until {
+        let _ = tick_lobby_flow(mut flow, worker, choice, LobbyIdle, host.mono_ns(clk))
+        let Waking(..) = flow.screen else {
+            return Error("the JOINING modal closed before the ticket request reached the lobby")
+        }
+        let _ = law_poster_input(mut ui, mut flow.screen, flow.model, ui_im.empty_input(),
+            1280.0f32, 720.0f32)
+        if let Ok(body) = channel.try_receive(posts) {
+            return Ok(take body)
+        }
+        std.clock.sleep_ns(clk, 5000000u64)
+    }
+    Error("the lobby never received the ticket request")
+}
+
+/// Ticks for `hold_ns` with the reply held back, then releases it and ticks until the screen
+/// leaves JOINING, which it may only do for a panel, never straight back to the lobby.
+fn law_join_until_answer(mut flow: LobbyFlow, mut ui: client_hud.LobbyOverlay, worker: LobbyNetwork,
+    clk: Clock, release: Sender[bool], hold_ns: u64) -> Result[(), String] waits {
+    let choice = client_hud.initial_deploy_choice()
+    let held = host.mono_ns(clk) + hold_ns
+    while host.mono_ns(clk) < held {
+        let _ = tick_lobby_flow(mut flow, worker, choice, LobbyIdle, host.mono_ns(clk))
+        let Waking(..) = flow.screen else {
+            return Error("the JOINING modal closed while the ticket answer was still in flight")
+        }
+        std.clock.sleep_ns(clk, 5000000u64)
+    }
+    law_poster_find(mut ui, mut flow.screen, flow.model, "Cancel", 1280.0f32, 720.0f32)?
+    if let Error(_) = channel.send(release, true) {
+        return Error("the lobby stub stopped")
+    }
+    let until = host.mono_ns(clk) + 5000000000u64
+    while host.mono_ns(clk) < until {
+        let _ = tick_lobby_flow(mut flow, worker, choice, LobbyIdle, host.mono_ns(clk))
+        match flow.screen {
+            Waking(..) => {},
+            Lobby(_) => return Error("a refused join dropped back to the lobby"),
+            _ => return Ok(()),
+        }
+        std.clock.sleep_ns(clk, 5000000u64)
+    }
+    Error("the refused join never left JOINING")
+}
+
+// An outdated client used to see JOINING for a moment and then only a footer line naming an
+// HTTP status. Through the real lobby worker against a loopback lobby: JOINING stays up until
+// the answer arrives, the refusal is a panel that names the update, Retry asks again and Back
+// returns to the tab. A lobby that does not answer at all is named as unreachable.
+@test
+fn law_refused_join_holds_a_panel_until_the_player_retries_or_goes_back(network: Net, clk: Clock,
+    rnd: Random, tasks: Tasks) -> Result[(), String] waits {
+    let Ok((take listener, local)) = host.listen(network, Addr(ip: net.LOCALHOST_V4, port: 0u16),
+        8u16) else {
+        return Error("could not listen for the lobby stub")
+    }
+    let (take posts_tx, take posts): (Sender[String], Receiver[String]) = channel.new(2u64)
+    let (take release, take released): (Sender[bool], Receiver[bool]) = channel.new(2u64)
+    let newer: u64 = int.widen(fleet_control.GRANT_REVISION) + 1u64
+    let mut reply = string.from("{\"error\":\"ClientOutdated\",\"revision\":")
+    string.push_u64(mut reply, newer)
+    string.push(mut reply, "}")
+    let stub = task.spawn(tasks, bytes 4194304u64, LawLobbyStub(listener: take listener, clock: clk,
+        posts: take posts_tx, release: take released, reply: take reply, tickets: 2u64),
+        law_lobby_stub)
+    let mut origin = string.from("http://127.0.0.1:")
+    string.push_u64(mut origin, int.widen(local.port))
+    let worker = start_lobby_network(network, clk, rnd, tasks, System, take origin)
+    let mut flow = new_lobby_flow("P-ALPHA")
+    flow.model.servers = lobby_decode_servers(LAW_LOBBY_DIRECTORY)?
+    flow.next_refresh_ns = host.mono_ns(clk) + 60000000000u64
+    let mut ui = client_hud.new_lobby_overlay()
+    let choice = client_hud.initial_deploy_choice()
+    let join = law_poster_press(mut ui, mut flow.screen, flow.model, "Join live match", 1280.0f32,
+        720.0f32)?
+    let _ = tick_lobby_flow(mut flow, worker, choice, join, host.mono_ns(clk))
+    let body = law_join_until_post(mut flow, mut ui, worker, clk, posts, 5000000000u64)?
+    law_join_until_answer(mut flow, mut ui, worker, clk, release, 300000000u64)?
+    law_poster_find(mut ui, mut flow.screen, flow.model, "Update your client", 1280.0f32, 720.0f32)?
+    for _ in 0u64 .. 3u64 {
+        let _ = tick_lobby_flow(mut flow, worker, choice, LobbyIdle, host.mono_ns(clk))
+        let _ = law_poster_input(mut ui, mut flow.screen, flow.model, ui_im.empty_input(),
+            1280.0f32, 720.0f32)
+    }
+    law_poster_find(mut ui, mut flow.screen, flow.model, "Update your client", 1280.0f32, 720.0f32)?
+    let retry = law_poster_press(mut ui, mut flow.screen, flow.model, "Retry", 1280.0f32, 720.0f32)?
+    let _ = tick_lobby_flow(mut flow, worker, choice, retry, host.mono_ns(clk))
+    let _ = law_join_until_post(mut flow, mut ui, worker, clk, posts, 5000000000u64)?
+    law_join_until_answer(mut flow, mut ui, worker, clk, release, 0u64)?
+    let back = law_poster_press(mut ui, mut flow.screen, flow.model, "Back", 1280.0f32, 720.0f32)?
+    let _ = tick_lobby_flow(mut flow, worker, choice, back, host.mono_ns(clk))
+    let Lobby(QuickPlay) = flow.screen else {
+        return Error("Back must return to the tab the join started from")
+    }
+    stop_lobby_network(take worker)
+    let Ok(true) = task.join(take stub) else {
+        return Error("the lobby stub did not answer both ticket requests")
+    }
+    let fields = lobby_object(body)?
+    require(lobby_number(fields, "revision")? == int.widen(fleet_control.GRANT_REVISION) &&
+        lobby_number(fields, "carrier")? == int.widen(fleet_control.GRANT_NATIVE) &&
+        string.byte_len(lobby_text(fields, "recipient_hex")?) > 0u64,
+        "a ticket request must carry this client's grant revision next to its recipient")?
+    // The listener above is gone, so its port refuses connections.
+    let mut closed = string.from("http://127.0.0.1:")
+    string.push_u64(mut closed, int.widen(local.port))
+    let gone = start_lobby_network(network, clk, rnd, tasks, System, take closed)
+    let mut lone = new_lobby_flow("P-ALPHA")
+    lone.next_refresh_ns = host.mono_ns(clk) + 60000000000u64
+    lone.screen = Lobby(Squad)
+    lone.return_tab = Squad
+    let squad = law_poster_press(mut ui, mut lone.screen, lone.model, "Create squad", 1280.0f32,
+        720.0f32)?
+    let _ = tick_lobby_flow(mut lone, gone, choice, squad, host.mono_ns(clk))
+    let until = host.mono_ns(clk) + 5000000000u64
+    let mut named = false
+    while host.mono_ns(clk) < until && !named {
+        let _ = tick_lobby_flow(mut lone, gone, choice, LobbyIdle, host.mono_ns(clk))
+        named = match law_poster_find(mut ui, mut lone.screen, lone.model, "Server unreachable",
+            1280.0f32, 720.0f32) {
+            Ok(_) => true,
+            Error(_) => false,
+        }
+        std.clock.sleep_ns(clk, 5000000u64)
+    }
+    stop_lobby_network(take gone)
+    require(named, "a lobby that refuses the connection must be named as unreachable")
 }

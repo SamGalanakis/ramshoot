@@ -50,6 +50,20 @@ pub type LobbyScreen: cross =
     | DeploySelect(DeployChoice)
     | Playing
     | Pause
+    | Failed(JoinFailure)
+
+/// Why a lobby request, a join or a live match failed, in the words the failure panel uses.
+pub type JoinFailure: cross =
+    ClientOutdated
+    | ServerOutdated
+    | ServerUnreachable
+    | MatchFull
+    | MatchUnavailable
+    | GrantRefused
+    | LobbyBusy
+    | SquadRefused
+    | ConnectionLost
+    | RequestFailed
 
 pub type DeployChoice: cross {
     spawn_kind: u8,
@@ -101,6 +115,8 @@ pub type LobbyAction: cross =
     | DisconnectMatch
     | EditDesktopSettings(client_core.SettingsEdit)
     | SaveDesktopSettings
+    | RetryFailed
+    | DismissFailed
 
 pub type InviteInput: cross {
     letters: Inline[u8, 6],
@@ -112,6 +128,8 @@ pub type LobbyOverlayModel {
     squad: Option[LobbySquad],
     player_id: String,
     notice: String,
+    /// The failure panel's specific line: the server's answer or what the client saw.
+    failure_detail: String,
     audio_notice: String,
     audio_underruns: u64,
     deploy_wait: u64,
@@ -168,9 +186,10 @@ pub type LobbyOverlay {
 }
 
 pub fn empty_lobby_model() -> LobbyOverlayModel {
-    LobbyOverlayModel(servers: list.new(), squad: None, player_id: "", notice: "", audio_notice: "",
-        audio_underruns: 0u64, deploy_wait: 0u64, deploying: false, team: game_rules.TEAM_NONE_U8,
-        flag_owners: [0u8; 5], flags_contested: [false; 5], flag_points: lobby_layout_flag_points(),
+    LobbyOverlayModel(servers: list.new(), squad: None, player_id: "", notice: "",
+        failure_detail: "", audio_notice: "", audio_underruns: 0u64, deploy_wait: 0u64,
+        deploying: false, team: game_rules.TEAM_NONE_U8, flag_owners: [0u8; 5],
+        flags_contested: [false; 5], flag_points: lobby_layout_flag_points(),
         desktop_settings: client_core.default_settings(), desktop_settings_notice: "",
         squad_spawns: [None; 7])
 }
@@ -525,49 +544,39 @@ fn menu_skip_spaces(chars: Bytes, at: u64) -> u64 noalloc {
     i
 }
 
-/// Lines (at most two) `notice` takes at width `w`.
-fn menu_notice_lines(mut ui: LobbyOverlay, notice: String, w: f32) -> u64 {
-    let chars = string.as_bytes(notice)
-    if list.len(chars) == 0u64 {
-        return 0u64
+/// Lines (at most `max`) `text` takes at width `w` in `st`.
+fn menu_paragraph_lines(mut ui: LobbyOverlay, st: TextStyle, text: String, w: f32, max: u64) ->
+    u64 {
+    let chars = string.as_bytes(text)
+    let mut start = 0u64
+    let mut lines = 0u64
+    while lines < max && start < list.len(chars) {
+        start = menu_skip_spaces(chars, menu_wrap(mut ui, st, chars, start, w))
+        lines += 1u64
     }
-    let st = ts_small(ui.u)
-    let first = menu_wrap(mut ui, st, chars, 0u64, w)
-    if menu_skip_spaces(chars, first) < list.len(chars) {
-        2u64
-    } else {
-        1u64
-    }
+    lines
 }
 
-/// Draws `notice` in up to two lines from the top of `f`, after a red-deep marker square.
-fn menu_notice(mut ui: LobbyOverlay, mut f: Flow, notice: String) {
-    let chars = string.as_bytes(notice)
-    if list.len(chars) == 0u64 {
-        return
-    }
-    let u = ui.u
-    let st = ts_small(u)
-    let mark = us(u, 8.0f32)
-    let indent = us(u, 16.0f32)
-    let line_h = us(u, LINE_SMALL)
-    ui_im.draw.rect_filled(mut ui.ctx,
-        ui_im.rect(f.x, px(f.y + (line_h - mark) * 0.5f32), mark, mark), col_red_deep())
-    let w = f.w - indent
+/// Draws `text` wrapped at the width of `f`, in at most `max` rows of `line_h`; the last row
+/// takes the rest and elides it.
+fn menu_paragraph(mut ui: LobbyOverlay, mut f: Flow, st: TextStyle, text: String, line_h: f32,
+    max: u64, color: ui_im.Color) {
+    let chars = string.as_bytes(text)
     let mut start = 0u64
-    for _ in 0u64 .. 2u64 {
-        if start >= list.len(chars) {
-            break
+    let mut lines = 0u64
+    while lines < max && start < list.len(chars) {
+        let end = if lines + 1u64 == max {
+            list.len(chars)
+        } else {
+            menu_wrap(mut ui, st, chars, start, f.w)
         }
-        let end = menu_wrap(mut ui, st, chars, start, w)
         list.clear(mut ui.text)
         for i in start .. end {
             let _ = list.push_within(mut ui.text, chars[i])
         }
-        let row = flow_row(mut f, line_h)
-        menu_text(mut ui, st, ui_im.rect(row.x + indent, row.y, w, row.h), ALIGN_LEFT, col_ink(),
-            true)
+        menu_text(mut ui, st, flow_row(mut f, line_h), ALIGN_LEFT, color, true)
         start = menu_skip_spaces(chars, end)
+        lines += 1u64
     }
 }
 
@@ -1204,8 +1213,9 @@ fn menu_modal_head(mut ui: LobbyOverlay, mut f: Flow, caption: String, heading: 
     let u = ui.u
     menu_caption(mut ui, mut f, caption)
     flow_gap(mut f, us(u, 4.0f32))
-    menu_label(mut ui, ts_heading(u), flow_row(mut f, us(u, LINE_HEADING)), heading, ALIGN_LEFT,
-        col_ink())
+    let head = flow_row(mut f, us(u, LINE_HEADING))
+    menu_probe(mut ui, heading, head)
+    menu_label(mut ui, ts_heading(u), head, heading, ALIGN_LEFT, col_ink())
     if line != "" {
         menu_label(mut ui, ts_small(u), flow_row(mut f, us(u, LINE_SMALL)), line, ALIGN_LEFT,
             col_ink_muted())
@@ -1320,15 +1330,11 @@ fn menu_audio_line(mut ui: LobbyOverlay, r: ui_im.Rect, model: LobbyOverlayModel
     }
 }
 
-fn menu_waking(mut ui: LobbyOverlay, elapsed_ms: u64, status: WakeStatus, model: LobbyOverlayModel,
-    vw: f32, vh: f32) -> LobbyAction {
+fn menu_waking(mut ui: LobbyOverlay, elapsed_ms: u64, status: WakeStatus, vw: f32, vh: f32) ->
+    LobbyAction {
     menu_scrim(mut ui, vw, vh)
-    let has_notice = model.notice != ""
-    let mut content = MODAL_HEAD_H - LINE_SMALL + 16.0f32 + 4.0f32 + 8.0f32 + LINE_SMALL + 24.0f32 +
+    let content = MODAL_HEAD_H - LINE_SMALL + 16.0f32 + 4.0f32 + 8.0f32 + LINE_SMALL + 24.0f32 +
         BUTTON_H
-    if has_notice {
-        content = content + LINE_SMALL
-    }
     let (f0, fill) = menu_modal(mut ui, vw, vh, content)
     let mut f = f0
     let u = ui.u
@@ -1348,15 +1354,101 @@ fn menu_waking(mut ui: LobbyOverlay, elapsed_ms: u64, status: WakeStatus, model:
     menu_append(mut ui.text, " s")
     menu_text(mut ui, ts_small(u), flow_row(mut f, us(u, LINE_SMALL)), ALIGN_LEFT, col_ink_muted(),
         false)
-    if has_notice {
-        menu_name(mut ui, ts_small(u), flow_row(mut f, us(u, LINE_SMALL)), model.notice, ALIGN_LEFT,
-            col_red_deep())
-    }
     flow_gap(mut f, us(u, 24.0f32))
     let cancel = menu_button(mut ui, flow_row(mut f, us(u, BUTTON_H)), "Cancel", Secondary, true)
     menu_close_sheet(mut ui, f, fill, vh)
     if cancel || ui.ctx.input.key_escape {
         CancelWake
+    } else {
+        LobbyIdle
+    }
+}
+
+fn join_failure_caption(cause: JoinFailure) -> String noalloc {
+    match cause {
+        ServerUnreachable => "LOBBY",
+        LobbyBusy => "LOBBY",
+        RequestFailed => "LOBBY",
+        SquadRefused => "SQUAD",
+        ConnectionLost => "DISCONNECTED",
+        _ => "CANNOT JOIN",
+    }
+}
+
+pub fn join_failure_heading(cause: JoinFailure) -> String noalloc {
+    match cause {
+        ClientOutdated => "Update your client",
+        ServerOutdated => "Server out of date",
+        ServerUnreachable => "Server unreachable",
+        MatchFull => "Match full",
+        MatchUnavailable => "Match unavailable",
+        GrantRefused => "Join refused",
+        LobbyBusy => "Lobby busy",
+        SquadRefused => "Squad request refused",
+        ConnectionLost => "Connection lost",
+        RequestFailed => "Request failed",
+    }
+}
+
+/// What happened and what the player can do about it, in plain words.
+pub fn join_failure_text(cause: JoinFailure) -> String noalloc {
+    match cause {
+        ClientOutdated =>
+            "This server runs a newer Ramshoot. Download the latest release, then retry.",
+        ServerOutdated => "This server runs an older Ramshoot. Pick another server or retry later.",
+        ServerUnreachable => "The server did not answer. Check your connection, then retry.",
+        MatchFull => "Every seat in this match is taken. Retry in a moment or pick another server.",
+        MatchUnavailable =>
+            "The match you picked is not listed any more. Refresh the list and pick another.",
+        GrantRefused => "The server refused this join ticket. Retry to get a fresh one.",
+        LobbyBusy => "Too many requests from this address. Wait a moment, then retry.",
+        SquadRefused => "The lobby refused this squad request. Check the squad code, then retry.",
+        ConnectionLost => "The connection to the match dropped. Retry to rejoin.",
+        RequestFailed =>
+            "The lobby could not complete this request. Retry, or go back and try again later.",
+    }
+}
+
+const FAILURE_BODY_LINES: u64 = 4u64
+
+const FAILURE_DETAIL_LINES: u64 = 2u64
+
+/// A failure stays on screen until the player picks Retry or Back.
+fn menu_failure(mut ui: LobbyOverlay, cause: JoinFailure, model: LobbyOverlayModel, vw: f32,
+    vh: f32) -> LobbyAction {
+    menu_scrim(mut ui, vw, vh)
+    let u = ui.u
+    let inner = std.float.min_f32(us(u, MODAL_W), vw - 2.0f32 * us(u, 16.0f32)) - 2.0f32 * us(u,
+        24.0f32)
+    let body = join_failure_text(cause)
+    let body_lines = menu_paragraph_lines(mut ui, ts_body(u), body, inner, FAILURE_BODY_LINES)
+    let detail_lines = menu_paragraph_lines(mut ui, ts_small(u), model.failure_detail, inner,
+        FAILURE_DETAIL_LINES)
+    let mut content = MODAL_HEAD_H - LINE_SMALL + 12.0f32 + ui_im.f32_of(body_lines) * LINE_BODY +
+        24.0f32 + BUTTON_H
+    if detail_lines > 0u64 {
+        content = content + 8.0f32 + ui_im.f32_of(detail_lines) * LINE_SMALL
+    }
+    let (f0, fill) = menu_modal(mut ui, vw, vh, content)
+    let mut f = f0
+    menu_modal_head(mut ui, mut f, join_failure_caption(cause), join_failure_heading(cause), "")
+    flow_gap(mut f, us(u, 12.0f32))
+    menu_paragraph(mut ui, mut f, ts_body(u), body, us(u, LINE_BODY), FAILURE_BODY_LINES, col_ink())
+    if detail_lines > 0u64 {
+        flow_gap(mut f, us(u, 8.0f32))
+        menu_paragraph(mut ui, mut f, ts_small(u), model.failure_detail, us(u, LINE_SMALL),
+            FAILURE_DETAIL_LINES, col_ink_muted())
+    }
+    flow_gap(mut f, us(u, 24.0f32))
+    let row = flow_row(mut f, us(u, BUTTON_H))
+    let gap = us(u, 8.0f32)
+    let back = menu_button(mut ui, menu_column(row, 0u64, 2u64, gap), "Back", Secondary, true)
+    let retry = menu_button(mut ui, menu_column(row, 1u64, 2u64, gap), "Retry", Primary, true)
+    menu_close_sheet(mut ui, f, fill, vh)
+    if retry || menu_enter(ui) {
+        RetryFailed
+    } else if back || ui.ctx.input.key_escape {
+        DismissFailed
     } else {
         LobbyIdle
     }
@@ -2159,7 +2251,7 @@ fn menu_squad(mut ui: LobbyOverlay, mut f: Flow, model: LobbyOverlayModel, floor
     LobbyIdle
 }
 
-/// The lobby sheet: wordmark, Play / Servers / Squad tabs, the tab's content and the notices,
+/// The lobby sheet: wordmark, Play / Servers / Squad tabs, the tab's content and the audio line,
 /// on paper at the left inset, as tall as its content.
 fn menu_lobby(mut ui: LobbyOverlay, tab: LobbyTab, model: LobbyOverlayModel, keys: LobbyTabKeys,
     vw: f32, vh: f32) -> LobbyAction {
@@ -2195,14 +2287,11 @@ fn menu_lobby(mut ui: LobbyOverlay, tab: LobbyTab, model: LobbyOverlayModel, key
         }
     }
     flow_gap(mut f, tab_h + us(u, 24.0f32))
-    let notice_lines = menu_notice_lines(mut ui, model.notice, f.w - us(u, 16.0f32))
     let has_audio = model.audio_notice != "" || model.audio_underruns > 0u64
-    let mut footer = 0.0f32
-    if notice_lines > 0u64 || has_audio {
-        footer = us(u, 33.0f32) + ui_im.f32_of(notice_lines) * us(u, LINE_SMALL)
-        if has_audio {
-            footer = footer + us(u, LINE_SMALL)
-        }
+    let footer = if has_audio {
+        us(u, 33.0f32 + LINE_SMALL)
+    } else {
+        0.0f32
     }
     let floor = vh - top - pad - footer
     let body = match tab {
@@ -2214,10 +2303,7 @@ fn menu_lobby(mut ui: LobbyOverlay, tab: LobbyTab, model: LobbyOverlayModel, key
         flow_gap(mut f, us(u, 16.0f32))
         menu_hline(mut ui, f.x, f.y, f.w)
         flow_gap(mut f, us(u, 17.0f32))
-        menu_notice(mut ui, mut f, model.notice)
-        if has_audio {
-            menu_audio_line(mut ui, flow_row(mut f, us(u, LINE_SMALL)), model)
-        }
+        menu_audio_line(mut ui, flow_row(mut f, us(u, LINE_SMALL)), model)
     }
     menu_close_sheet(mut ui, f, fill, vh)
     if let OpenTab(_) = picked {
@@ -2546,6 +2632,7 @@ fn menu_screen_key(screen: LobbyScreen) -> u8 noalloc {
         DeploySelect(_) => 5u8,
         Playing => 6u8,
         Pause => 7u8,
+        Failed(_) => 8u8,
     }
 }
 
@@ -2628,7 +2715,8 @@ pub fn menu_frame(mut ui: LobbyOverlay, mut screen: LobbyScreen, model: LobbyOve
     } else {
         match screen {
             Lobby(tab) => menu_lobby(mut ui, tab, model, keys, width, height),
-            Waking(elapsed, status) => menu_waking(mut ui, elapsed, status, model, width, height),
+            Waking(elapsed, status) => menu_waking(mut ui, elapsed, status, width, height),
+            Failed(cause) => menu_failure(mut ui, cause, model, width, height),
             DeploySelect(mut choice) => menu_deploy(mut ui, mut choice, model, keys, width, height),
             Playing => if ui.ctx.input.key_escape {
                 PauseMatch
