@@ -1432,6 +1432,46 @@ fn law_body_lifetimes_and_terrain_revision() -> Result[(), String] {
     let reused_cube = view_at(remotes, lt, 161.0).rubble[5]
     require(reused_cube.live && float.lt(float.abs(reused_cube.x - 30.0f32), POS_TOL),
         "a fresh generation after the gap must draw at its own position")?
+    // Hold bound: vehicle slot 3 stays reported live every tick while its samples arrive at the
+    // server's 30-tick age floor (200, 230), the 260 resend is lost, 290 arrives, then the server
+    // stops sending it. At every render time it draws inside the fed range, held at most
+    // `BODY_HOLD_TICKS` past its newest sample; past that it is hidden. Respawned with no
+    // sample, it draws nothing until its new body's first sample, then draws there.
+    let fed_ticks: Inline[u32, 3] = [200u32, 230u32, 290u32]
+    let fed_x: Inline[f32, 3] = [0.0f32, 30.0f32, 90.0f32]
+    let mut hold_gens = reused
+    hold_gens[3] = 1u8
+    let hold: f64 = float.from_int(BODY_HOLD_TICKS)
+    let mut next = 0u64
+    let mut newest = 0u32
+    for tick in 200u32 .. 380u32 {
+        if next < 3u64 && fed_ticks[next] == tick {
+            netcode.predict.push_remote_sample(mut remotes[257], tick,
+                body_sample(fed_x[next], 0u16), false)
+            newest = tick
+            next += 1u64
+        }
+        body_lifetimes_observe(mut lt, mut remotes, tick, 8u8, hold_gens, 0u64)
+        let now: f64 = float.from_int(tick)
+        let render_t = now - 2.0
+        let age = render_t - float.from_int(newest)
+        let v = view_at(remotes, lt, render_t).vehicles[3]
+        if float.lt(render_t, 200.0) || float.gt(age, hold) {
+            require(!v.active, "a body drew before its first sample or past the hold bound")?
+        } else {
+            require(v.active && !float.lt(v.x, -POS_TOL) && !float.gt(v.x, 90.0f32 + POS_TOL),
+                "a live body within the hold bound must draw inside its fed range")?
+        }
+    }
+    let mut respawn = hold_gens
+    respawn[3] = 2u8
+    body_lifetimes_observe(mut lt, mut remotes, 380u32, 8u8, respawn, 0u64)
+    netcode.predict.push_remote_sample(mut remotes[257], 384u32, body_sample(500.0f32, 0u16), false)
+    require(!view_at(remotes, lt, 382.0).vehicles[3].active,
+        "a respawned slot drew before its new body's first sample")?
+    let fresh = view_at(remotes, lt, 384.0).vehicles[3]
+    require(fresh.active && !float.gt(float.abs(fresh.x - 500.0f32), POS_TOL),
+        "a respawned body must draw at its new position")?
     // Terrain revision: 45 single-cell chips clear the pad's top layer under the jeep.
     let mut grid = rig_fixture(false)
     let mut history = new_terrain_history()

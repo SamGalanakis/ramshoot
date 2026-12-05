@@ -212,8 +212,17 @@ fn tick_before(a: u32, b: u32) -> bool noalloc {
     distance != 0u32 && distance < 0x80000000u32
 }
 
+// How far the delayed render time may run past a body's newest sample before the body hides.
+// Netcode holds the newest sample with no age limit. The server resends every in-scope entity
+// at least every `SERVER_MAX_AGE_TICKS`, so one lost resend doubles the honest gap. Hold that
+// long, then stop drawing a body the server has stopped reporting. The interpolation delay
+// (at most 12 ticks) is too short a bound: a parked hull resent only by the age floor would
+// blink between resends.
+pub const BODY_HOLD_TICKS: u32 = 2u32 * server.SERVER_MAX_AGE_TICKS
+
 // Netcode owns tick ordering, interpolation and the retire-through cutoff. Filter only
-// Ramshoot's lifetime metadata, keeping a retiring body until its delayed render time ends.
+// Ramshoot's lifetime metadata, keeping a retiring body until its delayed render time ends,
+// and hide a body whose render time ran `BODY_HOLD_TICKS` past its newest sample.
 fn sample_body_pose(buf: netcode.predict.RemoteInterpBuffer, server_est_tick: f64, w: BodyWindow,
     match_generation: bool) -> Option[netcode.predict.RemotePoseSample] noalloc {
     let mut samples = buf
@@ -232,8 +241,11 @@ fn sample_body_pose(buf: netcode.predict.RemoteInterpBuffer, server_est_tick: f6
     }
     samples.count = int.truncate(retained)
     let pose = netcode.predict.sample_remote_pose(samples, server_est_tick)?
-    if tick_before(pose.base_tick, pose.lower_tick) || (w.end_tick != TICK_NEVER && !tick_before(
-        pose.base_tick, w.end_tick)) {
+    let newest: u32 = int.truncate(samples.ticks[0u64])
+    let stale = tick_before(newest, pose.base_tick) && int.wrapping_sub(pose.base_tick, newest) >
+        BODY_HOLD_TICKS
+    if stale || tick_before(pose.base_tick, pose.lower_tick) || (w.end_tick != TICK_NEVER &&
+        !tick_before(pose.base_tick, w.end_tick)) {
         None
     } else {
         Some(pose)
