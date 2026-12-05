@@ -53,6 +53,8 @@ type LobbyReply: send =
     | MatchFull
     // Every room port is in use; ask again later.
     | NoCapacity
+    // The room's match could not open, for the reason given; ask again later.
+    | RoomOpenFailed(String, String)
 
 type LobbyCall: send {
     op: LobbyOp,
@@ -77,14 +79,14 @@ type LobbyJob: send {
     activity: Sender[()],
 }
 
-// How long a mint waits for the owning match to set a seat aside. The match answers between
+// How long a mint waits for the primary match to set a seat aside. The match answers between
 // ticks, so a miss means it is stalled; the caller retries.
 const SEAT_WAIT_MS: u64 = 500u64
 
 // Asks the owning match to set a seat aside until `expires_ms`. None when the match did not answer
 // in time.
 fn reserve_seat(seats: Sender[server.SeatRequest], clock: Clock, source: Option[Ip], claim: u64,
-    expires_ms: u64) -> Option[server.SeatGrant] waits {
+    expires_ms: u64, wait_ns: u64) -> Option[server.SeatGrant] waits {
     let (take reply, take answer): (Sender[server.SeatGrant], Receiver[server.SeatGrant]) =
         channel.new(1u64)
     let request = server.Reserve(
@@ -92,7 +94,7 @@ fn reserve_seat(seats: Sender[server.SeatRequest], clock: Clock, source: Option[
     if let Error(_) = channel.try_send(seats, take request) {
         return None
     }
-    let deadline = At(clock, host.mono_ns(clock) + SEAT_WAIT_MS * 1000000u64)
+    let deadline = At(clock, host.mono_ns(clock) + wait_ns)
     match channel.receive_until(answer, deadline) {
         Ok(take grant) => Some(take grant),
         Error(_) => None,
@@ -431,7 +433,7 @@ fn serve_lobby(take job: LobbyJob) waits {
                         _ => None,
                     }
                     match reserve_seat(seats, clock, anonymous, seat_claim(op, source), issued_ms +
-                        fleet_control.DIRECTORY_TICKET_TTL_MS) {
+                        fleet_control.DIRECTORY_TICKET_TTL_MS, SEAT_WAIT_MS * 1000000u64) {
                         Some(Held(held)) => Seated(held.epoch, held.reservation),
                         Some(SeatsFull) => Answered(Ok(MatchFull)),
                         Some(SourceHoldsFull) => Answered(Ok(RateLimited)),
@@ -993,6 +995,16 @@ fn send_lobby_op(req: std.http.Request, state: StatusState, take op: LobbyOp, ta
         },
         Ok(NoCapacity) => {
             string.push(mut json, "{\"error\":\"NoCapacity\",")
+            json_number(mut json, "retry_ms", ROOM_CAPACITY_RETRY_MS)
+            string.push(mut json, "}")
+            return json_reply(503u16, take json)
+        },
+        Ok(RoomOpenFailed(take code, take reason)) => {
+            string.push(mut json, "{\"error\":\"RoomOpenFailed\",")
+            json_text(mut json, "room", code)
+            string.push(mut json, ",")
+            json_text(mut json, "reason", reason)
+            string.push(mut json, ",")
             json_number(mut json, "retry_ms", ROOM_CAPACITY_RETRY_MS)
             string.push(mut json, "}")
             return json_reply(503u16, take json)

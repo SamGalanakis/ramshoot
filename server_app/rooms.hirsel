@@ -80,6 +80,13 @@ type RoomHost {
     empty_since: Option[u64],
 }
 
+// A room whose match could not open. The next join that would reach it hears why.
+type RoomOpenFailure {
+    code: String,
+    class: fleet_control.RoomClass,
+    reason: String,
+}
+
 type RoomDriver {
     config: RoomConfig,
     network: Net,
@@ -88,6 +95,8 @@ type RoomDriver {
     tasks: Tasks,
     // In opening order, so public fill reaches the earliest room first.
     hosts: List[RoomHost],
+    // At most one per room port, the oldest dropped first.
+    open_failures: List[RoomOpenFailure],
     ports_in_use: List[bool],
     next_generation: u64,
     next_sweep: Option[u64],
@@ -103,8 +112,9 @@ fn new_room_driver(take config: RoomConfig, network: Net, clock: Clock, random: 
         list.push(mut ports_in_use, false)
     }
     RoomDriver(config: take config, network: network, clock: clock, random: random, tasks: tasks,
-        hosts: list.new(), ports_in_use: take ports_in_use, next_generation: 1u64, next_sweep: None,
-        create_sources: list.new(), activity: take activity)
+        hosts: list.new(), open_failures: list.new(), ports_in_use: take ports_in_use,
+        next_generation: 1u64, next_sweep: None, create_sources: list.new(),
+        activity: take activity)
 }
 
 // The budget the lobby task needs to host one match on every room port.
@@ -199,10 +209,19 @@ fn sweep_rooms(mut driver: RoomDriver, mut db: store.Db, tables: LobbyTables, no
                     room.empty_since = Some(now_ms)
                 },
                 Error(Empty) => {},
-                _ => {
-                    let RoomHost(code: take code, generation, port, task: take worker, ..) =
+                failed => {
+                    let reason = match failed {
+                        Ok(Error(why)) => clone(why),
+                        _ => "the room's match ended before it opened",
+                    }
+                    let RoomHost(code: take code, class, generation, port, task: take worker, ..) =
                         take room
                     let _ = std.task.join(take worker)
+                    if list.len(driver.open_failures) == list.len(driver.ports_in_use) {
+                        let _ = list.remove(mut driver.open_failures, 0u64)
+                    }
+                    list.push(mut driver.open_failures,
+                        RoomOpenFailure(code: clone(code), class: class, reason: take reason))
                     release_room(mut driver, mut db, tables, code, generation, port)
                     continue
                 },
@@ -320,6 +339,27 @@ fn allocate_room(mut driver: RoomDriver, mut db: store.Db, tables: LobbyTables, 
     Ok(Provisioning(clone(code), match_id))
 }
 
+// Takes the reported failure of a named room's last open.
+fn take_named_failure(mut driver: RoomDriver, code: String) -> Option[String] {
+    for i in 0u64 .. list.len(driver.open_failures) {
+        if driver.open_failures[i].class == Named && driver.open_failures[i].code == code {
+            let RoomOpenFailure(reason: take reason, ..) = list.remove(mut driver.open_failures, i)
+            return Some(take reason)
+        }
+    }
+    None
+}
+
+// Takes the oldest public room failure, which the next public join that would open a room hears.
+fn take_public_failure(mut driver: RoomDriver) -> Option[RoomOpenFailure] {
+    for i in 0u64 .. list.len(driver.open_failures) {
+        if driver.open_failures[i].class == Public {
+            return Some(list.remove(mut driver.open_failures, i))
+        }
+    }
+    None
+}
+
 // Names one join to one room incarnation: the room, its generation, the address and the player.
 // A retry of the same join reaches the same hold.
 fn room_claim(room: RoomHost, source: Ip, player: String) -> u64 {
@@ -349,8 +389,11 @@ fn seat_in_room(mut driver: RoomDriver, at: u64, join: RoomJoin, caller: RoomCal
         return Ok(Provisioning(clone(driver.hosts[at].code), driver.hosts[at].match_id))
     }
     let claim = room_claim(driver.hosts[at], caller.source, join.player)
+    // A reserve waits at most one room tick: the match serves seats between polls of every tick,
+    // so a miss means it overran, and the retry of the same claim reaches the same hold.
+    let tick_ns = 1000000000u64 / int.widen(driver.config.tick_hz)
     let held = match reserve_seat(driver.hosts[at].seats, driver.clock, Some(caller.source), claim,
-        caller.wall_ms + fleet_control.DIRECTORY_TICKET_TTL_MS) {
+        caller.wall_ms + fleet_control.DIRECTORY_TICKET_TTL_MS, tick_ns) {
         Some(Held(held)) => held,
         Some(SeatsFull) => return Ok(RoomFull(clone(driver.hosts[at].code))),
         Some(SourceHoldsFull) => return Ok(RateLimited),
@@ -384,6 +427,9 @@ fn join_named_room(mut driver: RoomDriver, mut db: store.Db, tables: LobbyTables
     fleet_control.SquadError] waits {
     if let Some(at) = find_host(driver, code) {
         return seat_in_room(mut driver, at, join, caller)
+    }
+    if let Some(reason) = take_named_failure(mut driver, code) {
+        return Ok(RoomOpenFailed(clone(code), take reason))
     }
     // Public rooms are opened only by public fill, so a named room cannot take a public code.
     if std.string.starts_with(code, PUBLIC_PREFIX) {
@@ -441,6 +487,10 @@ fn join_public_room(mut driver: RoomDriver, mut db: store.Db, tables: LobbyTable
     }
     if let Some((take code, match_id)) = take starting {
         return Ok(Provisioning(take code, match_id))
+    }
+    if let Some(take failed) = take_public_failure(mut driver) {
+        let RoomOpenFailure(code: take code, reason: take reason, ..) = take failed
+        return Ok(RoomOpenFailed(take code, take reason))
     }
     let mut code = string.from(PUBLIC_PREFIX)
     string.push_u64(mut code, driver.next_generation)

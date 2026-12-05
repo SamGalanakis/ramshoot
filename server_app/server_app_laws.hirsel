@@ -1189,6 +1189,28 @@ fn law_public_joins_fill_the_earliest_room_first(network: Net, clk: Clock, rnd: 
     Ok(())
 }
 
+// A room whose match cannot open answers its join with why, as a retryable refusal, instead of
+// starting again on every poll.
+@test
+fn law_room_whose_match_cannot_open_names_why(network: Net, clk: Clock, rnd: Random, tasks: Tasks,
+    err: Stderr) -> Result[(), String] waits {
+    let Ok((take squatter, taken)) = host.udp_bind(network, std.net.localhost(0u16),
+        UdpOptions(slots: 1u32, slot_bytes: 1536u32, recv_bytes: 0u32, send_bytes: 0u32)) else {
+        return Error("a law could not take a UDP port")
+    }
+    let http = law_room_lobby(network, clk, rnd, tasks, err, b"busy-room-fixture", [taken.port],
+        0u64)?
+    let (status, take body) = law_join_room(network, clk, http.addr, "203.0.113.80",
+        law_room_body(Some("busy"), "first", None))?
+    law_stop(take http)
+    let _ = take squatter
+    if status != 503u16 || !law_has(body, "\"error\":\"RoomOpenFailed\"") || !law_has(body,
+        "\"room\":\"BUSY\"") || !law_has(body, "already in use") || !law_has(body, "retry_ms") {
+        return Error("a room whose port was taken did not say why it could not open")
+    }
+    Ok(())
+}
+
 // A room left empty past its grace gives up its match and port. Its code opens again as a new
 // owner with a new match ID and epoch, and the old owner's ticket does not admit there.
 @test
@@ -1199,8 +1221,10 @@ fn law_retired_room_reopens_as_a_new_owner(network: Net, clk: Clock, rnd: Random
         "first")? else {
         return Error("an invite room did not open")
     }
-    // The unused hold lapses with its ticket, then the empty grace runs out.
-    law_pause(clk, fleet_control.DIRECTORY_TICKET_TTL_MS + 6000u64)
+    // The unused hold lapses with its ticket; the match publishes its counts and the lobby sweeps
+    // about once a second each, then the 3 s empty grace runs out. Ten seconds past the ticket
+    // leaves a loaded host room for both.
+    law_pause(clk, fleet_control.DIRECTORY_TICKET_TTL_MS + 10000u64)
     let Ok(take renewed) = law_room_seat(network, clk, rnd, http.addr, "203.0.113.71", Some("solo"),
         "second")? else {
         return Error("a retired invite room did not open again")
