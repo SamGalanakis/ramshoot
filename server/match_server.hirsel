@@ -3382,12 +3382,21 @@ fn simulate_movement(mut srv: MatchServer) {
     }
 }
 
-fn inner_hot_tick(mut srv: MatchServer, clk: Clock, sim_now_ns: u64, start_ns: u64) ->
+// Phase spans are profiling only: a caller that drives the core without a host clock (`None`)
+// reads them as zero and the simulation is unchanged.
+fn phase_ns(timing: Option[Clock], prev: u64) -> u64 {
+    match timing {
+        Some(clk) => host.mono_ns(clk),
+        None => prev,
+    }
+}
+
+fn inner_hot_tick(mut srv: MatchServer, timing: Option[Clock], sim_now_ns: u64, start_ns: u64) ->
     HotTickReport {
     simulate_movement(mut srv)
-    let moved_ns = host.mono_ns(clk)
+    let moved_ns = phase_ns(timing, start_ns)
     let mut report = finish_gameplay(mut srv, sim_now_ns)
-    let gameplay_ns = host.mono_ns(clk)
+    let gameplay_ns = phase_ns(timing, moved_ns)
     let Some(take owned) = replace(mut srv.encoder, None) else {
         fail("single-unit match server lost its encoder")
     }
@@ -3402,7 +3411,7 @@ fn inner_hot_tick(mut srv: MatchServer, clk: Clock, sim_now_ns: u64, start_ns: u
     srv.batch = take batch
     report.movement_ns = moved_ns - start_ns
     report.gameplay_ns = gameplay_ns - moved_ns
-    report.snapshots_ns = host.mono_ns(clk) - gameplay_ns
+    report.snapshots_ns = phase_ns(timing, gameplay_ns) - gameplay_ns
     report
 }
 
@@ -3516,14 +3525,14 @@ fn step_shard_snapshots(mut srv: MatchServer, mut report: HotTickReport) waits {
     }
 }
 
-fn inner_sharded_tick(mut srv: MatchServer, clk: Clock, sim_now_ns: u64, start_ns: u64) ->
-    HotTickReport waits {
+fn inner_sharded_tick(mut srv: MatchServer, timing: Option[Clock], sim_now_ns: u64,
+    start_ns: u64) -> HotTickReport waits {
     let mut worker_ns = 0u64
     let mut last_shard: Option[u64] = None
     if !step_shard_movement(mut srv, mut worker_ns, mut last_shard) {
         return empty_hot_tick_report(srv)
     }
-    let moved_ns = host.mono_ns(clk)
+    let moved_ns = phase_ns(timing, start_ns)
     let game = bound bytes 0 {
         finish_gameplay(mut srv, sim_now_ns)
     }
@@ -3531,42 +3540,74 @@ fn inner_sharded_tick(mut srv: MatchServer, clk: Clock, sim_now_ns: u64, start_n
         return empty_hot_tick_report(srv)
     }
     let mut report = r
-    let gameplay_ns = host.mono_ns(clk)
+    let gameplay_ns = phase_ns(timing, moved_ns)
     step_shard_snapshots(mut srv, mut report)
     report.movement_ns = moved_ns - start_ns
     report.movement_worker_ns = worker_ns
     report.movement_last_shard = last_shard
     report.gameplay_ns = gameplay_ns - moved_ns
-    report.snapshots_ns = host.mono_ns(clk) - gameplay_ns - report.udp_ns
+    let snapshots_done = phase_ns(timing, gameplay_ns)
+    let snapshot_span = snapshots_done - gameplay_ns
+    report.snapshots_ns = if snapshot_span >= report.udp_ns {
+        snapshot_span - report.udp_ns
+    } else {
+        0u64
+    }
     report
+}
+
+// The native shell's tick time: the host clock, never earlier than this tick's cadence slot.
+fn native_tick_ns(srv: MatchServer, clk: Clock) -> u64 {
+    let tick_u64: u64 = int.widen(srv.server_tick)
+    order.max(host.mono_ns(clk), srv.match_start_ns + (tick_u64 + 1u64) * srv.tick_dt_ns)
 }
 
 // Simulation and packet building run under zero-byte bounds. Unit handoffs and socket I/O run
 // between those phases. The caller sets the tick cadence with host.sleep_until.
 pub fn server_step_and_send_tick(mut srv: MatchServer, clk: Clock) -> HotTickReport waits {
-    let mut report = server_step_tick(mut srv, clk)
+    let mut report = server_step_tick(mut srv, native_tick_ns(srv, clk), Some(clk))
+    send_single_unit_tick(mut srv, mut report, Some(clk))
+}
+
+// The same native flush at an explicit tick time: the shell still owns the socket, the caller
+// owns the clock. Deterministic drivers use this so no host reading reaches the core.
+pub fn server_step_and_send_tick_at(mut srv: MatchServer, now_ns: u64) -> HotTickReport waits {
+    let mut report = server_step_tick(mut srv, now_ns, None)
+    send_single_unit_tick(mut srv, mut report, None)
+}
+
+fn send_single_unit_tick(mut srv: MatchServer, mut report: HotTickReport,
+    timing: Option[Clock]) -> HotTickReport waits {
     if single_unit_egress(srv, report) {
-        let flush_start = host.mono_ns(clk)
+        let flush_start = phase_ns(timing, 0u64)
         let sent = flush_batch(mut srv.sock, srv.batch)
-        let sent_ns = host.mono_ns(clk)
+        let sent_ns = phase_ns(timing, flush_start)
         accept_tick_sends(mut srv, sent, sent_ns)
         report.udp_ns = sent_ns - flush_start
     }
     report
 }
 
+// One tick at exactly `now_ns` on the simulation clock, with no host clock read at all. A hosted
+// caller owns cadence and time, so the same inputs at the same times produce the same state.
+pub fn server_step_tick_at(mut srv: MatchServer, now_ns: u64) -> HotTickReport waits {
+    server_step_tick(mut srv, now_ns, None)
+}
+
 // One tick that leaves a single-unit match's snapshots in the batch, for
 // `server_step_and_send_tick` to send or `drain_tick_egress` to queue. A sharded match sends from
-// its Units inside the tick.
-pub fn server_step_tick(mut srv: MatchServer, clk: Clock) -> HotTickReport waits {
-    let start = host.mono_ns(clk)
+// its Units inside the tick. `now_ns` is the tick's simulation time; `timing` only feeds the
+// per-phase profiling spans.
+pub fn server_step_tick(mut srv: MatchServer, now_ns: u64, timing: Option[Clock]) ->
+    HotTickReport waits {
+    let start = phase_ns(timing, now_ns)
     let tick_u64: u64 = int.widen(srv.server_tick)
-    let sim_now_ns = order.max(start, srv.match_start_ns + (tick_u64 + 1u64) * srv.tick_dt_ns)
+    let sim_now_ns = order.max(now_ns, srv.match_start_ns + (tick_u64 + 1u64) * srv.tick_dt_ns)
     let report = if list.len(srv.shards) != 0u64 {
-        inner_sharded_tick(mut srv, clk, sim_now_ns, start)
+        inner_sharded_tick(mut srv, timing, sim_now_ns, start)
     } else {
         let bounded = bound bytes 0 {
-            inner_hot_tick(mut srv, clk, sim_now_ns, start)
+            inner_hot_tick(mut srv, timing, sim_now_ns, start)
         }
         match bounded {
             Ok(r) => r,
