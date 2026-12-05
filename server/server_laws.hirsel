@@ -1056,9 +1056,8 @@ fn law_sim_tick(mut srv: MatchServer) {
     let _ = finish_gameplay(mut srv, 1000000000u64 + (tick + 1u64) * srv.tick_dt_ns)
 }
 
-// An empty heli lifts off its pad on ground effect before a pilot can walk to it from the HQ
-// (vehicles: VEHICLE_INPUT_ZERO is collective 0, which hovers), so laws that fly helis start
-// each crew bot at its vehicle's exit point. Boarding still goes through BTN_USE_SEAT.
+// Laws that fly helis start each crew bot at its vehicle's exit point, so the flying starts
+// without the walk from the HQ. Boarding still goes through BTN_USE_SEAT.
 fn law_stage_crew(mut srv: MatchServer, slot: u64, vehicle: u32) {
     let exit = vehicles.exit_point_m(srv.battlefield, vehicle)
     srv.peer_chars[slot] = default_player_capsule(exit, srv.peer_chars[slot].yaw)
@@ -1608,6 +1607,8 @@ fn exercise_bot_match(mut srv: MatchServer, clk: Clock, out: Stdout) -> Result[(
     let jeep_start: Inline[math3d.Vec3, 2] = [vehicles.vehicle_position_m(srv.battlefield, 0u32),
         vehicles.vehicle_position_m(srv.battlefield, 3u32)]
     let mut jeep_far = false
+    // Consecutive ticks each hull has been at rest.
+    let mut hull_still = [0u32; 8]
     for tick in 1u32 ..= 600u32 * hz {
         let rep = server_step_and_send_tick(mut srv, clk)
         require(rep.bound_zero_ok, "a bot match tick refused its zero-byte allocation bound")?
@@ -1708,6 +1709,22 @@ fn exercise_bot_match(mut srv: MatchServer, clk: Clock, out: Stdout) -> Result[(
                 900.0f32)
             let jeep = vehicles.vehicle_position_m(srv.battlefield, int.truncate(3u64 * k))
             jeep_far = jeep_far || float.gt(horizontal_distance_sq(jeep, jeep_start[k]), 900.0f32)
+        }
+        // A hull at rest for a quarter second, wreck or not, stands on something; only a heli
+        // with a pilot may hold still in the air.
+        for si in 0u32 .. srv.battlefield.slot_count {
+            let hull = srv.battlefield.slots[si]
+            let speed = math3d.vec3.length(vehicles.vehicle_velocity_mps(srv.battlefield, si))
+            hull_still[si] = if float.lt(speed, 0.05f32) {
+                hull_still[si] + 1u32
+            } else {
+                0u32
+            }
+            let flown = hull.kind == Heli && hull.seats[0] != vehicles.NO_OCCUPANT
+            if !flown && hull_still[si] >= hz / 4u32 && hull_still[si] % (hz / 4u32) == 0u32 {
+                require(vehicles.vehicle_supported(srv.battlefield, srv.map.world, si),
+                    "a vehicle rested a quarter second with nothing holding it up")?
+            }
         }
         if tick % window == 0u32 {
             for pid in 0u64 .. SERVER_MAX_PLAYERS {

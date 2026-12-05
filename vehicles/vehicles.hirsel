@@ -472,7 +472,19 @@ pub fn new_battlefield() -> Battlefield {
 pub fn spawn_vehicle_on_pad(mut bf: Battlefield, grid: voxel.World,
     pad: conquest_map.VehicleSpawnPad) -> Option[u32] {
     let pos_m = v3(pad.pos.x, pad.pos.y + kind_rest_height_m(pad.kind) + SPAWN_DROP_M, pad.pos.z)
-    spawn_vehicle_at(mut bf, grid, pad.kind, pad.team, pos_m, pad.yaw_rad)
+    let Some(slot) = spawn_vehicle_at(mut bf, grid, pad.kind, pad.team, pos_m, pad.yaw_rad) else {
+        return None
+    }
+    // A heli has no springs to settle on: it is set down on its skids and parked asleep, so the
+    // pad does not pay its skids' voxel contacts until a pilot, a contact or a carve wakes it.
+    if pad.kind == Heli {
+        let body = bf.slots[slot].body
+        let at = physics.body.get_transform(bf.world.bodies, body)
+        physics.body.set_transform(mut bf.world.bodies, body,
+            math3d.vec3.sub(at.p, v3(0.0, SPAWN_DROP_M, 0.0)), at.q)
+        physics.sleep_body(mut bf.world, body)
+    }
+    Some(slot)
 }
 
 // Spawns a `kind` hull at `pos_m` facing `yaw_rad`. Refuses (None) when every slot is taken or
@@ -492,13 +504,17 @@ pub fn spawn_vehicle_at(
     let shape = chassis_shape(kind)
     let xf = physics.math.Transform(p: pos_m, q: yaw_to_rotation(yaw_rad))
     let center = physics.math.tf_point(xf, physics.shape.shape_mass_properties(shape).center)
-    if !battlefield_pose_clear(bf.world, grid, shape.kind, xf, center) {
+    if !battlefield_pose_clear(bf.world, grid, shape.kind, xf, center, NO_BODY) {
         return None
     }
     let mut def = physics.body.default_body_def(Dynamic, shape)
     def.position = pos_m
     def.rotation = xf.q
-    def.enable_sleep = false
+    // An empty heli has no controller holding it awake, so once it rests on its skids it sleeps
+    // and leaves the per-voxel contact solve (about 100 surface cells under its hull every tick).
+    // A pilot's lift, any contact or impulse, and a terrain edit wake it. Wheeled hulls stay awake
+    // on their tire joints.
+    def.enable_sleep = kind == Heli
     def.angular_damping = 0.5
     let body = physics.create_body(mut bf.world, def)
     let phys_index = physics.add_vehicle(mut bf.world, make_controller(kind, body.index))
@@ -545,6 +561,20 @@ pub fn vehicle_forward(bf: Battlefield, slot: u32) -> math3d.Vec3 noalloc {
 
 pub fn vehicle_transform_phys(bf: Battlefield, slot: u32) -> physics.math.Transform noalloc {
     physics.body.get_transform(bf.world.bodies, bf.slots[slot].body)
+}
+
+// Whether something holds `slot`'s hull up, judged from geometry alone: the chassis lowered by
+// its wheels' reach at full droop plus 5 cm (5 cm for the skid-borne heli) would overlap the map
+// voxels or another body. A hull that rests while this is false is floating.
+pub fn vehicle_supported(bf: Battlefield, grid: voxel.World, slot: u32) -> bool noalloc {
+    let s = bf.slots[slot]
+    let d = kind_ride_dims(s.kind)
+    let reach = d.clearance_m + d.droop_m + 0.05
+    let at = vehicle_transform_phys(bf, slot)
+    let xf = physics.math.Transform(p: math3d.vec3.sub(at.p, v3(0.0, reach, 0.0)), q: at.q)
+    let shape = chassis_shape(s.kind)
+    let center = physics.math.tf_point(xf, physics.shape.shape_mass_properties(shape).center)
+    !battlefield_pose_clear(bf.world, grid, shape.kind, xf, center, s.body.index)
 }
 
 // Wheels whose ground ray found a standable face on the last Box3D step. Zero for an empty slot
@@ -650,8 +680,13 @@ pub fn exit_seat(mut bf: Battlefield, player: u16) -> Option[math3d.Vec3] noallo
     Some(exit_point_m(bf, slot))
 }
 
+// No body to leave out of `battlefield_pose_clear`.
+const NO_BODY: u32 = 0xFFFF_FFFFu32
+
+// Whether `kind` at `xf` (centre of mass `center`) is clear of the map voxels and of every
+// enabled body but `ignore_body`.
 fn battlefield_pose_clear(w: physics.World, grid: voxel.World, kind: physics.shape.ShapeKind,
-    xf: physics.math.Transform, center: math3d.Vec3) -> bool noalloc {
+    xf: physics.math.Transform, center: math3d.Vec3, ignore_body: u32) -> bool noalloc {
     let aabb = physics.shape.shape_aabb(kind, xf)
     if physics.voxel_collide.box_has_solid(grid, conquest_map.VOXEL_SIZE_M, aabb) {
         let terrain = physics.voxel_collide.collide_shape_with_voxels(grid,
@@ -666,8 +701,8 @@ fn battlefield_pose_clear(w: physics.World, grid: voxel.World, kind: physics.sha
         }
     }
     for i in 0u32 .. w.bodies.count {
-        if !physics.body.is_enabled(w.bodies, i) || !physics.math.aabb_overlaps(aabb,
-            w.bodies.metas.aabb[i]) {
+        if i == ignore_body || !physics.body.is_enabled(w.bodies, i) || !physics.math.aabb_overlaps(
+            aabb, w.bodies.metas.aabb[i]) {
             continue
         }
         let manifold = physics.narrowphase.collide_shapes(w.bodies.metas.shape[i].kind,
@@ -701,7 +736,7 @@ pub fn try_exit_seat(mut bf: Battlefield, grid: voxel.World, player: u16) -> Opt
     let xf = physics.math.Transform(p: pos, q: physics.math.QUAT_IDENTITY)
     let center = math3d.vec3.add(pos,
         v3(0.0f32, physics.character.stance_height(Stand) * 0.5f32, 0.0f32))
-    if !battlefield_pose_clear(bf.world, grid, kind, xf, center) {
+    if !battlefield_pose_clear(bf.world, grid, kind, xf, center, NO_BODY) {
         return None
     }
     bf.slots[slot].seats[seat] = NO_OCCUPANT
@@ -927,6 +962,11 @@ pub fn step_battlefield(mut bf: Battlefield, grid: voxel.World, dt: f32) noalloc
     let mut pilot_inputs = [physics.vehicle.VEHICLE_INPUT_ZERO; 8]
     for slot in 0u32 .. bf.slot_count {
         let v = bf.slots[slot]
+        // An empty heli's rotor is stopped: only a pilot's collective lifts it, so a parked or
+        // abandoned heli falls and rests on its skids like any other body.
+        if v.kind == Heli && !v.destroyed {
+            bf.world.vehicles.active[v.phys_index] = v.seats[0] != NO_OCCUPANT
+        }
         if v.kind == Heli && v.seats[0] != NO_OCCUPANT && !v.destroyed {
             pilot_inputs[v.phys_index] = bf.veh_inputs[v.phys_index]
             guard_heli_pilot(mut bf, grid, slot)

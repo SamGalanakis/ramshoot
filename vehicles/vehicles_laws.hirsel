@@ -834,6 +834,49 @@ fn tank_edge_falls_at(hz: u32) -> Result[(), String] {
     Ok(())
 }
 
+// A heli parked on its pad sleeps on its skids. Carving the pad out from under it must wake it
+// through the edit notification and drop it on the very next step, at 60 and 120 Hz.
+@test
+fn law_a_sleeping_heli_falls_when_its_ground_is_carved() -> Result[(), String] {
+    for hz in [60u32, 120u32] {
+        let mut w = voxel.world_new()
+        let _ = voxel.world_ensure_mixed_chunk(mut w, voxel.ChunkCoord(x: 0i32, y: 0i32, z: 0i32))
+        let _ = voxel.world_ensure_mixed_chunk(mut w, voxel.ChunkCoord(x: 1i32, y: 0i32, z: 0i32))
+        // An 8 m square slab whose top face is at 4.5 m.
+        for x in 20i32 .. 36i32 {
+            for z in 8i32 .. 24i32 {
+                for y in 4i32 .. 9i32 {
+                    let _ = voxel.world_set_voxel(mut w, x, y, z, conquest_map.MAT_CONCRETE)
+                }
+            }
+        }
+        let mats = conquest_map.conquest_material_table()
+        let mut d = conquest_map.new_destruction_state(w, mats)
+        let mut bf = new_battlefield()
+        let dt: f32 = 1.0f32 / float.from_int(hz)
+        let pad = conquest_map.VehicleSpawnPad(kind: Heli, pos: v3(14.0f32, 4.5f32, 8.0f32),
+            yaw_rad: 0.0f32, team: TeamA)
+        let heli = law_spawned(spawn_vehicle_on_pad(mut bf, w, pad))?
+        for _ in 0u32 .. hz {
+            law_step(mut bf, w, mut d, dt)
+        }
+        require(physics.body.is_sleeping(bf.world.bodies, bf.slots[heli].body.index) &&
+            vehicle_supported(bf, w, heli), "a heli parked on its pad must sleep on its skids")?
+        let cmd = voxel.VoxelCarveCmd(op: voxel.CMD_SPHERE_CARVE, param: 10u8, flags: 0u16,
+            x: 28i16, y: 8i16, z: 16i16, seq: 0u16)
+        let out = conquest_map.apply_terrain_edit(mut w, mut d, mats, cmd)
+        require(out.carved && !vehicle_supported(bf, w, heli),
+            "the carve must take the slab from under the heli")?
+        let before = vehicle_position_m(bf, heli)
+        law_step(mut bf, w, mut d, dt)
+        require(float.lt(vehicle_velocity_mps(bf, heli).y, -0.05f32) && float.lt(
+            vehicle_position_m(bf, heli).y, before.y), fail_at(
+            "the carved heli must move down on the next step", vehicle_position_m(bf, heli),
+            bf.tick))?
+    }
+    Ok(())
+}
+
 // The server's tick order: terrain edits wake Box3D sleepers, then the battlefield steps.
 // Launches one accepted shot at client-seen `rewind_tick` and flies it to its end: through the
 // rewound frames to the present, then on against voxels only (no later frames are recorded).
@@ -1245,6 +1288,73 @@ fn law_server_rounds_drop_and_slow_on_the_kinematics_oracle() -> Result[(), Stri
                 | (HitTorso, HitTorso) => true,
             _ => false,
         }, "the dropped round must strike the zone its height falls in")?
+    }
+    Ok(())
+}
+
+fn law_hull_msg(hull: String, tail: String) -> String {
+    let mut msg = string.with_capacity(96u64)
+    string.push(mut msg, hull)
+    string.push(mut msg, tail)
+    msg
+}
+
+// Every hull dropped 3 m onto its pad settles there at 60 and 120 Hz: within 4 s it has been at
+// rest for a quarter second, something holds it up (`vehicle_supported`), and it stands at its
+// ride height, not above it. The ride height is the dimension table's (`kind_rest_height_m`);
+// rest sits up to 15 cm lower for spring sag and the drop's settle.
+@test
+fn law_every_hull_dropped_3_m_settles_on_its_pad() -> Result[(), String] {
+    let g = conquest_map.generate_riverfront_map(0x14067u64)
+    let names = ["jeep", "tank", "heli"]
+    for hz in [60u32, 120u32] {
+        let dt = 1.0f32 / float.from_int(hz)
+        for pi in 0u64 .. 3u64 {
+            let pad = g.layout.vehicle_pads[pi]
+            let rest = kind_rest_height_m(pad.kind)
+            let mut bf = new_battlefield()
+            let slot = law_spawned(spawn_vehicle_at(mut bf, g.world, pad.kind, pad.team,
+                v3(pad.pos.x, pad.pos.y + rest + 3.0, pad.pos.z), pad.yaw_rad))?
+            let mut still = 0u32
+            for _ in 0u32 .. 4u32 * hz {
+                step_battlefield(mut bf, g.world, dt)
+                if float.lt(physics.math.v3_len(vehicle_velocity_mps(bf, slot)), 0.05) {
+                    still += 1u32
+                } else {
+                    still = 0u32
+                }
+            }
+            let height = vehicle_position_m(bf, slot).y - pad.pos.y
+            require(still >= hz / 4u32,
+                law_hull_msg(names[pi], " dropped 3 m still moves after 4 s"))?
+            require(vehicle_supported(bf, g.world, slot),
+                law_hull_msg(names[pi], " dropped 3 m rests on nothing"))?
+            require(float.le(height, rest + 0.05) && float.ge(height, rest - 0.15),
+                law_hull_msg(names[pi], " dropped 3 m does not rest at its ride height"))?
+        }
+    }
+    Ok(())
+}
+
+// The mid-air tank (lane 14067): with 1.3 m wheel rays a tank driven into the 1.5 m sandbag
+// line south of the river rode its rays up the wall face and was thrown 18.8 m high, nose up
+// 64°. Driven flat out into that line, a hull may climb at most the line's own height.
+@test
+fn law_a_tank_driven_into_a_sandbag_line_never_leaves_the_ground() -> Result[(), String] {
+    let g = conquest_map.generate_riverfront_map(0x14067u64)
+    let rest = kind_rest_height_m(Tank)
+    for x in [52.5f32, 50.0f32] {
+        let mut bf = new_battlefield()
+        let tank = law_spawned(spawn_vehicle_at(mut bf, g.world, Tank, TeamA, v3(x, 4.0 + rest +
+            0.05, 40.0), physics.math.PI * 0.5))?
+        let _ = enter_seat(mut bf, tank, 0u16, 0u64)
+        for _ in 0u32 .. 600u32 {
+            let _ = set_drive_input(mut bf, tank, 0u16, drive(1.0, 0.0, 0.0))
+            step_battlefield(mut bf, g.world, LAW_DT)
+            if float.gt(vehicle_position_m(bf, tank).y, 4.0 + rest + 1.5) {
+                return Error("a tank driven into the sandbag line rose above the line")
+            }
+        }
     }
     Ok(())
 }
