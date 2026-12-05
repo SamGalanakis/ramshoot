@@ -159,6 +159,17 @@ type RewindView {
     fraction: u8,
 }
 
+// The native shell's sockets: the lead socket and, for a sharded match, one group member per
+// shard Unit, with their receive scratch. Only `new_match_server` binds them; a core from
+// `new_match_core` has none and is driven through `ingest_datagram` and a `LocalQueue`.
+pub type NativeUdp {
+    sock: UdpSocket,
+    shard_sockets: List[Option[UdpSocket]],
+    rx_buf: Bytes,
+    rx_pkts: List[UdpPacket],
+    ctrl_tx_meta: List[UdpTx],
+}
+
 pub type MatchServer {
     match_id: u64,
     match_epoch: u64,
@@ -177,8 +188,7 @@ pub type MatchServer {
     spent_tickets: List[SpentTicket],
     ticket_clock_ms: u64,
     server_nonce_seq: u64,
-    sock: UdpSocket,
-    shard_sockets: List[Option[UdpSocket]],
+    udp: Option[NativeUdp],
     server_tick: u32,
     cookie_k0: u64,
     cookie_k1: u64,
@@ -254,13 +264,10 @@ pub type MatchServer {
     // Per speaker: when its voice bucket is full again (GCRA theoretical arrival time).
     voip_ready_ns: Inline[u64, 254],
     voip_tx_plain: Bytes,
-    rx_buf: Bytes,
-    rx_pkts: List[UdpPacket],
     rx_pkt_scratch: Bytes,
     open_plain: Bytes,
     empty_extra: Bytes,
     ctrl_tx_buf: Bytes,
-    ctrl_tx_meta: List[UdpTx],
     ingress_reply: IngressReply,
     last_event_total_pushed: u64,
     stats: ServerStats,
@@ -304,22 +311,17 @@ pub fn configured_match_epoch(cfg: MatchServerConfig) -> u64 {
         0x52414d45504f4348u64)
 }
 
-// Binds a real UDP socket and initializes the full SWISS WORKS (A3) + RIVET FIELD authoritative
-// match server with unified physics capsule, Box3D vehicles/rubble, PoseRing, Ch 1 carve pacing,
-// and encrypted VoIP relay buffers.
+// The native shell: binds the match's UDP socket (a socket group for a sharded match), starts
+// the shard Units, and starts the match clock now. Initializes the full SWISS WORKS (A3) + RIVET
+// FIELD authoritative match with unified physics capsule, Box3D vehicles/rubble, PoseRing, Ch 1
+// carve pacing, and encrypted VoIP relay buffers.
 pub fn new_match_server(
     network: Net,
     clk: Clock,
     tasks: Tasks,
     cfg: MatchServerConfig,
 ) -> Result[MatchServer, NetError] waits {
-    let hz = if cfg.tick_hz == 0u32 {
-        60u32
-    } else {
-        cfg.tick_hz
-    }
-    let hz64: u64 = int.widen(hz)
-    let dt_ns = 1000000000u64 / hz64
+    let hz = match_hz(cfg)
     let opts = UdpOptions(slots: SERVER_UDP_SLOTS, slot_bytes: SERVER_UDP_SLOT_BYTES,
         recv_bytes: cfg.udp_buffer_bytes, send_bytes: cfg.udp_buffer_bytes)
     let shards = if cfg.shards == 0u64 {
@@ -347,16 +349,12 @@ pub fn new_match_server(
     }
     let base_span = SERVER_MAX_PLAYERS / shards
     let extra_shards = SERVER_MAX_PLAYERS % shards
-    let full_slice = netcode.types.ViewerSlice(start: 0u64, end: SERVER_MAX_PLAYERS)
     let mut workers: List[MatchShard] = list.with_capacity(if shards == 1u64 {
         0u64
     } else {
         shards
     })
-    let mut encoder: Option[ShardEncoder] = None
-    if shards == 1u64 {
-        encoder = Some(new_shard_encoder(hz, full_slice))
-    } else {
+    if shards != 1u64 {
         let mut start = 0u64
         for i in 0u64 .. shards {
             let span = base_span + (if i < extra_shards {
@@ -374,6 +372,46 @@ pub fn new_match_server(
             }
             start += span
         }
+    }
+    let rx_cap: u64 = int.widen(SERVER_UDP_SLOTS) * int.widen(SERVER_UDP_SLOT_BYTES)
+    let udp = NativeUdp(sock: take sock, shard_sockets: take shard_sockets,
+        rx_buf: list.with_capacity(rx_cap), rx_pkts: list.with_capacity(int.widen(
+        SERVER_UDP_SLOTS)), ctrl_tx_meta: list.with_capacity(1u64))
+    Ok(build_match(cfg, host.mono_ns(clk), bound_addr, Some(take udp), take workers))
+}
+
+// A single-unit match core with no socket and no clock, started at `start_ns` on its caller's
+// clock and advertising `cfg.bind_addr`. A hosted driver feeds it `ingest_datagram`, ticks it
+// with `server_step_tick_at` and drains what it sends into a `LocalQueue`. Sharded matches are
+// native only.
+pub fn new_match_core(cfg: MatchServerConfig, start_ns: u64) -> Result[MatchServer, NetError] {
+    if cfg.shards != 1u64 {
+        return Error(Refused)
+    }
+    Ok(build_match(cfg, start_ns, cfg.bind_addr, None, list.new()))
+}
+
+fn match_hz(cfg: MatchServerConfig) -> u32 noalloc {
+    if cfg.tick_hz == 0u32 {
+        60u32
+    } else {
+        cfg.tick_hz
+    }
+}
+
+fn build_match(cfg: MatchServerConfig, start_ns: u64, bound_addr: Addr, take udp: Option[NativeUdp],
+    take workers: List[MatchShard]) -> MatchServer {
+    let hz = match_hz(cfg)
+    let hz64: u64 = int.widen(hz)
+    let dt_ns = 1000000000u64 / hz64
+    let shards = order.max(list.len(workers), 1u64)
+    let base_span = SERVER_MAX_PLAYERS / shards
+    let extra_shards = SERVER_MAX_PLAYERS % shards
+    let full_slice = netcode.types.ViewerSlice(start: 0u64, end: SERVER_MAX_PLAYERS)
+    let encoder: Option[ShardEncoder] = if shards == 1u64 {
+        Some(new_shard_encoder(hz, full_slice))
+    } else {
+        None
     }
     let mut lobby_players: List[String] = list.with_capacity(SERVER_MAX_PLAYERS)
     let mut peers: List[netcode.transport.ServerPeer] = list.with_capacity(SERVER_MAX_PLAYERS)
@@ -437,14 +475,12 @@ pub fn new_match_server(
         list.push(mut voip_recv_talkers, [game_rules.INVALID_PLAYER_ID; 6])
         list.push(mut voip_recv_ticks, [0u32; 6])
     }
-    let rx_slots_u64: u64 = int.widen(SERVER_UDP_SLOTS)
-    let rx_slot_bytes_u64: u64 = int.widen(SERVER_UDP_SLOT_BYTES)
-    let rx_cap: u64 = rx_slots_u64 * rx_slot_bytes_u64
+    let rx_cap: u64 = int.widen(SERVER_UDP_SLOTS) * int.widen(SERVER_UDP_SLOT_BYTES)
     let mut press_history: List[Inline[InputFire, 64]] = list.with_capacity(SERVER_MAX_PLAYERS)
     list.fill(mut press_history, SERVER_MAX_PLAYERS, [empty_input_fire(); 64])
     let mut shot_receipts: List[ShotReceiptQueue] = list.with_capacity(SERVER_MAX_PLAYERS)
     list.fill(mut shot_receipts, SERVER_MAX_PLAYERS, empty_shot_receipt_queue())
-    Ok(MatchServer(
+    MatchServer(
         match_id: cfg.match_id,
         match_epoch: configured_match_epoch(cfg),
         map_seed: cfg.seed,
@@ -452,7 +488,7 @@ pub fn new_match_server(
         map_name: SERVER_MAP_DISPLAY_NAME,
         tick_hz: hz,
         tick_dt_ns: dt_ns,
-        match_start_ns: host.mono_ns(clk),
+        match_start_ns: start_ns,
         bound_addr: bound_addr,
         ticket_key: clone(cfg.ticket_key),
         max_slots_per_source: cfg.max_slots_per_source,
@@ -462,8 +498,7 @@ pub fn new_match_server(
         spent_tickets: list.with_capacity(SERVER_SPENT_TICKET_CAPACITY),
         ticket_clock_ms: 0u64,
         server_nonce_seq: cfg.cookie_k1,
-        sock: take sock,
-        shard_sockets: take shard_sockets,
+        udp: take udp,
         server_tick: 0u32,
         cookie_k0: cfg.cookie_k0,
         cookie_k1: cfg.cookie_k1,
@@ -546,17 +581,14 @@ pub fn new_match_server(
         voip_recv_ticks: take voip_recv_ticks,
         voip_ready_ns: [0u64; 254],
         voip_tx_plain: list.with_capacity(256u64),
-        rx_buf: list.with_capacity(rx_cap),
-        rx_pkts: list.with_capacity(int.widen(SERVER_UDP_SLOTS)),
         rx_pkt_scratch: list.with_capacity(int.widen(SERVER_UDP_SLOT_BYTES)),
         open_plain: list.with_capacity(SERVER_MAX_DATAGRAM_BYTES),
         empty_extra: list.with_capacity(0u64),
         ctrl_tx_buf: list.with_capacity(SERVER_MAX_DATAGRAM_BYTES),
-        ctrl_tx_meta: list.with_capacity(1u64),
         ingress_reply: NoReply,
         last_event_total_pushed: 0u64,
         stats: empty_server_stats(),
-    ))
+    )
 }
 
 pub fn server_max_pending_ch1(srv: MatchServer) -> u64 noalloc {
@@ -738,12 +770,12 @@ fn stage_control_reply(mut srv: MatchServer, to: Addr) noalloc {
     }
 }
 
-fn send_control_datagram(mut srv: MatchServer, to: Addr) -> bool waits {
-    if list.len(srv.ctrl_tx_buf) == 0u64 {
+fn send_control_datagram(mut udp: NativeUdp, ctrl_tx_buf: Bytes, to: Addr) -> bool waits {
+    if list.len(ctrl_tx_buf) == 0u64 {
         return false
     }
-    match netcode_io.udp.udp_send_one(mut srv.sock, to, SERVER_MAX_DATAGRAM_BYTES, srv.ctrl_tx_buf,
-        0u8, DSCP_REALTIME, mut srv.ctrl_tx_meta) {
+    match netcode_io.udp.udp_send_one(mut udp.sock, to, SERVER_MAX_DATAGRAM_BYTES, ctrl_tx_buf, 0u8,
+        DSCP_REALTIME, mut udp.ctrl_tx_meta) {
         Ok(sent) => sent == 1u64,
         Error(_) => false,
     }
@@ -1679,38 +1711,38 @@ fn deliver_input(mut srv: MatchServer, slot: u64, bundle: netcode.types.InputBun
     true
 }
 
-fn try_recv_group(mut srv: MatchServer) -> u64 waits {
+fn try_recv_group(mut udp: NativeUdp) -> u64 waits {
     let mut total = 0u64
-    if let Ok(n) = host.udp_try_recv(mut srv.sock, mut srv.rx_buf, mut srv.rx_pkts) {
+    if let Ok(n) = host.udp_try_recv(mut udp.sock, mut udp.rx_buf, mut udp.rx_pkts) {
         total = n
     }
-    for i in 0u64 .. list.len(srv.shard_sockets) {
+    for i in 0u64 .. list.len(udp.shard_sockets) {
         if total == int.widen(SERVER_UDP_SLOTS) {
             break
         }
-        let Some(take owned) = replace(mut srv.shard_sockets[i], None) else {
+        let Some(take owned) = replace(mut udp.shard_sockets[i], None) else {
             fail("match shard socket is out for sending during input collection")
         }
         let mut socket = take owned
-        if let Ok(n) = host.udp_try_recv(mut socket, mut srv.rx_buf, mut srv.rx_pkts) {
+        if let Ok(n) = host.udp_try_recv(mut socket, mut udp.rx_buf, mut udp.rx_pkts) {
             total += n
         }
-        srv.shard_sockets[i] = Some(take socket)
+        udp.shard_sockets[i] = Some(take socket)
     }
     total
 }
 
-fn recv_match_udp(mut srv: MatchServer, clk: Clock, wait_ns: u64) -> u64 waits {
-    if list.len(srv.shard_sockets) == 0u64 && wait_ns != 0u64 {
+fn recv_match_udp(mut udp: NativeUdp, clk: Clock, wait_ns: u64) -> u64 waits {
+    if list.len(udp.shard_sockets) == 0u64 && wait_ns != 0u64 {
         let until = At(clk, host.mono_ns(clk) + wait_ns)
-        return match host.udp_recv(mut srv.sock, mut srv.rx_buf, mut srv.rx_pkts, until) {
+        return match host.udp_recv(mut udp.sock, mut udp.rx_buf, mut udp.rx_pkts, until) {
             Ok(n) => n,
             Error(_) => 0u64,
         }
     }
     let deadline = host.mono_ns(clk) + wait_ns
     loop {
-        let received = try_recv_group(mut srv)
+        let received = try_recv_group(mut udp)
         let now = host.mono_ns(clk)
         if received != 0u64 || now >= deadline {
             return received
@@ -1763,14 +1795,14 @@ pub fn ingest_datagram(mut srv: MatchServer, peer: Addr, datagram: Bytes, recv_n
     ingest_staged(mut srv, peer, recv_ns, now_ms)
 }
 
-fn send_ingress_reply(mut srv: MatchServer, reply: IngressReply) waits {
+fn send_ingress_reply(mut udp: NativeUdp, mut srv: MatchServer, reply: IngressReply) waits {
     match reply {
         NoReply => {},
         ControlReply(to) => {
-            let _ = send_control_datagram(mut srv, to)
+            let _ = send_control_datagram(mut udp, srv.ctrl_tx_buf, to)
         },
         VoiceRelay => {
-            srv.stats.voip_packets_relayed += flush_batch(mut srv.sock, srv.batch)
+            srv.stats.voip_packets_relayed += flush_batch(mut udp.sock, srv.batch)
         },
     }
 }
@@ -1812,11 +1844,12 @@ pub fn server_poll_udp(
     wait_ns: u64,
     max_batches: u64,
 ) -> u64 waits {
+    let mut udp = take_native_udp(mut srv)
     let mut total_pkts: u64 = 0u64
     for batch in 0u64 .. max_batches {
-        list.clear(mut srv.rx_buf)
-        list.clear(mut srv.rx_pkts)
-        let got = recv_match_udp(mut srv, clk, if batch == 0u64 {
+        list.clear(mut udp.rx_buf)
+        list.clear(mut udp.rx_pkts)
+        let got = recv_match_udp(mut udp, clk, if batch == 0u64 {
             wait_ns
         } else {
             0u64
@@ -1826,16 +1859,29 @@ pub fn server_poll_udp(
         }
         let recv_ns = host.mono_ns(clk)
         for i in 0u64 .. got {
-            let UdpPacket(peer: p_peer, at: p_at, len: p_len, ..) = srv.rx_pkts[i]
-            if !stage_datagram(mut srv.rx_pkt_scratch, list.slice(srv.rx_buf, p_at, p_at + p_len)) {
+            let UdpPacket(peer: p_peer, at: p_at, len: p_len, ..) = udp.rx_pkts[i]
+            if !stage_datagram(mut srv.rx_pkt_scratch, list.slice(udp.rx_buf, p_at, p_at + p_len)) {
                 continue
             }
+            // A sharded match relays voice through its shard sockets inside the ingest, so the
+            // sockets are back in the core while it runs.
+            srv.udp = Some(take udp)
             let reply = ingest_staged(mut srv, p_peer, recv_ns, now_ms)
-            send_ingress_reply(mut srv, reply)
+            udp = take_native_udp(mut srv)
+            send_ingress_reply(mut udp, mut srv, reply)
             total_pkts += 1u64
         }
     }
+    srv.udp = Some(take udp)
     total_pkts
+}
+
+// Lends the native shell's sockets out of the core; the caller puts them back in `srv.udp`.
+fn take_native_udp(mut srv: MatchServer) -> NativeUdp {
+    let Some(take udp) = replace(mut srv.udp, None) else {
+        fail("a match core without a native socket was driven through the UDP shell")
+    }
+    take udp
 }
 
 // Steps P1 Fog-of-War visibility (re-flattens voxel world after destruction if dirty, then runs
@@ -3347,15 +3393,22 @@ fn receive_batch(from: Inbox[DatagramOutcome]) -> DatagramOutcome waits {
 }
 
 fn take_shard_udp(mut srv: MatchServer, shard: u64, reply: Client[DatagramOutcome]) -> ShardUdp {
-    let Some(take socket) = replace(mut srv.shard_sockets[shard], None) else {
-        fail("match shard has no socket to send on")
+    if let Some(mut udp) = srv.udp {
+        if let Some(take socket) = replace(mut udp.shard_sockets[shard], None) {
+            return ShardUdp(shard: shard, socket: take socket, reply: conn.client(reply))
+        }
     }
-    ShardUdp(shard: shard, socket: take socket, reply: conn.client(reply))
+    fail("match shard has no socket to send on")
 }
 
 fn return_shard_udp(mut srv: MatchServer, take batch: DatagramOutcome) {
     let DatagramOutcome(shard, socket: take socket, ..) = take batch
-    srv.shard_sockets[shard] = Some(take socket)
+    match srv.udp {
+        Some(mut udp) => {
+            udp.shard_sockets[shard] = Some(take socket)
+        },
+        None => fail("a sharded match lost its native sockets"),
+    }
 }
 
 fn merge_viewer_output(mut srv: MatchServer, viewers: List[ViewerOutput], count: u64) {
@@ -3605,7 +3658,10 @@ fn send_single_unit_tick(mut srv: MatchServer, mut report: HotTickReport, timing
     HotTickReport waits {
     if single_unit_egress(srv, report) {
         let flush_start = phase_ns(timing, 0u64)
-        let sent = flush_batch(mut srv.sock, srv.batch)
+        let sent = match srv.udp {
+            Some(mut udp) => flush_batch(mut udp.sock, srv.batch),
+            None => fail("a match core without a native socket was driven through the UDP shell"),
+        }
         let sent_ns = phase_ns(timing, flush_start)
         accept_tick_sends(mut srv, sent, sent_ns)
         report.udp_ns = sent_ns - flush_start

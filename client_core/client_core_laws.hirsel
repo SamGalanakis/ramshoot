@@ -1296,8 +1296,11 @@ fn law_udp_challenge_connect_and_deploy_recover_from_loss(clk: Clock, network: N
             let _ = server.encode_accept(mut response, foreign, pc.traffic.confirmation,
                 pc.ticket.mac)?
         }
-        send_datagram(mut srv.sock, srv.peers[int.widen(accepted.client_id)].peer_addr, response,
-            mut meta)?
+        let to = srv.peers[int.widen(accepted.client_id)].peer_addr
+        match srv.udp {
+            Some(mut udp) => send_datagram(mut udp.sock, to, response, mut meta)?,
+            None => return Error("the native server has no socket"),
+        }
         match pending_poll(mut pc, clk, 50000000u64)? {
             AwaitConnect => {},
             _ => return Error("unsigned, reversed-direction or foreign-epoch acceptance installed"),
@@ -1315,9 +1318,13 @@ fn law_udp_challenge_connect_and_deploy_recover_from_loss(clk: Clock, network: N
         primary_weapon_id: game_rules.WPN_LMG, spawn_kind: server.SPAWN_HQ, spawn_target_id: 0u16,
         flags: 0u8)
     session_send_loadout(mut session, request)?
-    require(result.unwrap(
-        receive_datagrams(mut srv.sock, mut srv.rx_buf, mut srv.rx_pkts, clk, 50000000u64)) ==
-        1u64 && srv.peer_deploy_seq[slot] == 0u8, "fixture must drop the first loadout request")?
+    let dropped = match srv.udp {
+        Some(mut udp) => result.unwrap(
+            receive_datagrams(mut udp.sock, mut udp.rx_buf, mut udp.rx_pkts, clk, 50000000u64)),
+        None => return Error("the native server has no socket"),
+    }
+    require(dropped == 1u64 && srv.peer_deploy_seq[slot] == 0u8,
+        "fixture must drop the first loadout request")?
     let _ = session_poll(mut session, clk, 0u64)?
     std.clock.sleep_ns(clk, LOADOUT_RETRY_NS)
     let _ = session_poll(mut session, clk, 0u64)?
