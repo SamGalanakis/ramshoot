@@ -1358,3 +1358,45 @@ fn law_a_tank_driven_into_a_sandbag_line_never_leaves_the_ground() -> Result[(),
     }
     Ok(())
 }
+
+// Lane 14066: the tank HE shell falls on the same kinematics oracle. Flat fire at 300 m/s with
+// quadratic drag k = 1e-4 under g = 9.81: with a = k v0 the horizontal time to x is
+// t = (e^(kx) - 1) / a, and (|v| ~ vx) the drop is g (t^2/4 + t/(2a) - kx/(2a^2)). By hand at a
+// wall face 150 m past the muzzle: t = 0.503769 s = 60.45 ticks at 120 Hz, so the shell detonates
+// in its 61st segment, 1.2386 m below the muzzle. Chord sag (g dt^2/8 = 85 um) and the |v| ~ vx
+// approximation stay under 0.1 mm; a doubled per-tick drop would land 41 mm low.
+@test
+fn law_tank_he_shell_drops_on_the_kinematics_oracle() -> Result[(), String] {
+    let mut bf = new_battlefield()
+    bf.world.config.solver.gravity = v3(0.0, -9.81, 0.0)
+    let mut m = game_rules.new_conquest_match(0x14066a02u64, TTK_HZ, 0u32, 36000u32)
+    let mut grid = voxel.world_new()
+    let mats = conquest_map.conquest_material_table()
+    let mut d = conquest_map.new_destruction_state(grid, mats)
+    let cb = new_combat_bridge()
+    let tank = law_spawned(
+        spawn_vehicle_at(mut bf, grid, Tank, TeamA, v3(10.0, 20.0, 60.0), 0.0f32))?
+    let gunner: u16 = 2u16
+    require(enter_seat(mut bf, tank, gunner, 1u64) == Seated, "tank cannon gunner seat")?
+    // A yaw-0 hull faces +x (`yaw_to_rotation`), so a centred, level turret fires down +x.
+    require(set_turret_aim(mut bf, tank, gunner, 0.0f32, 0.0f32), "gunner must centre the turret")?
+    let (muzzle, dir) = tank_muzzle_m(bf, tank)
+    require(float.lt(float.abs(dir.x - 1.0f32), 1.0e-6f32) && float.lt(float.abs(dir.y), 1.0e-6f32),
+        "the barrel must point level along +x for the flat-fire closed form")?
+    // A concrete face at x = muzzle + 150 m (voxel column 329 at 0.5 m starts at 164.5 m).
+    require(float.lt(float.abs(muzzle.x - 14.5f32), 1.0e-4f32), "muzzle must sit at x = 14.5 m")?
+    let vy0: i32 = physics.math.floor_to_i32(muzzle.y * 2.0f32) - 6i32
+    let vz0: i32 = physics.math.floor_to_i32(muzzle.z * 2.0f32) - 3i32
+    for vy in vy0 .. vy0 + 10i32 {
+        for vz in vz0 .. vz0 + 7i32 {
+            let _ = voxel.world_set_voxel(mut grid, 329i32, vy, vz, conquest_map.MAT_CONCRETE)
+        }
+    }
+    let shot = fire_tank_cannon(mut bf, cb, mut m, tank, gunner, mut grid, mut d, mats, bf.tick)
+    require(shot.detonated && shot.hit_entity == NO_ENTITY, "the shell must strike the wall")?
+    require(float.lt(float.abs(shot.impact_m.x - 164.5f32), 0.001f32),
+        "the shell must strike the wall face")?
+    require(shot.flight_ticks == 61u32, "HE time of flight off the kinematics oracle")?
+    require(float.lt(float.abs((muzzle.y - shot.impact_m.y) - 1.2386f32), 0.003f32),
+        "HE drop off the kinematics oracle")
+}
