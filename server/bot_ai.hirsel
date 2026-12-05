@@ -470,6 +470,9 @@ fn bot_pick_objective(srv: MatchServer, pid: u64, bot: MatchBot) -> u8 noalloc {
     let mut n_attack = 0u64
     let mut defend: Inline[u8, 8] = [0u8; 8]
     let mut n_defend = 0u64
+    // Own flags already under attack come before the quiet ones.
+    let mut urgent: Inline[u8, 8] = [0u8; 8]
+    let mut n_urgent = 0u64
     let n: u64 = int.widen(srv.rules.conquest.point_count)
     // A walking bot only takes flags it can still walk to: a blown bridge cuts the map in two.
     let walking = bot.role == BOT_ROLE_INFANTRY && srv.rules.combatants.life_state[pid] ==
@@ -492,9 +495,14 @@ fn bot_pick_objective(srv: MatchServer, pid: u64, bot: MatchBot) -> u8 noalloc {
         if filter && option.is_none(nav_nearest_routed(srv.bot_nav, i, pos.x, pos.z, 6i64)) {
             continue
         }
-        if team_owns(point.owner, team) && !point.contested {
-            defend[n_defend] = int.truncate(i)
-            n_defend += 1u64
+        if team_owns(point.owner, team) {
+            if point.contested {
+                urgent[n_urgent] = int.truncate(i)
+                n_urgent += 1u64
+            } else {
+                defend[n_defend] = int.truncate(i)
+                n_defend += 1u64
+            }
         } else {
             // Insert by distance from the team's HQ, nearest first.
             let d = horizontal_distance_sq(math3d.vec3.new(point.px, 0.0f32, point.pz), home)
@@ -510,7 +518,11 @@ fn bot_pick_objective(srv: MatchServer, pid: u64, bot: MatchBot) -> u8 noalloc {
         }
     }
     let lane = squad + bot.rank / 64u64
-    if n_defend > 0u64 && (n_attack == 0u64 || lane % 4u64 == 3u64) {
+    let defender = lane % 4u64 == 3u64 || (n_attack == 0u64 && (n_urgent > 0u64 || n_defend > 0u64))
+    if defender && n_urgent > 0u64 {
+        return urgent[(lane / 4u64) % n_urgent]
+    }
+    if defender && n_defend > 0u64 {
         return defend[(lane / 4u64) % n_defend]
     }
     if n_attack == 0u64 {
@@ -530,8 +542,14 @@ fn bot_refresh_objective(srv: MatchServer, pid: u64, mut bot: MatchBot) noalloc 
     let point = srv.rules.conquest.points[int.widen(bot.objective)]
     let team = srv.rules.combatants.team[pid]
     let settled = team_owns(point.owner, team) && !point.contested
-    if bot.objective_tick == 0u32 || tick - bot.objective_tick > bot_ticks(srv.tick_hz, 6.0f32) ||
-        settled {
+    // A defender standing on its own contested flag keeps it instead of being reassigned: the
+    // flag is being taken, and leaving it is how a contest turns into a capture.
+    let pos = bot_position(srv, pid)
+    let defending = point.contested && team_owns(point.owner, team) && float.lt(
+        horizontal_distance_sq(pos, math3d.vec3.new(point.px, 0.0f32, point.pz)), (point.radius -
+        1.0f32) * (point.radius - 1.0f32)) && float.lt(float.abs(pos.y - point.py), 2.0f32)
+    if bot.objective_tick == 0u32 || (!defending && (tick - bot.objective_tick > bot_ticks(
+        srv.tick_hz, 6.0f32) || settled)) {
         let next = bot_pick_objective(srv, pid, bot)
         if next != bot.objective {
             bot.hold = false

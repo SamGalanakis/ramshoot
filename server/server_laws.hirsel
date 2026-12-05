@@ -1330,17 +1330,231 @@ fn exercise_bot_wall_carve(mut srv: MatchServer) -> Result[(), String] {
     Ok(())
 }
 
+// A bot knocked into the canal bed walks to a towpath stair and climbs out on foot, with no
+// redeploy: with the stair flights carved, the canal is a route out, not a hole to abandon.
+@test
+fn law_bots_walk_out_of_the_canal(clk: Clock, network: Net, tasks: Tasks) -> Result[(),
+    String] waits {
+    let mut cfg = default_test_server_cfg(14051u64, 0x14051a07u64, false)
+    cfg.shards = 0u64
+    let mut srv = result.unwrap(new_match_server(network, clk, tasks, cfg))
+    let checked = exercise_canal_exit(mut srv, clk)
+    close_match_server(take srv)
+    checked
+}
+
+fn exercise_canal_exit(mut srv: MatchServer, clk: Clock) -> Result[(), String] waits {
+    let _ = result.unwrap(fill_bots(mut srv, 1u16))
+    let mut bot = SERVER_MAX_PLAYERS
+    for pid in 0u64 .. SERVER_MAX_PLAYERS {
+        if option.is_some(srv.bots[pid]) {
+            bot = pid
+        }
+    }
+    require(bot < SERVER_MAX_PLAYERS, "fill_bots placed no bot")?
+    let half: f32 = conquest_map.VOXEL_SIZE_M
+    let bed_y = float.from_int(conquest_map.RIVER_BED_TOP_Y) * half
+    let x = 152i32
+    let z = 128i32
+    require(!voxel.world_is_solid(srv.map.world, x, conquest_map.RIVER_BED_TOP_Y, z),
+        "the canal bed fixture is not open")?
+    require(voxel.world_is_solid(srv.map.world, x, conquest_map.RIVER_BED_TOP_Y - 1i32, z),
+        "the canal bed fixture has no floor")?
+    let at = math3d.vec3.new((float.from_int(x) + 0.5f32) * half, bed_y, (float.from_int(z) +
+        0.5f32) * half)
+    game_rules.set_player_position(mut srv.rules, bot, at.x, at.y, at.z)
+    srv.peer_chars[bot] = default_player_capsule(at, 0.0f32)
+    srv.peer_jump[bot] = JUMP_LATCH_EMPTY
+    srv.peer_last_px[bot] = at.x
+    srv.peer_last_py[bot] = at.y
+    srv.peer_last_pz[bot] = at.z
+    if let Some(state) = srv.bots[bot] {
+        let mut fresh = state
+        fresh.anchor = at
+        fresh.anchor_tick = srv.server_tick
+        fresh.has_goal = false
+        fresh.objective_tick = 0u32
+        srv.bots[bot] = Some(fresh)
+    }
+    let life = srv.rules.combatants.life_sequence[bot]
+    let tickets = srv.rules.conquest.tickets_a + srv.rules.conquest.tickets_b
+    let hz = srv.tick_hz
+    let mut left = false
+    let mut exit = at
+    for _ in 0u32 .. 60u32 * hz {
+        let rep = server_step_and_send_tick(mut srv, clk)
+        require(rep.bound_zero_ok, "the canal-exit tick refused its zero-byte bound")?
+        let p = bot_position(srv, bot)
+        if float.gt(p.y, 3.5f32) {
+            left = true
+            exit = p
+            break
+        }
+    }
+    require(left, "a bot in the canal did not climb out on foot")?
+    require(srv.rules.combatants.life_sequence[bot] == life,
+        "the bot redeployed instead of walking out of the canal")?
+    require(srv.rules.conquest.tickets_a + srv.rules.conquest.tickets_b == tickets,
+        "walking out of the canal cost the team a ticket")?
+    // Only the towpath flights join the bed to the bank, so the bot must have topped out on one.
+    let mut on_stair = false
+    for i in 0u64 .. conquest_map.CANAL_STAIR_COUNT {
+        let x0 = float.from_int(conquest_map.canal_stair_x(i)) * half
+        let x1 = float.from_int(conquest_map.canal_stair_x(i) + conquest_map.CANAL_STAIR_WIDTH) *
+            half
+        if float.ge(exit.x, x0) && float.le(exit.x, x1) {
+            on_stair = true
+        }
+    }
+    require(on_stair, "the bot climbed out of the canal away from every towpath stair")?
+    Ok(())
+}
+
+// A walking bot never steps off an unsupported edge. Forced straight at the map border for two
+// seconds, the edge guard keeps it on the last metre of ground, and it does not fall.
+@test
+fn law_bot_never_walks_off_the_map_edge(clk: Clock, network: Net, tasks: Tasks) -> Result[(),
+    String] waits {
+    let mut cfg = default_test_server_cfg(14051u64, 0x14051a0bu64, false)
+    cfg.shards = 0u64
+    let mut srv = result.unwrap(new_match_server(network, clk, tasks, cfg))
+    let checked = exercise_map_edge(mut srv, clk)
+    close_match_server(take srv)
+    checked
+}
+
+fn exercise_map_edge(mut srv: MatchServer, clk: Clock) -> Result[(), String] waits {
+    let _ = result.unwrap(fill_bots(mut srv, 1u16))
+    let mut bot = SERVER_MAX_PLAYERS
+    for pid in 0u64 .. SERVER_MAX_PLAYERS {
+        if option.is_some(srv.bots[pid]) {
+            bot = pid
+        }
+    }
+    require(bot < SERVER_MAX_PLAYERS, "fill_bots placed no bot")?
+    let half: f32 = conquest_map.VOXEL_SIZE_M
+    // Two metres inside the +X border, on plain ground clear of the canal and every flag.
+    let x = 252i32
+    let z = 96i32
+    require(!voxel.world_is_solid(srv.map.world, x, conquest_map.GROUND_TOP_Y, z),
+        "the map-edge fixture is not open")?
+    require(voxel.world_is_solid(srv.map.world, x, conquest_map.GROUND_TOP_Y - 1i32, z),
+        "the map-edge fixture has no ground")?
+    let at = math3d.vec3.new((float.from_int(x) + 0.5f32) * half,
+        float.from_int(conquest_map.GROUND_TOP_Y) * half, (float.from_int(z) + 0.5f32) * half)
+    game_rules.set_player_position(mut srv.rules, bot, at.x, at.y, at.z)
+    srv.peer_chars[bot] = default_player_capsule(at, 0.0f32)
+    srv.peer_jump[bot] = JUMP_LATCH_EMPTY
+    srv.peer_last_px[bot] = at.x
+    srv.peer_last_py[bot] = at.y
+    srv.peer_last_pz[bot] = at.z
+    if let Some(state) = srv.bots[bot] {
+        let mut forced = state
+        forced.anchor = at
+        forced.anchor_tick = srv.server_tick
+        forced.has_goal = false
+        forced.objective_tick = 0u32
+        // Walk straight at the border, past the point where the guard has to take over.
+        forced.unstick_x = 1.0f32
+        forced.unstick_z = 0.0f32
+        forced.unstick_until = srv.server_tick + 2u32 * srv.tick_hz
+        srv.bots[bot] = Some(forced)
+    }
+    let hz = srv.tick_hz
+    let mut max_x = at.x
+    let mut min_y = at.y
+    for _ in 0u32 .. 3u32 * hz {
+        let rep = server_step_and_send_tick(mut srv, clk)
+        require(rep.bound_zero_ok, "the map-edge tick refused its zero-byte bound")?
+        let p = bot_position(srv, bot)
+        max_x = physics.math.max_f32(max_x, p.x)
+        min_y = physics.math.min_f32(min_y, p.y)
+    }
+    require(srv.rules.combatants.life_state[bot] == game_rules.LIFE_ALIVE,
+        "the bot died at the map edge")?
+    require(!float.lt(min_y, 0.0f32), "a walking bot stepped off the map edge")?
+    require(float.lt(max_x, 128.0f32), "a walking bot crossed the map border")?
+    require(float.gt(max_x, at.x + 0.4f32), "the bot never walked toward the edge")?
+    Ok(())
+}
+
+// A soldier that holds outward at the map border is stopped by the shared capsule step: the
+// world ends there for a human exactly as it does for a bot, and no death or ticket is involved.
+@test
+fn law_the_world_ends_at_the_map_edge(clk: Clock, network: Net, tasks: Tasks) -> Result[(),
+    String] waits {
+    let mut cfg = default_test_server_cfg(14052u64, 0x14051a0du64, false)
+    cfg.shards = 0u64
+    let mut srv = result.unwrap(new_match_server(network, clk, tasks, cfg))
+    let checked = exercise_map_edge_capsule(mut srv)
+    close_match_server(take srv)
+    checked
+}
+
+fn exercise_map_edge_capsule(mut srv: MatchServer) -> Result[(), String] {
+    let extent = float.from_int(conquest_map.MAP_SIZE_X) * conquest_map.VOXEL_SIZE_M
+    let ground = float.from_int(conquest_map.GROUND_TOP_Y) * conquest_map.VOXEL_SIZE_M
+    let mut walker = default_player_capsule(math3d.vec3.new(124.0f32, ground, 48.0f32), 0.0f32)
+    let outward = physics.character.CharacterInput(move_x: 127i8, move_y: 0i8, yaw: 0.0f32,
+        jump: false, sprint: true, desired_stance: physics.character.Stand)
+    let dt: f32 = 1.0f32 / 120.0f32
+    let mut max_x = walker.position.x
+    for _ in 0u32 .. 480u32 {
+        walker = step_player_capsule(walker, outward, srv.map.world, srv.char_bodies,
+            player_gravity(), dt)
+        max_x = physics.math.max_f32(max_x, walker.position.x)
+        require(!float.lt(walker.position.y, 0.0f32), "the player fell off the map edge")?
+    }
+    require(float.ge(max_x, extent - walker.radius - 0.05f32),
+        "the player never reached the map edge")?
+    require(float.le(max_x, extent - walker.radius + 0.001f32),
+        "a player walked past the map edge")?
+    // A body that starts outside -- a teleport, a rewind, a bad spawn -- is brought back in.
+    let tossed = default_player_capsule(math3d.vec3.new(extent + 6.0f32, 6.0f32, 48.0f32), 0.0f32)
+    let caught = step_player_capsule(tossed, physics.character.CHARACTER_INPUT_ZERO, srv.map.world,
+        srv.char_bodies, player_gravity(), dt)
+    require(float.le(caught.position.x, extent - caught.radius + 0.001f32),
+        "a body outside the map was not brought back inside")?
+    Ok(())
+}
+
 // A full 64-bot, ten-minute match: bots fight, every flag changes hands, nobody stands still
 // outside a seat or a hold, and the bot crews fly both helis and drive a jeep.
 @test
 fn law_bot_match_plays_out(clk: Clock, network: Net, tasks: Tasks, out: Stdout) -> Result[(),
     String] waits {
-    let mut cfg = default_test_server_cfg(14049u64, 0x14046a04u64, false)
-    cfg.shards = 0u64
-    let mut srv = result.unwrap(new_match_server(network, clk, tasks, cfg))
-    let checked = exercise_bot_match(mut srv, clk, out)
-    close_match_server(take srv)
-    checked
+    let seeds: Inline[u64, 2] = [0x14046a04u64, 0x14051a09u64]
+    for k in 0u64 .. 2u64 {
+        let mut cfg = default_test_server_cfg(14049u64 + k, seeds[k], false)
+        cfg.shards = 0u64
+        let mut srv = result.unwrap(new_match_server(network, clk, tasks, cfg))
+        let checked = exercise_bot_match(mut srv, clk, out)
+        close_match_server(take srv)
+        checked?
+    }
+    Ok(())
+}
+
+// One bit per team: which teams have held a flag at some point in the match.
+fn flag_holder_bit(owner: u8) -> u8 {
+    if owner == game_rules.TEAM_A_U8 {
+        1u8
+    } else if owner == game_rules.TEAM_B_U8 {
+        2u8
+    } else {
+        0u8
+    }
+}
+
+// The canal runs east-west across the map between the two towpath banks.
+fn in_river_band(at: math3d.Vec3) -> bool noalloc {
+    float.gt(at.z, float.from_int(conquest_map.RIVER_Z_MIN) * conquest_map.VOXEL_SIZE_M) &&
+        float.lt(at.z, float.from_int(conquest_map.RIVER_Z_MAX) * conquest_map.VOXEL_SIZE_M)
+}
+
+// Down in the cut: inside the river band and below the towpath tops.
+fn in_canal_bed(at: math3d.Vec3) -> bool noalloc {
+    in_river_band(at) && float.lt(at.y, 2.5f32)
 }
 
 fn exercise_bot_match(mut srv: MatchServer, clk: Clock, out: Stdout) -> Result[(), String] waits {
@@ -1357,8 +1571,27 @@ fn exercise_bot_match(mut srv: MatchServer, clk: Clock, out: Stdout) -> Result[(
     let n_points: u64 = int.widen(srv.rules.conquest.point_count)
     let mut owners: Inline[u8, 8] = [0u8; 8]
     let mut flips: Inline[u32, 8] = [0u32; 8]
+    let mut held: Inline[u8, 8] = [0u8; 8]
+    let mut contested_before: Inline[bool, 8] = [false; 8]
+    let mut contests = 0u64
+    let mut retakes = 0u64
+    let mut canal_entries = 0u64
+    let mut canal_exits = 0u64
+    let mut canal_stair_exits = 0u64
+    let mut canal_deaths = 0u64
+    let mut canal_stuck = 0u64
+    let mut walking_falls = 0u64
+    let mut walking_fall_edges = 0u64
+    let mut walking_fall_holes = 0u64
+    let mut falls_thrown = 0u64
+    let mut falls_walked = 0u64
+    let mut crew_falls = 0u64
+    let mut last_damage = [0u32; 254]
+    let mut last_at = [math3d.vec3.zero(); 254]
+    let mut in_canal = [false; 254]
     for i in 0u64 .. n_points {
         owners[i] = game_rules.team_to_u8(srv.rules.conquest.points[i].owner)
+        held[i] = flag_holder_bit(owners[i])
     }
     let mut prev_hp = [0i32; 254]
     let mut prev_life = [0u32; 254]
@@ -1383,14 +1616,24 @@ fn exercise_bot_match(mut srv: MatchServer, clk: Clock, out: Stdout) -> Result[(
         require(rep.bound_zero_ok, "a bot match tick refused its zero-byte allocation bound")?
         require(rep.snapshots_built == 0u32, "the server built snapshots for internal bots")?
         for i in 0u64 .. n_points {
-            let owner = game_rules.team_to_u8(srv.rules.conquest.points[i].owner)
+            let point = srv.rules.conquest.points[i]
+            let owner = game_rules.team_to_u8(point.owner)
             if owner != owners[i] {
+                // A capture by a team that has held the flag before is a retake.
+                if held[i] & flag_holder_bit(owner) != 0u8 {
+                    retakes += 1u64
+                }
+                held[i] = held[i] | flag_holder_bit(owner)
                 flips[i] += 1u32
                 owners[i] = owner
             }
+            if point.contested && !contested_before[i] {
+                contests += 1u64
+            }
+            contested_before[i] = point.contested
         }
         for pid in 0u64 .. SERVER_MAX_PLAYERS {
-            if option.is_none(srv.bots[pid]) {
+            let Some(bot) = srv.bots[pid] else {
                 continue
             }
             let hp = srv.rules.combatants.hp[pid]
@@ -1398,14 +1641,49 @@ fn exercise_bot_match(mut srv: MatchServer, clk: Clock, out: Stdout) -> Result[(
             if life == prev_life[pid] && prev_hp[pid] - hp >
                 game_rules.BLEED_DAMAGE_PER_TICK_INTERVAL {
                 hits += 1u64
+                last_damage[pid] = tick
             }
             prev_hp[pid] = hp
             prev_life[pid] = life
             let alive = srv.rules.combatants.life_state[pid] == game_rules.LIFE_ALIVE
             let at = bot_position(srv, pid)
+            let seated = bot_seated(srv, pid)
+            // One episode per transition into the bed, counted only while the body is alive so a
+            // corpse lying in the cut cannot re-enter every tick.
+            if alive && in_canal_bed(at) && !in_canal[pid] {
+                in_canal[pid] = true
+                canal_entries += 1u64
+            } else if in_canal[pid] && !in_canal_bed(at) && float.gt(at.y, 3.4f32) {
+                // Back above the towpath tops: the episode ended on a bank, not in the cut.
+                in_canal[pid] = false
+                canal_exits += 1u64
+                if in_river_band(at) && !seated {
+                    canal_stair_exits += 1u64
+                }
+            }
             if alive && float.lt(at.y, 0.0f32) && !fell[pid] {
-                // Below the bottom of the map, where a carve opened the floor.
+                // Below the bottom of the map: a walk off an unsupported edge, or a hole.
                 fallen += 1u64
+                let speed2 = horizontal_distance_sq(at, last_at[pid]) * float.from_int(hz) *
+                    float.from_int(hz)
+                let thrown = (last_damage[pid] != 0u32 && tick - last_damage[pid] <= hz) ||
+                    float.gt(speed2, 81.0f32)
+                if seated || bot.role != BOT_ROLE_INFANTRY {
+                    crew_falls += 1u64
+                } else {
+                    walking_falls += 1u64
+                    if thrown {
+                        falls_thrown += 1u64
+                    } else {
+                        falls_walked += 1u64
+                    }
+                    if float.lt(at.x, 0.0f32) || float.lt(at.z, 0.0f32) || float.ge(at.x,
+                        128.0f32) || float.ge(at.z, 128.0f32) {
+                        walking_fall_edges += 1u64
+                    } else {
+                        walking_fall_holes += 1u64
+                    }
+                }
                 fell[pid] = true
             }
             if anchor_ok[pid] {
@@ -1418,7 +1696,12 @@ fn exercise_bot_match(mut srv: MatchServer, clk: Clock, out: Stdout) -> Result[(
                 // A death clears the anchor so a respawn is not measured as a walk.
                 anchor_ok[pid] = false
                 fell[pid] = false
+                if in_canal[pid] {
+                    canal_deaths += 1u64
+                    in_canal[pid] = false
+                }
             }
+            last_at[pid] = at
         }
         for k in 0u64 .. 2u64 {
             let slot: u32 = int.truncate(2u64 + 3u64 * k)
@@ -1439,6 +1722,9 @@ fn exercise_bot_match(mut srv: MatchServer, clk: Clock, out: Stdout) -> Result[(
                 // The first window starts at deployment, not at a settled anchor.
                 if free && anchor_ok[pid] && float.lt(reach[pid], 1.0f32) && tick > window {
                     stuck += 1u64
+                    if in_canal_bed(bot_position(srv, pid)) {
+                        canal_stuck += 1u64
+                    }
                 }
                 anchor[pid] = bot_position(srv, pid)
                 anchor_ok[pid] = free
@@ -1450,7 +1736,15 @@ fn exercise_bot_match(mut srv: MatchServer, clk: Clock, out: Stdout) -> Result[(
     for pid in 0u64 .. SERVER_MAX_PLAYERS {
         kills += int.widen(srv.rules.combatants.kills[pid])
     }
-    let mut line = "bot match: shots="
+    let mut canal_residual = 0u64
+    for pid in 0u64 .. SERVER_MAX_PLAYERS {
+        if in_canal[pid] {
+            canal_residual += 1u64
+        }
+    }
+    let mut line = "bot match: seed="
+    string.push_u64(mut line, srv.map_seed)
+    string.push(mut line, " shots=")
     string.push_u64(mut line, srv.rules.total_shots_fired)
     string.push(mut line, " hits=")
     string.push_u64(mut line, hits)
@@ -1462,6 +1756,34 @@ fn exercise_bot_match(mut srv: MatchServer, clk: Clock, out: Stdout) -> Result[(
     string.push_u64(mut line, stuck)
     string.push(mut line, " fallen=")
     string.push_u64(mut line, fallen)
+    string.push(mut line, " walking_falls=")
+    string.push_u64(mut line, walking_falls)
+    string.push(mut line, " walking_fall_edges=")
+    string.push_u64(mut line, walking_fall_edges)
+    string.push(mut line, " walking_fall_holes=")
+    string.push_u64(mut line, walking_fall_holes)
+    string.push(mut line, " falls_thrown=")
+    string.push_u64(mut line, falls_thrown)
+    string.push(mut line, " falls_walked=")
+    string.push_u64(mut line, falls_walked)
+    string.push(mut line, " crew_falls=")
+    string.push_u64(mut line, crew_falls)
+    string.push(mut line, " contests=")
+    string.push_u64(mut line, contests)
+    string.push(mut line, " retakes=")
+    string.push_u64(mut line, retakes)
+    string.push(mut line, " canal_entries=")
+    string.push_u64(mut line, canal_entries)
+    string.push(mut line, " canal_exits=")
+    string.push_u64(mut line, canal_exits)
+    string.push(mut line, " canal_stair_exits=")
+    string.push_u64(mut line, canal_stair_exits)
+    string.push(mut line, " canal_deaths=")
+    string.push_u64(mut line, canal_deaths)
+    string.push(mut line, " canal_residual=")
+    string.push_u64(mut line, canal_residual)
+    string.push(mut line, " canal_stuck=")
+    string.push_u64(mut line, canal_stuck)
     string.push(mut line, " flips=")
     for i in 0u64 .. n_points {
         string.push_u64(mut line, int.widen(flips[i]))
@@ -1493,6 +1815,16 @@ fn exercise_bot_match(mut srv: MatchServer, clk: Clock, out: Stdout) -> Result[(
         require(flips[i] > 0u32, "a flag was never captured")?
     }
     require(stuck == 0u64, "a free bot stayed within a metre of one spot for ten seconds")?
+    require(walking_fall_holes == 0u64, "a bot fell through a hole in the map floor")?
+    require(falls_walked == 0u64, "a walking bot stepped off an unsupported ledge")?
+    require(canal_stair_exits > 0u64, "no bot walked out of the canal onto a towpath")?
+    require(canal_entries == canal_exits + canal_deaths + canal_residual,
+        "canal entries do not balance against exits, deaths and bots still below")?
+    require(canal_stuck == 0u64, "a bot sat in the canal bed for ten seconds")?
+    require(contests > 0u64, "no flag was contested in the whole match")?
+    require(retakes > 0u64, "no flag was retaken in the whole match")?
+    require(srv.rules.conquest.captures_a > 0u32 && srv.rules.conquest.captures_b > 0u32,
+        "one team never captured a flag in the whole match")?
     require(heli_up[0] && heli_up[1] && heli_far[0] && heli_far[1],
         "the bot pilots did not fly both helis")?
     require(jeep_far, "no bot drove a jeep")?
