@@ -45,6 +45,9 @@ type TicketPlace: send {
 pub type RoomJoin: send {
     // None asks for any public room in this region.
     code: Option[String],
+    // The match the caller's grant recipient is bound to. A seat is minted only for that match;
+    // any other room answers Bind with its own match ID.
+    match_id: Option[u64],
     player: String,
     team: u8,
     class_id: u8,
@@ -186,8 +189,7 @@ fn sweep_rooms(mut driver: RoomDriver, mut db: store.Db, tables: LobbyTables, no
         if option.is_none(room.placement) {
             match channel.try_receive(room.opened) {
                 Ok(Ok(opened)) => {
-                    let placement = fleet_control.RoomPlacement(match_id: room.match_id,
-                        epoch: opened.epoch,
+                    let placement = fleet_control.RoomPlacement(epoch: opened.epoch,
                         endpoint: room_endpoint(driver.config.endpoint_host, opened.udp.port),
                         tick_hz: driver.config.tick_hz)
                     let _ = store.run(mut db, Some(10000000u64), RoomReady(
@@ -270,10 +272,16 @@ fn allocate_room(mut driver: RoomDriver, mut db: store.Db, tables: LobbyTables, 
     }
     let generation = driver.next_generation
     driver.next_generation += 1u64
+    let mut entropy: Bytes = list.with_capacity(64u64)
+    host.random(driver.random, mut entropy)
+    let mut key: Bytes = list.with_capacity(32u64)
+    host.random(driver.random, mut key)
+    let match_id = list.word_be(entropy, 0u64) | 0x100000000u64
     let record = fleet_control.RoomRecord(code: clone(code), class: class,
         zone: clone(driver.config.zone), creator: clone(creator), sequence: generation,
-        generation: generation, owner: Pending, humans: fleet_control.ROOM_HUMANS,
-        population: fleet_control.ROOM_POPULATION, created_ms: wall_ms)
+        generation: generation, match_id: match_id, owner: Pending,
+        humans: fleet_control.ROOM_HUMANS, population: fleet_control.ROOM_POPULATION,
+        created_ms: wall_ms)
     match store.run(mut db, Some(10000000u64),
         RoomOpen(tables: store.copy_env(tables), record: take record), room_open_tx) {
         Ok(Committed(_)) => {},
@@ -285,11 +293,6 @@ fn allocate_room(mut driver: RoomDriver, mut db: store.Db, tables: LobbyTables, 
         },
         _ => return Error(Storage),
     }
-    let mut entropy: Bytes = list.with_capacity(64u64)
-    host.random(driver.random, mut entropy)
-    let mut key: Bytes = list.with_capacity(32u64)
-    host.random(driver.random, mut key)
-    let match_id = list.word_be(entropy, 0u64) | 0x100000000u64
     let config = server.MatchServerConfig(match_id: match_id, seed: list.word_be(entropy, 8u64),
         zone: clone(driver.config.zone), tick_hz: driver.config.tick_hz, shards: 1u64,
         bind_addr: Addr(ip: driver.config.bind_ip, port: driver.config.ports[port]),
@@ -314,7 +317,7 @@ fn allocate_room(mut driver: RoomDriver, mut db: store.Db, tables: LobbyTables, 
     if driver.next_sweep == None {
         driver.next_sweep = Some(now_ms + ROOM_SWEEP_MS)
     }
-    Ok(Provisioning(clone(code)))
+    Ok(Provisioning(clone(code), match_id))
 }
 
 // Names one join to one room incarnation: the room, its generation, the address and the player.
@@ -343,7 +346,7 @@ type RoomCaller {
 fn seat_in_room(mut driver: RoomDriver, at: u64, join: RoomJoin, caller: RoomCaller) -> Result[
     LobbyReply, fleet_control.SquadError] waits {
     if option.is_none(driver.hosts[at].placement) {
-        return Ok(Provisioning(clone(driver.hosts[at].code)))
+        return Ok(Provisioning(clone(driver.hosts[at].code), driver.hosts[at].match_id))
     }
     let claim = room_claim(driver.hosts[at], caller.source, join.player)
     let held = match reserve_seat(driver.hosts[at].seats, driver.clock, Some(caller.source), claim,
@@ -356,6 +359,10 @@ fn seat_in_room(mut driver: RoomDriver, at: u64, join: RoomJoin, caller: RoomCal
     // The room's published counts lag the hold by up to a second; a fresh hold restarts its
     // empty grace so retirement never takes a seat just promised.
     driver.hosts[at].empty_since = None
+    // The hold is keyed by the join's claim, so the retry bound to this match reaches it again.
+    if join.match_id != Some(driver.hosts[at].match_id) {
+        return Ok(Bind(clone(driver.hosts[at].code), driver.hosts[at].match_id))
+    }
     let room = view driver.hosts[at]
     let Some(placement) = view room.placement else {
         return Error(Storage)
@@ -391,7 +398,7 @@ fn join_named_room(mut driver: RoomDriver, mut db: store.Db, tables: LobbyTables
     net.push_ip(mut creator, caller.source)
     let answer = allocate_room(mut driver, mut db, tables, code, Named, creator, now_ms,
         caller.wall_ms)
-    if let Ok(Provisioning(_)) = answer {
+    if let Ok(Provisioning(_, _)) = answer {
         let _ = admit_source(mut driver.create_sources, CREATE_RATE, caller.source, now_ms, true)
     }
     answer
@@ -401,14 +408,29 @@ fn join_named_room(mut driver: RoomDriver, mut db: store.Db, tables: LobbyTables
 // joins wait for it rather than open another; when every public room is full, one more opens.
 fn join_public_room(mut driver: RoomDriver, mut db: store.Db, tables: LobbyTables, join: RoomJoin,
     caller: RoomCaller, now_ms: u64) -> Result[LobbyReply, fleet_control.SquadError] waits {
-    let mut starting: Option[String] = None
+    // A join bound to a public room asks that room first, so it converges on the hold its unbound
+    // attempt took instead of moving to a room that freed a seat meanwhile.
+    let mut bound = list.len(driver.hosts)
     for at in 0u64 .. list.len(driver.hosts) {
-        if driver.hosts[at].class != Public {
+        if driver.hosts[at].class == Public && join.match_id == Some(driver.hosts[at].match_id) {
+            bound = at
+            break
+        }
+    }
+    if bound < list.len(driver.hosts) {
+        match seat_in_room(mut driver, bound, join, caller) {
+            Ok(RoomFull(_)) => {},
+            answer => return answer,
+        }
+    }
+    let mut starting: Option[(String, u64)] = None
+    for at in 0u64 .. list.len(driver.hosts) {
+        if driver.hosts[at].class != Public || at == bound {
             continue
         }
         if option.is_none(driver.hosts[at].placement) {
             if starting == None {
-                starting = Some(clone(driver.hosts[at].code))
+                starting = Some((clone(driver.hosts[at].code), driver.hosts[at].match_id))
             }
             continue
         }
@@ -417,8 +439,8 @@ fn join_public_room(mut driver: RoomDriver, mut db: store.Db, tables: LobbyTable
             answer => return answer,
         }
     }
-    if let Some(take code) = take starting {
-        return Ok(Provisioning(take code))
+    if let Some((take code, match_id)) = take starting {
+        return Ok(Provisioning(take code, match_id))
     }
     let mut code = string.from(PUBLIC_PREFIX)
     string.push_u64(mut code, driver.next_generation)

@@ -44,8 +44,10 @@ type LobbyReply: send =
     | Left
     | RateLimited
     | Seat(RoomSeat)
-    // The room is starting; ask again shortly.
-    | Provisioning(String)
+    // The room is starting; ask again shortly, bound to its match.
+    | Provisioning(String, u64)
+    // A seat is held in this room's match; ask again with a grant recipient bound to it.
+    | Bind(String, u64)
     | RoomFull(String)
     // Every seat in the match is held.
     | MatchFull
@@ -671,14 +673,19 @@ fn room_op(fields: LobbyFields) -> Result[LobbyOp, fleet_control.SquadError] {
     } else {
         None
     }
+    let match_id = if let Some(_) = map.get(fields, "match_id") {
+        Some(required_field(fields, "match_id", std.json.read_u64)?)
+    } else {
+        None
+    }
     let player = player_field(fields, "player_id")?
     let team = optional_number(fields, "team", 0u64)?
     let class = optional_number(fields, "class_id", 0u64)?
     if team > 2u64 || class > 3u64 {
         return Error(InvalidArg)
     }
-    Ok(JoinRoom(RoomJoin(code: take code, player: take player, team: int.narrow(team),
-        class_id: int.narrow(class))))
+    Ok(JoinRoom(RoomJoin(code: take code, match_id: match_id, player: take player,
+        team: int.narrow(team), class_id: int.narrow(class))))
 }
 
 fn edit_op(reference: String, verb: String, fields: LobbyFields) -> Result[LobbyOp,
@@ -960,12 +967,22 @@ fn send_lobby_op(req: std.http.Request, state: StatusState, take op: LobbyOp, ta
         Ok(Ticket(take ticket)) => append_ticket(mut json, ticket, identity_place(state.identity),
             sealed),
         Ok(Seat(take seat)) => append_room_seat(mut json, seat, sealed),
-        Ok(Provisioning(take code)) => {
+        Ok(Provisioning(take code, match_id)) => {
             string.push(mut json, "{")
             json_text(mut json, "room", code)
+            string.push(mut json, ",")
+            json_number(mut json, "match_id", match_id)
             string.push(mut json, ",\"state\":\"provisioning\",")
             json_number(mut json, "retry_ms", ROOM_RETRY_MS)
             string.push(mut json, "}")
+            return json_reply(202u16, take json)
+        },
+        Ok(Bind(take code, match_id)) => {
+            string.push(mut json, "{")
+            json_text(mut json, "room", code)
+            string.push(mut json, ",")
+            json_number(mut json, "match_id", match_id)
+            string.push(mut json, ",\"state\":\"bind\"}")
             return json_reply(202u16, take json)
         },
         Ok(RoomFull(take code)) => {
@@ -1059,8 +1076,13 @@ fn lobby_route(req: std.http.Request, _scratch: Region, mut body: std.http.Respo
     }
     match take parsed {
         Ok((take op, take token)) => {
-            let (take seed, carrier) = match op {
-                Mint(..) | Edit(_, _, _, Deploy(..)) | JoinRoom(_) => {
+            let (take seed, carrier): (Bytes, u8) = match op {
+                // A room join names its match only after the first answer, and only a join bound
+                // to a match carries the recipient its grant is sealed for.
+                JoinRoom(RoomJoin(match_id: None, ..)) => ([], 0u8),
+                    Mint(..)
+                    | Edit(_, _, _, Deploy(..))
+                    | JoinRoom(_) => {
                     let Ok(hex) = required_field(fields, "recipient_hex", read_json_string) else {
                         return lobby_error(InvalidArg)
                     }

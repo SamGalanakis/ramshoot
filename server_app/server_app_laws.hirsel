@@ -892,11 +892,15 @@ fn law_pause(clk: Clock, ms: u64) waits {
     let _ = take never
 }
 
-fn law_room_body(room: Option[String], player: String, seed: Bytes) -> String {
+fn law_room_body(room: Option[String], player: String, bound: Option[(u64, Bytes)]) -> String {
     let mut body = string.from("{")
     law_revision(mut body)
-    string.push(mut body, ",\"carrier\":1,")
-    json_text(mut body, "recipient_hex", hex_string(seed))
+    if let Some((match_id, seed)) = bound {
+        string.push(mut body, ",\"carrier\":1,")
+        json_number(mut body, "match_id", match_id)
+        string.push(mut body, ",")
+        json_text(mut body, "recipient_hex", hex_string(seed))
+    }
     string.push(mut body, ",")
     if let Some(code) = room {
         json_text(mut body, "room", code)
@@ -907,7 +911,8 @@ fn law_room_body(room: Option[String], player: String, seed: Bytes) -> String {
     take body
 }
 
-// Asks for a room seat until the answer is neither a starting room nor a busy lobby.
+// Asks for a room seat until the answer is neither a starting room nor a busy lobby. A held seat
+// that asks to be bound to its match is an answer.
 fn law_join_room(network: Net, clk: Clock, addr: Addr, source: String, body: String) -> Result[(u16,
     String), String] waits {
     for _ in 0u64 .. 600u64 {
@@ -916,7 +921,8 @@ fn law_join_room(network: Net, clk: Clock, addr: Addr, source: String, body: Str
             continue
         }
         let LawHttpReply(status, body: take answered, ..) = take reply
-        if status == 202u16 || (status == 503u16 && law_has(answered, "LobbyUnavailable")) {
+        if (status == 202u16 && !law_has(answered, "\"state\":\"bind\"")) || (status == 503u16 &&
+            law_has(answered, "LobbyUnavailable")) {
             law_pause(clk, 50u64)
             continue
         }
@@ -950,32 +956,26 @@ type LawRoomSeat: send {
     held: u16,
 }
 
-// Joins a room as a native client would: the first answer names the room's match, and a retry
-// of the same join, now bound to that match, takes the same seat with a grant it can open.
+// Joins a room as a native client would: the unbound join holds a seat and names the room's
+// match, and a retry bound to that match takes the same seat with a grant it can open.
 fn law_room_seat(network: Net, clk: Clock, rnd: Random, addr: Addr, source: String, room: Option[
     String], player: String) -> Result[Result[LawRoomSeat, (u16, String)], String] waits {
-    let probe = law_room_body(clone(room), clone(player), clone(
-        b"\x11\x11\x11\x11\x11\x11\x11\x11\x11\x11\x11\x11\x11\x11\x11\x11\x11\x11\x11\x11\x11\x11\x11\x11\x11\x11\x11\x11\x11\x11\x11\x11"))
-    let (status, take answered) = law_join_room(network, clk, addr, source, probe)?
-    if status != 200u16 {
+    let (status, take answered) = law_join_room(network, clk, addr, source,
+        law_room_body(clone(room), clone(player), None))?
+    if status != 202u16 {
         return Ok(Error((status, take answered)))
     }
-    let first = law_response_ticket(
-        result.unwrap(lobby_fields(law_raw(result.unwrap(lobby_fields(answered)), "ticket"))))
+    let match_id = law_number(result.unwrap(lobby_fields(answered)), "match_id")
     let (take recipient, take seed) = fleet_control.new_grant_recipient(rnd,
-        fleet_control.GRANT_NATIVE, first.match_id, 0u64, player)?
+        fleet_control.GRANT_NATIVE, match_id, 0u64, player)?
     let (again, take body) = law_join_room(network, clk, addr, source,
-        law_room_body(clone(room), clone(player), seed))?
+        law_room_body(clone(room), clone(player), Some((match_id, seed))))?
     if again != 200u16 {
-        return Error("a retried room join lost its seat")
+        return Error("a room join bound to its match lost its seat")
     }
     let fields = result.unwrap(lobby_fields(body))
     let ticket_fields = result.unwrap(lobby_fields(law_raw(fields, "ticket")))
     let ticket = law_response_ticket(ticket_fields)
-    if ticket.match_id != first.match_id || ticket.context.epoch != first.context.epoch ||
-        ticket.context.reservation <= first.context.reservation {
-        return Error("a retried room join moved to another match or reused its reservation")
-    }
     let mut envelope: Bytes = list.with_capacity(80u64)
     assert(std.hex.decode(mut envelope, string.as_bytes(law_text(ticket_fields, "grant_hex"))))
     let mut opener = take recipient
@@ -1137,11 +1137,9 @@ fn law_thirty_one_joins_race_for_one_named_room(network: Net, clk: Clock, rnd: R
         return Error("the named room did not seat and admit exactly thirty")
     }
     let other = law_proxy_op(network, clk, http.addr, "203.0.113.200", "POST", "/api/v1/rooms",
-        law_room_body(Some("other"), "late", clone(
-        b"\x22\x22\x22\x22\x22\x22\x22\x22\x22\x22\x22\x22\x22\x22\x22\x22\x22\x22\x22\x22\x22\x22\x22\x22\x22\x22\x22\x22\x22\x22\x22\x22")))?
+        law_room_body(Some("other"), "late", None))?
     let wide = law_proxy_op(network, clk, http.addr, "203.0.113.201", "POST", "/api/v1/rooms",
-        law_room_body(None, "public", clone(
-        b"\x22\x22\x22\x22\x22\x22\x22\x22\x22\x22\x22\x22\x22\x22\x22\x22\x22\x22\x22\x22\x22\x22\x22\x22\x22\x22\x22\x22\x22\x22\x22\x22")))?
+        law_room_body(None, "public", None))?
     law_stop(take http)
     if other.status != 503u16 || !law_has(other.body, "NoCapacity") || !law_has(other.body,
         "retry_ms") || wide.status != 503u16 || !law_has(wide.body, "NoCapacity") {
@@ -1208,11 +1206,21 @@ fn law_retired_room_reopens_as_a_new_owner(network: Net, clk: Clock, rnd: Random
         return Error("a retired invite room did not open again")
     }
     let stale = law_room_connect(network, clk, old, renewed.port, 9101u64)?
+    // A join whose recipient is bound to the retired owner gets no grant from the new one: the
+    // room names its new match instead, which a fresh recipient then binds to.
+    let (_, take seed) = fleet_control.new_grant_recipient(rnd, fleet_control.GRANT_NATIVE,
+        old.ticket.match_id, 0u64, "third")?
+    let (bound_status, take bound_body) = law_join_room(network, clk, http.addr, "203.0.113.72",
+        law_room_body(Some("solo"), "third", Some((old.ticket.match_id, seed))))?
     law_stop(take http)
     if renewed.ticket.match_id == old.ticket.match_id || renewed.ticket.context.epoch ==
         old.ticket.context.epoch || stale.accepted || stale.reject_reason !=
         server.REJECT_INVALID_TICKET {
         return Error("a reopened room kept its old owner or admitted the old ticket")
+    }
+    if bound_status != 202u16 || law_has(bound_body, "ticket") || law_number(
+        result.unwrap(lobby_fields(bound_body)), "match_id") != renewed.ticket.match_id {
+        return Error("a join bound to the retired owner's match was granted a seat at the new one")
     }
     Ok(())
 }
