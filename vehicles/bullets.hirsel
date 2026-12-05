@@ -153,9 +153,9 @@ pub fn launch_bullet(
         origin_m: origin_m, pos: origin_m,
         vel: physics.math.v3_scale(spec.muzzle_velocity_mps, physics.math.v3_normalize(dir)),
         energy_j: SHOT_ENERGY_J, bounces: 1u8, ignore: ignore,
-        gravity: physics.math.v3_scale(spec.gravity_scale, bf.world.config.solver.gravity),
-        next_tick: rewind_tick, last_tick: rewind_tick + BULLET_LIFETIME_S * tick_hz - 1u32,
-        cell_count: 0u64, cells: [0i32; 48])
+        gravity: bullet_gravity(weapon_id, bf.world.config.solver.gravity), next_tick: rewind_tick,
+        last_tick: rewind_tick + BULLET_LIFETIME_S * tick_hz - 1u32, cell_count: 0u64,
+        cells: [0i32; 48])
     pool.live_count += 1u32
     Some(slot)
 }
@@ -240,6 +240,26 @@ fn outside_map(p: math3d.Vec3) -> bool noalloc {
         conquest_map.VOXEL_SIZE_M) || float.gt(p.z, z_max * conquest_map.VOXEL_SIZE_M)
 }
 
+// One match tick of small-arms flight: the weapon's gravity (already scaled) and quadratic drag
+// through the shared semi-implicit step. Client tracers replay this same step, so the streak the
+// player sees is the server's trajectory.
+pub fn bullet_flight_step(
+    pos: math3d.Vec3,
+    vel: math3d.Vec3,
+    gravity: math3d.Vec3,
+    weapon_id: u8,
+    tick_hz: u32,
+) -> (math3d.Vec3, math3d.Vec3) noalloc {
+    let dt: f32 = 1.0f32 / float.from_int(tick_hz)
+    physics.ballistics.integrate_ballistic_step(pos, vel, gravity,
+        game_rules.weapon_spec(weapon_id).drag_k, dt)
+}
+
+// The gravity a weapon's rounds fall under in a world with gravity `world_gravity`.
+pub fn bullet_gravity(weapon_id: u8, world_gravity: math3d.Vec3) -> math3d.Vec3 noalloc {
+    physics.math.v3_scale(game_rules.weapon_spec(weapon_id).gravity_scale, world_gravity)
+}
+
 // Advances bullet `slot` through its next match tick when that tick is at or before
 // `server_tick`. None when the slot is idle or already current. Legs are tested against the
 // hitboxes recorded for that tick before their voxel contact, so path order decides.
@@ -257,14 +277,22 @@ pub fn step_bullet(
         return None
     }
     let tick = b.next_tick
-    let dt: f32 = 1.0f32 / float.from_int(tick_hz)
-    let (next_pos, next_vel) = physics.ballistics.integrate_ballistic_step(b.pos, b.vel, b.gravity,
-        SHOT_DRAG_K, dt)
-    let seg = physics.voxel_collide.with_static_world(grid, conquest_map.VOXEL_SIZE_M, fn(
+    let (next_pos, next_vel) = bullet_flight_step(b.pos, b.vel, b.gravity, b.weapon_id, tick_hz)
+    // Hirsel gap (physics f7643b5 ballistics.hirsel:496): trace_ballistic_segment walks the
+    // chord's length along its velocity argument, not toward `end_pos`; handed the post-step
+    // velocity it lands below the integrated position (double drop each tick). Walk the chord
+    // itself at the round's new speed and keep the integrated velocity unless the walk was
+    // deflected.
+    let chord_vel = physics.math.v3_scale(physics.math.v3_len(next_vel),
+        physics.math.v3_normalize(physics.math.v3_sub(next_pos, b.pos)))
+    let mut seg = physics.voxel_collide.with_static_world(grid, conquest_map.VOXEL_SIZE_M, fn(
         sw: physics.shape.StaticWorld) -> physics.ballistics.SegmentResult noalloc {
-        physics.ballistics.trace_ballistic_segment(b.pos, next_pos, next_vel, b.energy_j, b.bounces,
-            sw, materials)
+        physics.ballistics.trace_ballistic_segment(b.pos, next_pos, chord_vel, b.energy_j,
+            b.bounces, sw, materials)
     })
+    if seg.event_count == 0u32 && !seg.stopped {
+        seg.final_vel = next_vel
+    }
     let mut step = BulletStep(owner: b.owner, weapon_id: b.weapon_id, tag: b.tag,
         origin_m: b.origin_m, contact_count: 0u64, contacts: [BULLET_CONTACT_NONE; 4],
         end: BulletFlying)

@@ -1161,3 +1161,90 @@ fn law_time_to_kill_bands_through_the_authoritative_flight_path() -> Result[(), 
     }
     Ok(())
 }
+
+// Lane 14066: authoritative rounds fall and slow down. Time of flight and drop at 50 and 100 m
+// through launch_bullet and step_bullet match the kinematics oracle (balance.py; horizontal time
+// also equals the closed form (e^(kx) - 1) / (k v0) of quadratic drag). Crossings are linear
+// between tick positions, as the oracle reads them.
+@test
+fn law_server_rounds_drop_and_slow_on_the_kinematics_oracle() -> Result[(), String] {
+    // (weapon, ToF ms at 50 m, drop m at 50 m, ToF ms at 100 m, drop m at 100 m)
+    let cases: Inline[(u8, f32, f32, f32, f32), 6] = [(game_rules.WPN_ASSAULT_RIFLE, 78.493f32,
+        0.0300f32, 160.197f32, 0.1229f32), (game_rules.WPN_SMG, 129.504f32, 0.0806f32, 268.434f32,
+        0.3382f32), (game_rules.WPN_LMG, 74.837f32, 0.0272f32, 152.352f32, 0.1115f32), (
+        game_rules.WPN_DMR, 63.294f32, 0.0196f32, 128.191f32, 0.0795f32), (
+        game_rules.WPN_SNIPER_RIFLE, 54.900f32, 0.0148f32, 110.908f32, 0.0597f32), (
+        game_rules.WPN_SIDEARM, 148.377f32, 0.1056f32, 308.354f32, 0.4448f32)]
+    let dt: f32 = 1.0f32 / float.from_int(TTK_HZ)
+    for i in 0u64 .. 6u64 {
+        let (weapon, tof50, drop50, tof100, drop100) = cases[i]
+        let mut r = ttk_range(10.0f32)
+        r.bf.world.config.solver.gravity = v3(0.0, -GRAVITY_MPS2, 0.0)
+        game_rules.set_player_position(mut r.m, 1u64, 2.0f32, 0.0f32, 120.0f32)
+        let origin = v3(10.0f32, 20.0f32, 60.0f32)
+        record_combat_frame(mut r.cb, r.bf, r.m)
+        let Some(slot) = launch_bullet(mut r.pool, r.bf, TTK_HZ, 0u16, weapon, 0u64, origin,
+            v3(1.0f32, 0.0f32, 0.0f32), r.bf.tick) else {
+            return Error("the round must launch")
+        }
+        let mut crossed = 0u32
+        let mut ticks = 0u32
+        while crossed < 2u32 && ticks < TTK_HZ {
+            let prev = r.pool.bullets[slot].pos
+            let Some(_) = step_bullet(r.cb, mut r.pool, slot, r.grid,
+                r.bf.world.projectiles.materials, r.bf.tick, TTK_HZ) else {
+                return Error("the round must fly every tick")
+            }
+            let next = r.pool.bullets[slot].pos
+            for range in [50.0f32, 100.0f32] {
+                let x = origin.x + range
+                if float.lt(prev.x, x) && float.ge(next.x, x) {
+                    let f = (x - prev.x) / (next.x - prev.x)
+                    let tof_ms = (float.from_int(ticks) + f) * dt * 1000.0f32
+                    let fall = origin.y - (prev.y + f * (next.y - prev.y))
+                    let (want_tof, want_fall) = if float.eq(range, 50.0f32) {
+                        (tof50, drop50)
+                    } else {
+                        (tof100, drop100)
+                    }
+                    require(float.lt(float.abs(tof_ms - want_tof), 0.05f32),
+                        "server time of flight off the kinematics oracle")?
+                    require(float.lt(float.abs(fall - want_fall), 0.001f32),
+                        "server drop off the kinematics oracle")?
+                    crossed += 1u32
+                }
+            }
+            ticks += 1u32
+            r.bf.tick += 1u32
+        }
+        require(crossed == 2u32, "the round must cross both 50 m and 100 m")?
+    }
+    // A real hit 100 m out under gravity: the round strikes the victim's front at aim height less
+    // the oracle drop, in the zone that height falls in. The client tracer law checks the tracer
+    // against the same 100 m literals, so streak and hit agree. (weapon, drop m at 100 m, zone)
+    let hits: Inline[(u8, f32, game_rules.HitZone), 2] = [(game_rules.WPN_SMG, 0.3382f32, HitLimb),
+        (game_rules.WPN_ASSAULT_RIFLE, 0.1229f32, HitTorso)]
+    for i in 0u64 .. 2u64 {
+        let (weapon, fall, zone) = hits[i]
+        let mut r = ttk_range(100.0f32)
+        r.bf.world.config.solver.gravity = v3(0.0, -GRAVITY_MPS2, 0.0)
+        revive_victim(mut r)
+        let aim_y = zone_aim_y(HitTorso)
+        let out = fly_live_shot(mut r.cb, mut r.pool, mut r.bf, mut r.m, r.grid, 0u16, weapon,
+            v3(10.0f32, aim_y, 60.0f32), v3(1.0f32, 0.0f32, 0.0f32))
+        let hit = match out.hit {
+            ShotPlayer(pid) => pid == 1u16,
+            _ => false,
+        }
+        require(hit && float.lt(float.abs(out.hit_point_m.x - 110.0f32), 0.01f32),
+            "the round must strike the victim's front 100 m out")?
+        require(float.lt(float.abs(out.hit_point_m.y - (aim_y - fall)), 0.002f32),
+            "the server hit must sit the oracle drop below the aim")?
+        require(game_rules.is_head(out.zone) == game_rules.is_head(zone) && match (out.zone, zone) {
+                (HitLimb, HitLimb)
+                | (HitTorso, HitTorso) => true,
+            _ => false,
+        }, "the dropped round must strike the zone its height falls in")?
+    }
+    Ok(())
+}

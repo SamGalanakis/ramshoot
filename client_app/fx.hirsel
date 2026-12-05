@@ -85,6 +85,8 @@ pub type Effects {
     alpha_count: u32,
     light_count: u32,
     dropped: u64,
+    // The match tick rate the server steps bullets at; tracers replay that step.
+    tick_hz: u32,
 }
 
 pub fn fx_particle(kind: u32, p: math3d.Vec3, t: f32, v: math3d.Vec3, life: f32, a: math3d.Vec3,
@@ -109,7 +111,7 @@ pub fn new_effects() -> Effects {
         64u64), indices: take indices, contacts: client_audio.alloc_zero_bytes(FX_SLOTS * 8u64),
         lights: client_audio.alloc_zero_bytes(256u64), bins: [255u8; 2048], area: [0.0f32; 2048],
         free: take free, eye: zero, seed: 17011u32, serial: 0u32, solid_count: 0u32,
-        alpha_count: 0u32, light_count: 0u32, dropped: 0u64)
+        alpha_count: 0u32, light_count: 0u32, dropped: 0u64, tick_hz: 120u32)
 }
 
 fn fx_queue(mut fx: Effects, kind: u32, pos: math3d.Vec3, dir: math3d.Vec3, t: f32) noalloc {
@@ -323,6 +325,98 @@ fn fx_spawn_rocket(mut fx: Effects, e: FxEvent, solid: scoped[view] fn(math3d.Ve
     }
 }
 
+// Longest tracer: 16 segments of at least 25 ms (0.4 s or more), past 100 m for every small arm.
+const TRACER_SEGMENTS: u64 = 16u64
+
+// Match ticks per tracer segment: the fewest that last 25 ms.
+fn tracer_segment_ticks(tick_hz: u32) -> u32 noalloc {
+    (tick_hz + 39u32) / 40u32
+}
+
+// One leg of a tracer: a GPU particle at `pos` moving with `vel` and constant `accel`, born
+// `birth_s` after the shot and alive for `life_s`.
+pub type TracerSegment: cross {
+    pos: math3d.Vec3,
+    vel: math3d.Vec3,
+    accel: math3d.Vec3,
+    birth_s: f32,
+    life_s: f32,
+}
+
+pub type TracerPath: cross {
+    count: u64,
+    segments: Inline[TracerSegment, 16],
+    hit: bool,
+    impact: math3d.Vec3,
+    impact_s: f32,
+}
+
+// The round's flight as the server steps it (same step, same tick), cut into quadratic segments
+// that pass exactly through the server's positions at their ends, and stopped at the first solid
+// cell along the curved path.
+pub fn tracer_path(origin: math3d.Vec3, dir: math3d.Vec3, weapon_id: u8, tick_hz: u32,
+    solid: scoped[view] fn(math3d.Vec3) -> bool noalloc) -> TracerPath noalloc {
+    let zero = math3d.vec3.zero()
+    let none = TracerSegment(pos: zero, vel: zero, accel: zero, birth_s: 0.0f32, life_s: 0.0f32)
+    let mut path = TracerPath(count: 0u64, segments: [none; 16], hit: false, impact: origin,
+        impact_s: 0.0f32)
+    let dt: f32 = 1.0f32 / float.from_int(tick_hz)
+    let seg_ticks = tracer_segment_ticks(tick_hz)
+    let mut pos = origin
+    let mut vel = math3d.vec3.scale(dir, game_rules.weapon_spec(weapon_id).muzzle_velocity_mps)
+    let mut elapsed = 0.0f32
+    for seg in 0u64 .. TRACER_SEGMENTS {
+        let p0 = pos
+        let v0 = vel
+        let mut ticks = 0u32
+        let mut life = 0.0f32
+        while ticks < seg_ticks && !path.hit {
+            let (np, nv) = server.shot_flight_step(pos, vel, weapon_id, tick_hz)
+            let chord = math3d.vec3.sub(np, pos)
+            // Probes every 0.25 m along the tick's chord, as the straight tracer used to.
+            let reach: Result[i32, FloatError] = float.to_int(float.ceil(math3d.vec3.length(chord) *
+                4.0f32))
+            let samples: u32 = match reach {
+                Ok(n) if n > 1i32 => int.truncate(n),
+                _ => 1u32,
+            }
+            for k in 1u32 ..= samples {
+                let f: f32 = float.from_int(k) / float.from_int(samples)
+                let probe = math3d.vec3.add(pos, math3d.vec3.scale(chord, f))
+                if solid(probe) {
+                    path.hit = true
+                    path.impact = math3d.vec3.sub(probe,
+                        math3d.vec3.scale(math3d.vec3.normalize(chord), 0.28f32))
+                    life = float.from_int(ticks) * dt + f * dt
+                    break
+                }
+            }
+            pos = np
+            vel = nv
+            ticks += 1u32
+            if !path.hit {
+                life = float.from_int(ticks) * dt
+            }
+        }
+        // The constant acceleration that lands the particle on the server position after `ticks`.
+        let span: f32 = float.from_int(ticks) * dt
+        let accel = math3d.vec3.scale(
+            math3d.vec3.sub(math3d.vec3.sub(pos, p0), math3d.vec3.scale(v0, span)), 2.0f32 / (span *
+            span))
+        path.segments[seg] = TracerSegment(pos: p0, vel: v0, accel: accel, birth_s: elapsed,
+            life_s: life)
+        path.count = seg + 1u64
+        elapsed += life
+        if path.hit {
+            path.impact_s = elapsed
+            return path
+        }
+    }
+    path.impact = pos
+    path.impact_s = elapsed
+    path
+}
+
 pub fn fx_spawn(mut fx: Effects, e: FxEvent, solid: scoped[view] fn(math3d.Vec3) -> bool noalloc,
     eye: math3d.Vec3) {
     let zero = math3d.vec3.zero()
@@ -349,17 +443,13 @@ pub fn fx_spawn(mut fx: Effects, e: FxEvent, solid: scoped[view] fn(math3d.Vec3)
         1.0f32
     }
     let mut impact = e.pos
+    let mut impact_s = 0.0f32
     let mut hit = !shot
     if shot {
-        for step in 1u32 .. 129u32 {
-            let d: f32 = float.from_int(step)
-            impact = math3d.vec3.add(e.pos, math3d.vec3.scale(e.dir, d * 0.25f32))
-            if solid(impact) {
-                impact = math3d.vec3.sub(impact, math3d.vec3.scale(e.dir, 0.28f32))
-                hit = true
-                break
-            }
-        }
+        let path = tracer_path(e.pos, e.dir, e.weapon_id, fx.tick_hz, solid)
+        impact = path.impact
+        impact_s = path.impact_s
+        hit = path.hit
         let velocity = math3d.vec3.scale(math3d.vec3.sub(impact, e.pos), 10.0f32)
         fx_light(mut fx, e.pos, zero, e.time_s, 0.065f32,
             math3d.vec3.new(1.0f32, 0.456f32, 0.074f32), 4.0f32, 5.0f32, eye)
@@ -370,8 +460,11 @@ pub fn fx_spawn(mut fx: Effects, e: FxEvent, solid: scoped[view] fn(math3d.Vec3)
                 0xff4db4ffu32, i, 0.03f32))
         }
         let seed = fx.seed
-        fx_store(mut fx, fx_particle(FX_TRACER, e.pos, e.time_s, velocity, 0.10f32, zero, 0.016f32,
-            0xffabe4ffu32, seed, 0.01f32))
+        for i in 0u64 .. path.count {
+            let leg = path.segments[i]
+            fx_store(mut fx, fx_particle(FX_TRACER, leg.pos, e.time_s + leg.birth_s, leg.vel,
+                leg.life_s, leg.accel, 0.016f32, 0xffabe4ffu32, seed, 0.01f32))
+        }
         let right = math3d.vec3.cross(e.dir, math3d.vec3.unit_y())
         let launch = math3d.vec3.add(math3d.vec3.scale(right, 2.4f32),
             math3d.vec3.new(0.0f32, 1.8f32, 0.0f32))
@@ -414,8 +507,8 @@ pub fn fx_spawn(mut fx: Effects, e: FxEvent, solid: scoped[view] fn(math3d.Vec3)
         let y = fx_rand(mut fx)
         let dir = math3d.vec3.new(x, y + 0.35f32, z)
         let particle = if shot {
-            fx_particle(FX_SPARK, impact, e.time_s, math3d.vec3.scale(dir, 4.0f32), 0.16f32 + y *
-                0.16f32, gravity, 0.021f32, 0xff63c5ffu32, fx.seed, 0.009f32)
+            fx_particle(FX_SPARK, impact, e.time_s + impact_s, math3d.vec3.scale(dir, 4.0f32),
+                0.16f32 + y * 0.16f32, gravity, 0.021f32, 0xff63c5ffu32, fx.seed, 0.009f32)
         } else if blast {
             fx_particle(FX_SMOKE, impact, e.time_s, math3d.vec3.scale(dir, 1.8f32 * blast_scale),
                 1.2f32 * blast_scale + y, math3d.vec3.new(0.0f32, 0.9f32, 0.0f32), 0.12f32,
@@ -637,6 +730,7 @@ fn fx_observe_events(mut fx: Effects, mut scene: client_render.SceneBuffers,
     let received = ring.count + ring.dropped - previous
     let n = order.min(received, ring.count)
     let t = float.narrow(estimated_tick) / (float.from_int(tick_hz) : f32)
+    fx.tick_hz = tick_hz
     let (dx, dy, dz) = server.yaw_pitch_to_look(cmd.yaw_q16, cmd.pitch_q16)
     for i in 0u64 .. n {
         let at = (ring.head + ring.count - n + i) % client_core.AUDIO_EVENT_CAPACITY
@@ -694,8 +788,8 @@ fn law_weapon_fx_emit_distinct_particles() -> Result[(), String] {
             }
         }
         if i == 0u64 {
-            if brass != 1u64 || smoke != 0u64 || streak != 1u64 {
-                return Error("LMG must emit one casing and tracer")
+            if brass != 1u64 || smoke != 0u64 || streak == 0u64 {
+                return Error("LMG must emit one casing and a tracer")
             }
         } else if i == 1u64 {
             if brass != 0u64 || smoke == 0u64 || streak != 1u64 {

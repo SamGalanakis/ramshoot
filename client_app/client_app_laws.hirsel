@@ -2894,3 +2894,97 @@ fn law_moving_eye_holds_its_aim_and_stays_smooth_at_60_and_120_hz(network: Net, 
     }
     Ok(())
 }
+
+// Where a tracer is `t` seconds after the shot, and whether it has been born and not yet retired.
+fn tracer_at(path: TracerPath, t: f32) -> Option[math3d.Vec3] noalloc {
+    for i in 0u64 .. path.count {
+        let leg = path.segments[i]
+        let age = t - leg.birth_s
+        if float.ge(age, 0.0f32) && float.le(age, leg.life_s) {
+            return Some(math3d.vec3.add(leg.pos, math3d.vec3.add(math3d.vec3.scale(leg.vel, age),
+                math3d.vec3.scale(leg.accel, 0.5f32 * age * age))))
+        }
+    }
+    None
+}
+
+// Lane 14066: the tracer flies the server's trajectory. Time of flight and drop at 50 and 100 m
+// match the kinematics oracle (balance.py; horizontal time also equals the closed form
+// (e^(kx) - 1) / (k v0) of quadratic drag), segment ends sit on the server step's positions, and
+// the streak stops at the wall the server round would strike.
+@test
+fn law_tracer_flies_the_server_trajectory_and_stops_at_the_wall() -> Result[(), String] {
+    let origin = math3d.vec3.new(10.0f32, 20.0f32, 10.0f32)
+    let dir = math3d.vec3.unit_x()
+    // (weapon, ToF ms at 50 m, drop m at 50 m, ToF ms at 100 m, drop m at 100 m)
+    let cases: Inline[(u8, f32, f32, f32, f32), 4] = [(game_rules.WPN_ASSAULT_RIFLE, 78.49f32,
+        0.0300f32, 160.20f32, 0.1229f32), (game_rules.WPN_SMG, 129.50f32, 0.0806f32, 268.43f32,
+        0.3382f32), (game_rules.WPN_SNIPER_RIFLE, 54.90f32, 0.0148f32, 110.91f32, 0.0597f32), (
+        game_rules.WPN_SIDEARM, 148.38f32, 0.1056f32, 308.35f32, 0.4448f32)]
+    for hz in [60u32, 120u32] {
+        for i in 0u64 .. 4u64 {
+            let (weapon, tof50, drop50, tof100, drop100) = cases[i]
+            // A wall face 100.5 m downrange.
+            let path = tracer_path(origin, dir, weapon, hz, scoped fn(p: math3d.Vec3) ->
+                bool noalloc {
+                float.ge(p.x, 110.5f32)
+            })
+            require(
+                path.hit && float.gt(path.impact.x, 109.9f32) && float.le(path.impact.x, 110.5f32),
+                "the tracer must stop at the wall face")?
+            // The segment ends are the server step's positions, tick for tick.
+            let mut pos = origin
+            let mut vel = math3d.vec3.scale(dir, game_rules.weapon_spec(weapon).muzzle_velocity_mps)
+            let dt: f32 = 1.0f32 / float.from_int(hz)
+            let mut t = 0.0f32
+            for s in 0u64 .. path.count - 1u64 {
+                let leg = path.segments[s]
+                let ticks = tracer_segment_ticks(hz)
+                for _ in 0u32 .. ticks {
+                    let (np, nv) = server.shot_flight_step(pos, vel, weapon, hz)
+                    pos = np
+                    vel = nv
+                }
+                t += float.from_int(ticks) * dt
+                let age = leg.life_s
+                let end = math3d.vec3.add(leg.pos, math3d.vec3.add(math3d.vec3.scale(leg.vel, age),
+                    math3d.vec3.scale(leg.accel, 0.5f32 * age * age)))
+                require(float.lt(math3d.vec3.length(math3d.vec3.sub(end, pos)), 0.002f32) &&
+                    float.lt(float.abs(leg.birth_s + leg.life_s - t), 0.00001f32),
+                    "a tracer segment must end on the server step's position")?
+            }
+            // Crossing times and drop at 50 and 100 m, scanned at 0.1 ms.
+            let mut crossed = 0u32
+            let mut prev = origin
+            for k in 1u32 .. 4000u32 {
+                let at_s: f32 = float.from_int(k) * 0.0001f32
+                let Some(p) = tracer_at(path, at_s) else {
+                    break
+                }
+                let range: f32 = if crossed == 0u32 {
+                    50.0f32
+                } else {
+                    100.0f32
+                }
+                if float.ge(p.x - origin.x, range) && float.lt(prev.x - origin.x, range) {
+                    let (tof, fall) = if crossed == 0u32 {
+                        (tof50, drop50)
+                    } else {
+                        (tof100, drop100)
+                    }
+                    require(float.lt(float.abs(at_s * 1000.0f32 - tof), 1.0f32),
+                        "tracer time of flight off the kinematics oracle")?
+                    require(float.lt(float.abs(origin.y - p.y - fall), 0.006f32),
+                        "tracer drop off the kinematics oracle")?
+                    crossed += 1u32
+                    if crossed == 2u32 {
+                        break
+                    }
+                }
+                prev = p
+            }
+            require(crossed == 2u32, "the tracer must cross both 50 m and 100 m")?
+        }
+    }
+    Ok(())
+}
