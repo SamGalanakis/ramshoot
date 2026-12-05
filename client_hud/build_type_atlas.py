@@ -8,7 +8,9 @@ Run from the repository root:
 
 The font release is fetched once into ~/.cache/ramshoot-fonts and verified against its pinned
 sha256. Digits use Inter's tabular forms (`tnum`), so every figure has one advance. Kerning comes
-from shaping each pair with HarfBuzz and recording the difference from the plain advances.
+from shaping each pair with HarfBuzz and recording the difference from the plain advances, eased
+where it would bring two glyphs' ink on one row within `MIN_INK_GAP_EM` (Inter's `ft`, `ff`, `tf`
+crossbars), which SDF edges at large UI scales fuse into one shape.
 """
 from __future__ import annotations
 
@@ -38,6 +40,8 @@ ATLAS_W = 1024
 EXTRA = "·–—×°…←→↑↓"
 CODEPOINTS = sorted({c for c in range(0x20, 0x7F)} | {ord(c) for c in EXTRA})
 FEATURES = {"tnum": True, "kern": True}
+# Closest a kerned pair may bring two glyphs' ink on one row: 1 px at the 15 px body at 240 % UI.
+MIN_INK_GAP_EM = 0.03
 
 
 def fetch_release() -> zipfile.ZipFile:
@@ -86,6 +90,7 @@ def build_weight(blob: bytes):
     face.set_pixel_sizes(0, big)
     glyphs = []
     advance_units = {}
+    rows = {}  # cp -> {row above baseline (big px): (first ink column, last ink column) from pen}
     for cp in CODEPOINTS:
         gids, advs = shaped(hb_font, chr(cp))
         assert len(gids) == 1, chr(cp)
@@ -98,6 +103,13 @@ def build_weight(blob: bytes):
             glyphs.append((cp, None, 0, 0, adv / upem))
             continue
         cov = np.array(bm.buffer, dtype=np.uint8).reshape(bm.rows, bm.pitch)[:, : bm.width]
+        ink_rows = {}
+        for r in range(cov.shape[0]):
+            cols = np.nonzero(cov[r] >= 128)[0]
+            if len(cols):
+                ink_rows[g.bitmap_top - r] = (g.bitmap_left + int(cols[0]),
+                                              g.bitmap_left + int(cols[-1]) + 1)
+        rows[cp] = ink_rows
         # Align the raster origin to whole atlas texels so the downsampled grid stays on the pen.
         left_big, top_big = g.bitmap_left, g.bitmap_top
         lx = left_big % OVERSAMPLE
@@ -125,11 +137,23 @@ def build_weight(blob: bytes):
             if len(advs) != 2:
                 continue
             delta = advs[0] - advance_units[a]
+            if delta < 0 and a in rows and b in rows:
+                gap = ink_gap_em(rows[a], rows[b], advance_units[a] / upem, big)
+                delta = max(delta, min(0.0, (MIN_INK_GAP_EM - gap) * upem))
             if delta != 0:
                 kern[(a, b)] = delta / upem
     digits = {advance_units[c] for c in range(ord("0"), ord("9") + 1)}
     assert len(digits) == 1, f"digits are not tabular: {digits}"
     return glyphs, (asc, desc, line, cap_height, x_height), kern
+
+
+def ink_gap_em(left: dict, right: dict, advance_em: float, px_per_em: int) -> float:
+    """Narrowest horizontal gap on any shared row between `left`'s ink and `right`'s, unkerned."""
+    gap = float("inf")
+    for row, (_, last) in left.items():
+        if row in right:
+            gap = min(gap, advance_em + (right[row][0] - last) / px_per_em)
+    return gap
 
 
 def pack(all_glyphs):

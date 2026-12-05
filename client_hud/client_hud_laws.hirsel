@@ -14,6 +14,7 @@
 // - Compass law: objective bearings follow the local heading.
 // - Downed law: the bleed-out countdown, the nearest friendly medic, the revive and give-up bars,
 //   the hidden weapon panel, and a clean exit to alive or dead.
+// - Kerning law: no kerned pair brings two glyphs' ink within 0.025 em on any shared row.
 fn require(cond: bool, msg: String) -> Result[(), String] {
     if cond {
         Ok(())
@@ -1073,3 +1074,105 @@ fn law_compass_places_objective_bearings_from_the_local_heading() -> Result[(), 
     require(letters >= 3u64, "both flags on one bearing must be drawn beside the cardinal")?
     Ok(())
 }
+
+/// bug: a baked kerning pair pulls two glyphs so close that their SDF edges fuse at large UI scale
+///      (Inter's `ft` in "Right Shift" overlapped by 1.2 px at 240 %; `ff`, `tf` the same).
+/// oracle: the atlas raster itself, not the kerning numbers: for every pair in both kerning
+///      tables, each glyph's ink edge on every shared texel row (the last inside texel plus the
+///      distance its SDF value encodes) set at the kerned pen. The bake keeps 0.03 em; 0.025 em
+///      leaves room for SDF quantization and still catches Inter's own 0.012 em `ft`.
+@test
+fn law_kerned_pairs_keep_their_ink_apart() -> Result[(), String] {
+    let face = new_typeface()
+    let atlas = type_atlas_r8()
+    kerned_pairs_keep_their_ink_apart(atlas, face.medium, face.medium_kern)?
+    kerned_pairs_keep_their_ink_apart(atlas, face.bold, face.bold_kern)
+}
+
+fn kerned_pairs_keep_their_ink_apart(atlas: Bytes, m: ui_im.font.SdfFontMetrics, kt: Bytes) ->
+    Result[(), String] {
+    for i in 0u64 .. list.len(kt) / KERN_RECORD {
+        let key: u32 = list.word_le(kt, i * KERN_RECORD)
+        let kern = ui_im.draw.read_f32_le(kt, i * KERN_RECORD + 4u64)
+        let Some(a) = ui_im.font.lookup_sdf_glyph(m, key >> 16) else {
+            continue
+        }
+        let Some(b) = ui_im.font.lookup_sdf_glyph(m, key & 0xffffu32) else {
+            continue
+        }
+        require(!float.lt(kerned_ink_gap_em(atlas, a, b, a.advance + kern), 0.025f32),
+            "a kerned pair fuses its glyphs' ink")?
+    }
+    Ok(())
+}
+
+// Narrowest gap in em between `a`'s ink and `b`'s on a shared atlas row, with `b`'s pen `pen_em`
+// right of `a`'s. Tiles are whole texels from the baseline (`build_type_atlas.py`), so rows align.
+fn kerned_ink_gap_em(atlas: Bytes, a: ui_im.font.SdfGlyph, b: ui_im.font.SdfGlyph, pen_em: f32) ->
+    f32 noalloc {
+    let mut gap: f32 = 1.0f32
+    // Row `ra` of `a`'s tile is row `ra - shift` of `b`'s.
+    let shift = texels(a.bearing_y - b.bearing_y)
+    let b_rows = texels(b.height)
+    for ra in 0i64 .. texels(a.height) {
+        let rb = ra - shift
+        if rb < 0i64 || rb >= b_rows {
+            continue
+        }
+        let Some((_, a_right)) = row_ink_em(atlas, a, ra) else {
+            continue
+        }
+        let Some((b_left, _)) = row_ink_em(atlas, b, rb) else {
+            continue
+        }
+        gap = std.float.min_f32(gap, pen_em + b.bearing_x + b_left - (a.bearing_x + a_right))
+    }
+    gap
+}
+
+// Whole atlas texels in `em` (tile sizes and offsets are whole texels by construction).
+fn texels(em: f32) -> i64 noalloc {
+    let r: Result[i64, FloatError] = float.to_int(float.round(em * ATLAS_EM_TEXELS))
+    match r {
+        Ok(v) => v,
+        Error(_) => 0i64,
+    }
+}
+
+// Ink extent of one tile row in em from the tile's left edge: the outermost inside texels pushed
+// out by the edge distance their SDF value encodes. None for an empty row.
+fn row_ink_em(atlas: Bytes, g: ui_im.font.SdfGlyph, row: i64) -> Option[(f32, f32)] noalloc {
+    let x0 = g.u0 * float.from_int(TYPE_ATLAS_WIDTH)
+    let y0 = g.v0 * float.from_int(TYPE_ATLAS_HEIGHT)
+    let base_r: Result[u64, FloatError] = float.to_int(
+        float.round(y0) * float.from_int(TYPE_ATLAS_WIDTH) + float.round(x0))
+    let Ok(base) = base_r else {
+        return None
+    }
+    if row < 0i64 {
+        return None
+    }
+    let r: u64 = int.truncate(row)
+    let start = base + r * int.widen(TYPE_ATLAS_WIDTH)
+    let mut left: f32 = 1000.0f32
+    let mut right: f32 = -1000.0f32
+    let mut x: i64 = 0i64
+    while x < texels(g.width) {
+        let at: u64 = start + int.truncate(x)
+        let v: f32 = float.from_int(atlas[at])
+        if float.ge(v, 128.0f32) {
+            let reach = (v / 255.0f32 - 0.5f32) * ATLAS_SPREAD_TEXELS
+            let centre: f32 = float.from_int(x) + 0.5f32
+            left = std.float.min_f32(left, (centre - reach) / ATLAS_EM_TEXELS)
+            right = std.float.max_f32(right, (centre + reach) / ATLAS_EM_TEXELS)
+        }
+        x += 1i64
+    }
+    if float.gt(left, right) {
+        None
+    } else {
+        Some((left, right))
+    }
+}
+
+const ATLAS_SPREAD_TEXELS: f32 = 12.0f32
