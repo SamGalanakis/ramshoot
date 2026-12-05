@@ -426,9 +426,11 @@ fn connect_session(network: Net, clk: Clock, mut srv: server.MatchServer,
                 done = true
                 break
             },
-            Rejected(_) => {
+            Rejected(reason) => {
                 let _ = take pc
-                return Error("server rejected the client handshake")
+                let mut m = string.from("server rejected the client handshake: reason ")
+                string.push_u64(mut m, int.widen(reason))
+                return Error(m)
             },
             AwaitChallenge => {},
             AwaitConnect => {}
@@ -672,6 +674,201 @@ fn require_live_rubble_retirement(mut srv: server.MatchServer, mut session: Clie
     session_render(mut session, clk)
     require(srv.battlefield.rubble.live_count == 0u32 && session.iv.rubble_count == 0u8,
         "an opened retirement snapshot must hide rubble before delayed render time catches up")
+}
+
+// The pose `s` draws for soldier `id`, if it draws one.
+fn drawn_soldier(s: ClientSession, id: u16) -> Option[RemoteRender] {
+    let n: u64 = int.widen(s.iv.count)
+    for i in 0u64 .. n {
+        if s.iv.entities[i].entity_id == id {
+            return Some(s.iv.entities[i])
+        }
+    }
+    None
+}
+
+fn departure_tick(mut srv: server.MatchServer, clk: Clock, now_ms: u64) -> Result[(),
+    String] waits {
+    let _ = server.server_poll_udp(mut srv, clk, now_ms, 5000000u64, 4u64)
+    let rep = server.server_step_and_send_tick(mut srv, clk)
+    require(rep.bound_zero_ok, "departure law server tick tripped bound bytes 0")
+}
+
+fn departure_view(mut s: ClientSession, clk: Clock) -> Result[(), String] waits {
+    let _ = session_poll(mut s, clk, 50000000u64)?
+    session_render(mut s, clk)
+    Ok(())
+}
+
+// Within 1 m horizontally: the soldier settles onto the ground but never walks (no move input),
+// and the old and new poses are 30 m apart.
+fn near_xz(r: RemoteRender, x: f32, z: f32) -> bool {
+    !float.gt(float.abs(r.x - x), 1.0f32) && !float.gt(float.abs(r.z - z), 1.0f32)
+}
+
+// Law: a soldier who leaves stops being drawn, through netcode's acknowledged removal, and a
+// returning soldier draws only from its new full state. Three live sessions and 40 bots over
+// loopback UDP, Fog of War off so every soldier is in every viewer's scope while present. The
+// bots keep the scoreboard's one-row-per-tick rotation from reporting the departure in time:
+// drawing must not depend on it.
+// - (a) the leaver closes its session; observer `s2` stops drawing it within 8 ticks (the old
+//   client-side hold drew it for 60 ticks past its last sample);
+// - (b) observer `s0` loses the first snapshot after the departure (the one carrying the first
+//   `DELTA_REMOVE`), still draws the leaver from its held samples, then stops drawing it once
+//   the resent removal arrives;
+// - (c) a new soldier joins into the vacated slot 30 m away within the old hold window; every pose
+//   either observer draws for that slot is the new one, never the old pose or a blend.
+@test
+fn law_departed_soldier_is_removed_and_returns_from_full_state(clk: Clock, network: Net,
+    tasks: Tasks) -> Result[(), String] waits {
+    let now_ms: u64 = 20000u64
+    let match_id: u64 = 14140u64
+    let key = b"ramshoot-client-core-law-ticket-key"
+    let cfg = server.MatchServerConfig(match_id: match_id, seed: LAW_SEED, zone: "test",
+        tick_hz: 60u32, shards: 1u64, bind_addr: Addr(ip: net.LOCALHOST_V4, port: 0u16),
+        udp_buffer_bytes: server.DEFAULT_UDP_KERNEL_BUFFER_BYTES, cookie_k0: 0x14140a1122334455u64,
+        cookie_k1: 0x99aabbccddeeff40u64, ticket_key: clone(key), enable_fow: false,
+        max_slots_per_source: 254u16)
+    let Ok(take opened) = server.new_match_server(network, clk, tasks, cfg) else {
+        return Error("failed to bind MatchServer for the departure law")
+    }
+    let mut srv = take opened
+    let t0 = fleet_control.grant_join_ticket(key, match_id, 1u64, "observer-drop", now_ms,
+        fleet_control.DIRECTORY_TICKET_TTL_MS, law_grant_context(srv.match_epoch, 1u8))
+    let mut s0 = connect_session(network, clk, mut srv, take t0, 0xD001u64, game_rules.TEAM_A_U8,
+        game_rules.CLASS_ENGINEER, now_ms)?
+    let t1 = fleet_control.grant_join_ticket(key, match_id, 2u64, "leaver", now_ms,
+        fleet_control.DIRECTORY_TICKET_TTL_MS, law_grant_context(srv.match_epoch, 2u8))
+    let mut s1 = connect_session(network, clk, mut srv, take t1, 0xD002u64, game_rules.TEAM_B_U8,
+        game_rules.CLASS_RECON, now_ms)?
+    let t2 = fleet_control.grant_join_ticket(key, match_id, 3u64, "observer-clean", now_ms,
+        fleet_control.DIRECTORY_TICKET_TTL_MS, law_grant_context(srv.match_epoch, 3u8))
+    let mut s2 = connect_session(network, clk, mut srv, take t2, 0xD003u64, game_rules.TEAM_A_U8,
+        game_rules.CLASS_ENGINEER, now_ms)?
+    let Ok(()) = server.fill_bots(mut srv, 40u16) else {
+        return Error("the departure law needs 40 bots")
+    }
+    let leaver = s1.client_id
+    let slot: u64 = int.widen(leaver)
+    let (old_x, old_z) = (23.0f32, 46.2f32)
+    let (new_x, new_z) = (23.0f32, 76.2f32)
+    game_rules.set_player_position(mut srv.rules, int.widen(s0.client_id), 23.0f32, 4.0f32, 52.0f32)
+    game_rules.set_player_position(mut srv.rules, int.widen(s2.client_id), 26.0f32, 4.0f32, 52.0f32)
+    game_rules.set_player_position(mut srv.rules, slot, old_x, 4.0f32, old_z)
+    for t in 1u32 ..= 30u32 {
+        let _ = session_send_input(mut s0, clk, gadget_cmd(t, 0u16, false))?
+        let _ = session_send_input(mut s1, clk, gadget_cmd(t, 0u16, false))?
+        let _ = session_send_input(mut s2, clk, gadget_cmd(t, 0u16, false))?
+        departure_tick(mut srv, clk, now_ms)?
+        departure_view(mut s0, clk)?
+        let _ = session_poll(mut s1, clk, 0u64)?
+        departure_view(mut s2, clk)?
+    }
+    let (Some(seen0), Some(seen2)) = (drawn_soldier(s0, leaver), drawn_soldier(s2, leaver)) else {
+        return Error("both observers must draw the soldier before it leaves")
+    }
+    require(near_xz(seen0, old_x, old_z) && near_xz(seen2, old_x, old_z),
+        "observers must draw the soldier at its old pose before it leaves")?
+    // The leaver's disconnect reaches the server before the next tick.
+    close_session(take s1)
+    let mut failures = string.with_capacity(256u64)
+    let mut failed = false
+    let mut tick = 31u32
+    departure_tick(mut srv, clk, now_ms)?
+    require(!srv.peers[slot].active, "the server must release the departed soldier's slot")?
+    // `s0` loses the snapshot carrying the first removal.
+    let mut lost = 0u64
+    if let Ok(got) = receive_datagrams(mut s0.sock, mut s0.rx_buf, mut s0.rx_pkts, clk,
+        50000000u64) {
+        lost = got
+    }
+    require(lost >= 1u64, "the first post-departure snapshot must reach s0 to be dropped")?
+    session_render(mut s0, clk)
+    departure_view(mut s2, clk)?
+    if option.is_none(drawn_soldier(s0, leaver)) {
+        string.push(mut failures, "[b: s0 stopped drawing before any removal reached it] ")
+        failed = true
+    }
+    let mut gone0 = false
+    let mut gone2 = option.is_none(drawn_soldier(s2, leaver))
+    for _ in 0u32 .. 7u32 {
+        tick += 1u32
+        let _ = session_send_input(mut s0, clk, gadget_cmd(tick, 0u16, false))?
+        let _ = session_send_input(mut s2, clk, gadget_cmd(tick, 0u16, false))?
+        departure_tick(mut srv, clk, now_ms)?
+        departure_view(mut s0, clk)?
+        departure_view(mut s2, clk)?
+        gone0 = gone0 || option.is_none(drawn_soldier(s0, leaver))
+        gone2 = gone2 || option.is_none(drawn_soldier(s2, leaver))
+    }
+    if !gone2 {
+        string.push(mut failures, "[a: s2 still drew the departed soldier 8 ticks on] ")
+        failed = true
+    }
+    if !gone0 {
+        string.push(mut failures, "[b: s0 still drew the departed soldier after the resend] ")
+        failed = true
+    }
+    // (c) A new soldier joins into the vacated slot, 30 m from where the leaver stood.
+    let rejoin = departure_rejoin(network, clk, mut srv, mut s0, mut s2, leaver, (new_x, new_z),
+        tick, now_ms)?
+    if string.byte_len(rejoin) > 0u64 {
+        string.push(mut failures, rejoin)
+        failed = true
+    }
+    close_session(take s0)
+    close_session(take s2)
+    server.close_match_server(take srv)
+    if failed {
+        return Error(failures)
+    }
+    Ok(())
+}
+
+// Rejoin the departed soldier `leaver` into its slot at `pose` (x, z) and name each way the
+// observers' drawn poses of that slot strayed from it.
+fn departure_rejoin(network: Net, clk: Clock, mut srv: server.MatchServer, mut s0: ClientSession,
+    mut s2: ClientSession, leaver: u16, pose: (f32, f32), start_tick: u32, now_ms: u64) -> Result[
+    String, String] waits {
+    let key = b"ramshoot-client-core-law-ticket-key"
+    let (new_x, new_z) = pose
+    let mut tick = start_tick
+    let mut failures = string.with_capacity(128u64)
+    let t3 = fleet_control.grant_join_ticket(key, 14140u64, 2u64, "leaver-back", now_ms,
+        fleet_control.DIRECTORY_TICKET_TTL_MS, law_grant_context(srv.match_epoch, 4u8))
+    let mut back = connect_session(network, clk, mut srv, take t3, 0xD004u64, game_rules.TEAM_B_U8,
+        game_rules.CLASS_RECON, now_ms)?
+    require(back.client_id == leaver, "the rejoining soldier must take the vacated slot")?
+    game_rules.set_player_position(mut srv.rules, int.widen(leaver), new_x, 4.0f32, new_z)
+    let mut drew_new = false
+    let mut drew_old = false
+    for _ in 0u32 .. 20u32 {
+        tick += 1u32
+        let _ = session_send_input(mut s0, clk, gadget_cmd(tick, 0u16, false))?
+        let _ = session_send_input(mut back, clk, gadget_cmd(tick, 0u16, false))?
+        let _ = session_send_input(mut s2, clk, gadget_cmd(tick, 0u16, false))?
+        departure_tick(mut srv, clk, now_ms)?
+        departure_view(mut s0, clk)?
+        let _ = session_poll(mut back, clk, 0u64)?
+        departure_view(mut s2, clk)?
+        for r in [drawn_soldier(s0, leaver), drawn_soldier(s2, leaver)] {
+            if let Some(p) = r {
+                if near_xz(p, new_x, new_z) {
+                    drew_new = true
+                } else {
+                    drew_old = true
+                }
+            }
+        }
+    }
+    if drew_old {
+        string.push(mut failures, "[c: a rejoined soldier drew away from its new full state] ")
+    }
+    if !drew_new {
+        string.push(mut failures, "[c: the rejoined soldier never drew at its new pose] ")
+    }
+    close_session(take back)
+    Ok(failures)
 }
 
 fn same_voxel_occupancy(a: voxel.World, b: voxel.World) -> bool {
@@ -1475,45 +1672,44 @@ fn law_body_lifetimes_and_terrain_revision() -> Result[(), String] {
     let reused_cube = view_at(remotes, lt, 161.0).rubble[5]
     require(reused_cube.live && float.lt(float.abs(reused_cube.x - 30.0f32), POS_TOL),
         "a fresh generation after the gap must draw at its own position")?
-    // Hold bound: vehicle slot 3 stays reported live every tick while its samples arrive at the
-    // server's 30-tick age floor (200, 230), the 260 resend is lost, 290 arrives, then the server
-    // stops sending it. At every render time it draws inside the fed range, held at most
-    // `BODY_HOLD_TICKS` past its newest sample; past that it is hidden. Respawned with no
-    // sample, it draws nothing until its new body's first sample, then draws there.
-    let fed_ticks: Inline[u32, 3] = [200u32, 230u32, 290u32]
-    let fed_x: Inline[f32, 3] = [0.0f32, 30.0f32, 90.0f32]
+    // Removal: vehicle slot 3 stays reported live every tick. Samples arrive at 200 (x 0) and
+    // 230 (x 30); at 240 the server de-scopes it and the client applies the `DELTA_REMOVE` the way
+    // netcode does (retire through the removal tick); at 300 it comes back as a full state at
+    // x 500. It draws inside the fed range before the removal, nothing between the removal and
+    // its return, and only at x 500 afterwards, never at or between its old poses.
     let mut hold_gens = reused
     hold_gens[3] = 1u8
-    let hold: f64 = float.from_int(BODY_HOLD_TICKS)
-    let mut next = 0u64
-    let mut newest = 0u32
-    for tick in 200u32 .. 380u32 {
-        if next < 3u64 && fed_ticks[next] == tick {
-            netcode.predict.push_remote_sample(mut remotes[257], tick,
-                body_sample(fed_x[next], 0u16), false)
-            newest = tick
-            next += 1u64
+    for tick in 200u32 .. 330u32 {
+        if tick == 200u32 || tick == 230u32 {
+            let x: f32 = float.from_int(tick - 200u32)
+            netcode.predict.push_remote_sample(mut remotes[257], tick, body_sample(x, 0u16), false)
+        } else if tick == 240u32 {
+            netcode.predict.retire_remote_samples(mut remotes[257], tick)
+        } else if tick == 300u32 {
+            netcode.predict.push_remote_sample(mut remotes[257], tick, body_sample(500.0f32, 0u16),
+                false)
         }
         body_lifetimes_observe(mut lt, mut remotes, tick, 8u8, hold_gens, 0u64)
-        let now: f64 = float.from_int(tick)
-        let render_t = now - 2.0
-        let age = render_t - float.from_int(newest)
+        let render_t: f64 = float.from_int(tick) - 2.0
         let v = view_at(remotes, lt, render_t).vehicles[3]
-        if float.lt(render_t, 200.0) || float.gt(age, hold) {
-            require(!v.active, "a body drew before its first sample or past the hold bound")?
-        } else {
-            require(v.active && !float.lt(v.x, -POS_TOL) && !float.gt(v.x, 90.0f32 + POS_TOL),
-                "a live body within the hold bound must draw inside its fed range")?
+        if tick >= 300u32 {
+            require((v.active || tick < 302u32) && (!v.active || !float.gt(float.abs(v.x -
+                500.0f32), POS_TOL)), "a returning body must draw only at its new full state")?
+        } else if tick >= 240u32 {
+            require(!v.active, "a removed body drew before it came back")?
+        } else if tick >= 202u32 {
+            require(v.active && !float.lt(v.x, -POS_TOL) && !float.gt(v.x, 30.0f32 + POS_TOL),
+                "a live body must draw inside its fed range")?
         }
     }
     let mut respawn = hold_gens
     respawn[3] = 2u8
     body_lifetimes_observe(mut lt, mut remotes, 380u32, 8u8, respawn, 0u64)
-    netcode.predict.push_remote_sample(mut remotes[257], 384u32, body_sample(500.0f32, 0u16), false)
+    netcode.predict.push_remote_sample(mut remotes[257], 384u32, body_sample(700.0f32, 0u16), false)
     require(!view_at(remotes, lt, 382.0).vehicles[3].active,
         "a respawned slot drew before its new body's first sample")?
     let fresh = view_at(remotes, lt, 384.0).vehicles[3]
-    require(fresh.active && !float.gt(float.abs(fresh.x - 500.0f32), POS_TOL),
+    require(fresh.active && !float.gt(float.abs(fresh.x - 700.0f32), POS_TOL),
         "a respawned body must draw at its new position")?
     // Terrain revision: 45 single-cell chips clear the pad's top layer under the jeep.
     let mut grid = rig_fixture(false)
