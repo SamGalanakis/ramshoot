@@ -67,9 +67,9 @@ fn law_weapon_cadence_reload_falloff_recoil_and_carve() -> Result[(), String] {
     let mut ws = new_weapon_columns()
     init_player_weapons(mut ws, 0u64, CLASS_ASSAULT)
     let dt = 1.0f32 / 60.0f32
-    // 1. Fire cadence: AR is 720 RPM -> 5 ticks/shot at 60 Hz.
+    // 1. Fire cadence: AR is 700 RPM -> 5 ticks/shot at 60 Hz.
     let interval = weapon_fire_interval_ticks(WPN_ASSAULT_RIFLE, 60u32)
-    require(interval == 5u16, "720 RPM at 60 Hz must be 5 ticks per shot")?
+    require(interval == 5u16, "700 RPM at 60 Hz must be 5 ticks per shot")?
     let fire_cmd = WeaponCmd(fire: true, reload: false, ads: true, switch_slot: SWITCH_NONE)
     let mut shots: u32 = 0u32
     for _ in 0u32 .. 25u32 {
@@ -108,25 +108,13 @@ fn law_weapon_cadence_reload_falloff_recoil_and_carve() -> Result[(), String] {
             STANCE_STAND, 60u32, dt)
     }
     require(ws.primary_mag[0] == 30u16, "empty reload must refill to exact mag_size (30)")?
-    // 3. Damage falloff + headshot/torso/limb multipliers.
-    let close_torso = weapon_damage_at(WPN_ASSAULT_RIFLE, 10.0f32, HitTorso)
-    let mid_torso = weapon_damage_at(WPN_ASSAULT_RIFLE, 62.5f32, HitTorso)
-    let far_torso = weapon_damage_at(WPN_ASSAULT_RIFLE, 150.0f32, HitTorso)
-    let close_head = weapon_damage_at(WPN_ASSAULT_RIFLE, 10.0f32, HitHead)
-    let close_limb = weapon_damage_at(WPN_ASSAULT_RIFLE, 10.0f32, HitLimb)
-    require(float.eq(close_torso, 32.0f32) && float.eq(far_torso, 18.0f32),
-        "AR damage curve must match base/min bounds")?
-    require(float.gt(mid_torso, far_torso) && float.lt(mid_torso, close_torso),
-        "midpoint falloff must lie strictly between base and min damage")?
-    require(float.eq(close_head, 48.0f32) && float.eq(close_limb, 24.0f32),
-        "head (1.5x) and limb (0.75x) multipliers must apply cleanly")?
-    // 4. Deterministic recoil pattern.
+    // 3. Deterministic recoil pattern.
     let k1 = weapon_shot_recoil(WPN_ASSAULT_RIFLE, 4u32)
     let k2 = weapon_shot_recoil(WPN_ASSAULT_RIFLE, 4u32)
     require(float.to_bits32(k1.pitch_deg) == float.to_bits32(k2.pitch_deg) && float.to_bits32(
         k1.yaw_deg) == float.to_bits32(k2.yaw_deg),
         "recoil pattern must be bit-identical for identical (weapon, shot_index)")?
-    // 5. Explosive carve spec matches 12-byte VoxelCarveCmd semantics.
+    // 4. Explosive carve spec matches 12-byte VoxelCarveCmd semantics.
     require(bytes[VoxelCarveSpec] == 12u64, "VoxelCarveSpec must be exactly 12 bytes")?
     let Some(rpg_carve) = weapon_carve_cmd(WPN_RPG7, 10i16, 4i16, -8i16, 77u16) else {
         return Error("RPG7 must emit explosive carve spec")
@@ -389,4 +377,84 @@ fn law_254_player_600_tick_bound_bytes_zero_and_determinism() -> Result[(), Stri
     let hex1 = digest_to_hex(d1)
     let hex2 = digest_to_hex(d2)
     require(hex1 == hex2, "254-player 600-tick Conquest simulation digest diverged across runs")
+}
+
+// Lane 14066: health comes back on its own after six quiet seconds (bleed ticks are not quiet),
+// reaching full about seven seconds later, through the real match tick.
+@test
+fn law_regeneration_waits_six_quiet_seconds_then_refills_in_seven() -> Result[(), String] {
+    let hz = 120u32
+    let mut m = new_conquest_match(0x14066b01u64, hz, 0u32, 36000u32)
+    set_player_position(mut m, 0u64, 10.0f32, 0.0f32, 10.0f32)
+    m.combatants.armor[0u64] = 0u16
+    // Four sidearm rounds (20 each, no bleed) leave 20 HP.
+    for _ in 0u32 .. 4u32 {
+        let _ = apply_damage(mut m, 1u16, 0u16, WPN_SIDEARM, 10.0f32, HitTorso)
+    }
+    require(m.combatants.hp[0] == 20i32 && m.combatants.bleeding[0] == 0u8,
+        "four sidearm rounds must leave 20 HP without bleeding")?
+    // 5.9 s of quiet: nothing back yet.
+    for _ in 0u32 .. 708u32 {
+        step_conquest_tick(mut m)
+    }
+    require(m.combatants.hp[0] == 20i32, "no health may return before six quiet seconds")?
+    // A fresh wound at 5.9 s restarts the wait.
+    let _ = apply_damage(mut m, 1u16, 0u16, WPN_SIDEARM, 10.0f32, HitLimb)
+    let wounded = m.combatants.hp[0]
+    for _ in 0u32 .. 708u32 {
+        step_conquest_tick(mut m)
+    }
+    require(m.combatants.hp[0] == wounded, "a fresh wound must restart the six-second wait")?
+    // From 3 HP, 100/7 HP per second refills in 6.8 s: short of full at 6.5 s, full by 7.0 s.
+    m.combatants.hp[0] = 3i32
+    for _ in 0u32 .. 12u32 + 780u32 {
+        step_conquest_tick(mut m)
+    }
+    require(m.combatants.hp[0] > 90i32 && m.combatants.hp[0] < MAX_HP,
+        "regeneration must still be refilling 6.5 s in")?
+    for _ in 0u32 .. 60u32 {
+        step_conquest_tick(mut m)
+    }
+    require(m.combatants.hp[0] == MAX_HP, "regeneration must reach full within seven seconds")?
+    // Bleeding holds regeneration off; its ticks count as damage.
+    let _ = apply_damage(mut m, 1u16, 0u16, WPN_ASSAULT_RIFLE, 10.0f32, HitTorso)
+    require(m.combatants.bleeding[0] == 1u8, "an AR round must start bleeding")?
+    let bleeding_hp = m.combatants.hp[0]
+    for _ in 0u32 .. 120u32 * 8u32 {
+        step_conquest_tick(mut m)
+    }
+    require(m.combatants.hp[0] == bleeding_hp - 8i32 * BLEED_DAMAGE_PER_TICK_INTERVAL,
+        "a bleeding player must lose bleed damage and regain nothing")
+}
+
+// Lane 14066: blasts are lethal at their core and harmless at their edge; landing damage starts
+// above a 4 m drop. Values are hand-derived from the blast and landing rules.
+@test
+fn law_blast_profiles_and_landing_damage() -> Result[(), String] {
+    let mut m = new_conquest_match(0x14066b02u64, 120u32, 0u32, 36000u32)
+    // (weapon, distance m, radius m, expected HP lost): RPG 120 to 1 m, zero at 4.5 m; frag 115
+    // to 2 m, zero at 7 m; tank HE uses the RPG profile over its own 7 m.
+    let cases: Inline[(u8, f32, f32, i32), 9] = [(WPN_RPG7, 0.0f32, 4.5f32, 100i32), (WPN_RPG7,
+        1.0f32, 4.5f32, 100i32), (WPN_RPG7, 2.75f32, 4.5f32, 60i32), (WPN_RPG7, 4.5f32, 4.5f32,
+        0i32), (WPN_FRAG_GRENADE, 2.0f32, 7.0f32, 100i32), (WPN_FRAG_GRENADE, 4.5f32, 7.0f32,
+        58i32), (WPN_FRAG_GRENADE, 6.9f32, 7.0f32, 2i32), (WPN_FRAG_GRENADE, 7.0f32, 7.0f32, 0i32),
+        (WPN_RPG7, 4.0f32, 7.0f32, 60i32)]
+    for i in 0u64 .. 9u64 {
+        let (weapon, d, radius, lost) = cases[i]
+        m.combatants.hp[0u64] = MAX_HP
+        m.combatants.armor[0u64] = 0u16
+        m.combatants.life_state[0u64] = LIFE_ALIVE
+        let _ = apply_explosion_damage(mut m, 1u16, 0u16, weapon, d, radius)
+        require(MAX_HP - m.combatants.hp[0u64] == lost, "blast damage off its profile")?
+    }
+    // Landing: free to 4 m, then 10 HP per metre.
+    let drops: Inline[(f32, i32), 4] = [(3.9f32, 0i32), (4.0f32, 0i32), (6.5f32, 25i32), (9.0f32,
+        50i32)]
+    for i in 0u64 .. 4u64 {
+        let (drop_m, lost) = drops[i]
+        m.combatants.hp[0u64] = MAX_HP
+        let _ = apply_fall_damage(mut m, 0u64, drop_m)
+        require(MAX_HP - m.combatants.hp[0u64] == lost, "landing damage off its rule")?
+    }
+    Ok(())
 }

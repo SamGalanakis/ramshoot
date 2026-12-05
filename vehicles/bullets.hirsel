@@ -23,7 +23,8 @@ const BULLET_CONTACT_NONE: BulletContact = BulletContact(x: 0i32, y: 0i32, z: 0i
 
 pub type BulletEnd: cross =
     BulletFlying
-    | BulletEntity(entity_id: u32, head: bool, tick: u32, point_m: math3d.Vec3, normal: math3d.Vec3)
+    | BulletEntity(entity_id: u32, zone: game_rules.HitZone, tick: u32, point_m: math3d.Vec3,
+        normal: math3d.Vec3)
     | BulletStopped(contact: BulletContact, tick: u32)
     | BulletRetired(point_m: math3d.Vec3)
 
@@ -183,39 +184,48 @@ type LegEntityHit {
     t: f32,
     entity_id: u32,
     normal: math3d.Vec3,
-    head: bool,
+    zone: game_rules.HitZone,
 }
 
-// Nearest hitbox the leg enters in the frame at `slot`. A capsule hit at or above its top sphere
-// centre is a head hit.
+// Body zone of a hit at height `y` on an infantry capsule: at or above the top sphere centre is
+// the head; on a standing or crouched capsule, below the midpoint of its axis (the hips) is a
+// limb; the rest is torso. Hull OBBs are torso.
+fn capsule_zone(cap: math3d.Capsule, y: f32) -> game_rules.HitZone noalloc {
+    if !float.gt(cap.b.y, cap.a.y) {
+        HitTorso
+    } else if float.ge(y, cap.b.y) {
+        HitHead
+    } else if float.lt(y, 0.5f32 * (cap.a.y + cap.b.y)) {
+        HitLimb
+    } else {
+        HitTorso
+    }
+}
+
+// Nearest hitbox the leg enters in the frame at `slot`, with the body zone it struck.
 fn leg_entity_hit(cb: CombatBridge, slot: u64, p0: math3d.Vec3, p1: math3d.Vec3, ignore: u32) ->
     LegEntityHit noalloc {
     let mut best = LegEntityHit(found: false, t: 2.0, entity_id: 0u32,
-        normal: physics.math.VEC3_AXIS_Y, head: false)
+        normal: physics.math.VEC3_AXIS_Y, zone: HitTorso)
     let f = view cb.ring.frames[slot]
     let seg_aabb = math3d.Aabb(min: physics.math.v3_min(p0, p1), max: physics.math.v3_max(p0, p1))
     for i in 0u64 .. int.widen(f.count) {
         let hp = f.poses[i]
         if hp.active && hp.entity_id != ignore && physics.math.aabb_overlaps(seg_aabb, hp.aabb) {
-            let (h, top): (Option[(f32, math3d.Vec3)], Option[f32]) = match hp.shape {
-                HitCapsule(cap) => (physics.ballistics.ray_vs_capsule(p0, p1, cap), if float.gt(
-                    cap.b.y, cap.a.y) {
-                    Some(cap.b.y)
-                } else {
-                    None
-                }),
+            let (h, body): (Option[(f32, math3d.Vec3)], Option[math3d.Capsule]) = match hp.shape {
+                HitCapsule(cap) => (physics.ballistics.ray_vs_capsule(p0, p1, cap), Some(cap)),
                 HitObb(xf, half_extents: half) => (physics.ballistics.ray_vs_obb(p0, p1, xf, half),
                     None),
             }
             if let Some((t, n)) = h {
                 if float.lt(t, best.t) {
                     let at = physics.math.v3_lerp(p0, p1, t)
-                    let head = match top {
-                        Some(y) => float.ge(at.y, y),
-                        None => false,
+                    let zone = match body {
+                        Some(cap) => capsule_zone(cap, at.y),
+                        None => HitTorso,
                     }
                     best = LegEntityHit(found: true, t: t, entity_id: hp.entity_id, normal: n,
-                        head: head)
+                        zone: zone)
                 }
             }
         }
@@ -265,7 +275,7 @@ pub fn step_bullet(
         if frame_live {
             let hit = leg_entity_hit(cb, frame, leg.start, leg.end, b.ignore)
             if hit.found && (float.lt(hit.t, 1.0) || (!leg.touches_world && float.eq(hit.t, 1.0))) {
-                step.end = BulletEntity(entity_id: hit.entity_id, head: hit.head, tick: tick,
+                step.end = BulletEntity(entity_id: hit.entity_id, zone: hit.zone, tick: tick,
                     point_m: physics.math.v3_lerp(leg.start, leg.end, hit.t), normal: hit.normal)
                 retire_bullet(mut pool, slot)
                 return Some(step)
@@ -324,11 +334,11 @@ pub fn apply_bullet_end(mut bf: Battlefield, mut m: game_rules.ConquestMatch, st
     match step.end {
         BulletFlying => None,
         BulletRetired(point_m) => Some(ShotOutcome(hit: ShotMissed, hit_tick: 0u32,
-            hit_point_m: point_m, normal: physics.math.VEC3_AXIS_Y, head: false, damage: 0i32)),
+            hit_point_m: point_m, normal: physics.math.VEC3_AXIS_Y, zone: HitTorso, damage: 0i32)),
         BulletStopped(contact, tick) => Some(ShotOutcome(hit: ShotVoxel(contact.material_id),
-            hit_tick: tick, hit_point_m: contact.point_m, normal: contact.normal, head: false,
+            hit_tick: tick, hit_point_m: contact.point_m, normal: contact.normal, zone: HitTorso,
             damage: 0i32)),
-        BulletEntity(entity_id, head, tick, point_m, normal) => {
+        BulletEntity(entity_id, zone, tick, point_m, normal) => {
             let dist_m = physics.math.v3_dist(step.origin_m, point_m)
             if entity_id >= VEHICLE_ENTITY_BASE {
                 let slot = entity_id - VEHICLE_ENTITY_BASE
@@ -336,18 +346,13 @@ pub fn apply_bullet_end(mut bf: Battlefield, mut m: game_rules.ConquestMatch, st
                     game_rules.weapon_damage_at(step.weapon_id, dist_m, HitTorso))
                 let damage = damage_vehicle(mut bf, mut m, slot, step.owner, step.weapon_id, raw)
                 return Some(ShotOutcome(hit: ShotVehicle(slot), hit_tick: tick,
-                    hit_point_m: point_m, normal: normal, head: false, damage: damage))
+                    hit_point_m: point_m, normal: normal, zone: HitTorso, damage: damage))
             }
             let victim: u16 = int.truncate(entity_id)
-            let zone: game_rules.HitZone = if head {
-                HitHead
-            } else {
-                HitTorso
-            }
             let damage = game_rules.apply_damage(mut m, step.owner, victim, step.weapon_id, dist_m,
                 zone)
             Some(ShotOutcome(hit: ShotPlayer(victim), hit_tick: tick, hit_point_m: point_m,
-                normal: normal, head: head, damage: damage))
+                normal: normal, zone: zone, damage: damage))
         },
     }
 }

@@ -2118,8 +2118,8 @@ fn apply_bullet_step(mut srv: MatchServer, step: vehicles.BulletStep) {
             } else {
                 0.0f32
             }
-            emit_hit_damage_event(mut srv, pid16, vid16, wpn_id, shot.damage, shot.head, false,
-                bearing)
+            emit_hit_damage_event(mut srv, pid16, vid16, wpn_id, shot.damage,
+                game_rules.is_head(shot.zone), false, bearing)
             Some(ShotImpact(tick: tick, kind: SHOT_IMPACT_PLAYER, target: vid16,
                 point_m: shot.hit_point_m, normal: wire_normal(shot.normal)))
         },
@@ -2319,13 +2319,13 @@ fn apply_explosion_splash(
         let sdz = srv.rules.combatants.pz[vid] - hit_pos.z
         let d_sq = sdx * sdx + sdy * sdy + sdz * sdz
         if float.le(d_sq, splash_r_sq) {
-            let dmg = game_rules.apply_damage(
+            let dmg = game_rules.apply_explosion_damage(
                 mut srv.rules,
                 shooter_id,
                 int.truncate(vid),
                 wpn_id,
                 float.sqrt(d_sq),
-                HitTorso,
+                splash_r,
             )
             if dmg > 0i32 {
                 // World bearing from victim toward explosion impact.
@@ -2592,6 +2592,19 @@ fn step_give_up(mut srv: MatchServer, pid: u64, prev_buttons: u16, buttons: u16)
 }
 
 fn merge_capsule(mut srv: MatchServer, pid: u64, next_ch: physics.character.Character) {
+    // Landing damage: a falling capsule that touches down is charged for the drop its fall speed
+    // implies (v^2 / 2g). Spawns, seat exits and teleports start at rest, so no stale drop.
+    let prev = srv.peer_chars[pid]
+    let landed = match (prev.ground_state, next_ch.ground_state) {
+            (InAir, OnGround)
+            | (InAir, OnSteepGround) => true,
+        _ => false,
+    }
+    if landed && float.lt(prev.velocity.y, 0.0f32) {
+        let g = -player_gravity().y
+        let _ = game_rules.apply_fall_damage(mut srv.rules, pid, prev.velocity.y * prev.velocity.y /
+            (2.0f32 * g))
+    }
     srv.peer_chars[pid] = next_ch
     srv.rules.combatants.px[pid] = next_ch.position.x
     srv.rules.combatants.py[pid] = next_ch.position.y

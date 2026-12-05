@@ -843,7 +843,7 @@ fn fly_shot(cb: CombatBridge, mut pool: BulletPool, mut bf: Battlefield,
     let Some(slot) = launch_bullet(mut pool, bf, m.tick_hz, shooter, weapon_id, 0u64, origin_m, dir,
         rewind_tick) else {
         return ShotOutcome(hit: ShotRejected, hit_tick: 0u32, hit_point_m: origin_m,
-            normal: physics.math.VEC3_AXIS_Y, head: false, damage: 0i32)
+            normal: physics.math.VEC3_AXIS_Y, zone: HitTorso, damage: 0i32)
     }
     let mut now = bf.tick
     loop {
@@ -963,4 +963,201 @@ fn law_spawn_refuses_a_hull_that_would_overlap() -> Result[(), String] {
     }
     require(option.is_none(spawn_vehicle_at(mut open, grid, Heli, TeamB, v3(30.0, 20.0, 90.0),
         0.0)), "a hull past the last slot must be refused")
+}
+
+// ---------------------------------------------------------------------------------------------
+// Lane 14066: readable time-to-kill through the authoritative flight and wound path
+// ---------------------------------------------------------------------------------------------
+const TTK_HZ: u32 = 120u32
+
+// One shot through the server's live loop: each tick records that tick's hitboxes, then steps the
+// bullet against them, until the bullet hits, stops or retires.
+fn fly_live_shot(mut cb: CombatBridge, mut pool: BulletPool, mut bf: Battlefield,
+    mut m: game_rules.ConquestMatch, grid: voxel.World, shooter: u16, weapon_id: u8,
+    origin_m: math3d.Vec3, dir: math3d.Vec3) -> ShotOutcome {
+    record_combat_frame(mut cb, bf, m)
+    let Some(slot) = launch_bullet(mut pool, bf, m.tick_hz, shooter, weapon_id, 0u64, origin_m, dir,
+        bf.tick) else {
+        return ShotOutcome(hit: ShotRejected, hit_tick: 0u32, hit_point_m: origin_m,
+            normal: physics.math.VEC3_AXIS_Y, zone: HitTorso, damage: 0i32)
+    }
+    loop {
+        while let Some(step) = step_bullet(cb, mut pool, slot, grid, bf.world.projectiles.materials,
+            bf.tick, m.tick_hz) {
+            if let Some(outcome) = apply_bullet_end(mut bf, mut m, step) {
+                return outcome
+            }
+        }
+        bf.tick += 1u32
+        record_combat_frame(mut cb, bf, m)
+    }
+}
+
+type TtkRange {
+    cb: CombatBridge,
+    pool: BulletPool,
+    bf: Battlefield,
+    m: game_rules.ConquestMatch,
+    grid: voxel.World,
+}
+
+// A shooter (player 0) and an unarmoured full-health victim (player 1, other team) whose capsule
+// surface is `range_m` down the +x axis; everyone else stands far behind the shooter.
+fn ttk_range(range_m: f32) -> TtkRange {
+    let mut bf = new_battlefield()
+    bf.world.config.solver.gravity = v3(0.0, 0.0, 0.0)
+    let mut m = game_rules.new_conquest_match(0x14066a01u64, TTK_HZ, 0u32, 36000u32)
+    for pid in 2u64 .. game_rules.MAX_PLAYERS {
+        game_rules.set_player_position(mut m, pid, 2.0f32, 0.0f32, 120.0f32)
+    }
+    game_rules.set_player_position(mut m, 0u64, 10.0f32, 0.0f32, 60.0f32)
+    game_rules.set_player_position(mut m, 1u64, 10.0f32 + range_m + physics.character.CHAR_RADIUS,
+        0.0f32, 60.0f32)
+    TtkRange(cb: new_combat_bridge(), pool: new_bullet_pool(16u64), bf: take bf, m: take m,
+        grid: voxel.world_new())
+}
+
+fn revive_victim(mut r: TtkRange) {
+    r.m.combatants.hp[1u64] = game_rules.MAX_HP
+    r.m.combatants.armor[1u64] = 0u16
+    r.m.combatants.bleeding[1u64] = 0u8
+    r.m.combatants.life_state[1u64] = game_rules.LIFE_ALIVE
+}
+
+// Aim heights on a standing capsule over flat ground: head sphere, chest, thigh.
+fn zone_aim_y(zone: game_rules.HitZone) -> f32 {
+    match zone {
+        HitHead => 1.62f32,
+        HitTorso => 1.15f32,
+        HitLimb => 0.55f32,
+    }
+}
+
+// Rounds fired at one zone until the victim is down; every round flies and wounds for real.
+fn shots_to_down(mut r: TtkRange, weapon_id: u8, zone: game_rules.HitZone) -> Result[u32, String] {
+    revive_victim(mut r)
+    let origin = v3(10.0f32, zone_aim_y(zone), 60.0f32)
+    for n in 1u32 ..= 20u32 {
+        let out = fly_live_shot(mut r.cb, mut r.pool, mut r.bf, mut r.m, r.grid, 0u16, weapon_id,
+            origin, v3(1.0f32, 0.0f32, 0.0f32))
+        let hit = match out.hit {
+            ShotPlayer(pid) => pid == 1u16,
+            _ => false,
+        }
+        require(hit, "every aimed round must reach the victim")?
+        require(game_rules.is_head(out.zone) == game_rules.is_head(zone),
+            "the round must strike the aimed zone")?
+        if r.m.combatants.life_state[1u64] != game_rules.LIFE_ALIVE {
+            return Ok(n)
+        }
+    }
+    Error("twenty rounds never downed the victim")
+}
+
+fn one_hit_damage(mut r: TtkRange, weapon_id: u8, zone: game_rules.HitZone) -> i32 {
+    revive_victim(mut r)
+    let out = fly_live_shot(mut r.cb, mut r.pool, mut r.bf, mut r.m, r.grid, 0u16, weapon_id,
+        v3(10.0f32, zone_aim_y(zone), 60.0f32), v3(1.0f32, 0.0f32, 0.0f32))
+    out.damage
+}
+
+// Time from the first round to the `shots`-th, counted in accepted fires of the real weapon step
+// with the trigger held.
+fn ttk_ms(weapon_id: u8, shots: u32) -> f32 {
+    let mut ws = game_rules.new_weapon_columns()
+    game_rules.init_player_weapons(mut ws, 0u64, game_rules.CLASS_ASSAULT)
+    ws.primary_id[0u64] = weapon_id
+    ws.primary_mag[0u64] = 200u16
+    let hold = game_rules.WeaponCmd(fire: true, reload: false, ads: true,
+        switch_slot: game_rules.SWITCH_NONE)
+    let dt = 1.0f32 / float.from_int(TTK_HZ)
+    let mut fired = 0u32
+    let mut first = 0u32
+    for tick in 0u32 .. 4000u32 {
+        let out = game_rules.step_player_weapon(mut ws, 0u64, game_rules.CLASS_ASSAULT, hold,
+            0.0f32, game_rules.STANCE_STAND, TTK_HZ, dt)
+        if out.fired {
+            fired += 1u32
+            if fired == 1u32 {
+                first = tick
+            }
+            if fired == shots {
+                return float.from_int(tick - first) * 1000.0f32 / float.from_int(TTK_HZ)
+            }
+        }
+    }
+    -1.0f32
+}
+
+type TtkBand {
+    weapon_id: u8,
+    range_m: f32,
+    zone: game_rules.HitZone,
+    lo: u32,
+    hi: u32,
+}
+
+fn band(weapon_id: u8, range_m: f32, zone: game_rules.HitZone, lo: u32, hi: u32) -> TtkBand {
+    TtkBand(weapon_id: weapon_id, range_m: range_m, zone: zone, lo: lo, hi: hi)
+}
+
+// Sam's playtest bands (100 HP, no armour): AR 4-5 close and 5-6 at 100 m; SMG 7-9 at 50 m; LMG
+// 4-5 close; DMR 2-3 body and 1 head close; bolt sniper 1 head anywhere, 1 body to 50 m and 2
+// beyond; sidearm 5-7. Close automatic TTKs: AR 300-450 ms, SMG 250-350 ms and the fastest.
+@test
+fn law_time_to_kill_bands_through_the_authoritative_flight_path() -> Result[(), String] {
+    let ar = game_rules.WPN_ASSAULT_RIFLE
+    let smg = game_rules.WPN_SMG
+    let lmg = game_rules.WPN_LMG
+    let dmr = game_rules.WPN_DMR
+    let snp = game_rules.WPN_SNIPER_RIFLE
+    let pst = game_rules.WPN_SIDEARM
+    let bands: Inline[TtkBand, 21] = [band(ar, 10.0f32, HitTorso, 4u32, 5u32), band(ar, 50.0f32,
+        HitTorso, 4u32, 6u32), band(ar, 100.0f32, HitTorso, 5u32, 6u32), band(smg, 10.0f32,
+        HitTorso, 4u32, 6u32), band(smg, 50.0f32, HitTorso, 7u32, 9u32), band(smg, 100.0f32,
+        HitTorso, 7u32, 10u32), band(lmg, 10.0f32, HitTorso, 4u32, 5u32), band(lmg, 50.0f32,
+        HitTorso, 4u32, 6u32), band(lmg, 100.0f32, HitTorso, 4u32, 6u32), band(dmr, 10.0f32,
+        HitTorso, 2u32, 3u32), band(dmr, 50.0f32, HitTorso, 2u32, 3u32), band(dmr, 100.0f32,
+        HitTorso, 2u32, 3u32), band(dmr, 10.0f32, HitHead, 1u32, 1u32), band(snp, 10.0f32, HitHead,
+        1u32, 1u32), band(snp, 100.0f32, HitHead, 1u32, 1u32), band(snp, 10.0f32, HitTorso, 1u32,
+        1u32), band(snp, 50.0f32, HitTorso, 1u32, 1u32), band(snp, 100.0f32, HitTorso, 2u32, 2u32),
+        band(pst, 10.0f32, HitTorso, 5u32, 7u32), band(pst, 50.0f32, HitTorso, 5u32, 7u32), band(
+        pst, 100.0f32, HitTorso, 5u32, 7u32)]
+    for i in 0u64 .. 21u64 {
+        let b = bands[i]
+        let mut r = ttk_range(b.range_m)
+        let n = shots_to_down(mut r, b.weapon_id, b.zone)?
+        if n < b.lo || n > b.hi {
+            let mut msg = "shots to down out of band: weapon "
+            string.push_u64(mut msg, int.widen(b.weapon_id))
+            string.push(mut msg, " at ")
+            push_cm(mut msg, b.range_m)
+            string.push(mut msg, " took ")
+            string.push_u64(mut msg, int.widen(n))
+            return Error(msg)
+        }
+    }
+    let mut close = ttk_range(10.0f32)
+    let ar_ms = ttk_ms(ar, shots_to_down(mut close, ar, HitTorso)?)
+    let smg_ms = ttk_ms(smg, shots_to_down(mut close, smg, HitTorso)?)
+    let lmg_ms = ttk_ms(lmg, shots_to_down(mut close, lmg, HitTorso)?)
+    require(float.ge(ar_ms, 300.0f32) && float.le(ar_ms, 450.0f32),
+        "AR close TTK must be 300-450 ms")?
+    require(float.ge(smg_ms, 250.0f32) && float.le(smg_ms, 350.0f32),
+        "SMG close TTK must be 250-350 ms")?
+    require(float.lt(smg_ms, ar_ms) && float.lt(smg_ms, lmg_ms),
+        "the SMG must have the fastest close TTK")?
+    // Zone multipliers on the automatics, read from the damage that actually lands: head 1.5-2.0x
+    // and limb 0.75-0.9x the torso round (half a point of rounding either way).
+    let autos: Inline[u8, 3] = [ar, smg, lmg]
+    for k in 0u64 .. 3u64 {
+        let torso: f32 = float.from_int(one_hit_damage(mut close, autos[k], HitTorso))
+        let head: f32 = float.from_int(one_hit_damage(mut close, autos[k], HitHead))
+        let limb: f32 = float.from_int(one_hit_damage(mut close, autos[k], HitLimb))
+        require(float.ge(head, 1.5f32 * torso - 0.5f32) && float.le(head, 2.0f32 * torso + 0.5f32),
+            "an automatic's head round must land 1.5-2.0x its torso round")?
+        require(float.ge(limb, 0.75f32 * torso - 0.5f32) && float.le(limb, 0.9f32 * torso + 0.5f32),
+            "an automatic's limb round must land 0.75-0.9x its torso round")?
+    }
+    Ok(())
 }

@@ -8,6 +8,19 @@ pub const EVENT_RING_CAP: u64 = 256u64
 
 pub const MAX_HP: i32 = 100i32
 
+// Regeneration: REGEN_DELAY_S with no damage (bleed ticks count), then full over REGEN_FULL_S.
+pub const REGEN_DELAY_S: f32 = 6.0f32
+
+pub const REGEN_FULL_S: f32 = 7.0f32
+
+// Landing damage: none up to FALL_DAMAGE_FREE_M of drop, then FALL_DAMAGE_HP_PER_M per metre.
+pub const FALL_DAMAGE_FREE_M: f32 = 4.0f32
+
+pub const FALL_DAMAGE_HP_PER_M: f32 = 10.0f32
+
+// Damage source reported for a hard landing (not a carried weapon).
+pub const DAMAGE_FALL: u8 = 31u8
+
 pub const INVALID_PLAYER_ID: u16 = int.U16_MAX
 
 pub const UNASSIGNED_SQUAD: u8 = 255u8
@@ -77,6 +90,8 @@ pub type CombatantRow: cross {
     captures: u32,
     score: u32,
     in_combat_ticks: u16,
+    regen_hold_ticks: u16,
+    regen_hp_accum: f32,
     last_attacker: u16,
     last_hit_weapon: u8,
     last_hit_head: bool,
@@ -415,6 +430,8 @@ pub fn new_conquest_match(
                 captures: 0u32,
                 score: 0u32,
                 in_combat_ticks: 0u16,
+                regen_hold_ticks: 0u16,
+                regen_hp_accum: 0.0f32,
                 last_attacker: INVALID_PLAYER_ID,
                 last_hit_weapon: 0u8,
                 last_hit_head: false,
@@ -477,6 +494,8 @@ pub fn clear_damage_attribution(mut m: ConquestMatch, pid: u64) {
 pub fn begin_combatant_life(mut m: ConquestMatch, pid: u64) {
     m.combatants.life_sequence[pid] = int.wrapping_add(m.combatants.life_sequence[pid], 1u32)
     m.combatants.shot_sequence[pid] = 0u32
+    m.combatants.regen_hold_ticks[pid] = 0u16
+    m.combatants.regen_hp_accum[pid] = 0.0f32
     clear_damage_attribution(mut m, pid)
 }
 
@@ -531,6 +550,57 @@ pub fn apply_damage(
     distance_m: f32,
     zone: HitZone,
 ) -> i32 {
+    apply_wound(mut m, attacker_id, victim_id, weapon_id,
+        round_hp(weapon_damage_at(weapon_id, distance_m, zone)), zone,
+        weapon_spec(weapon_id).bleed_on_hit)
+}
+
+// A blast at `distance_m` from a victim, on the weapon's blast profile out to `radius_m`.
+pub fn apply_explosion_damage(
+    mut m: ConquestMatch,
+    attacker_id: u16,
+    victim_id: u16,
+    weapon_id: u8,
+    distance_m: f32,
+    radius_m: f32,
+) -> i32 {
+    apply_wound(mut m, attacker_id, victim_id, weapon_id,
+        round_hp(explosion_damage_at(weapon_id, distance_m, radius_m)), HitTorso,
+        weapon_spec(weapon_id).bleed_on_hit)
+}
+
+// Landing damage for a drop of `drop_m` from the highest point of the airborne stretch.
+pub fn fall_damage_hp(drop_m: f32) -> i32 noalloc {
+    if float.le(drop_m, FALL_DAMAGE_FREE_M) {
+        0i32
+    } else {
+        round_hp((drop_m - FALL_DAMAGE_FREE_M) * FALL_DAMAGE_HP_PER_M)
+    }
+}
+
+// A hard landing wounds through the same path as a shot, with no attacker and no bleed.
+pub fn apply_fall_damage(mut m: ConquestMatch, pid: u64, drop_m: f32) -> i32 {
+    apply_wound(mut m, INVALID_PLAYER_ID, int.truncate(pid), DAMAGE_FALL, fall_damage_hp(drop_m),
+        HitTorso, false)
+}
+
+fn round_hp(hp: f32) -> i32 noalloc {
+    let r: Result[i32, FloatError] = float.to_int(float.round(hp))
+    match r {
+        Ok(v) => v,
+        Error(_) => 0i32,
+    }
+}
+
+fn apply_wound(
+    mut m: ConquestMatch,
+    attacker_id: u16,
+    victim_id: u16,
+    weapon_id: u8,
+    raw_dmg: i32,
+    zone: HitZone,
+    causes_bleed: bool,
+) -> i32 {
     let vid: u64 = int.widen(victim_id)
     if vid >= MAX_PLAYERS || m.combatants.life_state[vid] != LIFE_ALIVE {
         return 0i32
@@ -538,12 +608,6 @@ pub fn apply_damage(
     let aid: u64 = int.widen(attacker_id)
     if aid < MAX_PLAYERS && m.combatants.team[aid] == m.combatants.team[vid] && aid != vid {
         return 0i32
-    }
-    let raw_dmg_f = weapon_damage_at(weapon_id, distance_m, zone)
-    let r: Result[i32, FloatError] = float.to_int(float.round(raw_dmg_f))
-    let raw_dmg = match r {
-        Ok(v) => v,
-        Error(_) => 0i32,
     }
     if raw_dmg <= 0i32 {
         return 0i32
@@ -569,14 +633,11 @@ pub fn apply_damage(
     }
     m.combatants.armor[vid] = int.narrow(cur_armor - absorbed)
     let hp_dmg = raw_dmg - absorbed
+    hold_regeneration(mut m, vid)
     let new_hp = m.combatants.hp[vid] - hp_dmg
-    let spec = weapon_spec(weapon_id)
-    let is_head = match zone {
-        HitHead => true,
-        _ => false,
-    }
+    let head = is_head(zone)
     m.combatants.last_hit_weapon[vid] = weapon_id
-    m.combatants.last_hit_head[vid] = is_head
+    m.combatants.last_hit_head[vid] = head
     if new_hp <= 0i32 {
         // Transition to LIFE_DOWNED (revivable). Does NOT drain a team ticket yet!
         m.combatants.hp[vid] = 0i32
@@ -598,15 +659,37 @@ pub fn apply_damage(
             victim_id,
             weapon_id,
             att_team,
-            is_head,
+            head,
         )
     } else {
         m.combatants.hp[vid] = new_hp
-        if spec.bleed_on_hit || is_head || hp_dmg >= 25i32 {
+        if causes_bleed || head || hp_dmg >= 25i32 {
             m.combatants.bleeding[vid] = 1u8
         }
     }
     hp_dmg
+}
+
+fn hold_regeneration(mut m: ConquestMatch, pid: u64) {
+    m.combatants.regen_hold_ticks[pid] = seconds_to_ticks(REGEN_DELAY_S, m.tick_hz)
+    m.combatants.regen_hp_accum[pid] = 0.0f32
+}
+
+// Out-of-combat regeneration, one tick: waits out the hold, never while bleeding.
+fn step_regeneration(mut m: ConquestMatch, pid: u64) noalloc {
+    if m.combatants.bleeding[pid] != 0u8 || m.combatants.hp[pid] >= MAX_HP {
+        return
+    }
+    if m.combatants.regen_hold_ticks[pid] > 0u16 {
+        m.combatants.regen_hold_ticks[pid] -= 1u16
+        return
+    }
+    let mut accum = m.combatants.regen_hp_accum[pid] + m.dt * float.from_int(MAX_HP) / REGEN_FULL_S
+    while float.ge(accum, 1.0f32) && m.combatants.hp[pid] < MAX_HP {
+        accum -= 1.0f32
+        m.combatants.hp[pid] += 1i32
+    }
+    m.combatants.regen_hp_accum[pid] = accum
 }
 
 pub fn step_bandage(mut m: ConquestMatch, pid: u64) -> bool {
@@ -857,6 +940,7 @@ pub fn step_conquest_tick(mut m: ConquestMatch) {
                 if m.combatants.bleed_tick_accum[pid] >= bleed_period {
                     m.combatants.bleed_tick_accum[pid] = 0u16
                     let next_hp = m.combatants.hp[pid] - BLEED_DAMAGE_PER_TICK_INTERVAL
+                    hold_regeneration(mut m, pid)
                     if next_hp <= 0i32 {
                         m.combatants.hp[pid] = 0i32
                         m.combatants.life_state[pid] = LIFE_DOWNED
@@ -880,6 +964,7 @@ pub fn step_conquest_tick(mut m: ConquestMatch) {
                 }
             }
             if m.combatants.life_state[pid] == LIFE_ALIVE {
+                step_regeneration(mut m, pid)
                 conquest_accumulate_player_presence(
                     mut m.conquest,
                     m.combatants.px[pid],
