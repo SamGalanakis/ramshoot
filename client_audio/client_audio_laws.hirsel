@@ -473,7 +473,7 @@ fn law_254_distant_shooters_and_spatial_pump_allocate_zero() -> Result[(), Strin
         }) else {
             return Error("the distant bed must render without a voice or allocation")
         }
-        require(float.le(law_peak(out), 0.985), "master peak exceeds 0.985")?
+        require(float.le(law_peak(out), MASTER_CEILING), "master peak exceeds -1 dBFS")?
     }
     require(eng.dsp.distant_events == 254u64 && eng.dsp.delayed.count == 0u64 &&
         eng.dsp.rejected_voices == 0u64, "all 254 far cues must bypass the voice pools")?
@@ -502,8 +502,8 @@ fn law_254_distant_shooters_and_spatial_pump_allocate_zero() -> Result[(), Strin
             0u64
         }), "20 m gunfire must begin at 58 ms and use one voice")?
         let peak = law_peak(out)
-        require(float.gt(peak, 0.965) && float.le(peak, 0.985),
-            "an overdriven mix must reach the soft knee without clipping")?
+        require(float.gt(peak, 0.5) && float.le(peak, MASTER_CEILING),
+            "the limiter must hold an overdriven mix audible and under -1 dBFS")?
     }
     let shot_frames = eng.dsp.sfx_voices[SPATIAL_VOICE_BASE].sample_cursor
     require(shot_frames == 81u64, "speed-of-sound delay must preserve the within-block onset")?
@@ -1214,7 +1214,8 @@ fn law_tone_prominence_db(mono: Bytes, frames: u64) -> f64 {
 }
 
 /// Drone law (lane 14070): standing still on the open field with a hovering helicopter, a tank
-/// slewing its turret and an idling jeep in earshot, after a short firefight ends, ten seconds
+/// slewing its turret and an idling jeep in earshot, the master never passes -1 dBFS through a
+/// two-second 64-bot firefight with the player's own rifle and a blast; once it ends, ten seconds
 /// of master output hold no narrowband line above 500 Hz more than 15 dB over its neighbourhood
 /// (the old 1950/3900 Hz turbine and 880–1350 Hz turret sines stood 44–48 dB proud); every
 /// effect voice releases once the firefight ends, and leaving the match fades every engine to
@@ -1238,22 +1239,39 @@ fn law_idle_field_holds_no_ringing_tone_and_releases_voices() -> Result[(), Stri
     let _ = list.push(mut sources,
         law_vehicle(2u64, TankEngine, -40.0f32, -30.0f32, 0.8f32, 0.0f32))
     let _ = list.push(mut sources, law_vehicle(3u64, JeepEngine, 50.0f32, 40.0f32, 0.0f32, 0.0f32))
-    let cues: Inline[SfxCue, 4] = [Gunshot(AssaultRifle), Gunshot(LightMachineGun), Explosion(
-        FragBlast), Chime(ChimeHitMarker)]
+    let weapons: Inline[WeaponSound, 4] = [AssaultRifle, SubmachineGun, LightMachineGun,
+        MarksmanRifle]
     let silent = alloc_zero_bytes(STEREO_BLOCK_BYTES)
     let mut out = alloc_zero_bytes(STEREO_BLOCK_BYTES)
-    let frames = 400u64 * AUDIO_BLOCK_FRAMES
+    let frames = 500u64 * AUDIO_BLOCK_FRAMES
     let mut mono = alloc_zero_bytes(frames * 4u64)
-    for block in 0u64 .. 500u64 {
-        if block < 20u64 && block % 5u64 == 0u64 {
-            let cue = cues[block / 5u64]
-            let local = block == 15u64
-            let at = if local {
-                pos
-            } else {
-                math3d.vec3.new(8.0f32, 90.0f32, -6.0f32)
+    let mut fight_peak: f64 = 0.0
+    for block in 0u64 .. 650u64 {
+        if block < 100u64 {
+            for bot in 0u64 .. 64u64 {
+                if (block + bot * 7u64) % 13u64 == 0u64 {
+                    let angle: f64 = float.from_int((bot * 37u64 + block) % 628u64) * 0.01
+                    let reach: f64 = 4.0 + float.from_int((bot * 13u64 + block) % 36u64)
+                    let at = math3d.vec3.new(float.narrow(std.float.cos(angle) * reach), 90.0f32,
+                        float.narrow(std.float.sin(angle) * reach))
+                    let _ = engine_queue_cue(mut eng, world, mats, law_cue(Gunshot(weapons[bot %
+                        4u64]), at, false, 1.0f32))
+                }
             }
-            let _ = engine_queue_cue(mut eng, world, mats, law_cue(cue, at, local, 1.0f32))
+            let local: Option[SfxCue] = if block % 5u64 == 0u64 {
+                Some(Gunshot(AssaultRifle))
+            } else if block % 40u64 == 11u64 {
+                Some(Chime(ChimeHitMarker))
+            } else {
+                None
+            }
+            if let Some(cue) = local {
+                let _ = engine_queue_cue(mut eng, world, mats, law_cue(cue, pos, true, 1.0f32))
+            }
+            if block == 50u64 {
+                let _ = engine_queue_cue(mut eng, world, mats, law_cue(Explosion(HeavyBlast),
+                    math3d.vec3.new(6.0f32, 90.0f32, -4.0f32), false, 1.0f32))
+            }
         }
         let Ok(_) = engine_update_vehicles(mut eng, world, mats, sources) else {
             return Error("update the idle engines")
@@ -1261,14 +1279,17 @@ fn law_idle_field_holds_no_ringing_tone_and_releases_voices() -> Result[(), Stri
         let Ok(_) = engine_mix_block(mut eng, silent, silent, mut out) else {
             return Error("mix the idle block")
         }
-        if block >= 100u64 {
-            let base = (block - 100u64) * AUDIO_BLOCK_FRAMES
+        fight_peak = std.float.max(fight_peak, law_peak(out))
+        if block >= 150u64 {
+            let base = (block - 150u64) * AUDIO_BLOCK_FRAMES
             for i in 0u64 .. AUDIO_BLOCK_FRAMES {
                 write_f32_le(mut mono, base + i,
                     0.5f32 * (read_f32_le(out, i * 2u64) + read_f32_le(out, i * 2u64 + 1u64)))
             }
         }
     }
+    require(float.le(fight_peak, MASTER_CEILING),
+        "a 64-bot firefight must never pass -1 dBFS at the master")?
     let (sfx, engines) = law_live_voices(eng.dsp)
     require(sfx == 0u64 && eng.dsp.delayed.count == 0u64 && engines == 3u64,
         "after the firefight only the three engines may still hold voices")?
@@ -1292,4 +1313,235 @@ fn law_idle_field_holds_no_ringing_tone_and_releases_voices() -> Result[(), Stri
     let (menu_sfx, menu_engines) = law_live_voices(eng.dsp)
     require(menu_sfx == 0u64 && menu_engines == 0u64 && float.le(tail, 0.00001),
         "leaving the match must fade every engine to silence")
+}
+
+// Sound targets (lane 14070, 14070/AUDIT.md). Loudness is the maximum BS.1770 momentary loudness
+// (400 ms window over both K-weighted channels, the cue followed by 0.5 s of silence) of the dry
+// cue rendered at unit gain; the spectrum is the unwindowed power spectrum of the whole cue.
+type CueCategory = CatWeapon | CatBlast | CatImpact | CatFoley | CatInterface | CatVehicle
+
+fn cue_category(cue: SfxCue) -> CueCategory noalloc {
+    match cue {
+        Gunshot(_) => CatWeapon,
+        NearMiss => CatImpact,
+        Explosion(_) => CatBlast,
+        Collapse(_) => CatBlast,
+        GlassBreak(_) => CatImpact,
+        Footstep(_) => CatFoley,
+        Landing => CatFoley,
+        EnginePulse => CatVehicle,
+        Reload(_, _) => CatFoley,
+        Chime(_) => CatInterface,
+    }
+}
+
+/// (target LUFS, tolerance dB): blasts on top, weapons over the interface, foley underneath.
+fn category_loudness(category: CueCategory) -> (f64, f64) noalloc {
+    match category {
+        CatWeapon => (-24.0, 4.5),
+        CatBlast => (-19.0, 3.5),
+        CatImpact => (-27.0, 4.0),
+        CatFoley => (-29.0, 5.0),
+        CatInterface => (-24.0, 4.0),
+        CatVehicle => (-22.0, 4.0),
+    }
+}
+
+fn law_fft(mut re: List[f64], mut im: List[f64], inverse: bool) {
+    let n = list.len(re)
+    let mut j = 0u64
+    for i in 1u64 .. n {
+        let mut bit = n >> 1u64
+        while (j & bit) != 0u64 {
+            j = j ^ bit
+            bit = bit >> 1u64
+        }
+        j = j ^ bit
+        if i < j {
+            let r = re[i]
+            re[i] = re[j]
+            re[j] = r
+            let m = im[i]
+            im[i] = im[j]
+            im[j] = m
+        }
+    }
+    let mut len = 2u64
+    while len <= n {
+        let size: f64 = float.from_int(len)
+        let angle = (if inverse {
+            TWO_PI
+        } else {
+            0.0 - TWO_PI
+        }) / size
+        let half = len / 2u64
+        let mut start = 0u64
+        while start < n {
+            for k in 0u64 .. half {
+                let kf: f64 = float.from_int(k)
+                let wr = std.float.cos(angle * kf)
+                let wi = std.float.sin(angle * kf)
+                let a = start + k
+                let b = a + half
+                let vr = re[b] * wr - im[b] * wi
+                let vi = re[b] * wi + im[b] * wr
+                re[b] = re[a] - vr
+                im[b] = im[a] - vi
+                re[a] = re[a] + vr
+                im[a] = im[a] + vi
+            }
+            start += len
+        }
+        len = len << 1u64
+    }
+}
+
+fn law_zeros(n: u64) -> List[f64] {
+    let mut v: List[f64] = list.with_capacity(n)
+    list.fill(mut v, n, 0.0)
+    v
+}
+
+/// (max momentary LUFS, 4x-oversampled true peak, 2-6 kHz energy share, >6 kHz energy share).
+fn law_cue_measures(pcm: Bytes) -> (f64, f64, f64, f64) {
+    let frames = list.len(pcm) / 8u64
+    let window = 19200u64
+    let padded = frames + 24000u64
+    let zero = LoudnessFilter(x1: 0.0, x2: 0.0, y1: 0.0, y2: 0.0)
+    let mut shelf: Inline[LoudnessFilter, 2] = [zero; 2]
+    let mut high: Inline[LoudnessFilter, 2] = [zero; 2]
+    let mut energy = law_zeros(padded + 1u64)
+    for i in 0u64 .. padded {
+        let mut e: f64 = 0.0
+        for ch in 0u64 .. 2u64 {
+            let x = if i < frames {
+                float.widen(read_f32_le(pcm, i * 2u64 + ch))
+            } else {
+                0.0
+            }
+            let k = loudness_filter(mut shelf[ch], x, [1.53512485958697, -2.69169618940638,
+                1.19839281085285], [-1.69065929318241, 0.73248077421585])
+            let y = loudness_filter(mut high[ch], k, [1.0, -2.0, 1.0], [-1.99004745483398,
+                0.99007225036621])
+            e += y * y
+        }
+        energy[i + 1u64] = energy[i] + e
+    }
+    let mut loudest: f64 = 0.0
+    for end in window .. (padded + 1u64) {
+        loudest = std.float.max(loudest, energy[end] - energy[end - window])
+    }
+    let lufs = -0.691 + 10.0 * std.float.log10(std.float.max(loudest / 19200.0, 1.0e-30))
+    let mut n = 1u64
+    while n < frames {
+        n = n << 1u64
+    }
+    let mut re = law_zeros(n)
+    let mut im = law_zeros(n)
+    for i in 0u64 .. frames {
+        re[i] = 0.5 * float.widen(read_f32_le(pcm, i * 2u64) + read_f32_le(pcm, i * 2u64 + 1u64))
+    }
+    law_fft(mut re, mut im, false)
+    let mut total: f64 = 0.0
+    let mut presence: f64 = 0.0
+    let mut air: f64 = 0.0
+    let bin_hz = 48000.0 / (float.from_int(n) : f64)
+    for k in 0u64 .. (n / 2u64 + 1u64) {
+        let hz = bin_hz * (float.from_int(k) : f64)
+        let p = re[k] * re[k] + im[k] * im[k]
+        if float.ge(hz, 20.0) {
+            total += p
+        }
+        if float.ge(hz, 2000.0) && float.lt(hz, 6000.0) {
+            presence += p
+        }
+        if float.ge(hz, 6000.0) {
+            air += p
+        }
+    }
+    let up = n * 4u64
+    let mut ur = law_zeros(up)
+    let mut ui = law_zeros(up)
+    for k in 0u64 .. (n / 2u64) {
+        ur[k] = re[k]
+        ui[k] = im[k]
+        if k > 0u64 {
+            ur[up - k] = re[k]
+            ui[up - k] = 0.0 - im[k]
+        }
+    }
+    law_fft(mut ur, mut ui, true)
+    let mut true_peak: f64 = 0.0
+    let scale = 1.0 / (float.from_int(n) : f64)
+    for i in 0u64 .. up {
+        true_peak = std.float.max(true_peak, std.float.abs(ur[i] * scale))
+    }
+    let floor = std.float.max(total, 1.0e-30)
+    (lufs, true_peak, presence / floor, air / floor)
+}
+
+/// Every synthesized cue: true peak at or under -1 dBTP, loudness inside its category's band,
+/// 2-6 kHz at most 50% and everything above 6 kHz at most 25% of its energy (the old hit marker,
+/// reload clicks and glass pings were 60-100% 2-6 kHz tones). Each failure names the measure.
+@test
+fn law_every_cue_meets_its_category_loudness_and_band() -> Result[(), String] {
+    let mut cues: List[SfxCue] = list.with_capacity(64u64)
+    let weapons: Inline[WeaponSound, 8] = [AssaultRifle, SubmachineGun, LightMachineGun,
+        SniperRifle, Shotgun, RocketLauncher, MarksmanRifle, Sidearm]
+    let stages: Inline[ReloadStage, 4] = [MagRelease, MagOut, MagIn, BoltRack]
+    for weapon in weapons {
+        let _ = list.push(mut cues, Gunshot(weapon))
+        for stage in stages {
+            let _ = list.push(mut cues, Reload(weapon, stage))
+        }
+    }
+    let blasts: Inline[BlastSound, 3] = [FragBlast, RocketBlast, HeavyBlast]
+    for blast in blasts {
+        let _ = list.push(mut cues, Explosion(blast))
+    }
+    let surfaces: Inline[FootstepSurface, 4] = [SurfaceConcrete, SurfaceSteel, SurfaceWater,
+        SurfaceRubble]
+    for surface in surfaces {
+        let _ = list.push(mut cues, Footstep(surface))
+    }
+    let chimes: Inline[CombatChime, 6] = [ChimeHitMarker, ChimeHeadshot, ChimeKill,
+        ChimeFlagCaptured, ChimeFlagLost, ChimeOvertime]
+    for chime in chimes {
+        let _ = list.push(mut cues, Chime(chime))
+    }
+    let extremes: Inline[SfxCue, 7] = [Collapse(1u64), Collapse(900u64), GlassBreak(1u64),
+        GlassBreak(40u64), NearMiss, Landing, EnginePulse]
+    for cue in extremes {
+        let _ = list.push(mut cues, cue)
+    }
+    for index in 0u64 .. list.len(cues) {
+        let cue = cues[index]
+        let (lufs, true_peak, presence, air) = law_cue_measures(
+            render_sfx_cue(cue, 1.0, 0x14070u64))
+        let (target, tolerance) = category_loudness(cue_category(cue))
+        let problem = if float.gt(true_peak, MASTER_CEILING) {
+            "true peak above -1 dBTP"
+        } else if float.gt(std.float.abs(lufs - target), tolerance) {
+            "momentary loudness outside its category band"
+        } else if float.gt(presence, 0.50) {
+            "2-6 kHz holds more than half the energy"
+        } else if float.gt(air, 0.25) {
+            "more than a quarter of the energy above 6 kHz"
+        } else {
+            ""
+        }
+        if problem != "" {
+            let mut detail = string.from(problem)
+            string.push(mut detail, " (catalog index ")
+            string.push_u64(mut detail, index)
+            string.push(mut detail, "; LUFS, true peak, 2-6 kHz, >6 kHz):")
+            let values: Inline[f64, 4] = [lufs, true_peak, presence, air]
+            for value in values {
+                string.push(mut detail, " ")
+                std.float.push_f64(mut detail, value)
+            }
+            return Error(take detail)
+        }
+    }
+    Ok(())
 }
