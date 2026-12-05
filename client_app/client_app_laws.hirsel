@@ -1334,7 +1334,8 @@ fn rgb_distance(a: Bytes, b: Bytes, at: u64) -> u64 {
     d
 }
 
-// Full-ADS sight picture, read back from the native framebuffer at 720p and at 2000x1125. Iron and
+// Full-ADS sight picture, read back from the native framebuffer at 720p and at 2000x1125, at 120 Hz
+// under the 100% interface and at 60 Hz under the 200% interface. Iron and
 // dot sights: the held model covers at most 8% of the screen, the column just above the dated ray
 // shows the world through the rear aperture (viewmodel on equals viewmodel off), the front
 // reference covers the ray from below, and the hip reticle leaves no ink at full ADS and returns
@@ -1363,119 +1364,129 @@ fn law_ads_sight_picture_is_open_with_a_front_reference(graphics: Foreign[gfx.Gf
         let none = client_hud.new_hud_renderer()
         let cx = ww / 2u64
         let cy = hh / 2u64
-        for (weapon_id, name) in ads_sight_weapons() {
-            let magnified = client_core.optic_scoped(weapon_id, 1.0f32)
-            capture_ads_sight(mut gpu, pool, map.layout, weapon_id, false, none.ctx.draw_list, clk,
-                mut bare)?
-            capture_ads_sight(mut gpu, pool, map.layout, weapon_id, true, none.ctx.draw_list, clk,
-                mut sight)?
-            let mut covered = 0u64
-            for at in 0u64 .. ww * hh {
-                if rgb_distance(bare, sight, at * 4u64) > 24u64 {
-                    covered += 1u64
-                }
-            }
-            // A scope hides the held model; two frames still differ in a stray pixel or two far
-            // from it (one at the left edge at 2000x1125), so allow 0.01% render noise.
-            let coverage_ok = if magnified {
-                covered * 10000u64 <= ww * hh
-            } else {
-                covered * 25u64 <= ww * hh * 2u64
-            }
-            let mut blocked = 0u64
-            let mut front = 1u64
-            if !magnified {
-                for y in cy - 6u64 .. cy - 1u64 {
-                    for x in cx - 2u64 .. cx + 3u64 {
-                        if rgb_distance(bare, sight, (ww * y + x) * 4u64) > 12u64 {
-                            blocked += 1u64
-                        }
+        // 120 Hz under the 100% interface and 60 Hz under the 200% interface.
+        let rates: Inline[(u32, f32), 2] = [(120u32, 1.0f32), (60u32, 2.0f32)]
+        for (hz, scale) in rates {
+            hud.ui_scale = scale
+            for (weapon_id, name) in ads_sight_weapons() {
+                let magnified = client_core.optic_scoped(weapon_id, 1.0f32)
+                capture_ads_sight(mut gpu, pool, map.layout, weapon_id, hz, false,
+                    none.ctx.draw_list, clk, mut bare)?
+                capture_ads_sight(mut gpu, pool, map.layout, weapon_id, hz, true,
+                    none.ctx.draw_list, clk, mut sight)?
+                let mut covered = 0u64
+                for at in 0u64 .. ww * hh {
+                    if rgb_distance(bare, sight, at * 4u64) > 24u64 {
+                        covered += 1u64
                     }
                 }
-                front = 0u64
-                for y in cy + 2u64 .. cy + 9u64 {
-                    for x in cx - 1u64 .. cx + 2u64 {
-                        if rgb_distance(bare, sight, (ww * y + x) * 4u64) > 24u64 {
-                            front += 1u64
-                        }
-                    }
-                }
-            }
-            // The full-ADS HUD over the same picture.
-            capture_ads_hud(mut hud, map.layout, weapon_id, w, h)
-            capture_ads_sight(mut gpu, pool, map.layout, weapon_id, true, hud.ctx.draw_list, clk,
-                mut bare)?
-            let mut hud_ok = true
-            if magnified {
-                // Red-dot bounding box, doubled so its centre stays an integer.
-                let mut x0 = ww
-                let mut x1 = 0u64
-                let mut y0 = hh
-                let mut y1 = 0u64
-                for y in cy - 40u64 .. cy + 41u64 {
-                    for x in cx - 40u64 .. cx + 41u64 {
-                        let at = (ww * y + x) * 4u64
-                        if bare[at] > 150u8 && bare[at + 1u64] < 110u8 && bare[at + 2u64] < 100u8 {
-                            x0 = order.min(x0, x)
-                            x1 = order.max(x1, x)
-                            y0 = order.min(y0, y)
-                            y1 = order.max(y1, y)
-                        }
-                    }
-                }
-                let off_x = order.max(x0 + x1 + 1u64, ww) - order.min(x0 + x1 + 1u64, ww)
-                let off_y = order.max(y0 + y1 + 1u64, hh) - order.min(y0 + y1 + 1u64, hh)
-                let r: u64 = result.unwrap(
-                    float.to_int(client_hud.scope_radius_px(float.from_int(hh))))
-                // Inside the circle on the diagonal, clear of the lines and the edge shading.
-                let inside = (ww * (cy - r * 3u64 / 10u64) + cx + r * 3u64 / 10u64) * 4u64
-                // Housing between the circle and the left edge.
-                let outside = (ww * cy + (cx - r) / 2u64) * 4u64
-                let mut housing: Bytes = list.with_capacity(4u64)
-                for c in [28u8, 31u8, 36u8, 255u8] {
-                    list.push(mut housing, c)
-                }
-                let mut here: Bytes = list.with_capacity(4u64)
-                for c in 0u64 .. 4u64 {
-                    list.push(mut here, bare[outside + c])
-                }
-                hud_ok = x1 >= x0 && off_x <= 2u64 && off_y <= 2u64 && rgb_distance(bare, sight,
-                    inside) <= 3u64 && rgb_distance(here, housing, 0u64) <= 12u64
-            } else {
-                // The hip reticle sits on the screen centre; at full ADS it draws nothing there.
-                for y in cy - 40u64 .. cy + 41u64 {
-                    for x in cx - 40u64 .. cx + 41u64 {
-                        if rgb_distance(bare, sight, (ww * y + x) * 4u64) > 0u64 {
-                            hud_ok = false
-                        }
-                    }
-                }
-            }
-            if !coverage_ok || blocked > 0u64 || front == 0u64 || !hud_ok {
-                string.push(mut failures, name)
-                string.push(mut failures, "@")
-                string.push_u64(mut failures, hh)
-                string.push(mut failures, " covered-per-mille=")
-                string.push_u64(mut failures, covered * 1000u64 / (ww * hh))
-                string.push(mut failures, " aperture-blocked=")
-                string.push_u64(mut failures, blocked)
-                string.push(mut failures, " front=")
-                string.push_u64(mut failures, front)
-                string.push(mut failures, if hud_ok {
-                    " hud=ok"
+                // A scope hides the held model; two frames still differ in a stray pixel or two far
+                // from it (one at the left edge at 2000x1125), so allow 0.01% render noise.
+                let coverage_ok = if magnified {
+                    covered * 10000u64 <= ww * hh
                 } else {
-                    " hud=wrong"
-                })
-                string.push(mut failures, "\n")
+                    covered * 25u64 <= ww * hh * 2u64
+                }
+                let mut blocked = 0u64
+                let mut front = 1u64
+                if !magnified {
+                    for y in cy - 6u64 .. cy - 1u64 {
+                        for x in cx - 2u64 .. cx + 3u64 {
+                            if rgb_distance(bare, sight, (ww * y + x) * 4u64) > 12u64 {
+                                blocked += 1u64
+                            }
+                        }
+                    }
+                    front = 0u64
+                    for y in cy + 2u64 .. cy + 9u64 {
+                        for x in cx - 1u64 .. cx + 2u64 {
+                            if rgb_distance(bare, sight, (ww * y + x) * 4u64) > 24u64 {
+                                front += 1u64
+                            }
+                        }
+                    }
+                }
+                // The full-ADS HUD over the same picture.
+                capture_ads_hud(mut hud, map.layout, weapon_id, w, h)
+                capture_ads_sight(mut gpu, pool, map.layout, weapon_id, hz, true, hud.ctx.draw_list,
+                    clk, mut bare)?
+                let mut hud_ok = true
+                if magnified {
+                    // Red-dot bounding box, doubled so its centre stays an integer.
+                    let mut x0 = ww
+                    let mut x1 = 0u64
+                    let mut y0 = hh
+                    let mut y1 = 0u64
+                    for y in cy - 40u64 .. cy + 41u64 {
+                        for x in cx - 40u64 .. cx + 41u64 {
+                            let at = (ww * y + x) * 4u64
+                            if bare[at] > 150u8 && bare[at + 1u64] < 110u8 && bare[at + 2u64] <
+                                100u8 {
+                                x0 = order.min(x0, x)
+                                x1 = order.max(x1, x)
+                                y0 = order.min(y0, y)
+                                y1 = order.max(y1, y)
+                            }
+                        }
+                    }
+                    let off_x = order.max(x0 + x1 + 1u64, ww) - order.min(x0 + x1 + 1u64, ww)
+                    let off_y = order.max(y0 + y1 + 1u64, hh) - order.min(y0 + y1 + 1u64, hh)
+                    let r: u64 = result.unwrap(
+                        float.to_int(client_hud.scope_radius_px(float.from_int(hh))))
+                    // Inside the circle on the diagonal, clear of the lines and the edge shading.
+                    let inside = (ww * (cy - r * 3u64 / 10u64) + cx + r * 3u64 / 10u64) * 4u64
+                    // Housing between the circle and the left edge.
+                    let outside = (ww * cy + (cx - r) / 2u64) * 4u64
+                    let mut housing: Bytes = list.with_capacity(4u64)
+                    for c in [28u8, 31u8, 36u8, 255u8] {
+                        list.push(mut housing, c)
+                    }
+                    let mut here: Bytes = list.with_capacity(4u64)
+                    for c in 0u64 .. 4u64 {
+                        list.push(mut here, bare[outside + c])
+                    }
+                    hud_ok = x1 >= x0 && off_x <= 2u64 && off_y <= 2u64 && rgb_distance(bare, sight,
+                        inside) <= 3u64 && rgb_distance(here, housing, 0u64) <= 12u64
+                } else {
+                    // The hip reticle sits on the screen centre; at full ADS it draws nothing there.
+                    for y in cy - 40u64 .. cy + 41u64 {
+                        for x in cx - 40u64 .. cx + 41u64 {
+                            if rgb_distance(bare, sight, (ww * y + x) * 4u64) > 0u64 {
+                                hud_ok = false
+                            }
+                        }
+                    }
+                }
+                if !coverage_ok || blocked > 0u64 || front == 0u64 || !hud_ok {
+                    string.push(mut failures, name)
+                    string.push(mut failures, "@")
+                    string.push_u64(mut failures, hh)
+                    string.push(mut failures, "@")
+                    string.push_u64(mut failures, int.widen(hz))
+                    string.push(mut failures, "Hz covered-per-mille=")
+                    string.push_u64(mut failures, covered * 1000u64 / (ww * hh))
+                    string.push(mut failures, " aperture-blocked=")
+                    string.push_u64(mut failures, blocked)
+                    string.push(mut failures, " front=")
+                    string.push_u64(mut failures, front)
+                    string.push(mut failures, if hud_ok {
+                        " hud=ok"
+                    } else {
+                        " hud=wrong"
+                    })
+                    string.push(mut failures, "\n")
+                }
             }
         }
         // Leaving ADS brings the hip reticle back onto the same sight picture.
         let rifle = game_rules.WPN_ASSAULT_RIFLE
-        capture_ads_sight(mut gpu, pool, map.layout, rifle, true, none.ctx.draw_list, clk,
+        hud.ui_scale = 1.0f32
+        capture_ads_sight(mut gpu, pool, map.layout, rifle, 120u32, true, none.ctx.draw_list, clk,
             mut sight)?
         client_hud.render_hud_frame(mut hud, capture_hud_view(map.layout, false, 0.0f32),
             map.layout, float.from_int(ww), float.from_int(hh))
-        capture_ads_sight(mut gpu, pool, map.layout, rifle, true, hud.ctx.draw_list, clk, mut bare)?
+        capture_ads_sight(mut gpu, pool, map.layout, rifle, 120u32, true, hud.ctx.draw_list, clk,
+            mut bare)?
         let mut ink = 0u64
         for y in cy - 40u64 .. cy + 41u64 {
             for x in cx - 40u64 .. cx + 41u64 {
