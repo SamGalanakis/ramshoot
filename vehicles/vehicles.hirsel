@@ -467,23 +467,37 @@ pub fn new_battlefield() -> Battlefield {
     )
 }
 
-// Spawns `pad`'s archetype standing on the pad (position/yaw/team from `conquest_map`).
-pub fn spawn_vehicle_on_pad(mut bf: Battlefield, pad: conquest_map.VehicleSpawnPad) -> u32 {
+// Spawns `pad`'s archetype standing on the pad (position/yaw/team from `conquest_map`), or
+// refuses as `spawn_vehicle_at` does.
+pub fn spawn_vehicle_on_pad(mut bf: Battlefield, grid: voxel.World,
+    pad: conquest_map.VehicleSpawnPad) -> Option[u32] {
     let pos_m = v3(pad.pos.x, pad.pos.y + kind_rest_height_m(pad.kind) + SPAWN_DROP_M, pad.pos.z)
-    spawn_vehicle_at(mut bf, pad.kind, pad.team, pos_m, pad.yaw_rad)
+    spawn_vehicle_at(mut bf, grid, pad.kind, pad.team, pos_m, pad.yaw_rad)
 }
 
+// Spawns a `kind` hull at `pos_m` facing `yaw_rad`. Refuses (None) when every slot is taken or
+// the chassis would overlap the map voxels or another body, so no hull ever starts inside
+// anything for the solver to push it out of.
 pub fn spawn_vehicle_at(
     mut bf: Battlefield,
+    grid: voxel.World,
     kind: conquest_map.VehicleKind,
     team: game_rules.Team,
     pos_m: math3d.Vec3,
     yaw_rad: f32,
-) -> u32 {
-    assert(bf.slot_count < MAX_VEHICLES)
-    let mut def = physics.body.default_body_def(Dynamic, chassis_shape(kind))
+) -> Option[u32] {
+    if bf.slot_count >= MAX_VEHICLES {
+        return None
+    }
+    let shape = chassis_shape(kind)
+    let xf = physics.math.Transform(p: pos_m, q: yaw_to_rotation(yaw_rad))
+    let center = physics.math.tf_point(xf, physics.shape.shape_mass_properties(shape).center)
+    if !battlefield_pose_clear(bf.world, grid, shape.kind, xf, center) {
+        return None
+    }
+    let mut def = physics.body.default_body_def(Dynamic, shape)
     def.position = pos_m
-    def.rotation = yaw_to_rotation(yaw_rad)
+    def.rotation = xf.q
     def.enable_sleep = false
     def.angular_damping = 0.5
     let body = physics.create_body(mut bf.world, def)
@@ -503,7 +517,7 @@ pub fn spawn_vehicle_at(
     s.seat_roles = kind_seat_roles(kind)
     bf.slots[idx] = s
     bf.slot_count = idx + 1u32
-    idx
+    Some(idx)
 }
 
 // ---------------------------------------------------------------- queries
