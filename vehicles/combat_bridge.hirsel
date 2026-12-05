@@ -1,5 +1,5 @@
 // Lag-compensated bullet flight over `hirsel.ai/physics` `ballistics.PoseRing` (64 ticks):
-// infantry capsules + vehicle hull and tank turret OBBs are recorded every tick in a single
+// infantry capsules, vehicle model hulls and tank turret OBBs are recorded every tick in a single
 // caller-sized ring (`POSE_CAPACITY` = 254 players + 8 vehicles with a turret each). A shot is
 // rewound to the instant its shooter saw (a `RewindSample`, between two recorded frames), traced
 // tick by tick to the present and then flown on later ticks against the map voxels
@@ -56,18 +56,6 @@ pub fn rewind_sample(base_tick: u32, alpha: f32, max_rewind_ticks: u32) -> Rewin
         RewindSample(base_tick: base_tick + 1u32, alpha: 0.0f32, max_rewind_ticks)
     } else {
         RewindSample(base_tick, alpha, max_rewind_ticks)
-    }
-}
-
-// Whether the ring holds the history `rewind` needs at `server_tick`, so a shot is refused before
-// it spends ammo or a reload. Hirsel gap: Physics keeps `historical_sample` private, so this asks
-// `historical_segment_hit` with a point segment, whose Error is exactly a refused sample.
-pub fn rewind_ready(cb: CombatBridge, server_tick: u32, rewind: RewindSample) -> bool noalloc {
-    let probe = physics.math.VEC3_ZERO
-    match physics.ballistics.historical_segment_hit(cb.ring, server_tick, rewind.base_tick,
-        rewind.alpha, rewind.max_rewind_ticks, probe, probe, NO_ENTITY) {
-        Ok(_) => true,
-        Error(_) => false,
     }
 }
 
@@ -153,9 +141,8 @@ pub fn record_combat_frame(mut cb: CombatBridge, bf: Battlefield,
     while si < bf.slot_count {
         if bf.slots[si].active && !bf.slots[si].destroyed {
             let xf = vehicle_transform_phys(bf, si)
-            let half = kind_half_extents_m(bf.slots[si].kind)
-            physics.ballistics.push_hitbox(mut cb.frame,
-                physics.ballistics.make_obb_hitbox(VEHICLE_ENTITY_BASE + si, ZONE_HULL, xf, half))
+            physics.ballistics.push_hitbox(mut cb.frame, physics.ballistics.make_hull_hitbox(
+                VEHICLE_ENTITY_BASE + si, ZONE_HULL, xf, bf.hulls[kind_index(bf.slots[si].kind)]))
             if bf.slots[si].kind == Tank {
                 physics.ballistics.push_hitbox(mut cb.frame, physics.ballistics.make_obb_hitbox(
                     VEHICLE_ENTITY_BASE + si, ZONE_TURRET,
@@ -193,7 +180,8 @@ fn round_damage(f: f32) -> i32 {
 
 // Nearest historical hull or infantry hit on a segment at `rewind`, sampled by Physics through
 // the caller's `PoseRing` (an interior alpha lerps each hitbox between its two frames). None when
-// nothing is hit; callers check `rewind_ready` first to tell a refused sample from a miss.
+// nothing is hit; callers check `historical_sample_ready` first to tell a refused sample from a
+// miss.
 pub fn shell_segment_hit(cb: CombatBridge, server_tick: u32, rewind: RewindSample, p0: math3d.Vec3,
     p1: math3d.Vec3, ignore_entity: u32) -> Option[(u32, f32)] noalloc {
     match physics.ballistics.historical_segment_hit(cb.ring, server_tick, rewind.base_tick,

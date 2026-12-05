@@ -136,7 +136,8 @@ pub fn launch_bullet(
     dir: math3d.Vec3,
     rewind: RewindSample,
 ) -> Option[u64] {
-    if !rewind_ready(cb, bf.tick, rewind) {
+    if !physics.ballistics.historical_sample_ready(cb.ring, bf.tick, rewind.base_tick, rewind.alpha,
+        rewind.max_rewind_ticks) {
         return None
     }
     let Some(slot) = free_bullet_slot(pool, shooter) else {
@@ -184,7 +185,7 @@ fn remember_bullet_cell(mut b: Bullet, x: i32, y: i32, z: i32) -> bool noalloc {
 
 // Body zone of a hit at height `y` on an infantry capsule: at or above the top sphere centre is
 // the head; on a standing or crouched capsule, below the midpoint of its axis (the hips) is a
-// limb; the rest is torso. Hull OBBs are torso.
+// limb; the rest is torso.
 fn capsule_zone(cap: math3d.Capsule, y: f32) -> game_rules.HitZone noalloc {
     if !float.gt(cap.b.y, cap.a.y) {
         HitTorso
@@ -197,41 +198,14 @@ fn capsule_zone(cap: math3d.Capsule, y: f32) -> game_rules.HitZone noalloc {
     }
 }
 
-// The capsule of hitbox (`entity_id`, `zone`) in the frame recorded for `tick`.
-fn recorded_capsule(cb: CombatBridge, tick: u32, entity_id: u32, zone: u8) -> Option[
-    math3d.Capsule] noalloc {
-    let f = view cb.ring.frames[int.widen(tick & physics.ballistics.POSE_RING_MASK)]
-    for i in 0u64 .. int.widen(f.count) {
-        let hp = f.poses[i]
-        if hp.active && hp.entity_id == entity_id && hp.zone == zone {
-            if let HitCapsule(cap) = hp.shape {
-                return Some(cap)
-            }
-            return None
-        }
-    }
-    None
-}
-
-// Body zone of a historical hit at `point`: the struck capsule as Physics sampled it, `alpha` of
-// the way from its `tick` pose to its next one. Hull OBBs are torso.
-// Hirsel gap: `HistoricalSegmentHit` does not return the sampled shape, so the capsule is looked
-// up again and lerped here.
-fn historical_zone(cb: CombatBridge, tick: u32, alpha: f32,
-    hit: physics.ballistics.HistoricalSegmentHit, point: math3d.Vec3) ->
+// Body zone of a historical hit at `point` on the hitbox exactly as Physics tested it. Hulls and
+// turrets are torso.
+fn historical_zone(hit: physics.ballistics.HistoricalSegmentHit, point: math3d.Vec3) ->
     game_rules.HitZone noalloc {
-    let Some(c0) = recorded_capsule(cb, tick, hit.entity_id, hit.hitbox_zone) else {
-        return HitTorso
+    match hit.pose.shape {
+        HitCapsule(cap) => capsule_zone(cap, point.y),
+        _ => HitTorso,
     }
-    if !float.gt(alpha, 0.0f32) {
-        return capsule_zone(c0, point.y)
-    }
-    let Some(c1) = recorded_capsule(cb, tick + 1u32, hit.entity_id, hit.hitbox_zone) else {
-        return HitTorso
-    }
-    capsule_zone(math3d.Capsule(a: physics.math.v3_lerp(c0.a, c1.a, alpha),
-        b: physics.math.v3_lerp(c0.b, c1.b, alpha),
-        radius: physics.math.lerp_f32(c0.radius, c1.radius, alpha)), point.y)
 }
 
 fn outside_map(p: math3d.Vec3) -> bool noalloc {
@@ -302,9 +276,8 @@ pub fn step_bullet(
             let t = hit.fraction
             if float.lt(t, 1.0) || (!leg.touches_world && float.eq(t, 1.0)) {
                 let point = physics.math.v3_lerp(leg.start, leg.end, t)
-                step.end = BulletEntity(entity_id: hit.entity_id,
-                    zone: historical_zone(cb, tick, alpha, hit, point), tick: tick, point_m: point,
-                    normal: hit.normal)
+                step.end = BulletEntity(entity_id: hit.entity_id, zone: historical_zone(hit, point),
+                    tick: tick, point_m: point, normal: hit.normal)
                 retire_bullet(mut pool, slot)
                 return Some(step)
             }

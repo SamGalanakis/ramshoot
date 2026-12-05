@@ -1,10 +1,11 @@
 // Ramshoot vehicle rig (lane 14049): where each drawn wheel and track support sits on a
 // replicated hull.
-// - Supports come from the server's wheel ray and ground-normal rule, evaluated at the sampled
-//   hull pose against the client's terrain and the view's other hulls and live rubble cubes.
+// - Supports are Physics' own `vehicle.wheel_support`, the query the server's wheels step from,
+//   asked at the sampled hull pose against the client's terrain and a rig world that holds the
+//   view's other hulls and live rubble cubes.
 // - The drawn contact surface (jeep tire bottom, tank belt bottom) sits on that support; the drawn
 //   hub sits one wheel radius above it along the hull's up axis. An unsupported wheel hangs at
-//   full droop. Mounts, rest lengths and radii are the server's (`vehicles.kind_ride_dims`).
+//   full droop. Mounts, rest lengths and radii are the server's (`vehicles.kind_controller`).
 // - Output is body-local in the drawn catalog frame, which is physics-local turned 180 deg about
 //   +Y: catalog = (-x, y, -z). Lane 14050 places meshes under `catalog_rotation(rotation)`.
 pub const RIG_MAX_WHEELS: u64 = 8u64
@@ -25,16 +26,20 @@ pub type VehicleRigPose {
     wheels: Inline[RigWheel, 8],
 }
 
-type RigWheels {
-    count: u64,
-    configs: Inline[physics.vehicle.WheelConfig, 8],
-}
+// Wire kinds with a body in the rig world: jeep, tank and heli.
+const RIG_HULL_KINDS: u64 = 3u64
 
 pub type VehicleRig {
-    jeep: RigWheels,
-    tank: RigWheels,
-    // Chassis hulls by wire kind: the shapes the server's hull bodies carry.
-    hulls: Inline[physics.shape.SmallHull, 3],
+    // Jeep and tank controllers, on the posed hull's `subject` body.
+    jeep: physics.vehicle.Vehicle,
+    tank: physics.vehicle.Vehicle,
+    // The bodies a drawn wheel can stand on: per view slot one body per wire kind, carrying the
+    // chassis hull the server's hull body carries, and one cube per rubble slot. Only the bodies
+    // in the posed scene are enabled.
+    world: physics.World,
+    subject: physics.body.BodyId,
+    hull_bodies: Inline[physics.body.BodyId, 24],
+    rubble_bodies: Inline[physics.body.BodyId, 64],
 }
 
 // A pose skip index that names no hull in the view.
@@ -49,13 +54,40 @@ pub fn empty_rig_pose() -> VehicleRigPose noalloc {
     VehicleRigPose(wheel_count: 0u8, wheels: [empty_rig_wheel(); 8])
 }
 
-pub fn new_vehicle_rig() -> VehicleRig {
-    VehicleRig(jeep: rig_wheels(Jeep), tank: rig_wheels(Tank), hulls: vehicles.new_chassis_hulls())
+fn rig_body(mut w: physics.World, kind: physics.shape.ShapeKind) -> physics.body.BodyId noalloc {
+    let def = physics.body.default_body_def(Kinematic,
+        physics.shape.Shape(kind: kind, material: physics.shape.default_material()))
+    let id = physics.create_body(mut w, def)
+    physics.disable_body(mut w, id)
+    id
 }
 
-fn rig_wheels(kind: conquest_map.VehicleKind) -> RigWheels noalloc {
-    let (count, configs) = vehicles.kind_wheel_configs(kind)
-    RigWheels(count: order.min(count, RIG_MAX_WHEELS), configs: configs)
+pub fn new_vehicle_rig() -> VehicleRig {
+    let mut cfg = physics.default_world_config(conquest_map.VOXEL_SIZE_M)
+    cfg.body_capacity = int.truncate(1u64 + RIG_HULL_KINDS * MAX_REPLICATED_VEHICLES +
+        MAX_REPLICATED_RUBBLE)
+    cfg.contact_capacity = 1u32
+    cfg.character_capacity = 0u32
+    cfg.vehicle_capacity = 0u32
+    cfg.projectile_capacity = 0u32
+    let mut world = physics.new_world(cfg)
+    let hulls = vehicles.new_chassis_hulls()
+    let subject = physics.create_body(mut world, physics.body.default_body_def(Kinematic,
+        physics.shape.make_sphere(0.5f32, physics.shape.default_material())))
+    let mut hull_bodies: Inline[physics.body.BodyId, 24] = [physics.body.BODY_ID_NULL; 24]
+    for vi in 0u64 .. MAX_REPLICATED_VEHICLES {
+        for k in 0u64 .. RIG_HULL_KINDS {
+            hull_bodies[vi * RIG_HULL_KINDS + k] = rig_body(mut world, Hull(hulls[k]))
+        }
+    }
+    let h = 0.5f32 * vehicles.RUBBLE_CUBE_M
+    let mut rubble_bodies: Inline[physics.body.BodyId, 64] = [physics.body.BODY_ID_NULL; 64]
+    for ri in 0u64 .. MAX_REPLICATED_RUBBLE {
+        rubble_bodies[ri] = rig_body(mut world, Box(half_extents: math3d.Vec3(x: h, y: h, z: h)))
+    }
+    VehicleRig(jeep: vehicles.kind_controller(Jeep, subject.index),
+        tank: vehicles.kind_controller(Tank, subject.index), world: take world, subject,
+        hull_bodies, rubble_bodies)
 }
 
 // The drawn rig's rotation for a hull at body `rotation`.
@@ -67,61 +99,33 @@ fn to_catalog(v: math3d.Vec3) -> math3d.Vec3 noalloc {
     math3d.Vec3(x: -v.x, y: v.y, z: -v.z)
 }
 
-// What a drawn wheel ray stands on, by the server's rule: the nearer of the terrain and any
-// active hull or live rubble cube in `scene` other than hull `skip`, the terrain winning a tie. A
-// terrain hit's normal is seam-clamped (`wheel_ground_normal`); a body hit's is taken as it is.
-// Hirsel gap: Physics keeps its support cast private (`vehicle.hirsel:335` `cast_support` over
-// `ballistics.hirsel:461` pkg `raycast_bodies`), so the rig repeats it over the view's bodies.
-fn cast_rig_support(sw: physics.shape.StaticWorld, hulls: Inline[physics.shape.SmallHull, 3],
-    scene: InterpView, skip: u64, ray: math3d.Ray, max_dist: f32, min_ground_ny: f32) -> (
-    physics.shape.StaticRayHit, Option[math3d.Vec3]) noalloc {
-    let world_hit = sw.raycast(ray, max_dist)
-    let p1 = physics.math.v3_mul_add(ray.origin, max_dist, ray.dir)
-    let mut best: f32 = 2.0f32
-    let mut best_normal = physics.math.VEC3_AXIS_Y
+// Place `id` at `p`/`q` and enable it when `present`, else disable it.
+fn place_rig_body(mut w: physics.World, id: physics.body.BodyId, present: bool, p: math3d.Vec3,
+    q: math3d.Quat) noalloc {
+    if present {
+        physics.body.set_transform(mut w.bodies, id, p, q)
+        physics.enable_body(mut w, id)
+    } else {
+        physics.disable_body(mut w, id)
+    }
+}
+
+// Enable exactly the bodies of `scene` but hull `skip`, at their sampled poses, and put the
+// subject body at the posed hull.
+fn sync_rig_world(mut rig: VehicleRig, scene: InterpView, skip: u64, position: math3d.Vec3,
+    rotation: math3d.Quat) noalloc {
+    physics.body.set_transform(mut rig.world.bodies, rig.subject, position, rotation)
     for vi in 0u64 .. MAX_REPLICATED_VEHICLES {
         let v = scene.vehicles[vi]
-        if vi == skip || !v.active || v.kind > 2u8 {
-            continue
-        }
-        let xf = physics.math.Transform(p: math3d.Vec3(x: v.x, y: v.y, z: v.z), q: v.rotation)
-        if let Some((t, n)) = physics.ballistics.ray_vs_hull(ray.origin, p1, xf,
-            hulls[int.widen(v.kind)]) {
-            if float.lt(t, best) {
-                best = t
-                best_normal = n
-            }
+        for k in 0u64 .. RIG_HULL_KINDS {
+            place_rig_body(mut rig.world, rig.hull_bodies[vi * RIG_HULL_KINDS + k], vi != skip &&
+                v.active && int.widen(v.kind) == k, math3d.Vec3(x: v.x, y: v.y, z: v.z), v.rotation)
         }
     }
-    let h = 0.5f32 * vehicles.RUBBLE_CUBE_M
     for ri in 0u64 .. MAX_REPLICATED_RUBBLE {
         let r = scene.rubble[ri]
-        if !r.live {
-            continue
-        }
-        let xf = physics.math.Transform(p: math3d.Vec3(x: r.x, y: r.y, z: r.z), q: r.rotation)
-        if let Some((t, n)) = physics.ballistics.ray_vs_obb(ray.origin, p1, xf,
-            math3d.Vec3(x: h, y: h, z: h)) {
-            if float.lt(t, best) {
-                best = t
-                best_normal = n
-            }
-        }
-    }
-    if float.lt(best, 2.0f32) && (!world_hit.hit || float.lt(best, world_hit.fraction)) {
-        let mut hit = physics.shape.STATIC_RAY_MISS
-        hit.hit = true
-        hit.fraction = best
-        hit.point = physics.math.v3_mul_add(ray.origin, best * max_dist, ray.dir)
-        hit.normal = best_normal
-        let ground = if float.ge(best_normal.y, min_ground_ny) {
-            Some(best_normal)
-        } else {
-            None
-        }
-        (hit, ground)
-    } else {
-        (world_hit, physics.vehicle.wheel_ground_normal(world_hit, sw, min_ground_ny))
+        place_rig_body(mut rig.world, rig.rubble_bodies[ri], r.live,
+            math3d.Vec3(x: r.x, y: r.y, z: r.z), r.rotation)
     }
 }
 
@@ -134,45 +138,42 @@ pub fn pose_vehicle_rig(mut rig: VehicleRig, grid: voxel.World, history: Terrain
     if kind > 1u8 || revision < history.complete_from || revision > history.revision {
         return empty_rig_pose()
     }
-    let wheels = if kind == 1u8 {
+    sync_rig_world(mut rig, scene, skip, position, rotation)
+    let veh = if kind == 1u8 {
         rig.tank
     } else {
         rig.jeep
     }
-    let xf = physics.math.Transform(p: position, q: rotation)
     let up = physics.math.q_rotate(rotation, physics.math.VEC3_AXIS_Y)
-    let down = physics.math.v3_neg(up)
     // The rebroadcast hull pose carries no wheel steering angle. Use the neutral axle.
     let axle = physics.math.q_rotate(rotation, physics.math.v3_neg(physics.math.VEC3_AXIS_X))
+    let xf = physics.math.Transform(p: position, q: rotation)
+    let count = order.min(int.widen(veh.wheel_count), RIG_MAX_WHEELS)
     with_terrain_at(grid, history, revision, fn(sw: physics.shape.StaticWorld) ->
         VehicleRigPose noalloc {
         let mut out = empty_rig_pose()
-        for wi in 0u64 .. wheels.count {
-            let wc = wheels.configs[wi]
-            let mount = physics.math.tf_point(xf, wc.mount_local)
-            let limit = wc.max_length + wc.radius
-            let (hit, normal) = cast_rig_support(sw, rig.hulls, scene, skip,
-                math3d.Ray(origin: mount, dir: down), limit, wc.min_ground_ny)
-            let (distance, travel, grounded) = match normal {
-                Some(n) => {
-                    let separation = math3d.vec3.sub(mount, hit.point)
-                    let radius = physics.joint.tire_contact_radius(wc.radius, wc.half_width, n,
-                        axle)
-                    let cosine = physics.math.max_f32(math3d.vec3.dot(up, n),
-                        physics.math.TIRE_MIN_COSINE)
-                    let travel = physics.math.clamp_f32((math3d.vec3.dot(separation, n) - radius) /
-                        cosine, 0.0f32, wc.max_length)
-                    (math3d.vec3.dot(separation, up), travel, true)
-                },
-                None => (limit, wc.max_length, false),
+        for wi in 0u64 .. count {
+            let wc = veh.wheel_configs[wi]
+            let support = physics.vehicle.wheel_support(veh, int.truncate(wi), rig.world.bodies, sw)
+            let travel = if support.grounded {
+                let mount = physics.math.tf_point(xf, wc.mount_local)
+                let n = support.normal
+                let separation = math3d.vec3.sub(mount, support.point)
+                let radius = physics.joint.tire_contact_radius(wc.radius, wc.half_width, n, axle)
+                let cosine = physics.math.max_f32(math3d.vec3.dot(up, n),
+                    physics.math.TIRE_MIN_COSINE)
+                physics.math.clamp_f32((math3d.vec3.dot(separation, n) - radius) / cosine, 0.0f32,
+                    wc.max_length)
+            } else {
+                wc.max_length
             }
             let m = wc.mount_local
-            let contact = math3d.Vec3(x: m.x, y: m.y - distance, z: m.z)
-            let hub = math3d.Vec3(x: m.x, y: m.y - distance + wc.radius, z: m.z)
-            out.wheels[wi] = RigWheel(grounded: grounded, travel_m: travel,
+            let contact = math3d.Vec3(x: m.x, y: m.y - support.distance, z: m.z)
+            let hub = math3d.Vec3(x: m.x, y: m.y - support.distance + wc.radius, z: m.z)
+            out.wheels[wi] = RigWheel(grounded: support.grounded, travel_m: travel,
                 contact: to_catalog(contact), hub: to_catalog(hub))
         }
-        out.wheel_count = int.truncate(wheels.count)
+        out.wheel_count = int.truncate(count)
         out
     })
 }

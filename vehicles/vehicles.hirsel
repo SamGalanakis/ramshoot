@@ -323,23 +323,20 @@ fn make_wheel(
     w
 }
 
-// Minimum ground normal Y accepted by vehicle wheel rays (rejects vertical voxel stair risers
-// while accepting flat ground and slopes up to 60 deg).
-pub const WHEEL_MIN_GROUND_NY: f32 = 0.5
-
 // Builds the library controller (`make_wheeled_vehicle` / `make_tracked_vehicle` /
-// `make_helicopter`) for `kind` directly in map meters, its wheels from `kind_ride_dims`.
-fn make_controller(kind: conquest_map.VehicleKind, body_index: u32) ->
+// `make_helicopter`) for `kind` on body `body_index`, directly in map meters, its wheels from
+// `kind_ride_dims`. The drawn rig asks the same controller for its wheel supports.
+pub fn kind_controller(kind: conquest_map.VehicleKind, body_index: u32) ->
     physics.vehicle.Vehicle noalloc {
     let d = kind_ride_dims(kind)
     match kind {
         Jeep | Tank => {
             let mut v = if kind == Tank {
                 physics.vehicle.make_tracked_vehicle(body_index, d.half_track_m, d.half_base_m,
-                    d.mount_y_m, WHEEL_MIN_GROUND_NY)
+                    d.mount_y_m)
             } else {
                 physics.vehicle.make_wheeled_vehicle(body_index, d.half_track_m, d.half_base_m,
-                    d.mount_y_m, WHEEL_MIN_GROUND_NY)
+                    d.mount_y_m)
             }
             if kind == Tank {
                 // 9 t tracked hull: ~3.5 m/s^2 tractive limit, 14 m/s top speed, 6 m/s pivot.
@@ -375,21 +372,14 @@ fn make_controller(kind: conquest_map.VehicleKind, body_index: u32) ->
     }
 }
 
-// The controller's wheel count and wheels for `kind` (none for a heli), for the drawn rig.
-pub fn kind_wheel_configs(kind: conquest_map.VehicleKind) -> (u64, Inline[
-    physics.vehicle.WheelConfig, 8]) noalloc {
-    let v = make_controller(kind, 0u32)
-    (int.widen(v.wheel_count), v.wheel_configs)
-}
-
 // Body-local rest hub of the controller's wheel `wi` (physics frame), or None past its last wheel.
 pub fn kind_rest_hub_m(kind: conquest_map.VehicleKind, wi: u64) -> Option[math3d.Vec3] noalloc {
-    let (count, configs) = kind_wheel_configs(kind)
-    if wi >= count {
+    let v = kind_controller(kind, 0u32)
+    if wi >= int.widen(v.wheel_count) {
         return None
     }
-    let m = configs[wi].mount_local
-    Some(v3(m.x, m.y - configs[wi].rest_length, m.z))
+    let m = v.wheel_configs[wi].mount_local
+    Some(v3(m.x, m.y - v.wheel_configs[wi].rest_length, m.z))
 }
 
 // ---------------------------------------------------------------- construction
@@ -484,7 +474,7 @@ pub fn spawn_vehicle_at(
     def.enable_sleep = kind == Heli
     def.angular_damping = 0.5
     let body = physics.create_body(mut bf.world, def)
-    let phys_index = physics.add_vehicle(mut bf.world, make_controller(kind, body.index))
+    let phys_index = physics.add_vehicle(mut bf.world, kind_controller(kind, body.index))
     let idx = bf.slot_count
     let mut s = empty_slot()
     s.generation = int.wrapping_add(bf.slots[idx].generation, 1u8)
@@ -653,43 +643,13 @@ const NO_BODY: u32 = 0xFFFF_FFFFu32
 // Whether `kind` at `xf` sinks into no solid voxel deeper than the resting slop.
 fn voxels_clear(grid: voxel.World, kind: physics.shape.ShapeKind, xf: physics.math.Transform,
     center: math3d.Vec3) -> bool noalloc {
-    let size = conquest_map.VOXEL_SIZE_M
-    let shape_is_polytope = match kind {
-        Box(half_extents: _) => true,
-        Hull(_) => true,
-        _ => false,
-    }
-    if !shape_is_polytope {
-        let terrain = physics.voxel_collide.collide_shape_with_voxels(grid, size, kind, xf, center)
-        for mi in 0u32 .. terrain.count {
-            let manifold = terrain.manifolds[mi].manifold
-            for pi in 0u32 .. manifold.point_count {
-                if float.lt(manifold.points[pi].separation, -physics.math.VOXEL_REST_OFFSET) {
-                    return false
-                }
-            }
-        }
-        return true
-    }
-    // Hirsel gap: Physics 1.4.0's `collide_shape_with_voxels` returns no manifold for a box or
-    // hull sunk about 0.6 m or more into a voxel block, so either is tested voxel by voxel.
-    let r = physics.voxel_collide.voxel_query_range(kind, xf, size)
-    let cube: physics.shape.ShapeKind = Box(half_extents: v3(0.5 * size, 0.5 * size, 0.5 * size))
-    for vx in r.min_vx ..= r.max_vx {
-        for vy in r.min_vy ..= r.max_vy {
-            for vz in r.min_vz ..= r.max_vz {
-                if !voxel.world_is_solid(grid, vx, vy, vz) {
-                    continue
-                }
-                let c = physics.voxel_collide.voxel_center(size, vx, vy, vz)
-                let manifold = physics.narrowphase.collide_shapes(cube,
-                    physics.math.Transform(p: c, q: physics.math.QUAT_IDENTITY), c, kind, xf,
-                    center)
-                for pi in 0u32 .. manifold.point_count {
-                    if float.lt(manifold.points[pi].separation, -physics.math.VOXEL_REST_OFFSET) {
-                        return false
-                    }
-                }
+    let terrain = physics.voxel_collide.collide_shape_with_voxels(grid, conquest_map.VOXEL_SIZE_M,
+        kind, xf, center)
+    for mi in 0u32 .. terrain.count {
+        let manifold = terrain.manifolds[mi].manifold
+        for pi in 0u32 .. manifold.point_count {
+            if float.lt(manifold.points[pi].separation, -physics.math.VOXEL_REST_OFFSET) {
+                return false
             }
         }
     }
@@ -832,7 +792,9 @@ pub fn fire_tank_cannon(
         _ => false,
     }
     if !is_tank || bf.slots[slot].destroyed || bf.slots[slot].seats[1] != player || player ==
-        NO_OCCUPANT || bf.slots[slot].cannon_cooldown > 0u32 || !rewind_ready(cb, bf.tick, rewind) {
+        NO_OCCUPANT || bf.slots[slot].cannon_cooldown > 0u32 ||
+        !physics.ballistics.historical_sample_ready(cb.ring, bf.tick, rewind.base_tick,
+        rewind.alpha, rewind.max_rewind_ticks) {
         return dud
     }
     bf.slots[slot].cannon_cooldown = tank_he_reload_ticks(m.tick_hz)
