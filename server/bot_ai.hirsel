@@ -871,6 +871,30 @@ fn bot_feet_voxel(pos: math3d.Vec3) -> i32 noalloc {
     int.narrow(order.clamp(y, -1000i64, 1000i64))
 }
 
+// The voxel the bot stands on: the first solid top under its feet, so a bot mid-hop plans from
+// the ground it left rather than from the air.
+fn bot_stand_voxel(world: voxel.World, pos: math3d.Vec3) -> i32 noalloc {
+    let feet = bot_feet_voxel(pos)
+    let px: Result[i64, FloatError] = float.to_int(float.floor(pos.x / conquest_map.VOXEL_SIZE_M))
+    let pz: Result[i64, FloatError] = float.to_int(float.floor(pos.z / conquest_map.VOXEL_SIZE_M))
+    let Ok(vx64) = px else {
+        return feet
+    }
+    let Ok(vz64) = pz else {
+        return feet
+    }
+    let vx: i32 = int.narrow(order.clamp(vx64, -1i64, 100000i64))
+    let vz: i32 = int.narrow(order.clamp(vz64, -1i64, 100000i64))
+    let mut y = feet - 1i32
+    while y >= feet - 1i32 - NAV_DROP_VOXELS {
+        if voxel.world_is_solid(world, vx, y, vz) {
+            return y + 1i32
+        }
+        y -= 1i32
+    }
+    feet
+}
+
 // True when walking `dist` metres along (x, z) would step off a drop deeper than the routes
 // allow: no ground or wall within NAV_DROP_VOXELS below the feet there.
 fn bot_ledge_ahead(world: voxel.World, pos: math3d.Vec3, x: f32, z: f32, dist: f32) ->
@@ -968,7 +992,7 @@ fn bot_plan_foot(srv: MatchServer, pid: u64, mut bot: MatchBot, pos: math3d.Vec3
     let flag = math3d.vec3.new(point.px, point.py, point.pz)
     let field: u64 = int.widen(bot.objective)
     let nav = view srv.bot_nav
-    let feet: i32 = bot_feet_voxel(pos)
+    let feet: i32 = bot_stand_voxel(srv.map.world, pos)
     // The cell under the bot only describes it when the bot stands at that cell's height; beside
     // a ramp or under a deck it does not, and the bot is treated as off the route.
     let here = match nav_cell_of(pos.x, pos.z) {
@@ -1028,18 +1052,19 @@ fn bot_plan_foot(srv: MatchServer, pid: u64, mut bot: MatchBot, pos: math3d.Vec3
         } else {
             // Off the route: climb out the way the ground allows, not straight at the rim.
             bot.off_route = true
-            let way = match nav_escape(nav, field, pos.x, pos.z, feet) {
-                Some(step) => step,
+            match nav_escape(nav, srv.map.world, field, pos.x, pos.z, feet) {
+                Some(way) => {
+                    bot.goal = way.goal
+                    bot.climb = way.climb
+                },
                 None => {
                     bot.trapped = true
                     if bot.trapped_tick == 0u32 {
                         bot.trapped_tick = tick
                     }
-                    cell
+                    bot.goal = nav_cell_center(nav, cell)
                 },
             }
-            bot.goal = nav_cell_center(nav, way)
-            bot.climb = nav_height(nav, nav_cell_x(way), nav_cell_z(way)) - feet >= 2i32
         }
     } else {
         // No route to the flag from here at all: wait out a short while, then redeploy.

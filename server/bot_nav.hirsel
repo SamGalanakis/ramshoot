@@ -7,6 +7,9 @@ const NAV_SIDE: u64 = 128u64
 
 const NAV_CELLS: u64 = 16384u64
 
+// The grid in voxel columns: two per cell.
+const NAV_SIDE_VOXELS: i64 = 256i64
+
 const NAV_BLOCKED: u8 = 255u8
 
 const NAV_UNREACHED: u16 = 65535u16
@@ -531,69 +534,129 @@ fn nav_nearest_routed(nav: BotNav, field: u64, x: f32, z: f32, reach: i64) -> Op
     None
 }
 
-const NAV_ESCAPE_SIDE: i64 = 17i64
+// Escape search reach, in voxel columns either side of the mover (eight metres).
+const NAV_ESCAPE_REACH: i64 = 16i64
 
-// For a mover in a cell with no route (a crater, a ditch, a carved pit): breadth-first search the
-// cells within eight of it for a walkable way to one that has a route on `field`, and return the
-// first cell of that way. `feet_voxel` stands in for the start cell's height, which a ragged
-// crater floor often leaves blocked. None when no walkable way out exists nearby.
-fn nav_escape(nav: BotNav, field: u64, x: f32, z: f32, feet_voxel: i32) -> Option[u64] noalloc {
-    let Some(center) = nav_cell_of(x, z) else {
+const NAV_ESCAPE_SIDE: i64 = 33i64
+
+const NAV_ESCAPE_COLUMNS: u64 = 1089u64
+
+// How many columns along the way out the mover aims at: far enough to walk a straight line, near
+// enough not to cut a terrace corner.
+const NAV_ESCAPE_LEAD: u64 = 3u64
+
+const NAV_ESCAPE_UNSEEN: u16 = 65535u16
+
+type NavEscape {
+    goal: math3d.Vec3,
+    // The way rises by more than a step within the lead: jump and vault it.
+    climb: bool,
+}
+
+// For a mover off every route (a crater, a ditch, a carved pit) standing on voxel `stand`:
+// breadth-first search the voxel columns within eight metres for a way a player walks, steps,
+// or vaults (a rise of at most NAV_CLIMB_VOXELS, a drop of at most NAV_DROP_VOXELS) to a column
+// whose cell has a route on `field` at that column's height. Columns, not cells: a crater wall
+// terraces in half-metre steps that the one-metre cells, blocked wherever their four columns
+// differ by more than a voxel, cannot see. Returns a point a few columns along that way, or None
+// when no way out exists nearby.
+fn nav_escape(nav: BotNav, world: voxel.World, field: u64, x: f32, z: f32, stand: i32) -> Option[
+    NavEscape] noalloc {
+    let fx: Result[i64, FloatError] = float.to_int(float.floor(x / conquest_map.VOXEL_SIZE_M))
+    let fz: Result[i64, FloatError] = float.to_int(float.floor(z / conquest_map.VOXEL_SIZE_M))
+    let Ok(cvx) = fx else {
         return None
     }
-    let ox = nav_cell_x(center) - 8i64
-    let oz = nav_cell_z(center) - 8i64
-    let mut first: Inline[u16, 289] = [65535u16; 289]
-    let mut queue: Inline[u16, 289] = [0u16; 289]
-    let start: u64 = 8u64 * 17u64 + 8u64
-    first[start] = int.narrow(start)
+    let Ok(cvz) = fz else {
+        return None
+    }
+    let ox = cvx - NAV_ESCAPE_REACH
+    let oz = cvz - NAV_ESCAPE_REACH
+    let mut parent: Inline[u16, 1089] = [NAV_ESCAPE_UNSEEN; 1089]
+    let mut surface: Inline[i32, 1089] = [0i32; 1089]
+    let mut queue: Inline[u16, 1089] = [0u16; 1089]
+    let start: u64 = int.narrow(NAV_ESCAPE_REACH * NAV_ESCAPE_SIDE + NAV_ESCAPE_REACH)
+    parent[start] = int.narrow(start)
+    surface[start] = stand
     queue[0u64] = int.narrow(start)
     let mut head = 0u64
     let mut tail = 1u64
     while head < tail {
         let at: u64 = int.widen(queue[head])
         head += 1u64
-        let lx: i64 = int.narrow(at % 17u64)
-        let lz: i64 = int.narrow(at / 17u64)
-        let ax = ox + lx
-        let az = oz + lz
-        for k in 0u64 .. 8u64 {
+        let lx: i64 = int.narrow(at % 33u64)
+        let lz: i64 = int.narrow(at / 33u64)
+        let h_at = surface[at]
+        for k in 0u64 .. 4u64 {
             let (dx, dz) = nav_neighbour(k)
             let nlx = lx + dx
             let nlz = lz + dz
             if nlx < 0i64 || nlz < 0i64 || nlx >= NAV_ESCAPE_SIDE || nlz >= NAV_ESCAPE_SIDE {
                 continue
             }
-            let nx = ax + dx
-            let nz = az + dz
-            if !nav_in_grid(nx, nz) {
-                continue
-            }
             let local: u64 = int.narrow(nlz * NAV_ESCAPE_SIDE + nlx)
-            if first[local] != 65535u16 {
+            if parent[local] != NAV_ESCAPE_UNSEEN {
                 continue
             }
-            let ok = if at == start {
-                let hv = nav_height(nav, nx, nz)
-                hv >= 0i32 && hv - feet_voxel <= NAV_CLIMB_VOXELS && feet_voxel - hv <=
-                    NAV_DROP_VOXELS && (dx == 0i64 || dz == 0i64)
-            } else {
-                nav_step_ok(nav, false, ax, az, nx, nz)
-            }
-            if !ok {
+            let vx = ox + nlx
+            let vz = oz + nlz
+            if vx < 0i64 || vz < 0i64 || vx >= NAV_SIDE_VOXELS || vz >= NAV_SIDE_VOXELS {
                 continue
             }
-            first[local] = if at == start {
-                int.narrow(nav_cell(nx, nz))
-            } else {
-                first[at]
+            let Some(h) = nav_column_surface(world, int.narrow(vx), int.narrow(vz)) else {
+                continue
             }
-            if nav_distance(nav, field, nav_cell(nx, nz)) != NAV_UNREACHED {
-                return Some(int.widen(first[local]))
+            if h - h_at > NAV_CLIMB_VOXELS || h_at - h > NAV_DROP_VOXELS {
+                continue
+            }
+            parent[local] = int.narrow(at)
+            surface[local] = h
+            let cell = nav_cell(vx / 2i64, vz / 2i64)
+            let hc = nav_height(nav, vx / 2i64, vz / 2i64)
+            if hc >= 0i32 && h - hc <= 1i32 && hc - h <= 1i32 && nav_distance(nav, field, cell) !=
+                NAV_UNREACHED {
+                return Some(nav_escape_lead(nav, parent, surface, start, local, cell, ox, oz))
             }
             queue[tail] = int.narrow(local)
             tail += 1u64
         }
     }
     None
+}
+
+// The point NAV_ESCAPE_LEAD columns along the way from `start` to `exit`, and whether the way
+// rises by more than a step on the way there. A way shorter than that leads to the centre of the
+// exit's routed cell instead: its first column can lie a hand's width away, too near to walk at.
+fn nav_escape_lead(nav: BotNav, parent: Inline[u16, 1089], surface: Inline[i32, 1089], start: u64,
+    exit: u64, exit_cell: u64, ox: i64, oz: i64) -> NavEscape noalloc {
+    let mut path: Inline[u16, 1089] = [0u16; 1089]
+    let mut n = 0u64
+    let mut at = exit
+    while at != start {
+        path[n] = int.narrow(at)
+        n += 1u64
+        at = int.widen(parent[at])
+    }
+    // path[n - 1] is the first column after the start; path[0] is the exit.
+    let lead = order.min(NAV_ESCAPE_LEAD, n)
+    let mut climb = false
+    let mut prev = surface[start]
+    for i in 0u64 .. lead {
+        let c: u64 = int.widen(path[n - 1u64 - i])
+        if surface[c] - prev >= 2i32 {
+            climb = true
+        }
+        prev = surface[c]
+    }
+    if lead == n {
+        return NavEscape(goal: nav_cell_center(nav, exit_cell), climb: climb)
+    }
+    let goal_col: u64 = int.widen(path[n - lead])
+    let lx: i64 = int.narrow(goal_col % 33u64)
+    let lz: i64 = int.narrow(goal_col / 33u64)
+    let gx: f32 = float.from_int(ox + lx)
+    let gz: f32 = float.from_int(oz + lz)
+    let gy: f32 = float.from_int(surface[goal_col])
+    NavEscape(goal: math3d.vec3.new((gx + 0.5f32) * conquest_map.VOXEL_SIZE_M, gy *
+        conquest_map.VOXEL_SIZE_M, (gz + 0.5f32) * conquest_map.VOXEL_SIZE_M), climb: climb)
 }

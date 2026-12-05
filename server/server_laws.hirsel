@@ -1407,6 +1407,119 @@ fn exercise_canal_exit(mut srv: MatchServer, clk: Clock) -> Result[(), String] w
     Ok(())
 }
 
+// A bot in a fresh crater climbs out the way a player would. One C4 charge leaves a terraced bowl
+// whose half-metre steps a player walks and vaults out of: the bot tops out on the rim on the
+// same life, with no ticket spent. Two charges, or three rockets, leave a pit with a two-metre lip
+// or a wedging groove no player climbs: the bot redeploys from the menu instead of hopping in
+// place until the match ends.
+@test
+fn law_bots_climb_out_of_craters(clk: Clock, network: Net, tasks: Tasks) -> Result[(),
+    String] waits {
+    let wpns: Inline[u8, 3] = [game_rules.WPN_C4_CHARGE, game_rules.WPN_C4_CHARGE,
+        game_rules.WPN_RPG7]
+    let counts: Inline[u32, 3] = [1u32, 2u32, 3u32]
+    for k in 0u64 .. 3u64 {
+        let mut cfg = default_test_server_cfg(14050u64, 0x14051a09u64, false)
+        cfg.shards = 0u64
+        let mut srv = result.unwrap(new_match_server(network, clk, tasks, cfg))
+        let checked = exercise_crater_escape(mut srv, clk, counts[k], wpns[k], k == 0u64)
+        close_match_server(take srv)
+        checked?
+    }
+    Ok(())
+}
+
+// Blast a crater at a flat field spot (69.3, 106.4) with `blasts` of `wpn`, each a metre deeper,
+// stand an infantry bot on its lowest column, and require it out within twenty seconds: on foot
+// on the same life when `climbable`, by redeploying otherwise.
+fn exercise_crater_escape(mut srv: MatchServer, clk: Clock, blasts: u32, wpn: u8,
+    climbable: bool) -> Result[(), String] waits {
+    let _ = result.unwrap(fill_bots(mut srv, 1u16))
+    let mut bot = SERVER_MAX_PLAYERS
+    for pid in 0u64 .. SERVER_MAX_PLAYERS {
+        if option.is_some(srv.bots[pid]) {
+            bot = pid
+        }
+    }
+    require(bot < SERVER_MAX_PLAYERS, "fill_bots placed no bot")?
+    let cx = 69.3f32
+    let cz = 106.4f32
+    let bx = 138i32
+    let bz = 212i32
+    let found = nav_column_surface(srv.map.world, bx, bz)
+    require(option.is_some(found), "the crater fixture spot has no standing surface")?
+    let rim = option.unwrap(found)
+    let mut y = 4.0f32
+    for _ in 0u32 .. blasts {
+        let edit = conquest_map.apply_weapon_explosion(mut srv.map.world, mut srv.destruction,
+            srv.map.mats, wpn, math3d.vec3.new(cx, y, cz))
+        record_explosion(mut srv, edit, NoImpactRubble)
+        y = y - 1.0f32
+    }
+    let blasted = server_step_and_send_tick(mut srv, clk)
+    require(blasted.bound_zero_ok, "the crater tick refused its zero-byte bound")?
+    let mut low = rim
+    let mut lx = bx
+    let mut lz = bz
+    for dz in -4i32 ..= 4i32 {
+        for dx in -4i32 ..= 4i32 {
+            if let Some(s) = nav_column_surface(srv.map.world, bx + dx, bz + dz) {
+                if s < low {
+                    low = s
+                    lx = bx + dx
+                    lz = bz + dz
+                }
+            }
+        }
+    }
+    require(rim - low >= 4i32, "the blasts left no crater two metres deep")?
+    let half: f32 = conquest_map.VOXEL_SIZE_M
+    let at = math3d.vec3.new((float.from_int(lx) + 0.5f32) * half, float.from_int(low) * half,
+        (float.from_int(lz) + 0.5f32) * half)
+    game_rules.set_player_position(mut srv.rules, bot, at.x, at.y, at.z)
+    srv.peer_chars[bot] = default_player_capsule(at, 0.0f32)
+    srv.peer_last_px[bot] = at.x
+    srv.peer_last_py[bot] = at.y
+    srv.peer_last_pz[bot] = at.z
+    if let Some(state) = srv.bots[bot] {
+        let mut fresh = state
+        fresh.anchor = at
+        fresh.anchor_tick = srv.server_tick
+        fresh.has_goal = false
+        fresh.role = BOT_ROLE_INFANTRY
+        srv.bots[bot] = Some(fresh)
+    }
+    let life = srv.rules.combatants.life_sequence[bot]
+    let tickets = srv.rules.conquest.tickets_a + srv.rules.conquest.tickets_b
+    let hz = srv.tick_hz
+    let mut topped = false
+    let mut redeployed = false
+    for _ in 0u32 .. 20u32 * hz {
+        let rep = server_step_and_send_tick(mut srv, clk)
+        require(rep.bound_zero_ok, "the crater-escape tick refused its zero-byte bound")?
+        if srv.rules.combatants.life_sequence[bot] != life {
+            redeployed = true
+            break
+        }
+        let p = bot_position(srv, bot)
+        if float.ge(p.y, float.from_int(rim - 1i32) * half) && float.gt(
+            horizontal_distance_sq(p, at), 9.0f32) {
+            topped = true
+            break
+        }
+    }
+    if climbable {
+        require(!redeployed, "the bot redeployed instead of climbing out of a terraced crater")?
+        require(topped, "a bot in a terraced crater did not climb out on foot")?
+        require(srv.rules.conquest.tickets_a + srv.rules.conquest.tickets_b == tickets,
+            "climbing out of a crater cost the team a ticket")?
+    } else {
+        require(!topped, "a bot left a crater no player can climb without redeploying")?
+        require(redeployed, "a bot in a pit no player can climb stayed in it")?
+    }
+    Ok(())
+}
+
 // A walking bot never steps off an unsupported edge. Forced straight at the map border for two
 // seconds, the edge guard keeps it on the last metre of ground, and it does not fall.
 @test
@@ -1515,20 +1628,28 @@ fn exercise_map_edge_capsule(mut srv: MatchServer) -> Result[(), String] {
 }
 
 // A full 64-bot, ten-minute match: bots fight, every flag changes hands, nobody stands still
-// outside a seat or a hold, and the bot crews fly both helis and drive a jeep.
+// outside a seat or a hold, and the bot crews fly both helis and drive a jeep. One law per seed,
+// so each ten-minute match fits a test's time budget and runs beside the other.
 @test
 fn law_bot_match_plays_out(clk: Clock, network: Net, tasks: Tasks, out: Stdout) -> Result[(),
     String] waits {
-    let seeds: Inline[u64, 2] = [0x14046a04u64, 0x14051a09u64]
-    for k in 0u64 .. 2u64 {
-        let mut cfg = default_test_server_cfg(14049u64 + k, seeds[k], false)
-        cfg.shards = 0u64
-        let mut srv = result.unwrap(new_match_server(network, clk, tasks, cfg))
-        let checked = exercise_bot_match(mut srv, clk, out)
-        close_match_server(take srv)
-        checked?
-    }
-    Ok(())
+    play_bot_match(clk, network, tasks, out, 14049u64, 0x14046a04u64)
+}
+
+@test
+fn law_bot_match_plays_out_second_seed(clk: Clock, network: Net, tasks: Tasks, out: Stdout) ->
+    Result[(), String] waits {
+    play_bot_match(clk, network, tasks, out, 14050u64, 0x14051a09u64)
+}
+
+fn play_bot_match(clk: Clock, network: Net, tasks: Tasks, out: Stdout, match_id: u64, seed: u64) ->
+    Result[(), String] waits {
+    let mut cfg = default_test_server_cfg(match_id, seed, false)
+    cfg.shards = 0u64
+    let mut srv = result.unwrap(new_match_server(network, clk, tasks, cfg))
+    let checked = exercise_bot_match(mut srv, clk, out)
+    close_match_server(take srv)
+    checked
 }
 
 // One bit per team: which teams have held a flag at some point in the match.
