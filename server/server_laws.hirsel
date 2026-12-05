@@ -1644,12 +1644,102 @@ fn law_bot_match_plays_out_second_seed(clk: Clock, network: Net, tasks: Tasks, o
 
 fn play_bot_match(clk: Clock, network: Net, tasks: Tasks, out: Stdout, match_id: u64, seed: u64) ->
     Result[(), String] waits {
+    let tally = run_bot_match(BotMatchArgs(clk: clk, network: network, tasks: tasks,
+        match_id: match_id, seed: seed, shards: 0u64))?
+    let BotMatchTally(line, played: take played, ..) = take tally
+    let _ = stdout.write(out, line)
+    take played
+}
+
+// Bots retake flags their team lost. Whether one match sees a retake turns on its seed: healthy
+// trees score 0 to 9 retakes a match on these eight (match, seed) pairs, and a pair at 0 is
+// ordinary, so the law asserts the set's total. Measured healthy totals over the set: 18 at
+// 24c9d6a, 13 at 005c029, 11 at ae3ba57, 35 from 7662d8a on. The floor is about half the lowest;
+// bots that never attack an enemy-held flag score 0. The matches run side by side, one task each.
+const BOT_RETAKE_SET: u64 = 8u64
+
+const BOT_RETAKE_FLOOR: u64 = 5u64
+
+fn bot_retake_pair(i: u64) -> (u64, u64) noalloc {
+    if i == 0u64 {
+        (14049u64, 0x14046a04u64)
+    } else if i == 1u64 {
+        (14050u64, 0x14051a09u64)
+    } else {
+        (14099u64, 0x14099a00u64 + i - 1u64)
+    }
+}
+
+@test
+fn law_bot_matches_retake_flags(clk: Clock, network: Net, tasks: Tasks, out: Stdout) -> Result[(),
+    String] waits {
+    let mut running: List[Task[Result[BotMatchTally, String]]] = list.with_capacity(BOT_RETAKE_SET)
+    for i in 0u64 .. BOT_RETAKE_SET {
+        let (match_id, seed) = bot_retake_pair(i)
+        let args = BotMatchArgs(clk: clk, network: network, tasks: tasks, match_id: match_id,
+            seed: seed, shards: 1u64)
+        let Ok(take worker) = task.spawn_unit(tasks, bytes BOT_MATCH_TASK_BYTES, take args,
+            run_bot_match) else {
+            return Error("no task capacity for a bot match")
+        }
+        list.push(mut running, take worker)
+    }
+    let mut retakes = 0u64
+    let mut failed: Option[String] = None
+    while let Some(take worker) = list.pop(mut running) {
+        match task.join(take worker) {
+            Ok(Ok(tally)) => {
+                let _ = stdout.write(out, tally.line)
+                retakes += tally.retakes
+            },
+            Ok(Error(take error)) => {
+                failed = Some(take error)
+            },
+            Error(_) => {
+                failed = Some("a bot match task did not finish")
+            },
+        }
+    }
+    if let Some(take error) = failed {
+        return Error(take error)
+    }
+    let mut line = "bot matches: retakes="
+    string.push_u64(mut line, retakes)
+    string.push(mut line, "\n")
+    let _ = stdout.write(out, line)
+    require(retakes >= BOT_RETAKE_FLOOR, "bots retook too few flags across the seed set")
+}
+
+// One unsharded match peaks near 157 MB; eight fit the suite's root limit, where eight
+// default-sharded matches (64 MB per shard task) would not.
+const BOT_MATCH_TASK_BYTES: u64 = 190000000u64
+
+type BotMatchArgs: cross {
+    clk: Clock,
+    network: Net,
+    tasks: Tasks,
+    match_id: u64,
+    seed: u64,
+    // 0 runs the server's default shard count.
+    shards: u64,
+}
+
+// What one bot match did: its summary line, its retakes, and whether it met every per-match
+// requirement other than a retake.
+type BotMatchTally: cross {
+    line: String,
+    retakes: u64,
+    played: Result[(), String],
+}
+
+fn run_bot_match(take args: BotMatchArgs) -> Result[BotMatchTally, String] waits {
+    let BotMatchArgs(clk, network, tasks, match_id, seed, shards) = take args
     let mut cfg = default_test_server_cfg(match_id, seed, false)
-    cfg.shards = 0u64
+    cfg.shards = shards
     let mut srv = result.unwrap(new_match_server(network, clk, tasks, cfg))
-    let checked = exercise_bot_match(mut srv, clk, out)
+    let tally = exercise_bot_match(mut srv)
     close_match_server(take srv)
-    checked
+    tally
 }
 
 // One bit per team: which teams have held a flag at some point in the match.
@@ -1674,7 +1764,7 @@ fn in_canal_bed(at: math3d.Vec3) -> bool noalloc {
     in_river_band(at) && float.lt(at.y, 2.5f32)
 }
 
-fn exercise_bot_match(mut srv: MatchServer, clk: Clock, out: Stdout) -> Result[(), String] waits {
+fn exercise_bot_match(mut srv: MatchServer) -> Result[BotMatchTally, String] waits {
     let _ = result.unwrap(fill_bots(mut srv, 64u16))
     for pid in 0u64 .. SERVER_MAX_PLAYERS {
         if let Some(bot) = srv.bots[pid] {
@@ -1731,7 +1821,7 @@ fn exercise_bot_match(mut srv: MatchServer, clk: Clock, out: Stdout) -> Result[(
     // Consecutive ticks each hull has been at rest.
     let mut hull_still = [0u32; 8]
     for tick in 1u32 ..= 600u32 * hz {
-        let rep = server_step_and_send_tick(mut srv, clk)
+        let rep = step_scheduled_tick(mut srv)
         require(rep.bound_zero_ok, "a bot match tick refused its zero-byte allocation bound")?
         require(rep.snapshots_built == 0u32, "the server built snapshots for internal bots")?
         for i in 0u64 .. n_points {
@@ -1943,26 +2033,52 @@ fn exercise_bot_match(mut srv: MatchServer, clk: Clock, out: Stdout) -> Result[(
         "no"
     })
     string.push(mut line, "\n")
-    let _ = stdout.write(out, line)
-    require(srv.rules.total_shots_fired > 0u64 && hits > 0u64 && kills > 0u64 &&
+    let played = bot_match_played(srv, BotMatchCounts(hits: hits, kills: kills, stuck: stuck,
+        walking_fall_holes: walking_fall_holes, falls_walked: falls_walked,
+        canal_stair_exits: canal_stair_exits, canal_entries: canal_entries,
+        canal_exits: canal_exits, canal_deaths: canal_deaths, canal_residual: canal_residual,
+        canal_stuck: canal_stuck, contests: contests, flips: flips, n_points: n_points,
+        helis_flown: heli_up[0] && heli_up[1] && heli_far[0] && heli_far[1], jeep_far: jeep_far))
+    Ok(BotMatchTally(line: line, retakes: retakes, played: played))
+}
+
+type BotMatchCounts {
+    hits: u64,
+    kills: u64,
+    stuck: u64,
+    walking_fall_holes: u64,
+    falls_walked: u64,
+    canal_stair_exits: u64,
+    canal_entries: u64,
+    canal_exits: u64,
+    canal_deaths: u64,
+    canal_residual: u64,
+    canal_stuck: u64,
+    contests: u64,
+    flips: Inline[u32, 8],
+    n_points: u64,
+    helis_flown: bool,
+    jeep_far: bool,
+}
+
+fn bot_match_played(srv: MatchServer, c: BotMatchCounts) -> Result[(), String] {
+    require(srv.rules.total_shots_fired > 0u64 && c.hits > 0u64 && c.kills > 0u64 &&
         srv.rules.total_deaths > 0u64, "bots did not fire, hit, kill and die")?
-    for i in 0u64 .. n_points {
-        require(flips[i] > 0u32, "a flag was never captured")?
+    for i in 0u64 .. c.n_points {
+        require(c.flips[i] > 0u32, "a flag was never captured")?
     }
-    require(stuck == 0u64, "a free bot stayed within a metre of one spot for ten seconds")?
-    require(walking_fall_holes == 0u64, "a bot fell through a hole in the map floor")?
-    require(falls_walked == 0u64, "a walking bot stepped off an unsupported ledge")?
-    require(canal_stair_exits > 0u64, "no bot walked out of the canal onto a towpath")?
-    require(canal_entries == canal_exits + canal_deaths + canal_residual,
+    require(c.stuck == 0u64, "a free bot stayed within a metre of one spot for ten seconds")?
+    require(c.walking_fall_holes == 0u64, "a bot fell through a hole in the map floor")?
+    require(c.falls_walked == 0u64, "a walking bot stepped off an unsupported ledge")?
+    require(c.canal_stair_exits > 0u64, "no bot walked out of the canal onto a towpath")?
+    require(c.canal_entries == c.canal_exits + c.canal_deaths + c.canal_residual,
         "canal entries do not balance against exits, deaths and bots still below")?
-    require(canal_stuck == 0u64, "a bot sat in the canal bed for ten seconds")?
-    require(contests > 0u64, "no flag was contested in the whole match")?
-    require(retakes > 0u64, "no flag was retaken in the whole match")?
+    require(c.canal_stuck == 0u64, "a bot sat in the canal bed for ten seconds")?
+    require(c.contests > 0u64, "no flag was contested in the whole match")?
     require(srv.rules.conquest.captures_a > 0u32 && srv.rules.conquest.captures_b > 0u32,
         "one team never captured a flag in the whole match")?
-    require(heli_up[0] && heli_up[1] && heli_far[0] && heli_far[1],
-        "the bot pilots did not fly both helis")?
-    require(jeep_far, "no bot drove a jeep")?
+    require(c.helis_flown, "the bot pilots did not fly both helis")?
+    require(c.jeep_far, "no bot drove a jeep")?
     require(srv.stats.bound_zero_refusals == 0u64, "the bot match recorded a bound refusal")?
     Ok(())
 }
