@@ -2096,9 +2096,12 @@ fn law_jump_replay_reproduces_the_takeoff_tick() -> Result[(), String] {
 }
 
 // A downed view turns inside its cone: 60 degrees either side of the fall (across the yaw wrap)
-// and 15 down to 35 up. A view already outside may only turn back, and getting up frees it.
+// and 15 down to 35 up. A view already outside may only turn back, and getting up frees it. The
+// body under it is still a body: predicted 3 m up, it falls in the free-fall time sqrt(2h/g) to
+// the ground it stood on, and walk, jump and look move it no other way.
 @test
 fn law_downed_look_turns_inside_its_cone() -> Result[(), String] {
+    downed_body_falls_in_free_fall_time()?
     let settings = default_settings()
     let far: i64 = 1i64 << 40i64
     let mut look = LookAim(yaw: 65000i64, pitch: -20000i64, yaw_remainder: 0.0f64,
@@ -2117,4 +2120,58 @@ fn law_downed_look_turns_inside_its_cone() -> Result[(), String] {
     turn_look(mut look, settings, 1.0f32, far, far)
     require(look.pitch == -32000i64 && option.is_none(look.cone_yaw),
         "getting up must free the look from its downed cone")
+}
+
+fn downed_body_falls_in_free_fall_time() -> Result[(), String] {
+    let replica = new_voxel_replica(LAW_SEED)
+    let hz = 60u32
+    let mut p = new_movement_predictor(hz, game_rules.CLASS_ASSAULT)
+    let mut cur = p.current
+    cur.capsule = law_jump_start()
+    p.current = cur
+    p.seeded = true
+    let mut t = 0u32
+    for _ in 0u32 .. 2u32 * hz {
+        t += 1u32
+        let _ = predictor_step(mut p, replica.map.world, law_jump_cmd(t, false))
+    }
+    let floor = p.current.capsule.position
+    let drop_m: f32 = 3.0f32
+    let mut lifted = p.current
+    lifted.capsule.position.y = floor.y + drop_m
+    lifted.capsule.velocity = physics.math.VEC3_ZERO
+    lifted.capsule.ground_state = InAir
+    lifted.life_state = game_rules.LIFE_DOWNED
+    p.current = lifted
+    let g = -p.gravity.y
+    let fall_r: Result[u32, FloatError] = float.to_int(float.ceil(float.sqrt(2.0f32 * drop_m / g) *
+        float.from_int(hz)))
+    let Ok(fall_ticks) = fall_r else {
+        return Error("the free-fall time is not a tick count")
+    }
+    let mut landed_at: Option[u32] = None
+    for step in 1u32 .. 2u32 * fall_ticks {
+        t += 1u32
+        let mut cmd = law_jump_cmd(t, true)
+        cmd.move_y = 127i8
+        cmd.yaw_q16 = int.truncate((step * 997u32) & 65535u32)
+        let f = predictor_step(mut p, replica.map.world, cmd)
+        require(float.to_bits32(f.capsule.position.x) == float.to_bits32(floor.x) &&
+            float.to_bits32(f.capsule.position.z) == float.to_bits32(floor.z),
+            "a downed body walked")?
+        let grounded = match f.capsule.ground_state {
+            OnGround => true,
+            _ => false,
+        }
+        let on_ground = grounded && float.lt(float.abs(f.capsule.position.y - floor.y), 0.05f32)
+        if on_ground && option.is_none(landed_at) {
+            landed_at = Some(step)
+        }
+        require(on_ground || option.is_none(landed_at), "a fallen downed body left the ground")?
+    }
+    let Some(landed) = landed_at else {
+        return Error("the client held a soldier downed 3 m up in the air")
+    }
+    require(10u32 * landed >= 9u32 * fall_ticks && 10u32 * landed <= 11u32 * fall_ticks + 20u32,
+        "a predicted downed body must land in the free-fall time sqrt(2h/g)")
 }

@@ -3252,7 +3252,8 @@ fn exercise_map_integrity(mut srv: MatchServer, clk: Clock) -> Result[(), String
 // only Interact held for `GIVE_UP_HOLD_S` gives up, well before bleed-out; a release restarts the
 // hold, and Interact already held when the soldier went down (mid-revive) never counts. The
 // client's bleed-out countdown reads the snapshot tick against the rules tick of the downed event,
-// so the two clocks must agree.
+// so the two clocks must agree. A body is still a body: one downed 3 m up falls to the ground in
+// the free-fall time sqrt(2h/g), and it keeps facing where it fell while its owner looks around.
 @test
 fn law_downed_soldier_can_only_give_up(clk: Clock, network: Net, tasks: Tasks) -> Result[(),
     String] waits {
@@ -3262,15 +3263,23 @@ fn law_downed_soldier_can_only_give_up(clk: Clock, network: Net, tasks: Tasks) -
         cfg.tick_hz = hz
         let mut srv = result.unwrap(new_match_server(network, clk, tasks, take cfg))
         let checked = exercise_downed_give_up(mut srv)
+        let fell = exercise_downed_fall(mut srv)
         close_match_server(take srv)
         checked?
+        fell?
     }
     Ok(())
 }
 
 fn law_downed_step(mut srv: MatchServer, slot: u64, buttons: u16) -> Result[(), String] {
+    law_downed_look_step(mut srv, slot, buttons, 0u16)
+}
+
+fn law_downed_look_step(mut srv: MatchServer, slot: u64, buttons: u16, yaw_q16: u16) -> Result[(),
+    String] {
     let mut cmd = netcode.types.empty_input_cmd(0u32)
     cmd.buttons = buttons
+    cmd.yaw_q16 = yaw_q16
     cmd.move_y = 127i8
     let (bundle, aim) = bot_input_packet(srv, slot, cmd, 0u32)
     require(deliver_input(mut srv, slot, bundle, aim), "the downed command was refused at ingest")?
@@ -3288,8 +3297,8 @@ fn exercise_downed_give_up(mut srv: MatchServer) -> Result[(), String] {
     srv.peer_last_px[slot] = start.x
     srv.peer_last_py[slot] = start.y
     srv.peer_last_pz[slot] = start.z
-    // Settle on the ground first; a capsule is not stepped while downed. The last tick holds
-    // Interact as a medic mid-revive would, and the soldier goes down still holding it.
+    // Settle on the ground first. The last tick holds Interact as a medic mid-revive would, and
+    // the soldier goes down still holding it.
     for step in 0u32 .. 2u32 * srv.tick_hz {
         law_downed_step(mut srv, slot, if step + 1u32 == 2u32 * srv.tick_hz {
             BTN_REVIVE
@@ -3309,8 +3318,10 @@ fn exercise_downed_give_up(mut srv: MatchServer) -> Result[(), String] {
     let shots = srv.rules.total_shots_fired
     let deaths = srv.rules.combatants.deaths[slot]
     let tickets = srv.rules.conquest.tickets_a
-    let px = float.to_bits32(srv.rules.combatants.px[slot])
-    let pz = float.to_bits32(srv.rules.combatants.pz[slot])
+    let down_x = srv.rules.combatants.px[slot]
+    let down_z = srv.rules.combatants.pz[slot]
+    let mut px = float.to_bits32(down_x)
+    let mut pz = float.to_bits32(down_z)
     let gun = netcode.types.BTN_FIRE | BTN_FIRE_PRESS | netcode.types.BTN_RELOAD |
         netcode.types.BTN_ADS
     let give_up = gun | netcode.types.BTN_USE_SEAT
@@ -3334,14 +3345,88 @@ fn exercise_downed_give_up(mut srv: MatchServer) -> Result[(), String] {
             srv.rules.weapons.reload_ticks_remaining[slot] == 0u16 && srv.rules.total_shots_fired ==
             shots && !float.gt(srv.rules.weapons.ads_blend[slot], 0.0f32),
             "a downed soldier fired, reloaded or aimed down sights")?
-        require(float.to_bits32(srv.rules.combatants.px[slot]) == px && float.to_bits32(
-            srv.rules.combatants.pz[slot]) == pz, "a downed soldier moved")?
+        // Downed mid-walk, the body slides under a metre to a stop; walk input never moves it.
+        let x = srv.rules.combatants.px[slot]
+        let z = srv.rules.combatants.pz[slot]
+        require(float.lt((x - down_x) * (x - down_x) + (z - down_z) * (z - down_z), 1.0f32),
+            "a downed soldier slid more than a metre")?
+        require(step < srv.tick_hz / 2u32 || (float.to_bits32(x) == px && float.to_bits32(z) == pz),
+            "a downed soldier moved")?
+        px = float.to_bits32(x)
+        pz = float.to_bits32(z)
     }
     law_downed_step(mut srv, slot, give_up)?
     require(srv.rules.combatants.life_state[slot] == game_rules.LIFE_DEAD &&
         srv.rules.combatants.deaths[slot] == deaths + 1u32 && srv.rules.conquest.tickets_a ==
         tickets - 1i32, "a full Interact hold did not give up into a counted death")?
     Ok(())
+}
+
+fn exercise_downed_fall(mut srv: MatchServer) -> Result[(), String] {
+    let slot: u64 = 1u64
+    place_admitted_player(mut srv, slot, game_rules.TEAM_A_U8, game_rules.CLASS_ASSAULT, None)
+    srv.peers[slot].active = true
+    let start = math3d.vec3.new(30.0f32, 6.0f32, 51.0f32)
+    srv.peer_chars[slot] = default_player_capsule(start, 0.0f32)
+    game_rules.set_player_position(mut srv.rules, slot, start.x, start.y, start.z)
+    srv.peer_last_px[slot] = start.x
+    srv.peer_last_py[slot] = start.y
+    srv.peer_last_pz[slot] = start.z
+    for _ in 0u32 .. 2u32 * srv.tick_hz {
+        law_downed_look_step(mut srv, slot, 0u16, 0u16)?
+    }
+    let floor_y = srv.peer_chars[slot].position.y
+    require(match srv.peer_chars[slot].ground_state {
+        OnGround => true,
+        _ => false,
+    }, "the soldier never stood on the ground before going down")?
+    // Lift the standing soldier 3 m at rest and down them there.
+    let drop_m: f32 = 3.0f32
+    let mut lifted = srv.peer_chars[slot]
+    lifted.position.y = floor_y + drop_m
+    lifted.ground_state = InAir
+    srv.peer_chars[slot] = lifted
+    game_rules.set_player_position(mut srv.rules, slot, lifted.position.x, lifted.position.y,
+        lifted.position.z)
+    srv.peer_last_py[slot] = lifted.position.y
+    srv.rules.combatants.life_state[slot] = game_rules.LIFE_DOWNED
+    srv.rules.combatants.hp[slot] = 0i32
+    srv.rules.combatants.downed_ticks[slot] = game_rules.seconds_to_ticks(
+        game_rules.DOWNED_DURATION_S, srv.tick_hz)
+    let g = -player_gravity().y
+    let hz: f32 = float.from_int(srv.tick_hz)
+    let fall_r: Result[u32, FloatError] = float.to_int(float.ceil(float.sqrt(2.0f32 * drop_m / g) *
+        hz))
+    let Ok(fall_ticks) = fall_r else {
+        return Error("the free-fall time is not a tick count")
+    }
+    // Look sweeps across the cone every tick while the body falls and lies. It lands within a
+    // tenth of the closed-form free-fall time (plus the ground snap's two ticks) and stays down.
+    let mut landed_at: Option[u32] = None
+    for step in 1u32 .. 2u32 * fall_ticks {
+        let look: u16 = int.truncate((step * 997u32) & 65535u32)
+        law_downed_look_step(mut srv, slot, 0u16, look)?
+        let (body_yaw, _) = netcode.types.unpack_yaw_pitch(srv.snapshot.entities[slot].yaw_pitch)
+        require(body_yaw == 0u16, "a downed body turned with its owner's look")?
+        let on_ground = float.lt(float.abs(srv.peer_chars[slot].position.y - floor_y), 0.05f32) &&
+            match srv.peer_chars[slot].ground_state {
+            OnGround => true,
+            _ => false,
+        }
+        if on_ground && option.is_none(landed_at) {
+            landed_at = Some(step)
+        }
+        require(on_ground || option.is_none(landed_at), "a fallen downed body left the ground")?
+    }
+    let Some(landed) = landed_at else {
+        return Error("a soldier downed 3 m up hung in the air")
+    }
+    require(10u32 * landed >= 9u32 * fall_ticks && 10u32 * landed <= 11u32 * fall_ticks + 20u32,
+        "a soldier downed 3 m up must land in the free-fall time sqrt(2h/g)")?
+    require(srv.rules.combatants.life_state[slot] == game_rules.LIFE_DOWNED,
+        "a 3 m fall must leave a downed soldier downed")?
+    require(float.lt(float.abs(srv.rules.combatants.py[slot] - floor_y), 0.05f32),
+        "the replicated position of a fallen downed body must be on the ground")
 }
 
 // ---------------------------------------------------------------------------------------------
