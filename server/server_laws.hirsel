@@ -3071,16 +3071,19 @@ fn law_retried_and_reconnecting_joins_keep_their_one_seat(clk: Clock, network: N
 // in the reserved slots, which must all be addressed to the sender.
 fn local_ingress_reply(mut srv: MatchServer, clk: Clock, peer: Addr, data: Bytes, now_ms: u64) ->
     Result[Option[Bytes], String] waits {
-    let mut queue: List[LocalDatagram] = list.new()
+    let mut queue = new_local_queue(2u64)
     let reply = ingest_datagram(mut srv, peer, data, host.mono_ns(clk), now_ms)
     drain_ingress_reply(mut srv, reply, mut queue)
-    if list.len(queue) > 1u64 {
+    if list.len(queue.packets) > 1u64 {
         return Error("one control datagram left more than one reply")
     }
-    let Some(LocalDatagram(to, data: take sent)) = list.pop(mut queue) else {
+    if list.len(queue.packets) == 0u64 {
         return Ok(None)
     }
+    let UdpTx(to, ..) = queue.packets[0]
     require(to == peer, "a local reply was addressed away from its sender")?
+    let mut sent: Bytes = list.new()
+    list.append(mut sent, local_datagram(queue, 0u64))
     Ok(Some(take sent))
 }
 
@@ -3207,15 +3210,65 @@ fn law_native_and_local_ingress_admit_alike(clk: Clock, network: Net, tasks: Tas
     let mut rx_pkts: List[UdpPacket] = list.with_capacity(16u64)
     let native_snapshot = recv_one_udp(mut sock, clk, 100000000u64, mut rx_buf, mut rx_pkts)?
     let local_tick = server_step_tick_at(mut local, tick_at)
-    let mut queue: List[LocalDatagram] = list.new()
+    let mut queue = new_local_queue(4u64)
     drain_tick_egress(mut local, local_tick, host.mono_ns(clk), mut queue)
+    let UdpTx(to: snapshot_to, ..) = queue.packets[0]
     require(native_tick.snapshots_built == 1u32 && local_tick.snapshots_built == 1u32 && list.len(
-        queue) == 1u64 && queue[0].to == client && list.len(queue[0].data) == list.len(
-        native_snapshot) && native.stats.snapshots_sent == local.stats.snapshots_sent,
+        queue.packets) == 1u64 && snapshot_to == client && list.len(local_datagram(queue, 0u64)) ==
+        list.len(native_snapshot) && native.stats.snapshots_sent == local.stats.snapshots_sent,
         "native and local ticks sent the seat different snapshots")?
     let _ = take sock
     close_match_server(take native)
     close_match_server(take local)
+    Ok(())
+}
+
+// A full local queue drops, never grows. Three challenges drained into a two-slot queue keep the
+// first two replies intact, in order and addressed to their senders, and count the third as
+// dropped. The queue's storage is the same before and after, and a cleared queue takes the next
+// reply into its first slot.
+@test
+fn law_local_queue_drops_past_its_cap(clk: Clock, network: Net, tasks: Tasks) -> Result[(),
+    String] waits {
+    let now_ms: u64 = 10000u64
+    let Ok(take srv_r) = new_match_server(network, clk, tasks,
+        default_test_server_cfg(14063u64, 0x14063a01u64, false)) else {
+        return Error("failed to bind the MatchServer")
+    }
+    let mut srv = take srv_r
+    let mut queue = new_local_queue(2u64)
+    let data_cap = list.capacity(queue.data)
+    let mut tx_buf: Bytes = list.with_capacity(SERVER_MAX_DATAGRAM_BYTES)
+    for nonce in 1u64 .. 5u64 {
+        if nonce == 4u64 {
+            require(list.len(queue.packets) == 2u64 && queue.dropped == 1u64,
+                "a two-slot queue did not keep two replies and drop the third")?
+            for i in 0u64 .. 2u64 {
+                let Ok((echo, _)) = netcode.wire.decode_challenge_response(local_datagram(queue,
+                    i)) else {
+                    return Error("a kept reply did not decode")
+                }
+                let UdpTx(to, ..) = queue.packets[i]
+                require(echo == i + 1u64 && to == Addr(ip: net.LOCALHOST_V4,
+                    port: int.truncate(40000u64 + i + 1u64)),
+                    "the kept replies are not the first two, in order, to their senders")?
+            }
+            clear_local_queue(mut queue)
+        }
+        list.clear(mut tx_buf)
+        let _ = netcode.wire.encode_challenge_request(mut tx_buf, nonce)
+        let peer = Addr(ip: net.LOCALHOST_V4, port: int.truncate(40000u64 + nonce))
+        let reply = ingest_datagram(mut srv, peer, tx_buf, host.mono_ns(clk), now_ms)
+        drain_ingress_reply(mut srv, reply, mut queue)
+    }
+    let Ok((echo, _)) = netcode.wire.decode_challenge_response(local_datagram(queue, 0u64)) else {
+        return Error("the reply after a clear did not decode")
+    }
+    require(list.len(queue.packets) == 1u64 && echo == 4u64 && queue.dropped == 1u64,
+        "a cleared queue did not take the next reply first")?
+    require(list.capacity(queue.data) == data_cap && list.capacity(queue.packets) == 2u64,
+        "the queue grew past its slots")?
+    close_match_server(take srv)
     Ok(())
 }
 

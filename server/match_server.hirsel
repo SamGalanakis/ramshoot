@@ -691,10 +691,45 @@ fn find_slot_by_conn_id(srv: MatchServer, conn_id: u16) -> Option[u64] noalloc {
 // or the voice batch. A datagram yields at most one of them.
 pub type IngressReply: send = NoReply | ControlReply(to: Addr) | VoiceRelay
 
-// One egress datagram drained from the reserved slots instead of a socket.
-pub type LocalDatagram: send {
-    to: Addr,
+// A bounded egress queue for a driver without a socket: `cap` preallocated slots of
+// `SERVER_UDP_SLOT_BYTES`, filled in send order. A datagram that finds every slot taken is
+// dropped and counted in `dropped`, as a full socket would drop it; the queue never grows. The
+// driver reads `packets[i]` (address, offset into `data`, length) and empties it with
+// `clear_local_queue`.
+pub type LocalQueue: send {
     data: Bytes,
+    packets: List[UdpTx],
+    dropped: u64,
+}
+
+pub fn new_local_queue(cap: u64) -> LocalQueue {
+    let mut data: Bytes = list.with_capacity(cap * int.widen(SERVER_UDP_SLOT_BYTES))
+    assert(list.fill_within(mut data, cap * int.widen(SERVER_UDP_SLOT_BYTES), 0u8))
+    LocalQueue(data: take data, packets: list.with_capacity(cap), dropped: 0u64)
+}
+
+pub fn clear_local_queue(mut queue: LocalQueue) noalloc {
+    list.clear(mut queue.packets)
+}
+
+// One queued datagram's bytes.
+pub fn local_datagram(queue: LocalQueue, i: u64) -> View[Bytes] in queue {
+    let UdpTx(at, len, ..) = queue.packets[i]
+    list.slice(queue.data, at, at + len)
+}
+
+// Copies `datagram` into the next free slot. False when every slot is taken or it outsizes one.
+fn push_local(mut queue: LocalQueue, to: Addr, datagram: Bytes) -> bool noalloc {
+    let n = list.len(queue.packets)
+    let len = list.len(datagram)
+    if n == list.capacity(queue.packets) || len > int.widen(SERVER_UDP_SLOT_BYTES) {
+        return false
+    }
+    let at = n * int.widen(SERVER_UDP_SLOT_BYTES)
+    list.copy_from_slice(mut queue.data, at, datagram)
+    assert(list.push_within(mut queue.packets,
+        UdpTx(to: to, at: at, len: len, ecn: 0u8, dscp: DSCP_REALTIME)))
+    true
 }
 
 fn stage_control_reply(mut srv: MatchServer, to: Addr) noalloc {
@@ -1740,29 +1775,28 @@ fn send_ingress_reply(mut srv: MatchServer, reply: IngressReply) waits {
     }
 }
 
-fn copy_bytes(from: Bytes) -> Bytes {
-    let mut out: Bytes = list.with_capacity(list.len(from))
-    assert(list.fill_within(mut out, list.len(from), 0u8))
-    list.copy_from_slice(mut out, 0u64, from)
-    take out
-}
-
-fn drain_batch(batch: DatagramBatch, mut queue: List[LocalDatagram]) -> u64 {
+// Queues a batch in order, as one socket send would. The first datagram that finds the queue full
+// and every one after it are dropped and counted; the count queued is what was sent.
+fn drain_batch(batch: DatagramBatch, mut queue: LocalQueue) -> u64 noalloc {
     for i in 0u64 .. batch.packet_count {
         let UdpTx(to, at, len, ..) = batch.packets[i]
-        list.push(mut queue, LocalDatagram(to: to, data: copy_bytes(list.slice(batch.data, at, at +
-            len))))
+        if !push_local(mut queue, to, list.slice(batch.data, at, at + len)) {
+            queue.dropped += batch.packet_count - i
+            return i
+        }
     }
     batch.packet_count
 }
 
 // Moves an ingest reply into a local queue, as `send_ingress_reply` would send it.
-pub fn drain_ingress_reply(mut srv: MatchServer, reply: IngressReply, mut queue: List[
-    LocalDatagram]) {
+pub fn drain_ingress_reply(mut srv: MatchServer, reply: IngressReply, mut queue: LocalQueue) {
     match reply {
         NoReply => {},
-        ControlReply(to) => list.push(mut queue,
-            LocalDatagram(to: to, data: copy_bytes(srv.ctrl_tx_buf))),
+        ControlReply(to) => {
+            if !push_local(mut queue, to, srv.ctrl_tx_buf) {
+                queue.dropped += 1u64
+            }
+        },
         VoiceRelay => {
             srv.stats.voip_packets_relayed += drain_batch(srv.batch, mut queue)
         },
@@ -3614,8 +3648,8 @@ pub fn server_step_tick(mut srv: MatchServer, now_ns: u64, timing: Option[Clock]
 }
 
 // Moves a single-unit tick's snapshots into a local queue, sent at `sent_ns`.
-pub fn drain_tick_egress(mut srv: MatchServer, report: HotTickReport, sent_ns: u64, mut queue: List[
-    LocalDatagram]) {
+pub fn drain_tick_egress(mut srv: MatchServer, report: HotTickReport, sent_ns: u64,
+    mut queue: LocalQueue) {
     if single_unit_egress(srv, report) {
         let sent = drain_batch(srv.batch, mut queue)
         accept_tick_sends(mut srv, sent, sent_ns)
