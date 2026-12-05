@@ -1069,5 +1069,27 @@ fn law_glass_transparent_pass_holds_adjacency_and_seams() -> Result[(), String] 
         pool.chunks[ls].quad_count == 0u32 && pool.chunks[rs].quad_count == 0u32 && list.len(
         pool.upload_words) == 0u64,
         "the page pool must keep glass out of the opaque pages and store five quads per chunk")?
+    // Seen from voxel (-20, 20, 4.5), the bar shows three front faces. By squared distance to each
+    // face centre, the east top (32.5, 5, 4.5) is 2981.25, the west top (31.5, 5, 4.5) 2877.25 and
+    // the west face (31, 4.5, 4.5) 2841.25, so the blended pass must stage them in that order.
+    let mut fe = new_frame_encoder(default_resource_ids())
+    let eye = math3d.vec3.new(-20.0f32 * conquest_map.VOXEL_SIZE_M, 20.0f32 *
+        conquest_map.VOXEL_SIZE_M, 4.5f32 * conquest_map.VOXEL_SIZE_M)
+    let staged = bound bytes 0 {
+        prepare_glass(mut fe, pool, eye)
+    }
+    let Ok(_) = staged else {
+        return Error("glass staging allocated under bound bytes 0")
+    }
+    require(fe.glass_count == 3u32 && list.len(fe.glass_bytes) == 3u64 * GLASS_RECORD_BYTES,
+        "the eye must stage exactly its three front glass faces in place")?
+    let expected: Inline[(u32, u32), 3] = [(0u32, 32u32), (0u32, 31u32), (3u32, 31u32)]
+    for i in 0u64 .. 3u64 {
+        let w0: u32 = list.word_le(fe.glass_bytes, i * GLASS_RECORD_BYTES)
+        let offs: u32 = list.word_le(fe.glass_bytes, i * GLASS_RECORD_BYTES + 8u64)
+        let (dir, x) = expected[i]
+        require(((w0 >> 25u32) & 7u32) == dir && (w0 & 31u32) + (offs & 0xFFFFu32) == x,
+            "glass must be staged far to near for the blended pass")?
+    }
     Ok(())
 }
