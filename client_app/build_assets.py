@@ -11,7 +11,7 @@ import sys
 import tempfile
 import zlib
 
-PIN = "7ee1794242921aee17b813844901efd8a69e237b"
+PIN = "6dec968ac3f5a88085b175f9456b3f42f01f6be6"
 
 UPSTREAM_STAGES = {
     "voxel_cull": "cs_voxel_cull",

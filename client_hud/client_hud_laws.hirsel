@@ -174,10 +174,11 @@ fn check_geometry(dl: ui_im.DrawList, vw: f32, vh: f32) -> Result[(), String] {
         let c = ui_im.draw.read_command(dl, ci)
         require(c.first_index == covered, "commands must tile the index buffer in order")?
         covered += c.index_count
-        // Slot 1 carries the SDF type atlas (`gpu_bridge`): solid quads and SDF text only.
-        require((c.texture_id == ui_im.TEXTURE_SOLID && c.pipeline_mode == ui_im.PIPELINE_SOLID) ||
-            (c.texture_id == ui_im.TEXTURE_BITMAP_FONT && c.pipeline_mode ==
-            ui_im.PIPELINE_SDF_TEXT), "HUD draws only solid quads and SDF text")?
+        // Slot 1 carries the SDF type atlas (`gpu_bridge`): solid quads, rings and SDF text only.
+        require((c.texture_id == ui_im.TEXTURE_SOLID && (c.pipeline_mode == ui_im.PIPELINE_SOLID ||
+            c.pipeline_mode == ui_im.PIPELINE_RING)) || (c.texture_id ==
+            ui_im.TEXTURE_BITMAP_FONT && c.pipeline_mode == ui_im.PIPELINE_SDF_TEXT),
+            "HUD draws only solid quads, rings and SDF text")?
         require(float.ge(c.clip.x, 0.0f32) && float.ge(c.clip.y, 0.0f32) && float.le(c.clip.x +
             c.clip.w, vw + eps) && float.le(c.clip.y + c.clip.h, vh + eps),
             "scissor rectangle must lie inside the viewport")?
@@ -192,9 +193,11 @@ fn check_geometry(dl: ui_im.DrawList, vw: f32, vh: f32) -> Result[(), String] {
             require(float.ge(p.x, c.clip.x - eps) && float.le(p.x, c.clip.x + c.clip.w + eps) &&
                 float.ge(p.y, c.clip.y - eps) && float.le(p.y, c.clip.y + c.clip.h + eps),
                 "vertex escapes its command scissor")?
+            // A ring's uv is its pixel offset from the ring centre, not an atlas coordinate.
             let uv = ui_im.draw.read_vertex_uv(dl, int.widen(vi))
-            require(float.ge(uv.x, -eps) && float.le(uv.x, 1.0f32 + eps) && float.ge(uv.y, -eps) &&
-                float.le(uv.y, 1.0f32 + eps), "uv must stay inside the atlas")?
+            require(c.pipeline_mode == ui_im.PIPELINE_RING || (float.ge(uv.x, -eps) && float.le(
+                uv.x, 1.0f32 + eps) && float.ge(uv.y, -eps) && float.le(uv.y, 1.0f32 + eps)),
+                "uv must stay inside the atlas")?
             let fl = ui_im.draw.read_vertex_flags(dl, int.widen(vi))
             require((fl & 3u32) == c.pipeline_mode, "vertex pipeline bits must match the command")?
         }
@@ -241,7 +244,7 @@ fn reticle_right_extent(dl: ui_im.DrawList, c: math3d.Vec2) -> f32 noalloc {
 }
 
 /// bug: a per-frame heap allocation anywhere in the HUD path (text formatting, layout measuring,
-///      scoreboard ranking, clip stack, draw-list growth, the scope view's per-row housing)
+///      scoreboard ranking, clip stack, draw-list growth, the scope view)
 ///      stutters every frame on the client.
 /// oracle: `bound bytes 0` admits zero bytes; 120 frames per resolution with changing inputs.
 @test
@@ -331,8 +334,10 @@ fn law_1_zero_alloc_120_frames_at_720p_1080p_and_1440p(out: Stdout) -> Result[()
 
 /// bug: an element drawn off-screen, outside its scissor, with NaN/Inf coordinates, a bad index,
 ///      text through the bitmap pipeline, or a stray non-palette color (e.g. ui_im's default
-///      theme leaking through, or a colour-blind palette color missing from the design system).
-/// oracle: README draw-list layout read back byte by byte; palette from 14045/DESIGN-SYSTEM.md.
+///      theme leaking through, or a colour-blind palette color missing from the design system),
+///      or a scope housing that costs a quad per pixel row (5.9k quads before lane scope-ring).
+/// oracle: README draw-list layout read back byte by byte; palette from 14045/DESIGN-SYSTEM.md;
+///         scope view = 2 rings + 19 reticle rects (2 lines, 4 posts, 12 ticks, 1 dot).
 @test
 fn law_2_geometry_scissor_and_palette_invariants() -> Result[(), String] {
     let layout = conquest_map.build_riverfront_layout(LAW_SEED)
@@ -370,9 +375,15 @@ fn law_2_geometry_scissor_and_palette_invariants() -> Result[(), String] {
             let mut through_scope = hm.vm
             through_scope.weapon_id = game_rules.WPN_SNIPER_RIFLE
             through_scope.ads_blend = 1.0f32
+            through_scope.scope = 0.0f32
+            render_hud_frame(mut r, through_scope, layout, vw, vh)
+            let open = draw_stats(r.ctx.draw_list).quads
             through_scope.scope = 1.0f32
             render_hud_frame(mut r, through_scope, layout, vw, vh)
             check_geometry(r.ctx.draw_list, vw, vh)?
+            // Two housing rings and the 19-rect reticle at any resolution, not a quad per row.
+            require(draw_stats(r.ctx.draw_list).quads <= open + 21u64,
+                "the scope view must draw its housing as rings")?
         }
     }
     Ok(())
