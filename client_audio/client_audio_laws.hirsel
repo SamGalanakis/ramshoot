@@ -1150,3 +1150,146 @@ fn law_browser_scene_uses_replica_events_and_round_score() -> Result[(), String]
     require(float.gt(stereo_rms(pcm, AUDIO_BLOCK_FRAMES), 0.001f64),
         "the scene must render audible PCM through the browser mix entry")
 }
+
+fn law_vehicle(id: u64, kind: VehicleSound, x: f32, z: f32, turret: f32, rotor: f32) ->
+    VehicleAudioSource noalloc {
+    VehicleAudioSource(id: id, kind: kind, pos_m: math3d.vec3.new(x, 90.0f32, z),
+        velocity_mps: math3d.vec3.zero(), occupied: true, turret_speed_rad_s: turret,
+        rotor_speed_rad_s: rotor)
+}
+
+fn law_live_voices(eng: AudioMixer) -> (u64, u64) noalloc {
+    let mut sfx = 0u64
+    for slot in 0u64 .. SFX_VOICE_SLOTS {
+        if eng.sfx_voices[slot].active {
+            sfx += 1u64
+        }
+    }
+    let mut engines = 0u64
+    for slot in 0u64 .. 4u64 {
+        if eng.vehicle_voices[slot].active {
+            engines += 1u64
+        }
+    }
+    (sfx, engines)
+}
+
+const TONE_WINDOW: u64 = 4096u64
+
+/// The strongest line between 500 Hz and 8 kHz, in dB over the mean of the bins 8–40 bins away
+/// on either side: Hann-windowed Goertzel power averaged over sixteen spread windows.
+fn law_tone_prominence_db(mono: Bytes, frames: u64) -> f64 {
+    let first = 43u64
+    let last = 683u64
+    let mut power: List[f64] = list.with_capacity(last + 41u64)
+    list.fill(mut power, last + 41u64, 0.0)
+    let stride = (frames - TONE_WINDOW) / 15u64
+    for w in 0u64 .. 16u64 {
+        let start = w * stride
+        for k in (first - 40u64) .. (last + 41u64) {
+            let kf: f64 = float.from_int(k)
+            let coeff = 2.0 * std.float.cos(TWO_PI * kf / 4096.0)
+            let mut s1: f64 = 0.0
+            let mut s2: f64 = 0.0
+            for n in 0u64 .. TONE_WINDOW {
+                let nf: f64 = float.from_int(n)
+                let hann = 0.5 - 0.5 * std.float.cos(TWO_PI * nf / 4096.0)
+                let s = hann * float.widen(read_f32_le(mono, start + n)) + coeff * s1 - s2
+                s2 = s1
+                s1 = s
+            }
+            power[k] = power[k] + s1 * s1 + s2 * s2 - coeff * s1 * s2
+        }
+    }
+    let mut worst: f64 = -200.0
+    for k in first .. (last + 1u64) {
+        let mut around: f64 = 0.0
+        for d in 8u64 .. 41u64 {
+            around += power[k - d] + power[k + d]
+        }
+        let ratio = power[k] / std.float.max(around / 66.0, 1.0e-30)
+        worst = std.float.max(worst, 10.0 * std.float.log10(std.float.max(ratio, 1.0e-30)))
+    }
+    worst
+}
+
+/// Drone law (lane 14070): standing still on the open field with a hovering helicopter, a tank
+/// slewing its turret and an idling jeep in earshot, after a short firefight ends, ten seconds
+/// of master output hold no narrowband line above 500 Hz more than 15 dB over its neighbourhood
+/// (the old 1950/3900 Hz turbine and 880–1350 Hz turret sines stood 44–48 dB proud); every
+/// effect voice releases once the firefight ends, and leaving the match fades every engine to
+/// silence instead of looping its last block in the menu.
+@test
+fn law_idle_field_holds_no_ringing_tone_and_releases_voices() -> Result[(), String] {
+    let Ok(take opened) = create_audio_engine() else {
+        return Error("open the idle engine")
+    }
+    let mut eng = take opened
+    let world = voxel.world_new()
+    let mats = conquest_map.conquest_material_table()
+    let pos = math3d.vec3.new(0.0f32, 90.0f32, 0.0f32)
+    let Ok(_) = engine_update_listener(mut eng, world, pos, math3d.vec3.new(0.0f32, 0.0f32,
+        -1.0f32), math3d.vec3.zero()) else {
+        return Error("place the idle listener")
+    }
+    let mut sources: List[VehicleAudioSource] = list.with_capacity(3u64)
+    let _ = list.push(mut sources,
+        law_vehicle(1u64, HelicopterEngine, 30.0f32, -60.0f32, 0.0f32, 110.0f32))
+    let _ = list.push(mut sources,
+        law_vehicle(2u64, TankEngine, -40.0f32, -30.0f32, 0.8f32, 0.0f32))
+    let _ = list.push(mut sources, law_vehicle(3u64, JeepEngine, 50.0f32, 40.0f32, 0.0f32, 0.0f32))
+    let cues: Inline[SfxCue, 4] = [Gunshot(AssaultRifle), Gunshot(LightMachineGun), Explosion(
+        FragBlast), Chime(ChimeHitMarker)]
+    let silent = alloc_zero_bytes(STEREO_BLOCK_BYTES)
+    let mut out = alloc_zero_bytes(STEREO_BLOCK_BYTES)
+    let frames = 400u64 * AUDIO_BLOCK_FRAMES
+    let mut mono = alloc_zero_bytes(frames * 4u64)
+    for block in 0u64 .. 500u64 {
+        if block < 20u64 && block % 5u64 == 0u64 {
+            let cue = cues[block / 5u64]
+            let local = block == 15u64
+            let at = if local {
+                pos
+            } else {
+                math3d.vec3.new(8.0f32, 90.0f32, -6.0f32)
+            }
+            let _ = engine_queue_cue(mut eng, world, mats, law_cue(cue, at, local, 1.0f32))
+        }
+        let Ok(_) = engine_update_vehicles(mut eng, world, mats, sources) else {
+            return Error("update the idle engines")
+        }
+        let Ok(_) = engine_mix_block(mut eng, silent, silent, mut out) else {
+            return Error("mix the idle block")
+        }
+        if block >= 100u64 {
+            let base = (block - 100u64) * AUDIO_BLOCK_FRAMES
+            for i in 0u64 .. AUDIO_BLOCK_FRAMES {
+                write_f32_le(mut mono, base + i,
+                    0.5f32 * (read_f32_le(out, i * 2u64) + read_f32_le(out, i * 2u64 + 1u64)))
+            }
+        }
+    }
+    let (sfx, engines) = law_live_voices(eng.dsp)
+    require(sfx == 0u64 && eng.dsp.delayed.count == 0u64 && engines == 3u64,
+        "after the firefight only the three engines may still hold voices")?
+    require(float.gt(stereo_rms(out, AUDIO_BLOCK_FRAMES), 0.0001),
+        "the engines in earshot must stay audible")?
+    let prominence = law_tone_prominence_db(mono, frames)
+    if float.gt(prominence, 15.0) {
+        let mut detail = "a narrowband line above 500 Hz stands this many dB proud: "
+        std.float.push_f64(mut detail, prominence)
+        return Error(take detail)
+    }
+    let mut state = new_game_audio()
+    let mut tail: f64 = 0.0
+    for block in 0u64 .. 50u64 {
+        observe_menu_audio(mut state, mut eng, LobbyMusic)
+        render_menu_audio(mut state, mut eng, 100u8, 100u8, mut out)?
+        if block >= 25u64 {
+            tail = std.float.max(tail, law_peak(out))
+        }
+    }
+    let (menu_sfx, menu_engines) = law_live_voices(eng.dsp)
+    require(menu_sfx == 0u64 && menu_engines == 0u64 && float.le(tail, 0.00001),
+        "leaving the match must fade every engine to silence")
+}
