@@ -1212,11 +1212,28 @@ fn law_retired_room_reopens_as_a_new_owner(network: Net, clk: Clock, rnd: Random
         old.ticket.match_id, 0u64, "third")?
     let (bound_status, take bound_body) = law_join_room(network, clk, http.addr, "203.0.113.72",
         law_room_body(Some("solo"), "third", Some((old.ticket.match_id, seed))))?
+    // A bind answer holds a seat, so unbound joins spend the address's mint budget like seats do.
+    let mut binds = 0u64
+    for _ in 0u64 .. 17u64 {
+        let reply = law_proxy_op(network, clk, http.addr, "203.0.113.73", "POST", "/api/v1/rooms",
+            law_room_body(Some("solo"), "farm", None))?
+        if reply.status == 429u16 {
+            break
+        }
+        binds += 1u64
+    }
     law_stop(take http)
+    if binds != 16u64 {
+        return Error("unbound room joins held seats past the address's mint budget")
+    }
     if renewed.ticket.match_id == old.ticket.match_id || renewed.ticket.context.epoch ==
-        old.ticket.context.epoch || stale.accepted || stale.reject_reason !=
-        server.REJECT_INVALID_TICKET {
-        return Error("a reopened room kept its old owner or admitted the old ticket")
+        old.ticket.context.epoch {
+        return Error("a reopened room kept its old owner")
+    }
+    if stale.accepted || stale.reject_reason != server.REJECT_INVALID_TICKET {
+        let mut why = string.from("the reopened room did not refuse the old ticket as invalid: ")
+        string.push_u64(mut why, int.widen(stale.reject_reason))
+        return Error(take why)
     }
     if bound_status != 202u16 || law_has(bound_body, "ticket") || law_number(
         result.unwrap(lobby_fields(bound_body)), "match_id") != renewed.ticket.match_id {
