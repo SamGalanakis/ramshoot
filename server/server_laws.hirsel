@@ -2408,6 +2408,72 @@ fn law_rewind_is_bounded_by_measured_rtt(clk: Clock, network: Net, tasks: Tasks)
     delayed
 }
 
+// A rifleman fires along +x at a soldier 3 m away who sprints +z at 1 m a tick, viewing the world
+// 2 ticks back plus frac/255 of a tick. With the fire tick F, the target is recorded at
+// z = line - 0.25 m at F-2 and line + 0.75 m at F-1. A view of frac 64 (alpha 64/255) puts its
+// axis 0.001 m past the line, a hit; rounding the view to the next whole tick puts it 0.75 m off,
+// a miss. Frac 191 puts it 0.499 m past the line, more than the 0.35 m capsule radius: a miss.
+@test
+fn law_rewind_resolves_the_shooters_fractional_view(clk: Clock, network: Net, tasks: Tasks) ->
+    Result[(), String] waits {
+    for (frac, hits) in [(64u8, true), (191u8, false)] {
+        let mut cfg = default_test_server_cfg(14058301u64, 0x14058c01u64, false)
+        cfg.shards = 0u64
+        let mut srv = result.unwrap(new_match_server(network, clk, tasks, cfg))
+        let checked = observe_fractional_rewind(mut srv, frac, hits)
+        close_match_server(take srv)
+        checked?
+    }
+    Ok(())
+}
+
+fn observe_fractional_rewind(mut srv: MatchServer, frac: u8, hits: bool) -> Result[(), String] {
+    let gunman: u64 = 0u64
+    let victim: u64 = 1u64
+    place_admitted_player(mut srv, gunman, game_rules.TEAM_A_U8, game_rules.CLASS_ASSAULT, None)
+    place_admitted_player(mut srv, victim, game_rules.TEAM_B_U8, game_rules.CLASS_ASSAULT, None)
+    srv.peers[gunman].active = true
+    let line_z: f32 = 18.0f32
+    let start = math3d.vec3.new(49.0f32, 4.0f32, line_z)
+    srv.peer_chars[gunman] = default_player_capsule(start, 0.0f32)
+    game_rules.set_player_position(mut srv.rules, gunman, start.x, start.y, start.z)
+    srv.peer_last_px[gunman] = start.x
+    srv.peer_last_py[gunman] = start.y
+    srv.peer_last_pz[gunman] = start.z
+    let health = srv.rules.combatants.hp[victim]
+    let fire_tick = srv.server_tick + 2u32 * srv.tick_hz
+    while srv.server_tick < fire_tick {
+        let next = srv.server_tick + 1u32
+        require(srv.battlefield.tick == srv.server_tick,
+            "pose frames and commands must share one tick count")?
+        // Parked well aside until F-2, then the sprint across the line.
+        let z: f32 = if next + 2u32 < fire_tick {
+            line_z + 30.0f32
+        } else {
+            line_z - 0.25f32 + float.from_int(next + 2u32 - fire_tick)
+        }
+        game_rules.set_player_position(mut srv.rules, victim, 52.0f32, 4.4f32, z)
+        let mut cmd = netcode.types.empty_input_cmd(next)
+        cmd.buttons = netcode.types.BTN_ADS
+        if next == fire_tick {
+            cmd.buttons |= BTN_FIRE_PRESS
+        }
+        let (packet, aim) = bot_input_packet(srv, gunman, cmd, 0u32)
+        let mut bundle = packet
+        bundle.interp_tick_offset = 2u8
+        bundle.interp_frac = frac
+        require(deliver_input(mut srv, gunman, bundle, aim), "the gunman's command was refused")?
+        law_sim_tick(mut srv)
+    }
+    require(srv.rules.total_shots_fired == 1u64, "the fractional view probe did not fire")?
+    let wounded = srv.rules.combatants.hp[victim] < health
+    if hits {
+        require(wounded, "a shot at the soldier the shooter saw between two frames missed")
+    } else {
+        require(!wounded, "a shot past the seen soldier's capsule edge hit")
+    }
+}
+
 // The same claim misses on a fast link and hits when the first authenticated ACK arrives late
 // enough to open the full rewind window.
 fn observe_claimed_rewind(mut srv: MatchServer, network: Net, clk: Clock, match_id: u64,

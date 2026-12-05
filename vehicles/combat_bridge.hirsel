@@ -1,11 +1,10 @@
 // Lag-compensated bullet flight over `hirsel.ai/physics` `ballistics.PoseRing` (64 ticks):
 // infantry capsules + vehicle hull and tank turret OBBs are recorded every tick in a single
-// caller-sized ring (`POSE_CAPACITY` = 254 players + 8 vehicles with a turret each). A shot is rewound by at most 180 ms
-// (floor(0.180 × Hz) ticks), traced tick by tick to the present and then flown on later ticks
-// against the map voxels (per-material penetration and ricochet), players, and vehicles.
+// caller-sized ring (`POSE_CAPACITY` = 254 players + 8 vehicles with a turret each). A shot is
+// rewound to the instant its shooter saw (a `RewindSample`, between two recorded frames), traced
+// tick by tick to the present and then flown on later ticks against the map voxels
+// (per-material penetration and ricochet), players, and vehicles.
 // All positions inside the ring are in map meters.
-pub const MAX_REWIND_MS: u32 = 180u32
-
 // 254 players + 8 vehicles, each with a hull and at most one turret, in one caller-sized
 // `PoseRing`.
 pub const POSE_CAPACITY: u32 = 270u32
@@ -43,8 +42,33 @@ pub type CombatBridge {
     frame: physics.ballistics.PoseFrame,
 }
 
-pub fn max_rewind_ticks(tick_hz: u32) -> u32 noalloc {
-    MAX_REWIND_MS * tick_hz / 1000u32
+// The instant a shooter saw: `alpha` of the way from `base_tick` to the next tick, accepted when
+// the server tick is at most `max_rewind_ticks` past it. Alpha is in [0, 1).
+pub type RewindSample: cross {
+    base_tick: u32,
+    alpha: f32,
+    max_rewind_ticks: u32,
+}
+
+// Builds a sample from a view time; an alpha that narrowed to exactly 1.0 is the next whole tick.
+pub fn rewind_sample(base_tick: u32, alpha: f32, max_rewind_ticks: u32) -> RewindSample noalloc {
+    if float.ge(alpha, 1.0f32) {
+        RewindSample(base_tick: base_tick + 1u32, alpha: 0.0f32, max_rewind_ticks)
+    } else {
+        RewindSample(base_tick, alpha, max_rewind_ticks)
+    }
+}
+
+// Whether the ring holds the history `rewind` needs at `server_tick`, so a shot is refused before
+// it spends ammo or a reload. Hirsel gap: Physics keeps `historical_sample` private, so this asks
+// `historical_segment_hit` with a point segment, whose Error is exactly a refused sample.
+pub fn rewind_ready(cb: CombatBridge, server_tick: u32, rewind: RewindSample) -> bool noalloc {
+    let probe = physics.math.VEC3_ZERO
+    match physics.ballistics.historical_segment_hit(cb.ring, server_tick, rewind.base_tick,
+        rewind.alpha, rewind.max_rewind_ticks, probe, probe, NO_ENTITY) {
+        Ok(_) => true,
+        Error(_) => false,
+    }
 }
 
 // Per-material ballistic response for the conquest material palette (J per meter).
@@ -167,32 +191,14 @@ fn round_damage(f: f32) -> i32 {
     }
 }
 
-// Direct-hit check of a tank HE segment (meters) against this tick's hull and infantry hitboxes.
-// Returns (entity, segment fraction) of the nearest hit, or (NO_ENTITY, 2.0).
-pub fn shell_segment_hit(cb: CombatBridge, tick: u32, p0: math3d.Vec3, p1: math3d.Vec3,
-    ignore_entity: u32) -> (u32, f32) noalloc {
-    let slot: u64 = int.widen(tick & physics.ballistics.POSE_RING_MASK)
-    let mut best_t: f32 = 2.0
-    let mut best_e: u32 = NO_ENTITY
-    let f = cb.ring.frames[slot]
-    if f.tick == tick {
-        let n: u64 = int.widen(f.count)
-        for i in 0u64 .. n {
-            let hp = f.poses[i]
-            if hp.active && hp.entity_id != ignore_entity {
-                let h: Option[(f32, math3d.Vec3)] = match hp.shape {
-                    HitCapsule(cap) => physics.ballistics.ray_vs_capsule(p0, p1, cap),
-                    HitObb(xf, half_extents: half) => physics.ballistics.ray_vs_obb(p0, p1, xf,
-                        half),
-                }
-                if let Some((t, _)) = h {
-                    if float.lt(t, best_t) {
-                        best_t = t
-                        best_e = hp.entity_id
-                    }
-                }
-            }
-        }
+// Nearest historical hull or infantry hit on a segment at `rewind`, sampled by Physics through
+// the caller's `PoseRing` (an interior alpha lerps each hitbox between its two frames). None when
+// nothing is hit; callers check `rewind_ready` first to tell a refused sample from a miss.
+pub fn shell_segment_hit(cb: CombatBridge, server_tick: u32, rewind: RewindSample, p0: math3d.Vec3,
+    p1: math3d.Vec3, ignore_entity: u32) -> Option[(u32, f32)] noalloc {
+    match physics.ballistics.historical_segment_hit(cb.ring, server_tick, rewind.base_tick,
+        rewind.alpha, rewind.max_rewind_ticks, p0, p1, ignore_entity) {
+        Ok(Some(h)) => Some((h.entity_id, h.fraction)),
+        _ => None,
     }
-    (best_e, best_t)
 }

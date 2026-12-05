@@ -221,7 +221,6 @@ pub type MatchServer {
     peer_chars: Inline[physics.character.Character, 254],
     peer_ack_input_tick: Inline[u32, 254],
     peer_rewind_view: Inline[RewindView, 254],
-    peer_input_head_steps: List[Inline[u8, 64]],
     peer_srtt_ns: Inline[u64, 254],
     peer_view_delay_ticks: Inline[f64, 254],
     peer_prev_buttons: Inline[u16, 254],
@@ -433,8 +432,6 @@ pub fn new_match_server(
     let carve_capacity: u64 = int.narrow(conquest_map.MAP_SIZE_X * conquest_map.MAP_SIZE_Y *
         conquest_map.MAP_SIZE_Z)
     let mut voip_recv_talkers: List[Inline[u16, 6]] = list.with_capacity(SERVER_MAX_PLAYERS)
-    let mut input_head_steps: List[Inline[u8, 64]] = list.with_capacity(SERVER_MAX_PLAYERS)
-    list.fill(mut input_head_steps, SERVER_MAX_PLAYERS, [0u8; 64])
     let mut voip_recv_ticks: List[Inline[u32, 6]] = list.with_capacity(SERVER_MAX_PLAYERS)
     for _ in 0u64 .. SERVER_MAX_PLAYERS {
         list.push(mut voip_recv_talkers, [game_rules.INVALID_PLAYER_ID; 6])
@@ -518,7 +515,6 @@ pub fn new_match_server(
         peer_chars: [physics.character.CHARACTER_DEFAULT; 254],
         peer_ack_input_tick: [0u32; 254],
         peer_rewind_view: [RewindView(end_tick: 0u32, offset: 0u8, fraction: 0u8); 254],
-        peer_input_head_steps: take input_head_steps,
         peer_srtt_ns: [0u64; 254],
         peer_view_delay_ticks: [duel_delay_ticks(); 254],
         peer_prev_buttons: [0u16; 254],
@@ -971,7 +967,6 @@ fn place_admitted_player(mut srv: MatchServer, slot: u64, team_u8: u8, class_req
     srv.peer_pitch[slot] = 0i16
     srv.peer_ack_input_tick[slot] = 0u32
     srv.peer_rewind_view[slot] = RewindView(end_tick: 0u32, offset: 0u8, fraction: 0u8)
-    srv.peer_input_head_steps[slot] = [0u8; 64]
     srv.peer_srtt_ns[slot] = 0u64
     srv.peer_view_delay_ticks[slot] = duel_delay_ticks()
     srv.peer_prev_buttons[slot] = 0u16
@@ -1640,30 +1635,9 @@ fn ingest_peer_input(mut srv: MatchServer, slot: u64, addr: Addr, now_ns: u64,
 // straight from its brain, so both are consumed by the same tick of the same simulation.
 fn deliver_input(mut srv: MatchServer, slot: u64, bundle: netcode.types.InputBundle,
     input_aim: InputAim) -> bool noalloc {
-    // Hirsel gap: the input ring keeps offset/fraction but drops the bundle end tick,
-    // which differs from the command tick for a redundant input.
-    let mut inserted: u32 = 0u32
-    let count = order.min(int.widen(bundle.cmd_count), (int.widen(bundle.end_tick) : u64) + 1u64)
-    {
-        let ring = view srv.peers[slot].input_ring
-        for i in 0u64 .. count {
-            let tick = bundle.end_tick - (int.truncate(i) : u32)
-            let at = (int.widen(tick) : u64) & netcode.types.RING_MASK
-            if !(ring.has_consumed && tick <= ring.last_consumed_tick) && !(ring.present[at] &&
-                ring.cmds[at].tick == tick) {
-                inserted |= 1u32 << int.truncate(i)
-            }
-        }
-    }
     let Ok(_) = netcode.input.ingest_bundle(mut srv.peers[slot].input_ring, srv.server_tick,
         bundle) else {
         return false
-    }
-    for i in 0u64 .. count {
-        if inserted & (1u32 << int.truncate(i)) != 0u32 {
-            let at = ((int.widen(bundle.end_tick) : u64) - i) & netcode.types.RING_MASK
-            srv.peer_input_head_steps[slot][at] = int.truncate(i)
-        }
     }
     store_dated_presses(mut srv, slot, input_aim)
     acknowledge_shot_receipt(mut srv.shot_receipts[slot], input_aim.receipt_ack)
@@ -2076,7 +2050,7 @@ fn replay_deferred_explosions(mut srv: MatchServer) {
 }
 
 // Steps every live bullet through the present tick in slot order, so a chip by one bullet is in
-// the grid for the next. Fresh launches catch up from their rewind tick here.
+// the grid for the next. Fresh launches catch up from their rewind view here.
 fn step_bullets(mut srv: MatchServer) {
     if srv.bullets.live_count == 0u32 {
         return
@@ -2376,22 +2350,20 @@ fn duel_delay_ticks() -> f64 noalloc {
     duel / 256.0
 }
 
-fn player_rewind_tick(srv: MatchServer, pid: u64) -> u32 {
+// The instant `pid` saw when it fired: its command's view time, clamped by the measured-RTT
+// policy, as a tick and the fraction toward the next one. Without a view yet it is the present.
+fn player_rewind_sample(srv: MatchServer, pid: u64) -> vehicles.RewindSample {
     let tick = srv.battlefield.tick
+    let cfg = ramshoot_net_config(srv.tick_hz)
     let view_time = srv.peer_rewind_view[pid]
     if view_time.end_tick == 0u32 {
-        return tick
+        return vehicles.RewindSample(base_tick: tick, alpha: 0.0f32,
+            max_rewind_ticks: netcode.lagcomp.max_rewind_ticks_for_config(cfg.max_rewind_ms,
+            cfg.tick_hz))
     }
-    let policy = netcode.lagcomp.explicit_rewind_policy(ramshoot_net_config(srv.tick_hz), tick,
-        0xFFFFu16, view_time.end_tick, view_time.offset, view_time.fraction, srv.peer_srtt_ns[pid],
-        srv.peer_view_delay_ticks[pid])
-    // Hirsel gap: Physics' ballistic rewind takes whole ticks. Round toward the present so
-    // rounding cannot cross the policy's plausibility boundary.
-    if float.gt(policy.subtick_alpha, 0.0f32) {
-        policy.base_tick + 1u32
-    } else {
-        policy.base_tick
-    }
+    let policy = netcode.lagcomp.explicit_rewind_policy(cfg, tick, 0xFFFFu16, view_time.end_tick,
+        view_time.offset, view_time.fraction, srv.peer_srtt_ns[pid], srv.peer_view_delay_ticks[pid])
+    vehicles.rewind_sample(policy.base_tick, policy.subtick_alpha, policy.max_rewind_ticks)
 }
 
 fn any_vehicle_crew(bf: vehicles.Battlefield) -> bool noalloc {
@@ -2437,9 +2409,12 @@ fn prepare_movement(mut srv: MatchServer) {
             if !cons.starved {
                 srv.peer_ack_input_tick[pid] = cons.cmd.tick
                 let at = (int.widen(cons.cmd.tick) : u64) & netcode.types.RING_MASK
-                let end_tick = cons.cmd.tick + int.widen(srv.peer_input_head_steps[pid][at])
-                srv.peer_rewind_view[pid] = RewindView(end_tick: end_tick,
-                    offset: cons.interp_tick_offset, fraction: cons.interp_frac)
+                // The view of the bundle that first delivered this command; a later redundant
+                // bundle never rewrites it.
+                if let Some(end_tick) = cons.bundle_end_tick {
+                    srv.peer_rewind_view[pid] = RewindView(end_tick: end_tick,
+                        offset: cons.interp_tick_offset, fraction: cons.interp_frac)
+                }
                 if cons.cmd.buttons & BTN_FIRE_PRESS != 0u16 {
                     // A press aimed further from its command than one tick of turn is refused, so
                     // no shot leaves along an aim other players never saw.
@@ -2727,7 +2702,7 @@ fn finish_gameplay(mut srv: MatchServer, sim_now_ns: u64) -> HotTickReport {
             if is_tank && vseat == 1u64 && srv.rules.combatants.life_state[pid] ==
                 game_rules.LIFE_ALIVE && srv.peer_cur_buttons[pid] & (netcode.types.BTN_FIRE |
                 BTN_FIRE_PRESS) != 0u16 {
-                let rewind = player_rewind_tick(srv, pid)
+                let rewind = player_rewind_sample(srv, pid)
                 let res = vehicles.fire_tank_cannon(
                     mut srv.battlefield,
                     srv.combat_bridge,
@@ -2804,14 +2779,15 @@ fn finish_gameplay(mut srv: MatchServer, sim_now_ns: u64) -> HotTickReport {
                 queue_shot_receipt(mut srv.shot_receipts[pid], ShotReceipt(launch, impact), true)
             }
         } else {
-            // The bullet flies from the shooter's client-seen tick against the rewound PoseRing
-            // (capped at 180 ms) and is stepped to the present with the live bullets below. Its
-            // receipt waits for that resolution.
+            // The bullet flies from the instant the shooter saw against the rewound PoseRing
+            // (within the policy's rewind window) and is stepped to the present with the live
+            // bullets below. Its receipt waits for that resolution.
             let tag = (int.widen(launch.identity.life_sequence) << 32u64) | int.widen(
                 launch.identity.shot_sequence)
-            let launched = vehicles.launch_bullet(mut srv.bullets, srv.battlefield,
-                srv.rules.tick_hz, pid16, wpn_id, tag, launch.origin_m, launch.direction,
-                player_rewind_tick(srv, pid))
+            let rewind = player_rewind_sample(srv, pid)
+            let launched = vehicles.launch_bullet(mut srv.bullets, srv.combat_bridge,
+                srv.battlefield, srv.rules.tick_hz, pid16, wpn_id, tag, launch.origin_m,
+                launch.direction, rewind)
             if srv.peers[pid].active {
                 queue_shot_receipt(mut srv.shot_receipts[pid], ShotReceipt(launch, impact: None),
                     option.is_none(launched))

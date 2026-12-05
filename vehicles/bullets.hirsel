@@ -51,6 +51,10 @@ type Bullet: cross {
     bounces: u8,
     ignore: u32,
     gravity: math3d.Vec3,
+    // The shooter's view sits `view_alpha` past each catch-up tick; `rewind_cap` is its policy's
+    // rewind window.
+    view_alpha: f32,
+    rewind_cap: u32,
     next_tick: u32,
     last_tick: u32,
     cell_count: u64,
@@ -60,8 +64,8 @@ type Bullet: cross {
 const BULLET_NONE: Bullet = Bullet(live: false, owner: 0u16, weapon_id: 0u8, tag: 0u64,
     origin_m: math3d.Vec3(x: 0.0, y: 0.0, z: 0.0), pos: math3d.Vec3(x: 0.0, y: 0.0, z: 0.0),
     vel: math3d.Vec3(x: 0.0, y: 0.0, z: 0.0), energy_j: 0.0, bounces: 0u8, ignore: 0u32,
-    gravity: math3d.Vec3(x: 0.0, y: 0.0, z: 0.0), next_tick: 0u32, last_tick: 0u32,
-    cell_count: 0u64, cells: [0i32; 48])
+    gravity: math3d.Vec3(x: 0.0, y: 0.0, z: 0.0), view_alpha: 0.0, rewind_cap: 0u32,
+    next_tick: 0u32, last_tick: 0u32, cell_count: 0u64, cells: [0i32; 48])
 
 // `BULLETS_PER_SHOOTER` slots per shooter id, so admission is checked before ammo is spent.
 pub type BulletPool {
@@ -116,11 +120,13 @@ pub fn clear_shooter_bullets(mut pool: BulletPool, shooter: u16) noalloc {
     }
 }
 
-// Admits one accepted shot fired at client-seen `rewind_tick` (server tick = `bf.tick`). Speed and
-// drop come from the weapon row. Refused (None) when the rewind exceeds floor(0.180 x Hz) ticks
-// or the ring, or when the shooter has no free slot. Callers step the slot to the present at once.
+// Admits one accepted shot fired at the instant its shooter saw (server tick = `bf.tick`, whose
+// frame is recorded). Speed and drop come from the weapon row. Refused (None) when the ring cannot
+// supply `rewind` (outside its window or unrecorded) or the shooter has no free slot. Callers step
+// the slot to the present at once.
 pub fn launch_bullet(
     mut pool: BulletPool,
+    cb: CombatBridge,
     bf: Battlefield,
     tick_hz: u32,
     shooter: u16,
@@ -128,13 +134,9 @@ pub fn launch_bullet(
     tag: u64,
     origin_m: math3d.Vec3,
     dir: math3d.Vec3,
-    rewind_tick: u32,
+    rewind: RewindSample,
 ) -> Option[u64] {
-    if rewind_tick > bf.tick {
-        return None
-    }
-    let delta = bf.tick - rewind_tick
-    if delta > max_rewind_ticks(tick_hz) || delta >= physics.ballistics.POSE_RING_TICKS {
+    if !rewind_ready(cb, bf.tick, rewind) {
         return None
     }
     let Some(slot) = free_bullet_slot(pool, shooter) else {
@@ -153,8 +155,9 @@ pub fn launch_bullet(
         origin_m: origin_m, pos: origin_m,
         vel: physics.math.v3_scale(spec.muzzle_velocity_mps, physics.math.v3_normalize(dir)),
         energy_j: SHOT_ENERGY_J, bounces: 1u8, ignore: ignore,
-        gravity: bullet_gravity(weapon_id, bf.world.config.solver.gravity), next_tick: rewind_tick,
-        last_tick: rewind_tick + BULLET_LIFETIME_S * tick_hz - 1u32, cell_count: 0u64,
+        gravity: bullet_gravity(weapon_id, bf.world.config.solver.gravity),
+        view_alpha: rewind.alpha, rewind_cap: rewind.max_rewind_ticks, next_tick: rewind.base_tick,
+        last_tick: rewind.base_tick + BULLET_LIFETIME_S * tick_hz - 1u32, cell_count: 0u64,
         cells: [0i32; 48])
     pool.live_count += 1u32
     Some(slot)
@@ -179,14 +182,6 @@ fn remember_bullet_cell(mut b: Bullet, x: i32, y: i32, z: i32) -> bool noalloc {
     true
 }
 
-type LegEntityHit {
-    found: bool,
-    t: f32,
-    entity_id: u32,
-    normal: math3d.Vec3,
-    zone: game_rules.HitZone,
-}
-
 // Body zone of a hit at height `y` on an infantry capsule: at or above the top sphere centre is
 // the head; on a standing or crouched capsule, below the midpoint of its axis (the hips) is a
 // limb; the rest is torso. Hull OBBs are torso.
@@ -202,35 +197,41 @@ fn capsule_zone(cap: math3d.Capsule, y: f32) -> game_rules.HitZone noalloc {
     }
 }
 
-// Nearest hitbox the leg enters in the frame at `slot`, with the body zone it struck.
-fn leg_entity_hit(cb: CombatBridge, slot: u64, p0: math3d.Vec3, p1: math3d.Vec3, ignore: u32) ->
-    LegEntityHit noalloc {
-    let mut best = LegEntityHit(found: false, t: 2.0, entity_id: 0u32,
-        normal: physics.math.VEC3_AXIS_Y, zone: HitTorso)
-    let f = view cb.ring.frames[slot]
-    let seg_aabb = math3d.Aabb(min: physics.math.v3_min(p0, p1), max: physics.math.v3_max(p0, p1))
+// The capsule of hitbox (`entity_id`, `zone`) in the frame recorded for `tick`.
+fn recorded_capsule(cb: CombatBridge, tick: u32, entity_id: u32, zone: u8) -> Option[
+    math3d.Capsule] noalloc {
+    let f = view cb.ring.frames[int.widen(tick & physics.ballistics.POSE_RING_MASK)]
     for i in 0u64 .. int.widen(f.count) {
         let hp = f.poses[i]
-        if hp.active && hp.entity_id != ignore && physics.math.aabb_overlaps(seg_aabb, hp.aabb) {
-            let (h, body): (Option[(f32, math3d.Vec3)], Option[math3d.Capsule]) = match hp.shape {
-                HitCapsule(cap) => (physics.ballistics.ray_vs_capsule(p0, p1, cap), Some(cap)),
-                HitObb(xf, half_extents: half) => (physics.ballistics.ray_vs_obb(p0, p1, xf, half),
-                    None),
+        if hp.active && hp.entity_id == entity_id && hp.zone == zone {
+            if let HitCapsule(cap) = hp.shape {
+                return Some(cap)
             }
-            if let Some((t, n)) = h {
-                if float.lt(t, best.t) {
-                    let at = physics.math.v3_lerp(p0, p1, t)
-                    let zone = match body {
-                        Some(cap) => capsule_zone(cap, at.y),
-                        None => HitTorso,
-                    }
-                    best = LegEntityHit(found: true, t: t, entity_id: hp.entity_id, normal: n,
-                        zone: zone)
-                }
-            }
+            return None
         }
     }
-    best
+    None
+}
+
+// Body zone of a historical hit at `point`: the struck capsule as Physics sampled it, `alpha` of
+// the way from its `tick` pose to its next one. Hull OBBs are torso.
+// Hirsel gap: `HistoricalSegmentHit` does not return the sampled shape, so the capsule is looked
+// up again and lerped here.
+fn historical_zone(cb: CombatBridge, tick: u32, alpha: f32,
+    hit: physics.ballistics.HistoricalSegmentHit, point: math3d.Vec3) ->
+    game_rules.HitZone noalloc {
+    let Some(c0) = recorded_capsule(cb, tick, hit.entity_id, hit.hitbox_zone) else {
+        return HitTorso
+    }
+    if !float.gt(alpha, 0.0f32) {
+        return capsule_zone(c0, point.y)
+    }
+    let Some(c1) = recorded_capsule(cb, tick + 1u32, hit.entity_id, hit.hitbox_zone) else {
+        return HitTorso
+    }
+    capsule_zone(math3d.Capsule(a: physics.math.v3_lerp(c0.a, c1.a, alpha),
+        b: physics.math.v3_lerp(c0.b, c1.b, alpha),
+        radius: physics.math.lerp_f32(c0.radius, c1.radius, alpha)), point.y)
 }
 
 fn outside_map(p: math3d.Vec3) -> bool noalloc {
@@ -262,7 +263,9 @@ pub fn bullet_gravity(weapon_id: u8, world_gravity: math3d.Vec3) -> math3d.Vec3 
 
 // Advances bullet `slot` through its next match tick when that tick is at or before
 // `server_tick`. None when the slot is idle or already current. Legs are tested against the
-// hitboxes recorded for that tick before their voxel contact, so path order decides.
+// hitboxes before their voxel contact, so path order decides. A catch-up tick samples the hitboxes
+// at the shooter's view fraction past it; the present tick has no later frame, so it samples its
+// own.
 pub fn step_bullet(
     cb: CombatBridge,
     mut pool: BulletPool,
@@ -286,15 +289,22 @@ pub fn step_bullet(
     let mut step = BulletStep(owner: b.owner, weapon_id: b.weapon_id, tag: b.tag,
         origin_m: b.origin_m, contact_count: 0u64, contacts: [BULLET_CONTACT_NONE; 4],
         end: BulletFlying)
-    let frame: u64 = int.widen(tick & physics.ballistics.POSE_RING_MASK)
-    let frame_live = cb.ring.frames[frame].tick == tick
+    let alpha = if tick < server_tick {
+        b.view_alpha
+    } else {
+        0.0f32
+    }
     for li in 0u32 .. seg.leg_count {
         let leg = seg.legs[li]
-        if frame_live {
-            let hit = leg_entity_hit(cb, frame, leg.start, leg.end, b.ignore)
-            if hit.found && (float.lt(hit.t, 1.0) || (!leg.touches_world && float.eq(hit.t, 1.0))) {
-                step.end = BulletEntity(entity_id: hit.entity_id, zone: hit.zone, tick: tick,
-                    point_m: physics.math.v3_lerp(leg.start, leg.end, hit.t), normal: hit.normal)
+        // An Error is a tick the ring no longer holds: the leg flies on against voxels only.
+        if let Ok(Some(hit)) = physics.ballistics.historical_segment_hit(cb.ring, server_tick, tick,
+            alpha, b.rewind_cap, leg.start, leg.end, b.ignore) {
+            let t = hit.fraction
+            if float.lt(t, 1.0) || (!leg.touches_world && float.eq(t, 1.0)) {
+                let point = physics.math.v3_lerp(leg.start, leg.end, t)
+                step.end = BulletEntity(entity_id: hit.entity_id,
+                    zone: historical_zone(cb, tick, alpha, hit, point), tick: tick, point_m: point,
+                    normal: hit.normal)
                 retire_bullet(mut pool, slot)
                 return Some(step)
             }

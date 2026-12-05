@@ -801,8 +801,8 @@ pub fn tank_muzzle_m(bf: Battlefield, slot: u32) -> (math3d.Vec3, math3d.Vec3) n
 
 // ---------------------------------------------------------------- tank HE cannon
 // Cannon gunner fires one HE shell: fixed-step gravity+drag flight (`ballistics.integrate_
-// ballistic_step`). Each segment is tested against this tick's hull/infantry hitboxes and the map
-// voxels (`voxel_collide.raycast_voxels`), nearest first. A hull or infantry hit deals direct HE
+// ballistic_step`). Each segment is tested against the hull/infantry hitboxes at the instant the
+// gunner saw (`rewind`) and the map voxels (`voxel_collide.raycast_voxels`), nearest first. A hull or infantry hit deals direct HE
 // damage; a voxel hit emits a 12-byte sphere `VoxelCarveCmd` through
 // `conquest_map.apply_terrain_edit` (carve, dirty chunks, A2 collapse notify).
 pub fn fire_tank_cannon(
@@ -814,7 +814,7 @@ pub fn fire_tank_cannon(
     mut grid: voxel.World,
     mut d: conquest_map.DestructionState,
     mats: voxel.MaterialTable,
-    rewind_tick: u32,
+    rewind: RewindSample,
 ) -> TankShellResult {
     let none_cmd = voxel.VoxelCarveCmd(op: 0u8, param: 0u8, flags: 0u16, x: 0i16, y: 0i16, z: 0i16,
         seq: 0u16)
@@ -832,7 +832,7 @@ pub fn fire_tank_cannon(
         _ => false,
     }
     if !is_tank || bf.slots[slot].destroyed || bf.slots[slot].seats[1] != player || player ==
-        NO_OCCUPANT || bf.slots[slot].cannon_cooldown > 0u32 {
+        NO_OCCUPANT || bf.slots[slot].cannon_cooldown > 0u32 || !rewind_ready(cb, bf.tick, rewind) {
         return dud
     }
     bf.slots[slot].cannon_cooldown = tank_he_reload_ticks(m.tick_hz)
@@ -855,7 +855,10 @@ pub fn fire_tank_cannon(
         } else {
             2.0
         }
-        let (ent, ent_t) = shell_segment_hit(cb, rewind_tick, pos, np, own_entity)
+        let (ent, ent_t) = match shell_segment_hit(cb, bf.tick, rewind, pos, np, own_entity) {
+            Some(found) => found,
+            None => (NO_ENTITY, 2.0f32),
+        }
         if ent != NO_ENTITY && float.le(ent_t, 1.0) && float.le(ent_t, voxel_t) {
             let impact_m = physics.math.v3_lerp(pos, np, ent_t)
             if ent >= VEHICLE_ENTITY_BASE {

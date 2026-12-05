@@ -18,6 +18,14 @@ const LAW_HZ: u32 = 60u32
 
 const LAW_DT: f32 = 1.0f32 / 60.0f32
 
+// The server's 180 ms rewind window at `LAW_HZ`.
+const LAW_REWIND_TICKS: u32 = 10u32
+
+// The whole-tick view `tick`, inside the law rewind window.
+fn law_view(tick: u32) -> RewindSample {
+    RewindSample(base_tick: tick, alpha: 0.0f32, max_rewind_ticks: LAW_REWIND_TICKS)
+}
+
 fn push_cm(mut s: String, v: f32) {
     let r: Result[i64, FloatError] = float.to_int(float.round(v * 100.0))
     let cm = match r {
@@ -189,7 +197,7 @@ fn law_tank_he_breach_collapses_skybridge_into_settled_cube_rubble() -> Result[(
     let mut d = conquest_map.new_destruction_state(g.world, mats)
     let mut m = game_rules.new_conquest_match(0x14002c002u64, LAW_HZ, 0u32, 36000u32)
     let mut bf = new_battlefield()
-    let cb = new_combat_bridge()
+    let mut cb = new_combat_bridge()
     let tank = law_spawned(spawn_vehicle_on_pad(mut bf, g.world, g.layout.vehicle_pads[1]))?
     let gunner: u16 = 2u16
     require(enter_seat(mut bf, tank, 0u16, 0u64) == Seated, "tank driver seat")?
@@ -204,7 +212,9 @@ fn law_tank_he_breach_collapses_skybridge_into_settled_cube_rubble() -> Result[(
     // Driver may not fire; gunner fires west end, reloads, then the east end.
     require(aim_turret_at(mut bf, tank, gunner, voxel_center_m(113i32, 16i32, 36i32)),
         "gunner must aim the turret")?
-    let first_tick = bf.tick
+    // The server records a tick's hitboxes before any shot resolves against them.
+    record_combat_frame(mut cb, bf, m)
+    let first_tick = law_view(bf.tick)
     require(!fire_tank_cannon(mut bf, cb, mut m, tank, 0u16, mut g.world, mut d, mats,
         first_tick).detonated, "driver must not fire the cannon")?
     let s1 = fire_tank_cannon(mut bf, cb, mut m, tank, gunner, mut g.world, mut d, mats, first_tick)
@@ -219,7 +229,8 @@ fn law_tank_he_breach_collapses_skybridge_into_settled_cube_rubble() -> Result[(
     }
     require(aim_turret_at(mut bf, tank, gunner, voxel_center_m(142i32, 16i32, 36i32)),
         "gunner must re-aim the turret")?
-    let second_tick = bf.tick
+    record_combat_frame(mut cb, bf, m)
+    let second_tick = law_view(bf.tick)
     let s2 = fire_tank_cannon(mut bf, cb, mut m, tank, gunner, mut g.world, mut d, mats,
         second_tick)
     require(s2.detonated && s2.explosion.carved,
@@ -443,7 +454,7 @@ fn run_rewind_scenario(seed: u64) -> Result[RewindRun, String] {
                 let dl = physics.math.q_inv_rotate(xf.q, physics.math.v3_sub(tank_target, pivot))
                 let _ = set_turret_aim(mut bf, tank, 4u16, physics.math.b3_atan2(dl.x, dl.z),
                     physics.math.b3_atan2(dl.y, float.sqrt(dl.x * dl.x + dl.z * dl.z)))
-                let rewind = bf.tick
+                let rewind = law_view(bf.tick)
                 let _ = fire_tank_cannon(mut bf, cb, mut m, tank, 4u16, mut g.world, mut d, mats,
                     rewind)
             }
@@ -458,24 +469,24 @@ fn run_rewind_scenario(seed: u64) -> Result[RewindRun, String] {
         let origin = v3(victim_x_at_aim, 5.2, 4.5)
         let dir = v3(0.0, 0.0, 1.0)
         let unrewound = fly_shot(cb, mut pool, mut bf, mut m, g.world, shooter,
-            game_rules.WPN_ASSAULT_RIFLE, origin, dir, server_tick)
+            game_rules.WPN_ASSAULT_RIFLE, origin, dir, law_view(server_tick))
         let over_cap = fly_shot(cb, mut pool, mut bf, mut m, g.world, shooter,
-            game_rules.WPN_ASSAULT_RIFLE, origin, dir, server_tick - (max_rewind_ticks(LAW_HZ) +
-            1u32))
+            game_rules.WPN_ASSAULT_RIFLE, origin, dir, law_view(server_tick - (LAW_REWIND_TICKS +
+            1u32)))
         let rewound = fly_shot(cb, mut pool, mut bf, mut m, g.world, shooter,
-            game_rules.WPN_ASSAULT_RIFLE, origin, dir, server_tick - max_rewind_ticks(LAW_HZ))
+            game_rules.WPN_ASSAULT_RIFLE, origin, dir, law_view(server_tick - LAW_REWIND_TICKS))
         // Coax/top MG gunner on foot near the tank sprays the tank's neighbour: the jeep hull.
         let jp = vehicle_position_m(bf, jeep)
         let mg_origin = v3(jp.x - 6.0, jp.y, jp.z)
         let hp = bf.slots[jeep].hp
         let friendly = fly_shot(cb, mut pool, mut bf, mut m, g.world, 2u16, game_rules.WPN_LMG,
-            mg_origin, v3(1.0, 0.0, 0.0), server_tick)
+            mg_origin, v3(1.0, 0.0, 0.0), law_view(server_tick))
         let ShotVehicle(friendly_slot) = friendly.hit else {
             fail("friendly fire did not contact the jeep hull")
         }
         assert(friendly_slot == jeep && friendly.damage == 0i32 && bf.slots[jeep].hp == hp)
         let hull = fly_shot(cb, mut pool, mut bf, mut m, g.world, mg, game_rules.WPN_LMG, mg_origin,
-            v3(1.0, 0.0, 0.0), server_tick)
+            v3(1.0, 0.0, 0.0), law_view(server_tick))
         assert(hull.damage > 0i32 && hp - bf.slots[jeep].hp == hull.damage)
         (rewound, unrewound, over_cap, hull)
     }
@@ -503,7 +514,6 @@ fn run_rewind_scenario(seed: u64) -> Result[RewindRun, String] {
 // reproduces the same canonical digest.
 @test
 fn law_lag_comp_rewind_hits_at_t_minus_10_bound_bytes_zero_deterministic() -> Result[(), String] {
-    require(max_rewind_ticks(60u32) == 10u32, "180 ms at 60 Hz is 10 ticks")?
     let a = run_rewind_scenario(0x14002c004u64)?
     let b = run_rewind_scenario(0x14002c004u64)?
     let rewound_ok = match a.rewound {
@@ -538,10 +548,11 @@ fn law_lag_comp_rewind_hits_at_t_minus_10_bound_bytes_zero_deterministic() -> Re
     let _ = voxel.world_set_voxel(mut wall, 5i32, 4i32, 4i32, conquest_map.MAT_STEEL)
     let mut bf = new_battlefield()
     let mut m = game_rules.new_conquest_match(0x14002c004u64, LAW_HZ, 0u32, 36000u32)
-    let cb = new_combat_bridge()
+    let mut cb = new_combat_bridge()
+    record_combat_frame(mut cb, bf, m)
     let mut pool = new_bullet_pool(1u64)
     let shot = fly_shot(cb, mut pool, mut bf, mut m, wall, 0u16, game_rules.WPN_ASSAULT_RIFLE,
-        v3(1.5, 2.25, 2.25), v3(1.0, 0.0, 0.0), 0u32)
+        v3(1.5, 2.25, 2.25), v3(1.0, 0.0, 0.0), law_view(0u32))
     let ShotVoxel(material) = shot.hit else {
         return Error("the steel-backed facing must stop the shot")
     }
@@ -572,13 +583,13 @@ fn bullet_chip_at(hz: u32) -> Result[(), String] {
     let mut d = conquest_map.new_destruction_state(w, mats)
     let mut bf = new_battlefield()
     let mut m = game_rules.new_conquest_match(0x14048c001u64, hz, 0u32, 36000u32)
-    let cb = new_combat_bridge()
+    let mut cb = new_combat_bridge()
     let mut pool = new_bullet_pool(2u64)
     let wall_origin = v3(1.0, 2.25, 2.25)
     let east = v3(1.0, 0.0, 0.0)
     let shooters: Inline[u16, 3] = [0u16, 1u16, 0u16]
     for k in 0u64 .. 3u64 {
-        let removed = chip_shot(cb, mut pool, mut bf, mut m, mut w, mut d, mats, shooters[k],
+        let removed = chip_shot(mut cb, mut pool, mut bf, mut m, mut w, mut d, mats, shooters[k],
             wall_origin, east)
         require(removed == 0u32 && voxel.world_is_solid(w, 8i32, 4i32, 4i32),
             "the wall face must stand through three contacts")?
@@ -586,13 +597,14 @@ fn bullet_chip_at(hz: u32) -> Result[(), String] {
         require(conquest_map.chip_count(d, 8i32, 4i32, 4i32) == int.truncate(count),
             "each shot counts the face exactly once, whoever fires it")?
     }
-    let fourth = chip_shot(cb, mut pool, mut bf, mut m, mut w, mut d, mats, 1u16, wall_origin, east)
+    let fourth = chip_shot(mut cb, mut pool, mut bf, mut m, mut w, mut d, mats, 1u16, wall_origin,
+        east)
     require(fourth == 1u32 && !voxel.world_is_solid(w, 8i32, 4i32, 4i32) && conquest_map.chip_count(
         d, 8i32, 4i32, 4i32) == 0u8, "the 4th contact removes the face cell and clears its count")?
     require(voxel.world_is_solid(w, 9i32, 4i32, 4i32),
         "the cell behind keeps standing: a chip removes one cell")?
-    let glass = chip_shot(cb, mut pool, mut bf, mut m, mut w, mut d, mats, 0u16, v3(1.0, 2.25,
-        5.25), east)
+    let glass = chip_shot(mut cb, mut pool, mut bf, mut m, mut w, mut d, mats, 0u16,
+        v3(1.0, 2.25, 5.25), east)
     require(glass == 1u32 && !voxel.world_is_solid(w, 8i32, 4i32, 10i32),
         "one hit on glass is one carve")?
     require(voxel.world_is_solid(w, 12i32, 4i32, 10i32) && conquest_map.chip_count(d, 12i32, 4i32,
@@ -601,11 +613,12 @@ fn bullet_chip_at(hz: u32) -> Result[(), String] {
 
 // Flies one shot from `shooter` at the present tick and applies every cell contact as a chip.
 // Returns how many cells it removed.
-fn chip_shot(cb: CombatBridge, mut pool: BulletPool, mut bf: Battlefield,
+fn chip_shot(mut cb: CombatBridge, mut pool: BulletPool, mut bf: Battlefield,
     mut m: game_rules.ConquestMatch, mut w: voxel.World, mut d: conquest_map.DestructionState,
     mats: voxel.MaterialTable, shooter: u16, origin_m: math3d.Vec3, dir: math3d.Vec3) -> u32 {
-    let Some(slot) = launch_bullet(mut pool, bf, m.tick_hz, shooter, game_rules.WPN_ASSAULT_RIFLE,
-        0u64, origin_m, dir, bf.tick) else {
+    record_combat_frame(mut cb, bf, m)
+    let Some(slot) = launch_bullet(mut pool, cb, bf, m.tick_hz, shooter,
+        game_rules.WPN_ASSAULT_RIFLE, 0u64, origin_m, dir, law_view(bf.tick)) else {
         return 0u32
     }
     let mut removed = 0u32
@@ -878,13 +891,13 @@ fn law_a_sleeping_heli_falls_when_its_ground_is_carved() -> Result[(), String] {
 }
 
 // The server's tick order: terrain edits wake Box3D sleepers, then the battlefield steps.
-// Launches one accepted shot at client-seen `rewind_tick` and flies it to its end: through the
+// Launches one accepted shot at the instant `rewind` and flies it to its end: through the
 // rewound frames to the present, then on against voxels only (no later frames are recorded).
 fn fly_shot(cb: CombatBridge, mut pool: BulletPool, mut bf: Battlefield,
     mut m: game_rules.ConquestMatch, grid: voxel.World, shooter: u16, weapon_id: u8,
-    origin_m: math3d.Vec3, dir: math3d.Vec3, rewind_tick: u32) -> ShotOutcome {
-    let Some(slot) = launch_bullet(mut pool, bf, m.tick_hz, shooter, weapon_id, 0u64, origin_m, dir,
-        rewind_tick) else {
+    origin_m: math3d.Vec3, dir: math3d.Vec3, rewind: RewindSample) -> ShotOutcome {
+    let Some(slot) = launch_bullet(mut pool, cb, bf, m.tick_hz, shooter, weapon_id, 0u64, origin_m,
+        dir, rewind) else {
         return ShotOutcome(hit: ShotRejected, hit_tick: 0u32, hit_point_m: origin_m,
             normal: physics.math.VEC3_AXIS_Y, zone: HitTorso, damage: 0i32)
     }
@@ -1019,8 +1032,8 @@ fn fly_live_shot(mut cb: CombatBridge, mut pool: BulletPool, mut bf: Battlefield
     mut m: game_rules.ConquestMatch, grid: voxel.World, shooter: u16, weapon_id: u8,
     origin_m: math3d.Vec3, dir: math3d.Vec3) -> ShotOutcome {
     record_combat_frame(mut cb, bf, m)
-    let Some(slot) = launch_bullet(mut pool, bf, m.tick_hz, shooter, weapon_id, 0u64, origin_m, dir,
-        bf.tick) else {
+    let Some(slot) = launch_bullet(mut pool, cb, bf, m.tick_hz, shooter, weapon_id, 0u64, origin_m,
+        dir, law_view(bf.tick)) else {
         return ShotOutcome(hit: ShotRejected, hit_tick: 0u32, hit_point_m: origin_m,
             normal: physics.math.VEC3_AXIS_Y, zone: HitTorso, damage: 0i32)
     }
@@ -1226,8 +1239,8 @@ fn law_server_rounds_drop_and_slow_on_the_kinematics_oracle() -> Result[(), Stri
         game_rules.set_player_position(mut r.m, 1u64, 2.0f32, 0.0f32, 120.0f32)
         let origin = v3(10.0f32, 20.0f32, 60.0f32)
         record_combat_frame(mut r.cb, r.bf, r.m)
-        let Some(slot) = launch_bullet(mut r.pool, r.bf, TTK_HZ, 0u16, weapon, 0u64, origin,
-            v3(1.0f32, 0.0f32, 0.0f32), r.bf.tick) else {
+        let Some(slot) = launch_bullet(mut r.pool, r.cb, r.bf, TTK_HZ, 0u16, weapon, 0u64, origin,
+            v3(1.0f32, 0.0f32, 0.0f32), law_view(r.bf.tick)) else {
             return Error("the round must launch")
         }
         let mut crossed = 0u32
@@ -1373,7 +1386,7 @@ fn law_tank_he_shell_drops_on_the_kinematics_oracle() -> Result[(), String] {
     let mut grid = voxel.world_new()
     let mats = conquest_map.conquest_material_table()
     let mut d = conquest_map.new_destruction_state(grid, mats)
-    let cb = new_combat_bridge()
+    let mut cb = new_combat_bridge()
     let tank = law_spawned(
         spawn_vehicle_at(mut bf, grid, Tank, TeamA, v3(10.0, 20.0, 60.0), 0.0f32))?
     let gunner: u16 = 2u16
@@ -1392,7 +1405,9 @@ fn law_tank_he_shell_drops_on_the_kinematics_oracle() -> Result[(), String] {
             let _ = voxel.world_set_voxel(mut grid, 329i32, vy, vz, conquest_map.MAT_CONCRETE)
         }
     }
-    let shot = fire_tank_cannon(mut bf, cb, mut m, tank, gunner, mut grid, mut d, mats, bf.tick)
+    record_combat_frame(mut cb, bf, m)
+    let now = law_view(bf.tick)
+    let shot = fire_tank_cannon(mut bf, cb, mut m, tank, gunner, mut grid, mut d, mats, now)
     require(shot.detonated && shot.hit_entity == NO_ENTITY, "the shell must strike the wall")?
     require(float.lt(float.abs(shot.impact_m.x - 164.5f32), 0.001f32),
         "the shell must strike the wall face")?
@@ -1465,4 +1480,65 @@ fn law_a_heli_hovers_on_no_button_and_descends_on_crouch() -> Result[(), String]
     let low = vehicle_position_m(bf, heli)
     require(float.lt(vehicle_velocity_mps(bf, heli).y, -4.0) && float.lt(low.y - hover.y, -2.0),
         fail_at("a heli held on crouch must sink about 5 m/s and 2.6 m in 1 s", low, bf.tick))
+}
+
+// A soldier running +x at 30 m/s is recorded at x = 40.0 m (tick 40) and x = 40.5 m (tick 41) at
+// 60 Hz. A shot along +z at x = 40.6 m passes 0.35 m (the stand capsule's radius) from the axis
+// when the soldier is at 40.25 m, alpha 0.5. So the shooter who saw alpha 0.6 (axis at 40.3 m,
+// 0.30 m off) hits, and alpha 0.4 (40.2 m, 0.40 m off) misses, for a rifle round catching up
+// from that view and for a tank shell resolved at it. Rounding either view to a whole tick
+// gives both the same answer.
+@test
+fn law_fractional_rewind_hits_between_pose_frames() -> Result[(), String] {
+    let mut cb = new_combat_bridge()
+    let mut bf = new_battlefield()
+    let mut m = game_rules.new_conquest_match(0x14058c01u64, LAW_HZ, 0u32, 36000u32)
+    for pid in 0u64 .. game_rules.MAX_PLAYERS {
+        game_rules.set_player_position(mut m, pid, 8.0, 4.0, 100.0f32 + float.from_int(pid % 16u64))
+    }
+    let victim: u16 = 3u16
+    let step_m: f32 = 30.0f32 / float.from_int(LAW_HZ)
+    for tick in 40u32 ..= 41u32 {
+        bf.tick = tick
+        let x: f32 = 40.0f32 + step_m * float.from_int(tick - 40u32)
+        game_rules.set_player_position(mut m, int.widen(victim), x, 4.0, 10.0)
+        record_combat_frame(mut cb, bf, m)
+    }
+    let line_x: f32 = 40.6f32
+    let grid = voxel.world_new()
+    for (alpha, hits) in [(0.6f32, true), (0.4f32, false)] {
+        let seen = rewind_sample(40u32, alpha, LAW_REWIND_TICKS)
+        let shell = shell_segment_hit(cb, 41u32, seen, v3(line_x, 5.0, 7.0), v3(line_x, 5.0, 13.0),
+            NO_ENTITY)
+        let shell_hit = match shell {
+            Some((entity, _)) => entity == int.widen(victim),
+            None => false,
+        }
+        require(shell_hit == hits, "the tank shell must resolve against the pose the gunner saw")?
+        let mut pool = new_bullet_pool(1u64)
+        let Some(slot) = launch_bullet(mut pool, cb, bf, LAW_HZ, 0u16, game_rules.WPN_ASSAULT_RIFLE,
+            0u64, v3(line_x, 5.0, 7.0), v3(0.0, 0.0, 1.0), seen) else {
+            return Error("a view inside the rewind window must launch")
+        }
+        let mut struck: Option[(u16, game_rules.HitZone, u32)] = None
+        while let Some(step) = step_bullet(cb, mut pool, slot, grid, bf.world.projectiles.materials,
+            41u32, LAW_HZ) {
+            if let BulletEntity(entity_id, zone, tick, ..) = step.end {
+                struck = Some((int.truncate(entity_id), zone, tick))
+            }
+        }
+        match struck {
+            Some((who, zone, tick)) => require(hits && who == victim && is_torso(zone) && tick ==
+                40u32, "the round must strike the seen torso on its first catch-up tick")?,
+            None => require(!hits, "the round must strike the soldier the shooter saw")?,
+        }
+    }
+    Ok(())
+}
+
+fn is_torso(zone: game_rules.HitZone) -> bool {
+    match zone {
+        HitTorso => true,
+        _ => false,
+    }
 }
